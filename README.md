@@ -3,9 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bbrain" height="56">
 </picture>
 
-bbrain tells a coding agent what is already built and what is missing, before it builds the same thing twice. It is written in [Blood](https://blood-lang.org), keeps todos, specs, commits, code symbols and past decisions in one local file, and never uses the network.
-
-Early work: `index`, `query` and `dupes` work. It matches words, not meaning, so "nothing found" is a hint and not proof.
+bbrain tells a coding agent what is already built, what is live (vs. reverted, superseded, or behind a flag), and what is still a gap — before it builds the same thing twice. Written in [Blood](https://blood-lang.org), it indexes multi-repo code symbols (Python, Blood, TypeScript/JS, C/C++, Rust, Go), full git history, todos, specs, and past decisions into one local SQLite file with hybrid lexical BM25 + offline `pkg/blas` semantic search, live `pkg/watch` auto-refresh, and a stdio MCP server — using **zero network calls**.
 
 ## What it answers
 
@@ -38,22 +36,39 @@ Median of 250 runs on an Apple M5, process start included. Shorter bars are bett
 
 bbrain is faster because it reads an index, and the other two do not need one. Building it took 6.6 s and 107 MB of disk here; refreshing it with nothing changed took 0.26 s. ripgrep used less memory, and it finds any text, where bbrain does not look inside function bodies. [All measurements and limitations](docs/numbers.md)
 
+## Mega-repo & stress benchmarks
+
+Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) against real open-source mega-repos and live concurrent WAL load:
+
+| Workload | Indexed Scale | Cold Index | `query` (`p50` / `p95`) | `dupes` (`p50`) | Query Peak RSS |
+|---|---|---|---:|---:|---:|
+| **`torvalds/linux`** (`~35M` LOC) | **1,001,463 items** (`72,527` files, `11.49M` postings) | `83.26 s` · `179 MB` RSS | **`3.19 ms`** / `5.94 ms` | **`0.85 ms`** | **`12.16 MB`** |
+| **`microsoft/vscode`** (`174k+` commits) | **310,471 items** (`174,335` commits + `136,136` symbols) | `34.61 s` *(warm git refresh: **`1.12 ms`**)* | **`5.91 ms`** / `9.46 ms` | **`4.91 ms`** | **`18.64 MB`** |
+| **9-repo multi-repo DB** | **89,970 items** (`12,706` commits + `77,260` symbols) | `12.51 s` | **`1.30 ms`** global · **`2.80 ms`** `--repo-filter` | **`1.25 ms`** | **`11.09 MB`** |
+| **600-process WAL storm** | `450` `query` + `150` `dupes` during `40` live `watch` writes | — | **`0.95 ms`** / `9.08 ms` (**`0`** `SQLITE_BUSY` errors) | — | — |
+| **500-call MCP hammer** | `400` valid + `100` malformed/missing-DB + `BBRAIN_OFF=1` | — | **`0.35 ms`** / `0.43 ms` (**`0`** crashes) | — | — |
+
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`15/15` pass), `./bbrain torture-check --all` (`14/14` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+
 ## Build
 
 ```sh
-blood check && blood test           # needs Blood 0.0.23
-blood build --release -o bbrain     # makes one native binary
+blood check && blood lint && blood test   # needs Blood 0.0.23
+blood build --release -o bbrain           # makes one native binary
 ```
 
-Then index a project and ask:
+Index one or more repos, keep the DB fresh automatically, query or expose via MCP:
 
 ```sh
-./bbrain index --db brain.db --repo . --todos-dir todos --decisions decisions.md
-./bbrain query --db brain.db --have "http retry" --want "circuit breaker"
+./bbrain index --db brain.db --repo . --repo ../other-repo --todos-dir todos --decisions decisions.md
+./bbrain query --db brain.db "is http retry built and do we have circuit breaker?"
 ./bbrain dupes --db brain.db --title "Add HTTP retry with backoff"
+./bbrain watch --db brain.db --repo .
+./bbrain mcp --db brain.db
+./bbrain torture-check --all
 ```
 
-`--todos-dir` and `--decisions` are optional. Run `index` again after changes; it skips files that stayed the same. Add `--json` to any command for a script or an agent.
+`--todos-dir`, `--decisions`, `--vetoes`, and `--repo-filter` are optional. Run `index` again after changes (or run `watch`); unchanged files are skipped automatically. Add `--json` to any command for scripts or agents, and set `BBRAIN_OFF=1` to disable instantly.
 
 [How it works](DESIGN.md) · [Plan](PLAN.md) · [What works](STATUS.md)
 
