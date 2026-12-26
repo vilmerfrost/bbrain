@@ -1,0 +1,1799 @@
+namespace bbrain
+
+pub const KIND_TODO_OPEN: i64 = 0
+pub const KIND_TODO_DOING: i64 = 1
+pub const KIND_TODO_DONE: i64 = 2
+pub const KIND_TODO_DROPPED: i64 = 3
+pub const KIND_SPEC: i64 = 4
+pub const KIND_COMMIT: i64 = 5
+pub const KIND_SYMBOL: i64 = 6
+pub const KIND_DECISION: i64 = 7
+
+pub const FIELD_BODY: i64 = 1
+pub const FIELD_TITLE: i64 = 2
+pub const FIELD_REF: i64 = 4
+
+pub struct IndexOptions {
+    pub db_path: str,
+    pub repos: Vec<str>,
+    pub todos_dirs: Vec<str>,
+    pub decisions_paths: Vec<str>,
+    pub max_commits: u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct IndexStats {
+    pub db_path: str,
+    pub files_scanned: u64,
+    pub files_skipped: u64,
+    pub files_indexed: u64,
+    pub files_removed: u64,
+    pub git_repos_refreshed: u64,
+    pub git_repos_skipped: u64,
+    pub items_added: u64,
+    pub total_items: u64,
+    pub total_postings: u64,
+    pub total_terms: u64,
+    pub todos_count: u64,
+    pub specs_count: u64,
+    pub commits_count: u64,
+    pub symbols_count: u64,
+    pub decisions_count: u64,
+    pub elapsed_ms: f64,
+}
+
+pub struct PendingItem {
+    pub kind: str,
+    pub kind_code: i64,
+    pub ref_id: str,
+    pub ref_key: str,
+    pub repo: str,
+    pub title: str,
+    pub summary: str,
+    pub path: str,
+    pub line: i64,
+    pub status: str,
+    pub source_path: str,
+    pub extra: str,
+    pub title_text: str,
+    pub ref_text: str,
+    pub body_text: str,
+}
+
+struct SourceMeta {
+    root: str,
+    kind: str,
+    mtime_ns: i64,
+    size: i64,
+    doc_count: i64,
+}
+
+@derive(Copy)
+struct TermInfo {
+    tf: i64,
+    mask: i64,
+}
+
+pub struct SourceFile {
+    pub repo_name: str,
+    pub rel_path: str,
+    pub source_path: str,
+}
+
+struct FileUpdate {
+    source_path: str,
+    root: str,
+    kind: str,
+    mtime_ns: i64,
+    size: i64,
+    items: Vec<PendingItem>,
+}
+
+pub enum BrainError {
+    Db(bsqlite.Error),
+    Io(std.sys.IoError),
+    Malformed(std.Malformed),
+    Json(std.json.Bad),
+    Usage(str),
+}
+
+pub fn brain_error_message(e: BrainError) -> str {
+    match e {
+        .Db(err) => {
+            let txt = bsqlite.error_text(err)
+            "db error: $txt"
+        }
+        .Io(err) => "io error: $err",
+        .Malformed(_) => "malformed UTF-8 or numeric input",
+        .Json(err) => "json error: $err",
+        .Usage(msg) => msg.clone(),
+    }
+}
+
+pub fn kind_code_to_name(code: i64) -> str {
+    match code {
+        0 => "todo_open",
+        1 => "todo_doing",
+        2 => "todo_done",
+        3 => "todo_dropped",
+        4 => "spec",
+        5 => "commit",
+        6 => "symbol",
+        7 => "decision",
+        _ => "unknown",
+    }
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "CREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\n"
+    let _ = db.exec(sql)?
+}
+
+fn load_sources_map(mut db: bsqlite.Database) -> Map<str, SourceMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, SourceMeta> = Map.new()
+    let rows = db.query("SELECT path, root, kind, mtime_ns, size, doc_count FROM sources")?
+    for i in 0u64..rows.len() {
+        let p = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let root = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let kind = if rows.cell(i, 2u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let mtime_ns = if rows.cell(i, 3u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let size = if rows.cell(i, 4u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let doc_count = if rows.cell(i, 5u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if !p.is_empty() {
+            out.insert(move p, SourceMeta { root, kind, mtime_ns, size, doc_count })
+        }
+    }
+    out
+}
+
+fn load_meta_map(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, str> = Map.new()
+    let rows = db.query("SELECT k, v FROM meta")?
+    for i in 0u64..rows.len() {
+        let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let val = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if !k.is_empty() {
+            out.insert(move k, move val)
+        }
+    }
+    out
+}
+
+fn set_meta(mut db: bsqlite.Database, k: str, v: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", params)?
+}
+
+pub fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(_) => (),
+        .WrongOwner(s) => {
+            let _ = bsqlite.Statement.release_closed(move s)
+            assert(false)
+        }
+    }
+}
+
+fn delete_source_items(mut db: bsqlite.Database, source_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
+    let id_rows = db.query_params("SELECT id FROM items WHERE source_path = ?", params)?
+    if !id_rows.is_empty() {
+        let del_post = db.prepare("DELETE FROM postings WHERE item_id = ?")?
+        let loop_res = try {
+            for i in 0u64..id_rows.len() {
+                if id_rows.cell(i, 0u64) is .Some(v) {
+                    if v.as_i64() is .Some(item_id) {
+                        del_post.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+                        while del_post.step(mut db)? is .Row { () }
+                        del_post.reset(mut db)?
+                    }
+                }
+            }
+        }
+        close_stmt(move del_post, mut db)
+        if loop_res is .Err(e) {
+            fail e
+        }
+        let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
+        let _ = db.exec_params("DELETE FROM items WHERE source_path = ?", del_params)?
+    }
+    let src_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
+    let _ = db.exec_params("DELETE FROM sources WHERE path = ?", src_params)?
+}
+
+fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64) {
+    let counts: Map<str, TermInfo> = Map.new()
+    let total: i64 = 0
+
+    let title_toks = tokenize_index(item.title_text)
+    for t in move title_toks {
+        total = total + 1
+        if counts.get_view(t) is .Some(info) {
+            let next = TermInfo { tf: info.tf + 1, mask: info.mask | FIELD_TITLE }
+            counts.insert(move t, move next)
+        } else {
+            counts.insert(move t, TermInfo { tf: 1, mask: FIELD_TITLE })
+        }
+    }
+
+    let ref_toks = tokenize_index(item.ref_text)
+    for t in move ref_toks {
+        total = total + 1
+        if counts.get_view(t) is .Some(info) {
+            let next = TermInfo { tf: info.tf + 1, mask: info.mask | FIELD_REF }
+            counts.insert(move t, move next)
+        } else {
+            counts.insert(move t, TermInfo { tf: 1, mask: FIELD_REF })
+        }
+    }
+
+    let body_toks = tokenize_index(item.body_text)
+    let body_limit: u64 = 300u64
+    let n_body = if body_toks.len() < body_limit { body_toks.len() } else { body_limit }
+    for i in 0u64..n_body {
+        let t = body_toks[i].clone()
+        total = total + 1
+        if counts.get_view(t) is .Some(info) {
+            let next = TermInfo { tf: info.tf + 1, mask: info.mask | FIELD_BODY }
+            counts.insert(move t, move next)
+        } else {
+            counts.insert(move t, TermInfo { tf: 1, mask: FIELD_BODY })
+        }
+    }
+
+    if total < 1 {
+        total = 1
+    }
+    (counts, total)
+}
+
+fn insert_batch(
+    mut db: bsqlite.Database,
+    move items: Vec<PendingItem>,
+    mut st_item: bsqlite.Statement,
+    mut st_post: bsqlite.Statement,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let added: u64 = 0u64
+    for item in move items {
+        let (tmap, doc_len) = collect_term_counts(item)
+        st_item.bind(1u32, bsqlite.OwnedVal.text(item.kind))?
+        st_item.bind(2u32, bsqlite.OwnedVal.Int(item.kind_code))?
+        st_item.bind(3u32, bsqlite.OwnedVal.text(item.ref_id))?
+        st_item.bind(4u32, bsqlite.OwnedVal.text(item.ref_key))?
+        st_item.bind(5u32, bsqlite.OwnedVal.text(item.repo))?
+        st_item.bind(6u32, bsqlite.OwnedVal.text(item.title))?
+        st_item.bind(7u32, bsqlite.OwnedVal.text(item.summary))?
+        st_item.bind(8u32, bsqlite.OwnedVal.text(item.path))?
+        st_item.bind(9u32, bsqlite.OwnedVal.Int(item.line))?
+        st_item.bind(10u32, bsqlite.OwnedVal.text(item.status))?
+        st_item.bind(11u32, bsqlite.OwnedVal.text(item.source_path))?
+        st_item.bind(12u32, bsqlite.OwnedVal.Int(doc_len))?
+        st_item.bind(13u32, bsqlite.OwnedVal.text(item.extra))?
+        while st_item.step(mut db)? is .Row { () }
+        st_item.reset(mut db)?
+
+        let item_id = db.last_insert_rowid()
+        let keys = tmap.keys_view()
+        for k in keys {
+            if tmap.get_view(k) is .Some(info) {
+                st_post.bind(1u32, bsqlite.OwnedVal.text(k))?
+                st_post.bind(2u32, bsqlite.OwnedVal.Int(item_id))?
+                st_post.bind(3u32, bsqlite.OwnedVal.Int(info.tf))?
+                st_post.bind(4u32, bsqlite.OwnedVal.Int(info.mask))?
+                st_post.bind(5u32, bsqlite.OwnedVal.Int(doc_len))?
+                st_post.bind(6u32, bsqlite.OwnedVal.Int(item.kind_code))?
+                while st_post.step(mut db)? is .Row { () }
+                st_post.reset(mut db)?
+            }
+        }
+        added = added + 1u64
+    }
+    added
+}
+
+fn upsert_source(
+    mut db: bsqlite.Database,
+    path: str,
+    root: str,
+    kind: str,
+    mtime_ns: i64,
+    size: i64,
+    doc_count: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(path),
+        bsqlite.OwnedVal.text(root),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.Int(mtime_ns),
+        bsqlite.OwnedVal.Int(size),
+        bsqlite.OwnedVal.Int(doc_count),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO sources (path, root, kind, mtime_ns, size, doc_count) VALUES (?, ?, ?, ?, ?, ?)",
+        params,
+    )?
+}
+
+fn path_basename(p: str) -> str {
+    let n = p.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 0u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 { return "" }
+    let i = end
+    while i > 0u64 {
+        if p.byte(i - 1u64) == 47u8 {
+            let sub: view str = p[i..end]
+            return sub.to_owned()
+        }
+        i = i - 1u64
+    }
+    let sub: view str = p[0u64..end]
+    sub.to_owned()
+}
+
+fn strip_extension(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        if name.byte(i - 1u64) == 46u8 {
+            let sub: view str = name[0u64..(i - 1u64)]
+            return sub.to_owned()
+        }
+        i = i - 1u64
+    }
+    name.clone()
+}
+
+fn rel_path_of(root: str, full: str) -> str {
+    let r = root.trim()
+    let rn = r.len()
+    while rn > 0u64 && r.byte(rn - 1u64) == 47u8 {
+        rn = rn - 1u64
+    }
+    if rn == 0u64 || full.len() <= rn {
+        return full.clone()
+    }
+    let prefix: view str = r[0u64..rn]
+    if full.starts_with(prefix) && full.byte(rn) == 47u8 {
+        let rest: view str = full[(rn + 1u64)..full.len()]
+        return rest.to_owned()
+    }
+    full.clone()
+}
+
+fn is_skipped_dir(name: str) -> bool {
+    if name.starts_with(".") {
+        return true
+    }
+    match name {
+        "node_modules" | "__pycache__" | "venv" | "target" | "dist" | "build"
+        | "vendor" | "coverage" | "htmlcov" | "t3-workers" | "t3-review"
+        | "t3-recon" | "t3-race" | "test-ledger" | "train" | "untracked-backup" => true,
+        _ => false,
+    }
+}
+
+fn is_code_file(name: str) -> bool {
+    name.ends_with(".py")
+        || name.ends_with(".blood")
+        || name.ends_with(".ts")
+        || name.ends_with(".tsx")
+        || name.ends_with(".js")
+        || name.ends_with(".jsx")
+}
+
+fn is_test_path(rel: str) -> bool {
+    let base = path_basename(rel)
+    rel.starts_with("tests/")
+        || rel.starts_with("test/")
+        || rel.contains("/tests/")
+        || rel.contains("/test/")
+        || base.starts_with("test_")
+        || base.ends_with("_test.py")
+        || base.ends_with("_tests.blood")
+        || base.ends_with("_spec.blood")
+        || base.ends_with(".test.ts")
+        || base.ends_with(".test.tsx")
+        || base.ends_with(".spec.ts")
+        || base.ends_with(".test.js")
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Pure-Blood fast `.git/HEAD` resolution so warm `bbrain index` skips spawning `git` when HEAD is unchanged.
+fn read_git_head_fast(repo: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = std.path.join(repo, ".git")
+    let git_dir = dot_git.clone()
+    if (try std.sys.Fs.stat(dot_git)) is .Ok(st) {
+        if st.kind is .File {
+            // Worktree `.git` file: `gitdir: /path/to/gitdir`
+            if read_text_opt(dot_git) is .Some(content) {
+                let line = content.trim()
+                if line.starts_with("gitdir:") {
+                    let rest: view str = line[7u64..line.len()]
+                    let gd = rest.trim()
+                    if gd.starts_with("/") {
+                        git_dir = move gd
+                    } else {
+                        git_dir = std.path.join(repo, gd)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        }
+    } else {
+        return .None
+    }
+
+    let head_path = std.path.join(git_dir, "HEAD")
+    let head_txt = match read_text_opt(head_path) {
+        .Some(s) => s.trim(),
+        .None => return .None,
+    }
+    if head_txt.starts_with("ref:") {
+        let ref_slice: view str = head_txt[4u64..head_txt.len()]
+        let ref_name = ref_slice.trim()
+        let ref_path = std.path.join(git_dir, ref_name)
+        if read_text_opt(ref_path) is .Some(sha) {
+            let trimmed = sha.trim()
+            if trimmed.len() >= 12u64 {
+                return .Some(move trimmed)
+            }
+        }
+        // Check packed-refs
+        let packed_path = std.path.join(git_dir, "packed-refs")
+        if read_text_opt(packed_path) is .Some(packed) {
+            for ln in packed.lines() {
+                if !ln.starts_with("#") && !ln.starts_with("^") {
+                    if ln.ends_with(ref_name) {
+                        let parts = ln.split(" ")
+                        if parts.len() >= 2u64 && parts[1u64].trim() == ref_name {
+                            return .Some(parts[0u64].trim())
+                        }
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if head_txt.len() >= 12u64 {
+        return .Some(move head_txt)
+    }
+    .None
+}
+
+fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> Vec<PendingItem> {
+    let items: Vec<PendingItem> = []
+    let lines = stdout.lines()
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        if lines[i].trim() == "===BBRAIN_COMMIT===" {
+            i = i + 1u64
+            if i >= n { break }
+            let header = lines[i]
+            i = i + 1u64
+            let cols = header.split("\t")
+            if cols.len() < 4u64 { continue }
+            let short_sha = cols[1u64].trim()
+            let date = cols[2u64].trim()
+            let subject = clean_one_line(cols[3u64], 180u64)
+
+            let files: Vec<str> = []
+            while i < n && lines[i].trim() != "===BBRAIN_COMMIT===" {
+                let f = lines[i].trim()
+                if !f.is_empty() && files.len() < 16u64 {
+                    files.push(move f)
+                }
+                i = i + 1u64
+            }
+
+            let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
+            let tids = extract_todo_ids(subject)
+            let files_joined = std.text.join(files, ", ")
+            let tids_joined = std.text.join(tids, " ")
+            let summary = if files_joined.is_empty() {
+                "$date $subject"
+            } else {
+                truncate_utf8("$date | files: $files_joined", 320u64)
+            }
+            let extra = if tids_joined.is_empty() {
+                date.clone()
+            } else {
+                "$date|$tids_joined"
+            }
+            let ref_text = "$short_sha $tids_joined $files_joined"
+            items.push(PendingItem {
+                kind: "commit",
+                kind_code: KIND_COMMIT,
+                ref_id: short_sha.clone(),
+                ref_key: to_lower_ascii(short_sha),
+                repo: repo_name.clone(),
+                title: subject.clone(),
+                summary: summary.clone(),
+                path: primary_path,
+                line: 0,
+                status: "merged",
+                source_path: source_key.clone(),
+                extra,
+                title_text: subject,
+                ref_text,
+                body_text: files_joined,
+            })
+        } else {
+            i = i + 1u64
+        }
+    }
+    items
+}
+
+fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for e in move entries {
+        if is_skipped_dir(e.name) {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => scan_code_files(root, full, mut out),
+            .File => {
+                if is_code_file(e.name) {
+                    out.push(move full)
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn parse_ident_at(s: str, start: u64) -> str {
+    let n = s.len()
+    let i = start
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    let name_start = i
+    while i < n {
+        let b = s.byte(i)
+        if is_ident_byte(b) || b == 46u8 { // allow Type.method in Blood
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i <= name_start {
+        return ""
+    }
+    let raw: view str = s[name_start..i]
+    raw.to_owned()
+}
+
+fn extract_python_symbol(trimmed: str) -> Option<(str, str)> {
+    if trimmed.starts_with("def ") {
+        let name = parse_ident_at(trimmed, 4u64)
+        if !name.is_empty() && name != "__init__" {
+            return .Some(("def", move name))
+        }
+    } else if trimmed.starts_with("async def ") {
+        let name = parse_ident_at(trimmed, 10u64)
+        if !name.is_empty() {
+            return .Some(("async def", move name))
+        }
+    } else if trimmed.starts_with("class ") {
+        let name = parse_ident_at(trimmed, 6u64)
+        if !name.is_empty() {
+            return .Some(("class", move name))
+        }
+    }
+    .None
+}
+
+fn extract_blood_symbol(trimmed: str) -> Option<(str, str)> {
+    let s = trimmed.clone()
+    // Strip leading visibility / modifiers
+    let mods: Vec<str> = ["pub ", "priv ", "linear ", "shareable ", "extern ", "inline "]
+    let changed = true
+    while changed {
+        changed = false
+        for m in mods {
+            if s.starts_with(m) {
+                let rest: view str = s[m.len()..s.len()]
+                s = rest.trim()
+                changed = true
+                break
+            }
+        }
+    }
+    let kws: Vec<str> = ["fn ", "struct ", "enum ", "trait ", "service ", "layer "]
+    for kw in kws {
+        if s.starts_with(kw) {
+            let name = parse_ident_at(s, kw.len())
+            if !name.is_empty() {
+                let kind_lbl = kw.trim()
+                return .Some((kind_lbl, move name))
+            }
+        }
+    }
+    .None
+}
+
+fn extract_ts_symbol(trimmed: str) -> Option<(str, str)> {
+    let s = trimmed.clone()
+    let mods: Vec<str> = ["export ", "default ", "declare ", "abstract ", "async "]
+    let changed = true
+    while changed {
+        changed = false
+        for m in mods {
+            if s.starts_with(m) {
+                let rest: view str = s[m.len()..s.len()]
+                s = rest.trim()
+                changed = true
+                break
+            }
+        }
+    }
+    let kws: Vec<str> = ["function ", "class ", "interface ", "type "]
+    for kw in kws {
+        if s.starts_with(kw) {
+            let name = parse_ident_at(s, kw.len())
+            if !name.is_empty() {
+                return .Some((kw.trim(), move name))
+            }
+        }
+    }
+    // `const foo = (` or `const foo = async (`
+    if s.starts_with("const ") {
+        let name = parse_ident_at(s, 6u64)
+        if !name.is_empty() && (s.contains("=>") || s.contains("= function")) {
+            return .Some(("const fn", move name))
+        }
+    }
+    .None
+}
+
+pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let is_py = rel_path.ends_with(".py")
+    let is_blood = rel_path.ends_with(".blood")
+    let is_test = is_test_path(rel_path)
+    let lines = text.lines()
+    let prev_doc = ""
+    let current_class = ""
+
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            prev_doc = ""
+            continue
+        }
+        // Capture immediately preceding doc comment
+        if trimmed.starts_with("///") {
+            let d: view str = trimmed[3u64..trimmed.len()]
+            prev_doc = clean_one_line(d, 160u64)
+            continue
+        }
+        if is_py && trimmed.starts_with("#") {
+            let d: view str = trimmed[1u64..trimmed.len()]
+            prev_doc = clean_one_line(d, 160u64)
+            continue
+        }
+        if !is_py && trimmed.starts_with("//") {
+            let d: view str = trimmed[2u64..trimmed.len()]
+            prev_doc = clean_one_line(d, 160u64)
+            continue
+        }
+
+        let sym: Option<(str, str)> = if is_py {
+            // Track top-level Python class for method context
+            if line.byte(0u64) != 32u8 && line.byte(0u64) != 9u8 {
+                if trimmed.starts_with("class ") {
+                    current_class = parse_ident_at(trimmed, 6u64)
+                } else if !trimmed.starts_with("@") {
+                    current_class = ""
+                }
+            }
+            extract_python_symbol(trimmed)
+        } else if is_blood {
+            extract_blood_symbol(trimmed)
+        } else {
+            extract_ts_symbol(trimmed)
+        }
+
+        if sym is .Some((skind, sname)) {
+            let display_name = if is_py && !current_class.is_empty() && skind != "class"
+                && (line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8)
+            {
+                "$current_class.$sname"
+            } else {
+                sname.clone()
+            }
+            let sig = clean_one_line(trimmed, 160u64)
+            let summary = if prev_doc.is_empty() {
+                sig.clone()
+            } else {
+                clean_one_line("$sig — $prev_doc", 220u64)
+            }
+            let extra = if is_test { "test|$skind" } else { skind.clone() }
+            let ref_text = if is_test {
+                display_name.clone()
+            } else {
+                "$display_name $sname $rel_path"
+            }
+            out.push(PendingItem {
+                kind: "symbol",
+                kind_code: KIND_SYMBOL,
+                ref_id: display_name.clone(),
+                ref_key: to_lower_ascii(sname),
+                repo: repo_name.clone(),
+                title: "$skind $display_name",
+                summary: summary.clone(),
+                path: rel_path.clone(),
+                line: (idx + 1u64).to_i64(),
+                status: "symbol",
+                source_path: source_path.clone(),
+                extra,
+                title_text: "$display_name $sname",
+                ref_text,
+                body_text: "$sig $prev_doc $rel_path",
+            })
+            prev_doc = ""
+        } else {
+            prev_doc = ""
+        }
+    }
+    out
+}
+
+fn map_status_kind(status_raw: str) -> (str, i64, str) {
+    let s = to_lower_ascii(status_raw.trim())
+    match s {
+        "done" | "closed" | "merged" | "completed" | "x" => ("todo_done", KIND_TODO_DONE, "done"),
+        "doing" | "in_progress" | "in-progress" | "in_flight" | "active" | "~" => ("todo_doing", KIND_TODO_DOING, "doing"),
+        "dropped" | "wontfix" | "cancelled" | "canceled" | "rejected" | "vetoed" | "-" | "d" => ("todo_dropped", KIND_TODO_DROPPED, "dropped"),
+        _ => ("todo_open", KIND_TODO_OPEN, "open"),
+    }
+}
+
+fn split_todo_title_and_body(rest: str) -> (str, str, str) {
+    let s = rest.trim()
+    let date = ""
+    // Optional leading YYYY-MM-DD
+    if s.len() >= 10u64
+        && is_ascii_digit(s.byte(0u64))
+        && is_ascii_digit(s.byte(1u64))
+        && is_ascii_digit(s.byte(2u64))
+        && is_ascii_digit(s.byte(3u64))
+        && s.byte(4u64) == 45u8
+        && s.byte(7u64) == 45u8
+    {
+        let d: view str = s[0u64..10u64]
+        date = d.to_owned()
+        let tail: view str = s[10u64..s.len()]
+        s = tail.trim()
+    }
+    // Strip leading `: ` or `- `
+    if s.starts_with(":") || s.starts_with("-") {
+        let tail: view str = s[1u64..s.len()]
+        s = tail.trim()
+    }
+    // Title stops at ` | ` metadata separator or max 140 bytes
+    let title_src = match try s.find(" | ") {
+        .Ok(pos) => {
+            let sub: view str = s[0u64..pos]
+            sub.trim()
+        }
+        .Err(_) => s.clone(),
+    }
+    // Also prefer first sentence if very long (> 120 bytes)
+    let title = clean_one_line(title_src, 140u64)
+    let summary = clean_one_line(s, 520u64)
+    (date, title, summary)
+}
+
+pub fn parse_todo_markdown(src: SourceFile, text: str, default_status: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let lines = text.lines()
+    let section_status = default_status.clone()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() { continue }
+
+        // Track heading status sections (`## Open`, `## Doing`, `## Done`, `## Dropped`)
+        if trimmed.starts_with("#") {
+            let low = to_lower_ascii(trimmed)
+            if low.contains("done") || low.contains("completed") || low.contains("shipped") {
+                section_status = "done"
+            } else if low.contains("doing") || low.contains("in flight") || low.contains("in progress") {
+                section_status = "doing"
+            } else if low.contains("dropped") || low.contains("rejected") || low.contains("cancelled") {
+                section_status = "dropped"
+            } else if low.contains("open") || low.contains("backlog") {
+                section_status = "open"
+            }
+            continue
+        }
+
+        // Parse `- [?] ...` checkbox lines
+        let parsed_status = ""
+        let rest = ""
+        if trimmed.starts_with("- [") && trimmed.len() >= 6u64 && trimmed.byte(4u64) == 93u8 {
+            let marker = trimmed.byte(3u64)
+            let tail: view str = trimmed[5u64..trimmed.len()]
+            rest = tail.trim()
+            parsed_status = match marker {
+                120u8 | 88u8 => "done",      // x / X
+                126u8 => "doing",            // ~
+                45u8 | 100u8 | 68u8 => "dropped", // - / d / D
+                _ => "open",                 // space, t, etc.
+            }
+        } else if trimmed.starts_with("- T") || trimmed.starts_with("* T") {
+            let tail: view str = trimmed[2u64..trimmed.len()]
+            rest = tail.trim()
+            parsed_status = if section_status.is_empty() { "open" } else { section_status.clone() }
+        } else {
+            continue
+        }
+
+        // Extract leading T<n> ID if present
+        let ref_id = ""
+        let after_id = rest.clone()
+        if rest.len() >= 2u64 && (rest.byte(0u64) == 84u8 || rest.byte(0u64) == 116u8) && is_ascii_digit(rest.byte(1u64)) {
+            let j: u64 = 1u64
+            while j < rest.len() && is_ascii_digit(rest.byte(j)) {
+                j = j + 1u64
+            }
+            let digits: view str = rest[1u64..j]
+            ref_id = "T$digits"
+            let tail: view str = rest[j..rest.len()]
+            after_id = tail.trim()
+        } else {
+            let tids = extract_todo_ids(rest)
+            if !tids.is_empty() {
+                ref_id = tids[0u64].clone()
+            } else {
+                let ln_no = idx + 1u64
+                let s: str = "L"
+                std.text.push_u64(mut s, ln_no)
+                ref_id = move s
+            }
+        }
+
+        let (kind_name, kind_code, status_norm) = map_status_kind(parsed_status)
+        let (date, title, summary) = split_todo_title_and_body(after_id)
+        if title.is_empty() { continue }
+
+        let all_tids = extract_todo_ids(rest)
+        let extra = if date.is_empty() {
+            std.text.join(all_tids, " ")
+        } else {
+            let tj = std.text.join(all_tids, " ")
+            if tj.is_empty() { date.clone() } else { "$date|$tj" }
+        }
+        let body_index = clean_one_line(after_id, 1200u64)
+        out.push(PendingItem {
+            kind: kind_name,
+            kind_code,
+            ref_id: ref_id.clone(),
+            ref_key: to_lower_ascii(ref_id),
+            repo: repo_name.clone(),
+            title: title.clone(),
+            summary,
+            path: rel_path.clone(),
+            line: (idx + 1u64).to_i64(),
+            status: status_norm,
+            source_path: source_path.clone(),
+            extra,
+            title_text: title,
+            ref_text: ref_id,
+            body_text: body_index,
+        })
+    }
+    out
+}
+
+pub fn parse_spec_markdown(
+    src: SourceFile,
+    text: str,
+    folder_status: str,
+) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let base = path_basename(rel_path)
+    let stem = strip_extension(base)
+    let lines = text.lines()
+
+    let title = ""
+    let detected_status = folder_status.clone()
+    let headings = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() { continue }
+        if title.is_empty() && trimmed.starts_with("# ") {
+            let h: view str = trimmed[2u64..trimmed.len()]
+            title = clean_one_line(h, 160u64)
+        } else if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            if headings.len() < 400u64 {
+                headings.push_str(trimmed)
+                headings.push_str(" ")
+            }
+        }
+        if idx < 25u64 && detected_status.is_empty() {
+            let low = to_lower_ascii(trimmed)
+            if low.starts_with("status:") || low.starts_with("**status:**") || low.starts_with("- status:") {
+                if low.contains("done") || low.contains("shipped") || low.contains("merged") || low.contains("completed") {
+                    detected_status = "done"
+                } else if low.contains("doing") || low.contains("in progress") || low.contains("in flight") {
+                    detected_status = "doing"
+                } else if low.contains("dropped") || low.contains("rejected") || low.contains("vetoed") {
+                    detected_status = "dropped"
+                } else if low.contains("open") {
+                    detected_status = "open"
+                }
+            }
+        }
+        if body.len() < 1800u64 {
+            body.push_str(trimmed)
+            body.push_byte(32u8)
+        }
+    }
+
+    if title.is_empty() {
+        title = stem.clone()
+    }
+    let file_tids = extract_todo_ids(stem)
+    let title_tids = extract_todo_ids(title)
+    let ref_id = if !file_tids.is_empty() {
+        file_tids[0u64].clone()
+    } else if !title_tids.is_empty() {
+        title_tids[0u64].clone()
+    } else {
+        stem.clone()
+    }
+
+    let (kind_name, kind_code, status_norm) = if !folder_status.is_empty() {
+        map_status_kind(folder_status)
+    } else if detected_status == "done" {
+        ("todo_done", KIND_TODO_DONE, "done")
+    } else if detected_status == "dropped" {
+        ("todo_dropped", KIND_TODO_DROPPED, "dropped")
+    } else {
+        let st = if detected_status.is_empty() { "spec" } else { detected_status }
+        ("spec", KIND_SPEC, st)
+    }
+
+    let body_str = body.to_str() ?? ""
+    let headings_str = headings.to_str() ?? ""
+    let summary = clean_one_line(body_str, 400u64)
+
+    [PendingItem {
+        kind: kind_name,
+        kind_code,
+        ref_id: ref_id.clone(),
+        ref_key: to_lower_ascii(ref_id),
+        repo: repo_name.clone(),
+        title: title.clone(),
+        summary,
+        path: rel_path.clone(),
+        line: 1,
+        status: status_norm,
+        source_path: source_path.clone(),
+        extra: "",
+        title_text: "$title $headings_str",
+        ref_text: "$ref_id $stem",
+        body_text: body_str,
+    }]
+}
+
+fn is_recognized_todo_status(status_raw: str) -> bool {
+    let s = to_lower_ascii(status_raw.trim())
+    match s {
+        "open" | "todo" | "backlog" | "pending" | "doing" | "in_progress" | "in-progress"
+        | "in_flight" | "active" | "done" | "closed" | "merged" | "completed"
+        | "dropped" | "wontfix" | "cancelled" | "canceled" | "rejected" | "vetoed" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_todo_tsv(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let lines = text.lines()
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 3u64 { continue }
+        let col0 = cols[0u64].trim()
+        if idx == 0u64 && to_lower_ascii(col0) == "id" { continue }
+        if !is_recognized_todo_status(cols[1u64]) { continue }
+        let (kind_name, kind_code, status_norm) = map_status_kind(cols[1u64])
+        let title = clean_one_line(cols[2u64], 160u64)
+        let summary = if cols.len() >= 4u64 { clean_one_line(cols[3u64], 400u64) } else { title.clone() }
+        out.push(PendingItem {
+            kind: kind_name,
+            kind_code,
+            ref_id: col0.clone(),
+            ref_key: to_lower_ascii(col0),
+            repo: repo_name.clone(),
+            title: title.clone(),
+            summary: summary.clone(),
+            path: rel_path.clone(),
+            line: (idx + 1u64).to_i64(),
+            status: status_norm,
+            source_path: source_path.clone(),
+            extra: "",
+            title_text: title,
+            ref_text: col0,
+            body_text: summary,
+        })
+    }
+    out
+}
+
+@derive(std.Json)
+struct JsonTodoEntry {
+    id: str = "",
+    status: str = "open",
+    title: str = "",
+    summary: str = "",
+}
+
+pub fn parse_todo_json(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let rows = match try std.json.decode<Vec<JsonTodoEntry>>(text) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    for idx in 0u64..rows.len() {
+        let entry = rows[idx]
+        let id = entry.id.trim()
+        let title = clean_one_line(entry.title, 160u64)
+        let summary = if entry.summary.trim().is_empty() { title.clone() } else { clean_one_line(entry.summary, 400u64) }
+        if id.is_empty() && title.is_empty() { continue }
+        let (kind_name, kind_code, status_norm) = map_status_kind(entry.status)
+        out.push(PendingItem {
+            kind: kind_name,
+            kind_code,
+            ref_id: id.clone(),
+            ref_key: to_lower_ascii(id),
+            repo: repo_name.clone(),
+            title: title.clone(),
+            summary: summary.clone(),
+            path: rel_path.clone(),
+            line: (idx + 1u64).to_i64(),
+            status: status_norm,
+            source_path: source_path.clone(),
+            extra: "",
+            title_text: title,
+            ref_text: id,
+            body_text: summary,
+        })
+    }
+    out
+}
+
+pub fn parse_decisions_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let lines = text.lines()
+    let current_heading = ""
+    let heading_line: i64 = 1
+    let heading_emitted = false
+    let para_buf = std.bytes.Bytes.new()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        let line_no = (idx + 1u64).to_i64()
+
+        if trimmed.starts_with("#") {
+            // Flush prior heading paragraph if it had no bullets
+            if !current_heading.is_empty() && !heading_emitted && para_buf.len() >= 15u64 {
+                let ptxt = clean_one_line(para_buf.to_str() ?? "", 320u64)
+                let tids = extract_todo_ids("$current_heading $ptxt")
+                let ref_id = if !tids.is_empty() { tids[0u64].clone() } else { "D$heading_line" }
+                out.push(PendingItem {
+                    kind: "decision",
+                    kind_code: KIND_DECISION,
+                    ref_id: ref_id.clone(),
+                    ref_key: to_lower_ascii(ref_id),
+                    repo: repo_name.clone(),
+                    title: clean_one_line("$current_heading: $ptxt", 160u64),
+                    summary: ptxt.clone(),
+                    path: rel_path.clone(),
+                    line: heading_line,
+                    status: "decision",
+                    source_path: source_path.clone(),
+                    extra: current_heading.clone(),
+                    title_text: current_heading.clone(),
+                    ref_text: std.text.join(tids, " "),
+                    body_text: ptxt,
+                })
+            }
+            // Strip leading `#`s
+            let k: u64 = 0u64
+            while k < trimmed.len() && trimmed.byte(k) == 35u8 {
+                k = k + 1u64
+            }
+            let h: view str = trimmed[k..trimmed.len()]
+            current_heading = clean_one_line(h, 120u64)
+            heading_line = line_no
+            heading_emitted = false
+            para_buf.clear()
+            continue
+        }
+
+        if trimmed.is_empty() { continue }
+
+        let is_bullet = trimmed.starts_with("- ") || trimmed.starts_with("* ")
+        let is_num_bullet = is_ascii_digit(trimmed.byte(0u64)) && (trimmed.contains(". ") || trimmed.contains(") "))
+        if is_bullet || is_num_bullet {
+            let btext = if is_bullet {
+                let sub: view str = trimmed[2u64..trimmed.len()]
+                sub.trim()
+            } else {
+                trimmed.clone()
+            }
+            if btext.len() >= 12u64 {
+                let title = if current_heading.is_empty() {
+                    clean_one_line(btext, 160u64)
+                } else {
+                    clean_one_line("[$current_heading] $btext", 160u64)
+                }
+                let summary = clean_one_line(btext, 400u64)
+                let tids = extract_todo_ids("$current_heading $btext")
+                let ref_id = if !tids.is_empty() { tids[0u64].clone() } else { "D$line_no" }
+                out.push(PendingItem {
+                    kind: "decision",
+                    kind_code: KIND_DECISION,
+                    ref_id: ref_id.clone(),
+                    ref_key: to_lower_ascii(ref_id),
+                    repo: repo_name.clone(),
+                    title,
+                    summary: summary.clone(),
+                    path: rel_path.clone(),
+                    line: line_no,
+                    status: "decision",
+                    source_path: source_path.clone(),
+                    extra: current_heading.clone(),
+                    title_text: "$current_heading $btext",
+                    ref_text: std.text.join(tids, " "),
+                    body_text: summary,
+                })
+                heading_emitted = true
+            }
+        } else if para_buf.len() < 400u64 {
+            para_buf.push_str(trimmed)
+            para_buf.push_byte(32u8)
+        }
+    }
+
+    // Flush trailing heading paragraph
+    if !current_heading.is_empty() && !heading_emitted && para_buf.len() >= 15u64 {
+        let ptxt = clean_one_line(para_buf.to_str() ?? "", 320u64)
+        let tids = extract_todo_ids("$current_heading $ptxt")
+        let ref_id = if !tids.is_empty() { tids[0u64].clone() } else { "D$heading_line" }
+        out.push(PendingItem {
+            kind: "decision",
+            kind_code: KIND_DECISION,
+            ref_id: ref_id.clone(),
+            ref_key: to_lower_ascii(ref_id),
+            repo: repo_name.clone(),
+            title: clean_one_line("$current_heading: $ptxt", 160u64),
+            summary: ptxt.clone(),
+            path: rel_path.clone(),
+            line: heading_line,
+            status: "decision",
+            source_path: source_path.clone(),
+            extra: current_heading.clone(),
+            title_text: current_heading,
+            ref_text: std.text.join(tids, " "),
+            body_text: ptxt,
+        })
+    }
+    out
+}
+
+struct DiscoveredTodoFile {
+    full_path: str,
+    rel_path: str,
+    mode: str, // "todo_md" | "spec_md" | "tsv" | "json"
+    default_status: str,
+}
+
+fn is_todo_list_filename(name: str) -> bool {
+    let low = to_lower_ascii(name)
+    low == "todo.md"
+        || low == "todos.md"
+        || low == "open.md"
+        || low == "doing.md"
+        || low == "done.md"
+        || low == "dropped.md"
+        || (low.starts_with("todo.archive-") && low.ends_with(".md"))
+}
+
+fn default_status_for_filename(name: str) -> str {
+    let low = to_lower_ascii(name)
+    if low == "done.md" { return "done" }
+    if low == "doing.md" { return "doing" }
+    if low == "dropped.md" { return "dropped" }
+    if low == "open.md" { return "open" }
+    ""
+}
+
+fn is_spec_filename(name: str) -> bool {
+    if !name.ends_with(".md") { return false }
+    if name.len() >= 2u64 && (name.byte(0u64) == 84u8 || name.byte(0u64) == 116u8) && is_ascii_digit(name.byte(1u64)) {
+        return true
+    }
+    false
+}
+
+fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(root) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .File {
+        let base = path_basename(root)
+        let mode = if base.ends_with(".tsv") {
+            "tsv"
+        } else if base.ends_with(".json") {
+            "json"
+        } else if is_todo_list_filename(base) {
+            "todo_md"
+        } else {
+            "spec_md"
+        }
+        out.push(DiscoveredTodoFile {
+            full_path: root.clone(),
+            rel_path: base.clone(),
+            mode,
+            default_status: default_status_for_filename(base),
+        })
+        return
+    }
+
+    let entries = match try std.sys.Fs.list(root) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let root_base = to_lower_ascii(path_basename(root))
+    let is_spec_dir = root_base == "todo-docs" || root_base == "specs"
+    let status_subdirs: Vec<str> = ["open", "doing", "done", "dropped", "todo-docs", "specs"]
+
+    for e in move entries {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(root, e.name)
+        match e.kind {
+            .File => {
+                if is_todo_list_filename(e.name) {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: e.name.clone(),
+                        mode: "todo_md",
+                        default_status: default_status_for_filename(e.name),
+                    })
+                } else if e.name.ends_with(".tsv") {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: e.name.clone(),
+                        mode: "tsv",
+                        default_status: "",
+                    })
+                } else if e.name.ends_with(".json") && to_lower_ascii(e.name).contains("todo") {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: e.name.clone(),
+                        mode: "json",
+                        default_status: "",
+                    })
+                } else if e.name.ends_with(".md") && (is_spec_dir || is_spec_filename(e.name)) {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: e.name.clone(),
+                        mode: "spec_md",
+                        default_status: "",
+                    })
+                }
+            }
+            .Dir => {
+                let low = to_lower_ascii(e.name)
+                if status_subdirs.contains(low) {
+                    let sub_entries = match try std.sys.Fs.list(full) {
+                        .Ok(sv) => sv,
+                        .Err(_) => [],
+                    }
+                    let folder_st = match low {
+                        "open" => "open",
+                        "doing" => "doing",
+                        "done" => "done",
+                        "dropped" => "dropped",
+                        _ => "",
+                    }
+                    for se in move sub_entries {
+                        if se.kind is .File && se.name.ends_with(".md") && !se.name.starts_with(".") {
+                            let sfull = std.path.join(full, se.name)
+                            let srel = std.path.join(e.name, se.name)
+                            out.push(DiscoveredTodoFile {
+                                full_path: move sfull,
+                                rel_path: move srel,
+                                mode: "spec_md",
+                                default_status: folder_st.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(root) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .File {
+        out.push(root.clone())
+        return
+    }
+    let entries = match try std.sys.Fs.list(root) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for e in move entries {
+        if is_skipped_dir(e.name) { continue }
+        let full = std.path.join(root, e.name)
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".md") {
+                    out.push(move full)
+                }
+            }
+            .Dir => discover_decision_files(full, mut out),
+            _ => (),
+        }
+    }
+}
+
+fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if st.len > max_bytes {
+        return .None
+    }
+    read_text_opt(path)
+}
+
+fn meta_u64(m: Map<str, str>, k: str) -> u64 {
+    if m.get_view(k) is .Some(v) {
+        return std.num.parse_u64(v) ?? 0u64
+    }
+    0u64
+}
+
+fn count_query_u64(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query(sql)?
+    if r.cell(0u64, 0u64) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return if n > 0 { n.to_u64() } else { 0u64 }
+        }
+    }
+    0u64
+}
+
+pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let db = match try bsqlite.Database.open_rw(opts.db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    defer db.close()
+
+    if (try init_schema(mut db)) is .Err(e) {
+        fail BrainError.Db(e)
+    }
+
+    let existing_sources = match try load_sources_map(mut db) {
+        .Ok(m) => m,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    let meta_map = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(e) => fail BrainError.Db(e),
+    }
+
+    let files_scanned: u64 = 0u64
+    let files_skipped: u64 = 0u64
+    let files_indexed: u64 = 0u64
+    let files_removed: u64 = 0u64
+    let git_refreshed: u64 = 0u64
+    let git_skipped: u64 = 0u64
+    let items_added: u64 = 0u64
+
+    // Track roots we are refreshing so we can prune deleted files within those roots
+    let active_roots: Set<str> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+
+    // Stage 1: discover changed files & parse outside transaction for clean separation
+    let updates: Vec<FileUpdate> = []
+    let meta_updates: Vec<(str, str)> = []
+
+    // 1A. Repos: code symbols + git history
+    for repo in opts.repos {
+        let root_key = "repo:$repo"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(repo)
+
+        // Code files
+        let code_files: Vec<str> = []
+        scan_code_files(repo, repo, mut code_files)
+        for fp in move code_files {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(fp.clone())
+            let st = match try std.sys.Fs.stat(fp) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(fp) is .Some(prev) {
+                if prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
+                let rel = rel_path_of(repo, fp)
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
+                let syms = parse_code_symbols(sf, txt)
+                updates.push(FileUpdate {
+                    source_path: fp,
+                    root: root_key.clone(),
+                    kind: "code",
+                    mtime_ns,
+                    size,
+                    items: syms,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+
+        // Git commits
+        let git_source_key = "git:$repo"
+        seen_paths.insert(git_source_key.clone())
+        let head_opt = read_git_head_fast(repo)
+        let meta_head_key = "git_head:$repo"
+        let meta_max_key = "git_max:$repo"
+        let max_str: str = ""
+        std.text.push_u64(mut max_str, opts.max_commits)
+
+        let skip_git = false
+        if head_opt is .Some(head_sha) {
+            if meta_map.get_view(meta_head_key) is .Some(prev_head) {
+                if meta_map.get_view(meta_max_key) is .Some(prev_max) {
+                    if prev_head == head_sha && prev_max == max_str {
+                        skip_git = true
+                    }
+                }
+            }
+        }
+
+        if skip_git {
+            git_skipped = git_skipped + 1u64
+        } else {
+            let argv: Vec<str> = [
+                "git",
+                "-C",
+                repo.clone(),
+                "log",
+                "-n",
+                max_str.clone(),
+                "--name-only",
+                "--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s",
+            ]
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = std.sys.Stream.Capture
+            let run_opt: Option<std.sys.Output> = try {
+                .Some(std.sys.Process.run(cmd)?)
+            } catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+            }
+            if run_opt is .Some(out) {
+                let commit_items = parse_git_log_output(repo_name, git_source_key, out.stdout)
+                let new_head = match head_opt {
+                    .Some(h) => h,
+                    .None => {
+                        // Fallback: first commit hash if any
+                        if !commit_items.is_empty() { commit_items[0u64].ref_id.clone() } else { "none" }
+                    }
+                }
+                updates.push(FileUpdate {
+                    source_path: git_source_key,
+                    root: root_key.clone(),
+                    kind: "git",
+                    mtime_ns: opts.max_commits.to_i64(),
+                    size: commit_items.len().to_i64(),
+                    items: commit_items,
+                })
+                meta_updates.push((meta_head_key, new_head))
+                meta_updates.push((meta_max_key, max_str))
+                git_refreshed = git_refreshed + 1u64
+            }
+        }
+    }
+
+    // 1B. Todos & specs
+    for tdir in opts.todos_dirs {
+        let root_key = "todos:$tdir"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(tdir)
+        let discovered: Vec<DiscoveredTodoFile> = []
+        discover_todo_files(tdir, mut discovered)
+        for df in move discovered {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(df.full_path.clone())
+            let st = match try std.sys.Fs.stat(df.full_path) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(df.full_path) is .Some(prev) {
+                if prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            // Allow up to 16 MB for large todo.md files
+            if read_text_bounded(df.full_path, 16_777_216u64) is .Some(txt) {
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
+                let parsed = match df.mode {
+                    "todo_md" => parse_todo_markdown(sf, txt, df.default_status),
+                    "tsv" => parse_todo_tsv(sf, txt),
+                    "json" => parse_todo_json(sf, txt),
+                    _ => parse_spec_markdown(sf, txt, df.default_status),
+                }
+                updates.push(FileUpdate {
+                    source_path: df.full_path,
+                    root: root_key.clone(),
+                    kind: df.mode,
+                    mtime_ns,
+                    size,
+                    items: parsed,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
+
+    // 1C. Decisions / lessons
+    for dpath in opts.decisions_paths {
+        let root_key = "decisions:$dpath"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(dpath)
+        let dfiles: Vec<str> = []
+        discover_decision_files(dpath, mut dfiles)
+        for fp in move dfiles {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(fp.clone())
+            let st = match try std.sys.Fs.stat(fp) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(fp) is .Some(prev) {
+                if prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            if read_text_bounded(fp, 2_097_152u64) is .Some(txt) {
+                let rel = if fp == dpath { path_basename(fp) } else { rel_path_of(dpath, fp) }
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
+                let decs = parse_decisions_markdown(sf, txt)
+                updates.push(FileUpdate {
+                    source_path: fp,
+                    root: root_key.clone(),
+                    kind: "decision",
+                    mtime_ns,
+                    size,
+                    items: decs,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
+
+    // Identify removed files within active roots
+    let to_remove: Vec<str> = []
+    let existing_keys = existing_sources.keys_view()
+    for ek in existing_keys {
+        if existing_sources.get_view(ek) is .Some(meta) {
+            if active_roots.contains(meta.root) && !seen_paths.contains(ek) {
+                to_remove.push(ek.clone())
+            }
+        }
+    }
+    files_removed = to_remove.len()
+
+    // Stage 2: Apply mutations in ONE transaction (skip completely if warm with 0 changes!)
+    let did_mutate = !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
+    if did_mutate {
+        items_added = try {
+            db.transaction(|mut d| {
+                for rm_path in to_remove {
+                    delete_source_items(mut d, rm_path)?
+                }
+
+                let st_item = d.prepare(
+                    "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                )?
+                let st_post = match try d.prepare(
+                    "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code) VALUES (?, ?, ?, ?, ?, ?)"
+                ) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        close_stmt(move st_item, mut d)
+                        fail e
+                    }
+                }
+
+                let added_local: u64 = 0u64
+                let write_res = try {
+                    for u in move updates {
+                        if existing_sources.contains(u.source_path) {
+                            delete_source_items(mut d, u.source_path)?
+                        }
+                        let doc_cnt = u.items.len().to_i64()
+                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post)?
+                        added_local = added_local + n_ins
+                        upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
+                    }
+                }
+                close_stmt(move st_post, mut d)
+                close_stmt(move st_item, mut d)
+                if write_res is .Err(e) {
+                    fail e
+                }
+
+                for mu in move meta_updates {
+                    let (mk, mv) = move mu
+                    set_meta(mut d, mk, mv)?
+                }
+
+                // Rebuild compact DF table & global corpus stats
+                let _ = d.exec("DELETE FROM terms")?
+                let _ = d.exec("INSERT INTO terms (term, df) SELECT term, COUNT(*) FROM postings GROUP BY term")?
+
+                let total_docs = count_query_u64(mut d, "SELECT COUNT(*) FROM items")?
+                let sum_dl = count_query_u64(mut d, "SELECT COALESCE(SUM(doc_len), 0) FROM items")?
+                let avg_dl_x100 = if total_docs > 0u64 { (sum_dl * 100u64) / total_docs } else { 1000u64 }
+                let post_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM postings")?
+                let term_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM terms")?
+                let todos_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code <= 3")?
+                let specs_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 4")?
+                let commits_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 5")?
+                let symbols_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 6")?
+                let decisions_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 7")?
+
+                let td_s: str = ""
+                std.text.push_u64(mut td_s, total_docs)
+                let avg_s: str = ""
+                std.text.push_u64(mut avg_s, avg_dl_x100)
+                let ps: str = ""
+                std.text.push_u64(mut ps, post_cnt)
+                let ts: str = ""
+                std.text.push_u64(mut ts, term_cnt)
+                let tds: str = ""
+                std.text.push_u64(mut tds, todos_cnt)
+                let sps: str = ""
+                std.text.push_u64(mut sps, specs_cnt)
+                let cms: str = ""
+                std.text.push_u64(mut cms, commits_cnt)
+                let sys: str = ""
+                std.text.push_u64(mut sys, symbols_cnt)
+                let dcs: str = ""
+                std.text.push_u64(mut dcs, decisions_cnt)
+
+                set_meta(mut d, "total_docs", td_s)?
+                set_meta(mut d, "avg_dl_x100", avg_s)?
+                set_meta(mut d, "count_postings", ps)?
+                set_meta(mut d, "count_terms", ts)?
+                set_meta(mut d, "count_todos", tds)?
+                set_meta(mut d, "count_specs", sps)?
+                set_meta(mut d, "count_commits", cms)?
+                set_meta(mut d, "count_symbols", sys)?
+                set_meta(mut d, "count_decisions", dcs)?
+                set_meta(mut d, "schema_version", "1")?
+
+                added_local
+            })?
+        } catch {
+            e => fail BrainError.Db(e),
+        }
+    }
+
+    // Read cached summary counts from meta (0ms on warm runs!)
+    let fresh_meta = if did_mutate {
+        match try load_meta_map(mut db) {
+            .Ok(m) => m,
+            .Err(e) => fail BrainError.Db(e),
+        }
+    } else {
+        meta_map
+    }
+    let total_items = meta_u64(fresh_meta, "total_docs")
+    let total_postings = meta_u64(fresh_meta, "count_postings")
+    let total_terms = meta_u64(fresh_meta, "count_terms")
+    let todos_count = meta_u64(fresh_meta, "count_todos")
+    let specs_count = meta_u64(fresh_meta, "count_specs")
+    let commits_count = meta_u64(fresh_meta, "count_commits")
+    let symbols_count = meta_u64(fresh_meta, "count_symbols")
+    let decisions_count = meta_u64(fresh_meta, "count_decisions")
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    IndexStats {
+        db_path: opts.db_path.clone(),
+        files_scanned,
+        files_skipped,
+        files_indexed,
+        files_removed,
+        git_repos_refreshed: git_refreshed,
+        git_repos_skipped: git_skipped,
+        items_added,
+        total_items,
+        total_postings,
+        total_terms,
+        todos_count,
+        specs_count,
+        commits_count,
+        symbols_count,
+        decisions_count,
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    }
+}

@@ -1,0 +1,587 @@
+namespace bbrain
+
+pub struct ClauseInput {
+    pub raw: str,
+    pub label: str,
+    pub tokens: Vec<str>,
+    pub exact_ids: Vec<str>,
+    pub exact_symbols: Vec<str>,
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ident_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8
+}
+
+pub fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head: view str = s[0u64..cut]
+    let out = std.bytes.Bytes.with_capacity(cut + 3u64)
+    out.push_str(head)
+    out.push_str("...")
+    out.to_str() ?? s.clone()
+}
+
+pub fn clean_one_line(s: str, max_bytes: u64) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(if n < max_bytes { n } else { max_bytes })
+    let prev_space = true
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let full = (out.to_str() ?? "").trim()
+    truncate_utf8(full, max_bytes)
+}
+
+pub fn is_stopword(tok: str) -> bool {
+    match tok {
+        "a" | "an" | "the" | "and" | "or" | "but" | "of" | "to" | "in" | "on" | "at"
+        | "by" | "for" | "from" | "with" | "as" | "is" | "are" | "was" | "were" | "be"
+        | "been" | "being" | "it" | "its" | "this" | "that" | "these" | "those" | "we"
+        | "you" | "they" | "he" | "she" | "my" | "our" | "your" | "their" | "do" | "does"
+        | "did" | "have" | "has" | "had" | "can" | "could" | "will" | "would" | "should"
+        | "may" | "might" | "not" | "no" | "yes" | "if" | "then" | "else" | "so" | "than"
+        | "too" | "very" | "just" | "also" | "into" | "about" | "up" | "down" | "out"
+        | "over" | "under" | "all" | "any" | "some" | "each" | "every" | "both" | "few"
+        | "more" | "most" | "other" | "such" | "only" | "own" | "same" | "here" | "there"
+        | "when" | "where" | "why" | "how" | "what" | "which" | "who" | "whom" | "whose"
+        | "yet" | "already" | "still" | "vs" | "plus" | "via" | "etc" => true,
+        _ => false,
+    }
+}
+
+pub fn is_query_scaffold_word(tok: str) -> bool {
+    match tok {
+        "built" | "exist" | "exists" | "existing" | "implemented" | "implement"
+        | "available" | "done" | "missing" | "want" | "need" | "got" | "whether" => true,
+        _ => false,
+    }
+}
+
+/// Safe lightweight English plural normalizer so `commits`/`commit`, `workers`/`worker`,
+/// `retries`/`retry` match consistently at both index time and query time.
+pub fn normalize_token(tok: str) -> str {
+    let n = tok.len()
+    if n < 5u64 {
+        return tok.clone()
+    }
+    // Keep todo IDs like t1234 untouched
+    if tok.byte(0u64) == 116u8 && is_ascii_digit(tok.byte(1u64)) {
+        return tok.clone()
+    }
+    // Keep tokens containing underscore or digits untouched
+    for i in 0u64..n {
+        let b = tok.byte(i)
+        if b == 95u8 || is_ascii_digit(b) {
+            return tok.clone()
+        }
+    }
+    // *ies -> *y (e.g. retries -> retry, policies -> policy)
+    if n >= 5u64 && tok.ends_with("ies") {
+        let stem: view str = tok[0u64..(n - 3u64)]
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        out.push_str(stem)
+        out.push_byte(121u8) // 'y'
+        return out.to_str() ?? tok.clone()
+    }
+    // *s -> * (avoid *ss, *us, *is, *os)
+    if tok.byte(n - 1u64) == 115u8 {
+        let prev = tok.byte(n - 2u64)
+        if prev != 115u8 && prev != 117u8 && prev != 105u8 && prev != 111u8 {
+            let stem: view str = tok[0u64..(n - 1u64)]
+            return stem.to_owned()
+        }
+    }
+    tok.clone()
+}
+
+fn push_norm_token(mut out: Vec<str>, raw_lower: str, filter_scaffold: bool) {
+    if raw_lower.len() < 2u64 {
+        return
+    }
+    if is_stopword(raw_lower) {
+        return
+    }
+    if filter_scaffold && is_query_scaffold_word(raw_lower) {
+        return
+    }
+    let norm = normalize_token(raw_lower)
+    if norm.len() >= 2u64 && !is_stopword(norm) {
+        out.push(move norm)
+    }
+}
+
+/// Split camelCase and snake_case words into normalized lowercase tokens.
+/// Also preserves compound snake_case identifiers (len <= 40) so exact symbol queries hit strongly.
+pub fn tokenize_text(text: str, filter_scaffold: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if is_ident_byte(b) {
+            let start = i
+            let has_underscore = false
+            while i < n && is_ident_byte(text.byte(i)) {
+                if text.byte(i) == 95u8 {
+                    has_underscore = true
+                }
+                i = i + 1u64
+            }
+            let ident_len = i - start
+            // If snake_case compound identifier of reasonable length, also index the joined lowercase form
+            if has_underscore && ident_len >= 3u64 && ident_len <= 40u64 {
+                let joined = std.bytes.Bytes.with_capacity(ident_len)
+                for k in start..i {
+                    joined.push_byte(lower_byte(text.byte(k)))
+                }
+                let js = joined.to_str() ?? ""
+                if js.len() >= 3u64 && !js.starts_with("_") && !js.ends_with("_") {
+                    out.push(move js)
+                }
+            }
+            // Split identifier on '_' and camelCase transitions
+            let sub_start = start
+            let j = start
+            while j < i {
+                let cur = text.byte(j)
+                if cur == 95u8 {
+                    if j > sub_start {
+                        let buf = std.bytes.Bytes.with_capacity(j - sub_start)
+                        for k in sub_start..j {
+                            buf.push_byte(lower_byte(text.byte(k)))
+                        }
+                        push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+                    }
+                    sub_start = j + 1u64
+                } else if j > sub_start && is_ascii_upper(cur) {
+                    let prev = text.byte(j - 1u64)
+                    let next_lower = (j + 1u64 < i) && is_ascii_lower(text.byte(j + 1u64))
+                    let span = j - sub_start
+                    if is_ascii_lower(prev) || is_ascii_digit(prev) || (span >= 2u64 && is_ascii_upper(prev) && next_lower) {
+                        let buf = std.bytes.Bytes.with_capacity(j - sub_start)
+                        for k in sub_start..j {
+                            buf.push_byte(lower_byte(text.byte(k)))
+                        }
+                        push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+                        sub_start = j
+                    }
+                }
+                j = j + 1u64
+            }
+            if i > sub_start {
+                let buf = std.bytes.Bytes.with_capacity(i - sub_start)
+                for k in sub_start..i {
+                    buf.push_byte(lower_byte(text.byte(k)))
+                }
+                push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn tokenize_index(text: str) -> Vec<str> {
+    tokenize_text(text, false)
+}
+
+pub fn tokenize_query(text: str) -> Vec<str> {
+    let toks = tokenize_text(text, true)
+    if toks.is_empty() {
+        // Fallback: keep scaffold words if the user literally searched for "implemented" etc.
+        return tokenize_text(text, false)
+    }
+    toks
+}
+
+pub fn dedup_strings(move items: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for s in move items {
+        if !seen.contains(s) {
+            seen.insert(s.clone())
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Extract normalized uppercase todo IDs (`T<digits>`) from arbitrary text.
+pub fn extract_todo_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 84u8 || b == 116u8 { // 'T' or 't'
+            let prev_ok = i == 0u64 || !is_ascii_alnum(text.byte(i - 1u64))
+            if prev_ok && i + 1u64 < n && is_ascii_digit(text.byte(i + 1u64)) {
+                let j = i + 1u64
+                while j < n && is_ascii_digit(text.byte(j)) {
+                    j = j + 1u64
+                }
+                let next_ok = j == n || !is_ascii_alnum(text.byte(j))
+                if next_ok && (j - i) <= 8u64 {
+                    let buf = std.bytes.Bytes.with_capacity(j - i)
+                    buf.push_byte(84u8) // 'T'
+                    for k in (i + 1u64)..j {
+                        buf.push_byte(text.byte(k))
+                    }
+                    let id = buf.to_str() ?? ""
+                    if !seen.contains(id) {
+                        seen.insert(id.clone())
+                        out.push(move id)
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Extract potential explicit code symbol tokens (snake_case, camelCase, or `foo()`).
+pub fn extract_symbol_hints(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if is_ident_byte(b) {
+            let start = i
+            let has_us = false
+            let has_inner_upper = false
+            while i < n && is_ident_byte(text.byte(i)) {
+                let c = text.byte(i)
+                if c == 95u8 { has_us = true }
+                if i > start && is_ascii_upper(c) && is_ascii_lower(text.byte(i - 1u64)) {
+                    has_inner_upper = true
+                }
+                i = i + 1u64
+            }
+            let has_parens = (i + 1u64 < n) && text.byte(i) == 40u8 && text.byte(i + 1u64) == 41u8
+            let len = i - start
+            if len >= 2u64 && len <= 64u64 && (has_us || has_inner_upper || has_parens) {
+                let buf = std.bytes.Bytes.with_capacity(len)
+                for k in start..i {
+                    buf.push_byte(lower_byte(text.byte(k)))
+                }
+                let low = buf.to_str() ?? ""
+                if !low.is_empty() && !seen.contains(low) {
+                    seen.insert(low.clone())
+                    out.push(move low)
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    let ls = to_lower_ascii(s)
+    if ls.starts_with(prefix) {
+        let rest: view str = s[prefix.len()..s.len()]
+        return .Some(rest.trim())
+    }
+    .None
+}
+
+fn strip_suffix_ci(s: str, suffix: str) -> Option<str> {
+    let ls = to_lower_ascii(s)
+    if ls.ends_with(suffix) && s.len() >= suffix.len() {
+        let rest: view str = s[0u64..(s.len() - suffix.len())]
+        return .Some(rest.trim())
+    }
+    .None
+}
+
+pub fn clean_clause_label(raw: str) -> str {
+    let s = raw.trim()
+    // Strip trailing punctuation (?, !, ., :)
+    let changed = true
+    while changed && !s.is_empty() {
+        changed = false
+        let last = s.byte(s.len() - 1u64)
+        if last == 63u8 || last == 33u8 || last == 46u8 || last == 58u8 || last == 59u8 || last == 44u8 {
+            let sub: view str = s[0u64..(s.len() - 1u64)]
+            s = sub.trim()
+            changed = true
+        }
+    }
+    // Strip leading conversational question phrases (iteratively)
+    let prefixes: Vec<str> = [
+        "do we already have ",
+        "do we have ",
+        "does it already have ",
+        "does it have ",
+        "did we already build ",
+        "did we build ",
+        "have we already built ",
+        "have we built ",
+        "have we implemented ",
+        "have we ",
+        "is there already ",
+        "is there ",
+        "are there ",
+        "already built ",
+        "can we ",
+        "we need ",
+        "we want ",
+        "check if ",
+        "check whether ",
+        "is ",
+        "are ",
+        "does ",
+        "do ",
+    ]
+    let p_changed = true
+    while p_changed {
+        p_changed = false
+        for p in prefixes {
+            if strip_prefix_ci(s, p) is .Some(rest) {
+                if !rest.is_empty() {
+                    s = move rest
+                    p_changed = true
+                    break
+                }
+            }
+        }
+    }
+    // Strip trailing status predicates
+    let suffixes: Vec<str> = [
+        " already built",
+        " already exist",
+        " already exists",
+        " already implemented",
+        " built yet",
+        " implemented yet",
+        " exist yet",
+        " exists yet",
+        " built",
+        " implemented",
+        " exist",
+        " exists",
+        " available",
+        " yet",
+    ]
+    let s_changed = true
+    while s_changed {
+        s_changed = false
+        for suf in suffixes {
+            if strip_suffix_ci(s, suf) is .Some(rest) {
+                if !rest.is_empty() {
+                    s = move rest
+                    s_changed = true
+                    break
+                }
+            }
+        }
+    }
+    // Strip wrapping quotes if any
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let inner: view str = s[1u64..(s.len() - 1u64)]
+            s = inner.trim()
+        }
+    }
+    if s.is_empty() { raw.trim() } else { s }
+}
+
+fn match_sep_at(lower: str, pos: u64) -> u64 {
+    let n = lower.len()
+    let rem = n - pos
+    let seps: Vec<str> = [
+        " as well as ",
+        " plus ",
+        " also ",
+        " and ",
+        " vs. ",
+        " vs ",
+        " + ",
+        " & ",
+        " / ",
+        "; ",
+        ", ",
+        "? ",
+    ]
+    for sep in seps {
+        let slen = sep.len()
+        if rem >= slen {
+            let slice: view str = lower[pos..(pos + slen)]
+            if slice == sep {
+                return slen
+            }
+        }
+    }
+    // Also split on bare '?' if there is non-whitespace after it
+    if lower.byte(pos) == 63u8 && pos + 1u64 < n {
+        return 1u64
+    }
+    0u64
+}
+
+pub fn make_clause(raw: str) -> ClauseInput {
+    let label = clean_clause_label(raw)
+    let exact_ids = extract_todo_ids(raw)
+    let exact_symbols = extract_symbol_hints(raw)
+    let toks = dedup_strings(tokenize_query(label))
+    // Make sure todo IDs are also present as lowercase tokens for posting lookup
+    for tid in exact_ids {
+        let lt = to_lower_ascii(tid)
+        if !toks.contains(lt) {
+            toks.push(move lt)
+        }
+    }
+    ClauseInput {
+        raw: raw.trim(),
+        label,
+        tokens: toks,
+        exact_ids,
+        exact_symbols,
+    }
+}
+
+/// Split a compound query into independent concept clauses.
+/// E.g. "is X built and do we have Y?" -> [Clause("X"), Clause("Y")].
+pub fn split_clauses(query: str) -> Vec<ClauseInput> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let lower = to_lower_ascii(trimmed)
+    let n = lower.len()
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let sep_len = match_sep_at(lower, i)
+        if sep_len > 0u64 {
+            let chunk: view str = trimmed[start..i]
+            let ct = chunk.trim()
+            if !ct.is_empty() {
+                parts.push(move ct)
+            }
+            i = i + sep_len
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if start < n {
+        let tail: view str = trimmed[start..n]
+        let tt = tail.trim()
+        if !tt.is_empty() {
+            parts.push(move tt)
+        }
+    }
+
+    let clauses: Vec<ClauseInput> = []
+    for p in move parts {
+        let c = make_clause(p)
+        if !c.tokens.is_empty() || !c.exact_ids.is_empty() {
+            clauses.push(move c)
+        }
+    }
+    if clauses.is_empty() {
+        clauses.push(make_clause(trimmed))
+    }
+    clauses
+}
+
+/// Format elapsed nanoseconds as compact milliseconds (e.g. "0.84", "3.2", "145.1").
+pub fn format_ms(elapsed_ns: u64) -> str {
+    let hundredths = elapsed_ns / 10_000u64 // 10us = 0.01ms
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    let s: str = ""
+    std.text.push_u64(mut s, whole)
+    s.push(".")
+    if frac < 10u64 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, frac)
+    s
+}
+
+pub fn round_ms_f64(elapsed_ns: u64) -> f64 {
+    let hundredths = elapsed_ns / 10_000u64
+    hundredths.to_f64() / 100.0
+}
+
+pub fn format_score(score: f64) -> str {
+    let scaled = if score < 0.0 { 0u64 } else { (score * 10.0 + 0.5).to_u64() }
+    let whole = scaled / 10u64
+    let tenth = scaled % 10u64
+    let s: str = ""
+    std.text.push_u64(mut s, whole)
+    s.push(".")
+    std.text.push_u64(mut s, tenth)
+    s
+}
+
+pub fn round_score_f64(score: f64) -> f64 {
+    if score <= 0.0 {
+        return 0.0
+    }
+    let hundredths = (score * 100.0 + 0.5).to_u64()
+    hundredths.to_f64() / 100.0
+}

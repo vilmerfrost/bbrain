@@ -4,15 +4,379 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("bbrain 0.1.0 — Blood offline local agent memory & already-built radar\n")?
-    } catch {
-        _ => return 1
-    }
-    0
+fn usage_text() -> str {
+    "bbrain 0.1.0 — offline <5 ms local agent memory & already-built radar\n\nUsage:\n  bbrain index --db PATH [--repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--max-commits N] [--json]\n  bbrain query --db PATH \"<text>\" [--have X]... [--want Y]... [--max N] [--budget-lines N] [--json]\n  bbrain dupes --db PATH --title \"<text>\" [--exclude T<n>]... [--max N] [--json]\n  bbrain --version | --help\n"
 }
 
-test "version_nonempty" {
-    assert(version() == "0.1.0")
+fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    if !arg.starts_with("--") {
+        return .None
+    }
+    match try arg.find("=") {
+        .Ok(pos) => {
+            let k: view str = arg[0u64..pos]
+            let v: view str = arg[(pos + 1u64)..arg.len()]
+            .Some((k.to_owned(), v.to_owned()))
+        }
+        .Err(_) => .None,
+    }
+}
+
+fn parse_u64_flag(flag: str, val: str) -> u64 fails { BrainError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail BrainError.Usage("invalid integer for $flag: $val"),
+    }
+}
+
+fn cmd_index(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let db_path = ""
+    let repos: Vec<str> = []
+    let todos_dirs: Vec<str> = []
+    let decisions_paths: Vec<str> = []
+    let max_commits: u64 = 500u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let flag = a.clone()
+        let inline_val: Option<str> = .None
+        if split_flag_eq(a) is .Some((k, v)) {
+            flag = k
+            inline_val = .Some(v)
+        }
+        match flag {
+            "--db" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--db requires a path") }
+                        args[i].clone()
+                    }
+                }
+                db_path = move v
+            }
+            "--repo" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--repo requires a path") }
+                        args[i].clone()
+                    }
+                }
+                repos.push(move v)
+            }
+            "--todos-dir" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--todos-dir requires a path") }
+                        args[i].clone()
+                    }
+                }
+                todos_dirs.push(move v)
+            }
+            "--decisions" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--decisions requires a path") }
+                        args[i].clone()
+                    }
+                }
+                decisions_paths.push(move v)
+            }
+            "--max-commits" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--max-commits requires a number") }
+                        args[i].clone()
+                    }
+                }
+                max_commits = parse_u64_flag("--max-commits", v)?
+            }
+            "--json" => as_json = true,
+            _ => fail BrainError.Usage("unknown option for index: $a"),
+        }
+        i = i + 1u64
+    }
+
+    if db_path.is_empty() {
+        fail BrainError.Usage("index requires --db PATH")
+    }
+
+    let stats = run_index(IndexOptions {
+        db_path,
+        repos,
+        todos_dirs,
+        decisions_paths,
+        max_commits,
+    })?
+
+    if as_json {
+        let j = std.json.encode<IndexStats>(stats)
+        return "$j\n"
+    }
+    "INDEXED ${stats.db_path} in ${stats.elapsed_ms} ms\n  files: scanned=${stats.files_scanned} indexed=${stats.files_indexed} skipped=${stats.files_skipped} removed=${stats.files_removed}\n  git:   refreshed=${stats.git_repos_refreshed} skipped=${stats.git_repos_skipped}\n  items: total=${stats.total_items} (todos=${stats.todos_count} specs=${stats.specs_count} commits=${stats.commits_count} symbols=${stats.symbols_count} decisions=${stats.decisions_count}) terms=${stats.total_terms} postings=${stats.total_postings}\n"
+}
+
+fn cmd_query(args: Vec<str>) -> str needs { std.sys.Fs } fails { BrainError } {
+    let db_path = ""
+    let have_clauses: Vec<str> = []
+    let want_clauses: Vec<str> = []
+    let pos_parts: Vec<str> = []
+    let max_results: u64 = 5u64
+    let budget_lines: u64 = 0u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let flag = a.clone()
+        let inline_val: Option<str> = .None
+        if split_flag_eq(a) is .Some((k, v)) {
+            flag = k
+            inline_val = .Some(v)
+        }
+        match flag {
+            "--db" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--db requires a path") }
+                        args[i].clone()
+                    }
+                }
+                db_path = move v
+            }
+            "--have" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--have requires text") }
+                        args[i].clone()
+                    }
+                }
+                have_clauses.push(move v)
+            }
+            "--want" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--want requires text") }
+                        args[i].clone()
+                    }
+                }
+                want_clauses.push(move v)
+            }
+            "--max" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--max requires a number") }
+                        args[i].clone()
+                    }
+                }
+                max_results = parse_u64_flag("--max", v)?
+            }
+            "--budget-lines" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--budget-lines requires a number") }
+                        args[i].clone()
+                    }
+                }
+                budget_lines = parse_u64_flag("--budget-lines", v)?
+            }
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("--") {
+                    fail BrainError.Usage("unknown option for query: $a")
+                }
+                pos_parts.push(a.clone())
+            }
+        }
+        i = i + 1u64
+    }
+
+    if db_path.is_empty() {
+        fail BrainError.Usage("query requires --db PATH")
+    }
+    let query_text = std.text.join(pos_parts, " ")
+    if query_text.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
+        fail BrainError.Usage("query requires search text or --have/--want")
+    }
+
+    let report = run_query(QueryOptions {
+        db_path,
+        query: query_text,
+        have_clauses,
+        want_clauses,
+        max_results,
+        budget_lines,
+    })?
+
+    if as_json {
+        let j = std.json.encode<QueryReport>(report)
+        return "$j\n"
+    }
+    format_query_card(report, budget_lines)
+}
+
+fn cmd_dupes(args: Vec<str>) -> str needs { std.sys.Fs } fails { BrainError } {
+    let db_path = ""
+    let title = ""
+    let pos_parts: Vec<str> = []
+    let excludes: Vec<str> = []
+    let max_results: u64 = 3u64
+    let as_json = false
+
+    let i: u64 = 1u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let flag = a.clone()
+        let inline_val: Option<str> = .None
+        if split_flag_eq(a) is .Some((k, v)) {
+            flag = k
+            inline_val = .Some(v)
+        }
+        match flag {
+            "--db" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--db requires a path") }
+                        args[i].clone()
+                    }
+                }
+                db_path = move v
+            }
+            "--title" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--title requires text") }
+                        args[i].clone()
+                    }
+                }
+                title = move v
+            }
+            "--exclude" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--exclude requires an ID") }
+                        args[i].clone()
+                    }
+                }
+                excludes.push(move v)
+            }
+            "--max" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--max requires a number") }
+                        args[i].clone()
+                    }
+                }
+                max_results = parse_u64_flag("--max", v)?
+            }
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("--") {
+                    fail BrainError.Usage("unknown option for dupes: $a")
+                }
+                pos_parts.push(a.clone())
+            }
+        }
+        i = i + 1u64
+    }
+
+    if db_path.is_empty() {
+        fail BrainError.Usage("dupes requires --db PATH")
+    }
+    if title.is_empty() && !pos_parts.is_empty() {
+        title = std.text.join(pos_parts, " ")
+    }
+    if title.trim().is_empty() {
+        fail BrainError.Usage("dupes requires --title \"...\"")
+    }
+
+    let report = run_dupes(DupeOptions {
+        db_path,
+        title,
+        excludes,
+        max_results,
+    })?
+
+    if as_json {
+        let j = std.json.encode<DupeReport>(report)
+        return "$j\n"
+    }
+    format_dupes_card(report)
+}
+
+pub fn dispatch_cli(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if args.is_empty() {
+        return usage_text()
+    }
+    match args[0u64] {
+        "index" => cmd_index(args)?,
+        "query" => cmd_query(args)?,
+        "dupes" => cmd_dupes(args)?,
+        "-h" | "--help" | "help" => usage_text(),
+        "-V" | "--version" | "version" => {
+            let v = version()
+            "bbrain $v\n"
+        }
+        other => {
+            let u = usage_text()
+            fail BrainError.Usage("unknown command '$other'\n\n$u")
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = try {
+            dispatch_cli(args)?
+        } catch {
+            e => {
+                let msg = brain_error_message(e)
+                std.sys.Stdio.eprintln("bbrain: $msg")
+                return 2u8
+            }
+        }
+        try {
+            std.sys.Stdio.write_out(out)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bbrain: write failed: $e")
+                return 1u8
+            }
+        }
+        0u8
+    }
 }

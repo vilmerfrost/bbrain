@@ -1,0 +1,1077 @@
+namespace bbrain
+
+pub struct QueryOptions {
+    pub db_path: str,
+    pub query: str,
+    pub have_clauses: Vec<str>,
+    pub want_clauses: Vec<str>,
+    pub max_results: u64,
+    pub budget_lines: u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct QueryHit {
+    pub id: i64,
+    pub kind: str,
+    pub ref_id: str,
+    pub status: str,
+    pub title: str,
+    pub path: str,
+    pub line: i64,
+    pub score: f64,
+    pub clause: str,
+    pub extra: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct ClauseResult {
+    pub clause: str,
+    pub state: str,
+    pub top_score: f64,
+    pub matched_ref: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct GapItem {
+    pub clause: str,
+    pub reason: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct QueryReport {
+    pub status: str,
+    pub summary: str,
+    pub query: str,
+    pub clauses: Vec<ClauseResult>,
+    pub already_built: Vec<QueryHit>,
+    pub in_flight: Vec<QueryHit>,
+    pub gaps: Vec<GapItem>,
+    pub decisions: Vec<QueryHit>,
+    pub latency_ms: f64,
+}
+
+pub struct DupeOptions {
+    pub db_path: str,
+    pub title: str,
+    pub excludes: Vec<str>,
+    pub max_results: u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct DupeHit {
+    pub id: i64,
+    pub kind: str,
+    pub ref_id: str,
+    pub status: str,
+    pub title: str,
+    pub path: str,
+    pub line: i64,
+    pub score: f64,
+    pub overlap: f64,
+    pub extra: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct DupeReport {
+    pub title: str,
+    pub exclude: Vec<str>,
+    pub matches: Vec<DupeHit>,
+    pub latency_ms: f64,
+}
+
+@derive(Copy)
+struct CandAcc {
+    score: f64,
+    matched_terms: u64,
+    title_or_ref_hits: u64,
+    exact_hit: bool,
+    kind_code: i64,
+}
+
+struct ScoredItem {
+    id: i64,
+    kind: str,
+    kind_code: i64,
+    ref_id: str,
+    ref_key: str,
+    title: str,
+    summary: str,
+    path: str,
+    line: i64,
+    status: str,
+    extra: str,
+    score: f64,
+    matched_terms: u64,
+    title_or_ref_hits: u64,
+    exact_hit: bool,
+}
+
+struct RawItemRow {
+    id: i64,
+    kind: str,
+    kind_code: i64,
+    ref_id: str,
+    ref_key: str,
+    title: str,
+    summary: str,
+    path: str,
+    line: i64,
+    status: str,
+    extra: str,
+}
+
+fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100')")?
+    let total_docs: f64 = 1.0
+    let avg_dl: f64 = 12.0
+    for i in 0u64..rows.len() {
+        let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let val = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if k == "total_docs" {
+            let n = std.num.parse_u64(val) ?? 0u64
+            if n > 0u64 { total_docs = n.to_f64() }
+        } else if k == "avg_dl_x100" {
+            let n = std.num.parse_u64(val) ?? 0u64
+            if n > 0u64 { avg_dl = n.to_f64() / 100.0 }
+        }
+    }
+    if avg_dl < 1.0 { avg_dl = 1.0 }
+    (total_docs, avg_dl)
+}
+
+fn lookup_df(
+    mut db: bsqlite.Database,
+    mut st_df: bsqlite.Statement,
+    term: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_df.bind(1u32, bsqlite.OwnedVal.text(term))?
+    let df: u64 = 0u64
+    if st_df.step(mut db)? is .Row {
+        let col = st_df.column(0u32)?
+        if col.as_i64() is .Some(n) {
+            if n > 0 { df = n.to_u64() }
+        }
+    }
+    st_df.reset(mut db)?
+    df
+}
+
+fn fetch_item_by_id(
+    mut db: bsqlite.Database,
+    mut st_item: bsqlite.Statement,
+    item_id: i64,
+) -> Option<RawItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_item.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+    let res: Option<RawItemRow> = .None
+    if st_item.step(mut db)? is .Row {
+        let id = st_item.column(0u32)?.as_i64() ?? item_id
+        let kind = st_item.column(1u32)?.as_str() ?? ""
+        let kind_code = st_item.column(2u32)?.as_i64() ?? 0
+        let ref_id = st_item.column(3u32)?.as_str() ?? ""
+        let ref_key = st_item.column(4u32)?.as_str() ?? ""
+        let title = st_item.column(5u32)?.as_str() ?? ""
+        let summary = st_item.column(6u32)?.as_str() ?? ""
+        let path = st_item.column(7u32)?.as_str() ?? ""
+        let line = st_item.column(8u32)?.as_i64() ?? 0
+        let status = st_item.column(9u32)?.as_str() ?? ""
+        let extra = st_item.column(10u32)?.as_str() ?? ""
+        res = .Some(RawItemRow {
+            id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra,
+        })
+    }
+    st_item.reset(mut db)?
+    res
+}
+
+fn cmp_f64_desc(a: f64, b: f64) -> std.Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@derive(Copy)
+struct IdScore {
+    id: i64,
+    score: f64,
+    matched_terms: u64,
+    title_or_ref_hits: u64,
+    exact_hit: bool,
+}
+
+fn scan_postings_range(
+    mut db: bsqlite.Database,
+    mut st_post: bsqlite.Statement,
+    mut cands: Map<i64, CandAcc>,
+    tok: str,
+    min_kind: i64,
+    max_kind: i64,
+    max_rows: u64,
+    idf: f64,
+    avg_dl: f64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    st_post.bind(1u32, bsqlite.OwnedVal.text(tok))?
+    st_post.bind(2u32, bsqlite.OwnedVal.Int(min_kind))?
+    st_post.bind(3u32, bsqlite.OwnedVal.Int(max_kind))?
+    let scanned: u64 = 0u64
+    while scanned < max_rows && st_post.step(mut db)? is .Row {
+        scanned = scanned + 1u64
+        let item_id = st_post.column(0u32)?.as_i64() ?? 0
+        let tf = st_post.column(1u32)?.as_i64() ?? 1
+        let mask = st_post.column(2u32)?.as_i64() ?? 1
+        let doc_len = st_post.column(3u32)?.as_i64() ?? 10
+        let kcode = st_post.column(4u32)?.as_i64() ?? 0
+
+        let tf_f = if tf > 0 { tf.to_f64() } else { 1.0 }
+        let dl_f = if doc_len > 0 { doc_len.to_f64() } else { 1.0 }
+        let denom = tf_f + k1 * (1.0 - b + b * (dl_f / avg_dl))
+        let bm25 = idf * ((tf_f * (k1 + 1.0)) / denom)
+
+        let has_title = (mask & FIELD_TITLE) != 0
+        let has_ref = (mask & FIELD_REF) != 0
+        let field_boost = if has_title && has_ref {
+            2.2
+        } else if has_title {
+            1.7
+        } else if has_ref {
+            1.5
+        } else {
+            1.0
+        }
+        let add_score = bm25 * field_boost
+        let tr_inc: u64 = if has_title || has_ref { 1u64 } else { 0u64 }
+
+        if cands.get_view(item_id) is .Some(prev) {
+            cands.insert(item_id, CandAcc {
+                score: prev.score + add_score,
+                matched_terms: prev.matched_terms + 1u64,
+                title_or_ref_hits: prev.title_or_ref_hits + tr_inc,
+                exact_hit: prev.exact_hit,
+                kind_code: kcode,
+            })
+        } else {
+            cands.insert(item_id, CandAcc {
+                score: add_score,
+                matched_terms: 1u64,
+                title_or_ref_hits: tr_inc,
+                exact_hit: false,
+                kind_code: kcode,
+            })
+        }
+    }
+    st_post.reset(mut db)?
+}
+
+fn score_tokens_against_db(
+    mut db: bsqlite.Database,
+    mut st_df: bsqlite.Statement,
+    mut st_post: bsqlite.Statement,
+    mut st_ref: bsqlite.Statement,
+    mut st_item: bsqlite.Statement,
+    tokens: Vec<str>,
+    exact_ids: Vec<str>,
+    exact_symbols: Vec<str>,
+    total_docs: f64,
+    avg_dl: f64,
+    max_kind_code: i64,
+    top_k: u64,
+) -> (Vec<ScoredItem>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cands: Map<i64, CandAcc> = Map.new()
+    let missing_tokens: u64 = 0u64
+
+    // 1. Exact ref_key hits (todo IDs like T1842 and explicit symbol names)
+    let exact_keys: Vec<(str, f64)> = []
+    for eid in exact_ids {
+        exact_keys.push((to_lower_ascii(eid), 32.0))
+    }
+    for esym in exact_symbols {
+        exact_keys.push((to_lower_ascii(esym), 20.0))
+    }
+    if tokens.len() == 1u64 {
+        exact_keys.push((tokens[0u64].clone(), 16.0))
+    }
+
+    for ek in exact_keys {
+        let (key, boost) = ek
+        st_ref.bind(1u32, bsqlite.OwnedVal.text(key))?
+        while st_ref.step(mut db)? is .Row {
+            let item_id = st_ref.column(0u32)?.as_i64() ?? 0
+            let kcode = st_ref.column(1u32)?.as_i64() ?? 0
+            if kcode <= max_kind_code {
+                if cands.get_view(item_id) is .Some(prev) {
+                    cands.insert(item_id, CandAcc {
+                        score: prev.score + boost,
+                        matched_terms: prev.matched_terms + 1u64,
+                        title_or_ref_hits: prev.title_or_ref_hits + 1u64,
+                        exact_hit: true,
+                        kind_code: kcode,
+                    })
+                } else {
+                    cands.insert(item_id, CandAcc {
+                        score: boost,
+                        matched_terms: 1u64,
+                        title_or_ref_hits: 1u64,
+                        exact_hit: true,
+                        kind_code: kcode,
+                    })
+                }
+            }
+        }
+        st_ref.reset(mut db)?
+    }
+
+    // 2. BM25 posting scan using covering index (term, kind_code, ...)
+    // Scan todos/specs/commits (0..5) separately from symbols/decisions (6..7) so large codebases
+    // never crowd out todos/commits, and `dupes` skips symbols completely at the B-tree level!
+    for tok in tokens {
+        let df = lookup_df(mut db, mut st_df, tok)?
+        if df == 0u64 {
+            missing_tokens = missing_tokens + 1u64
+            continue
+        }
+        let df_f = df.to_f64()
+        let num = total_docs - df_f + 0.5
+        let idf_raw = std.f64.ln(1.0 + (if num > 0.5 { num } else { 0.5 }) / (df_f + 0.5))
+        let idf = if idf_raw < 0.25 { 0.25 } else { idf_raw }
+
+        let hi_primary = if max_kind_code < KIND_COMMIT { max_kind_code } else { KIND_COMMIT }
+        scan_postings_range(mut db, mut st_post, mut cands, tok, 0, hi_primary, 900u64, idf, avg_dl)?
+        if max_kind_code >= KIND_SYMBOL {
+            scan_postings_range(mut db, mut st_post, mut cands, tok, KIND_SYMBOL, KIND_SYMBOL, 700u64, idf, avg_dl)?
+        }
+        if max_kind_code >= KIND_DECISION {
+            scan_postings_range(mut db, mut st_post, mut cands, tok, KIND_DECISION, KIND_DECISION, 300u64, idf, avg_dl)?
+        }
+    }
+
+    if cands.is_empty() {
+        return ([], missing_tokens)
+    }
+
+    // 3. Apply coverage boost & take top-K item IDs before hydrating rows from `items`
+    let q_len_f = if tokens.is_empty() { 1.0 } else { tokens.len().to_f64() }
+    let ranked_ids: Vec<IdScore> = Vec.with_capacity(cands.len())
+    let cand_keys = cands.keys_view()
+    for cid in cand_keys {
+        if cands.get_view(cid) is .Some(acc) {
+            let cov = acc.matched_terms.to_f64() / q_len_f
+            let cov_clamped = if cov > 1.0 { 1.0 } else { cov }
+            let final_s = acc.score * (1.0 + 0.65 * cov_clamped)
+            ranked_ids.push(IdScore {
+                id: cid,
+                score: final_s,
+                matched_terms: acc.matched_terms,
+                title_or_ref_hits: acc.title_or_ref_hits,
+                exact_hit: acc.exact_hit,
+            })
+        }
+    }
+    ranked_ids.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+
+    let limit = if ranked_ids.len() < top_k { ranked_ids.len() } else { top_k }
+    let hydrated: Vec<ScoredItem> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let entry = ranked_ids[i]
+        if fetch_item_by_id(mut db, mut st_item, entry.id)? is .Some(row) {
+            let adj_score = entry.score
+            // Discount test-file symbols so real implementation symbols always rank above tests
+            if row.kind_code == KIND_SYMBOL && row.extra.starts_with("test|") {
+                adj_score = adj_score * 0.22
+            }
+            hydrated.push(ScoredItem {
+                id: row.id,
+                kind: row.kind,
+                kind_code: row.kind_code,
+                ref_id: row.ref_id,
+                ref_key: row.ref_key,
+                title: row.title,
+                summary: row.summary,
+                path: row.path,
+                line: row.line,
+                status: row.status,
+                extra: row.extra,
+                score: adj_score,
+                matched_terms: entry.matched_terms,
+                title_or_ref_hits: entry.title_or_ref_hits,
+                exact_hit: entry.exact_hit,
+            })
+        }
+    }
+    hydrated.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+    (hydrated, missing_tokens)
+}
+
+fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64) -> bool {
+    if item.exact_hit {
+        return true
+    }
+    if q_len == 0u64 {
+        return false
+    }
+    if q_len == 1u64 {
+        return item.matched_terms >= 1u64 && item.score >= 1.2
+    }
+    if q_len == 2u64 {
+        // If one of the two concept words doesn't exist anywhere in the index, the compound feature is a gap
+        if missing_tokens >= 1u64 {
+            return false
+        }
+        return item.matched_terms >= 2u64 && item.score >= 2.0
+    }
+    // 3+ tokens: require at least half of query tokens present in corpus AND matched in this doc
+    if missing_tokens * 2u64 > q_len {
+        return false
+    }
+    let cov = item.matched_terms.to_f64() / q_len.to_f64()
+    item.matched_terms >= 2u64 && cov >= 0.5 && item.score >= 2.4
+}
+
+fn upsert_hit_bucket(mut bucket: Map<i64, QueryHit>, move hit: QueryHit) {
+    if bucket.get_view(hit.id) is .Some(prev) {
+        if hit.score > prev.score {
+            bucket.insert(hit.id, move hit)
+        }
+    } else {
+        bucket.insert(hit.id, move hit)
+    }
+}
+
+fn drain_sorted_hits(bucket: Map<i64, QueryHit>, max_n: u64) -> Vec<QueryHit> {
+    let all: Vec<QueryHit> = Vec.with_capacity(bucket.len())
+    let ks = bucket.keys_view()
+    for k in ks {
+        if bucket.get_view(k) is .Some(h) {
+            all.push(QueryHit {
+                id: h.id,
+                kind: h.kind.clone(),
+                ref_id: h.ref_id.clone(),
+                status: h.status.clone(),
+                title: h.title.clone(),
+                path: h.path.clone(),
+                line: h.line,
+                score: round_score_f64(h.score),
+                clause: h.clause.clone(),
+                extra: h.extra.clone(),
+            })
+        }
+    }
+    all.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+    if all.len() <= max_n {
+        return all
+    }
+    // Prefer diverse evidence paths (at most 2 symbols from the same file when alternatives exist)
+    let trimmed: Vec<QueryHit> = Vec.with_capacity(max_n)
+    let path_counts: Map<str, u64> = Map.new()
+    let deferred: Vec<u64> = []
+    for i in 0u64..all.len() {
+        if trimmed.len() >= max_n { break }
+        let h = all[i]
+        if h.kind == "symbol" && !h.path.is_empty() {
+            let cnt = path_counts.get_view(h.path) ?? 0u64
+            if cnt >= 2u64 {
+                deferred.push(i)
+                continue
+            }
+            path_counts.insert(h.path.clone(), cnt + 1u64)
+        }
+        trimmed.push(QueryHit {
+            id: h.id,
+            kind: h.kind.clone(),
+            ref_id: h.ref_id.clone(),
+            status: h.status.clone(),
+            title: h.title.clone(),
+            path: h.path.clone(),
+            line: h.line,
+            score: h.score,
+            clause: h.clause.clone(),
+            extra: h.extra.clone(),
+        })
+    }
+    for di in deferred {
+        if trimmed.len() >= max_n { break }
+        let h = all[di]
+        trimmed.push(QueryHit {
+            id: h.id,
+            kind: h.kind.clone(),
+            ref_id: h.ref_id.clone(),
+            status: h.status.clone(),
+            title: h.title.clone(),
+            path: h.path.clone(),
+            line: h.line,
+            score: h.score,
+            clause: h.clause.clone(),
+            extra: h.extra.clone(),
+        })
+    }
+    trimmed
+}
+
+pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let db = match try bsqlite.Database.open(opts.db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    defer db.close()
+
+    let (total_docs, avg_dl) = match try read_corpus_stats(mut db) {
+        .Ok(pair) => pair,
+        .Err(e) => fail BrainError.Db(e),
+    }
+
+    let clauses: Vec<ClauseInput> = []
+    if !opts.have_clauses.is_empty() || !opts.want_clauses.is_empty() {
+        for h in opts.have_clauses {
+            clauses.push(make_clause(h))
+        }
+        for w in opts.want_clauses {
+            clauses.push(make_clause(w))
+        }
+    } else {
+        clauses = split_clauses(opts.query)
+    }
+
+    let st_df = match try db.prepare("SELECT df FROM terms WHERE term = ?") {
+        .Ok(s) => s,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    let st_post = match try db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ?") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_ref = match try db.prepare("SELECT id, kind_code FROM items WHERE ref_key = ? LIMIT 8") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_post, mut db)
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_ref, mut db)
+            close_stmt(move st_post, mut db)
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+
+    let built_map: Map<i64, QueryHit> = Map.new()
+    let flight_map: Map<i64, QueryHit> = Map.new()
+    let dec_map: Map<i64, QueryHit> = Map.new()
+    let clause_results: Vec<ClauseResult> = []
+    let gaps: Vec<GapItem> = []
+
+    let n_built_clauses: u64 = 0u64
+    let n_flight_clauses: u64 = 0u64
+    let n_gap_clauses: u64 = 0u64
+    let built_labels: Vec<str> = []
+    let flight_labels: Vec<str> = []
+    let gap_labels: Vec<str> = []
+
+    let run_res = try {
+        for cl in clauses {
+            let (scored, missing_toks) = score_tokens_against_db(
+                mut db,
+                mut st_df,
+                mut st_post,
+                mut st_ref,
+                mut st_item,
+                cl.tokens,
+                cl.exact_ids,
+                cl.exact_symbols,
+                total_docs,
+                avg_dl,
+                KIND_DECISION,
+                32u64,
+            )?
+            let q_len = cl.tokens.len()
+            let has_built = false
+            let has_flight = false
+            let top_score: f64 = 0.0
+            let matched_ref = ""
+
+            for item in move scored {
+                let strong = is_strong_clause_hit(item, q_len, missing_toks)
+                if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
+                    // Surface relevant past decisions/vetoes even for partial matches if score is solid
+                    if strong || (item.matched_terms >= 1u64 && item.score >= 3.2) {
+                        upsert_hit_bucket(mut dec_map, move QueryHit {
+                            id: item.id,
+                            kind: item.kind,
+                            ref_id: item.ref_id,
+                            status: item.status,
+                            title: item.title,
+                            path: item.path,
+                            line: item.line,
+                            score: item.score,
+                            clause: cl.label.clone(),
+                            extra: item.extra,
+                        })
+                    }
+                    continue
+                }
+                if !strong { continue }
+
+                if item.score > top_score {
+                    top_score = item.score
+                    matched_ref = item.ref_id.clone()
+                }
+                if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL {
+                    has_built = true
+                    upsert_hit_bucket(mut built_map, move QueryHit {
+                        id: item.id,
+                        kind: item.kind,
+                        ref_id: item.ref_id,
+                        status: item.status,
+                        title: item.title,
+                        path: item.path,
+                        line: item.line,
+                        score: item.score,
+                        clause: cl.label.clone(),
+                        extra: item.extra,
+                    })
+                } else {
+                    has_flight = true
+                    upsert_hit_bucket(mut flight_map, move QueryHit {
+                        id: item.id,
+                        kind: item.kind,
+                        ref_id: item.ref_id,
+                        status: item.status,
+                        title: item.title,
+                        path: item.path,
+                        line: item.line,
+                        score: item.score,
+                        clause: cl.label.clone(),
+                        extra: item.extra,
+                    })
+                }
+            }
+
+            if has_built {
+                n_built_clauses = n_built_clauses + 1u64
+                built_labels.push(cl.label.clone())
+                clause_results.push(ClauseResult {
+                    clause: cl.label.clone(),
+                    state: "already_built",
+                    top_score: round_score_f64(top_score),
+                    matched_ref,
+                })
+            } else if has_flight {
+                n_flight_clauses = n_flight_clauses + 1u64
+                flight_labels.push(cl.label.clone())
+                clause_results.push(ClauseResult {
+                    clause: cl.label.clone(),
+                    state: "in_flight",
+                    top_score: round_score_f64(top_score),
+                    matched_ref,
+                })
+            } else {
+                n_gap_clauses = n_gap_clauses + 1u64
+                gap_labels.push(cl.label.clone())
+                clause_results.push(ClauseResult {
+                    clause: cl.label.clone(),
+                    state: "gap",
+                    top_score: 0.0,
+                    matched_ref: "",
+                })
+                gaps.push(GapItem {
+                    clause: cl.label.clone(),
+                    reason: "no matching symbol, spec, or merged commit",
+                })
+            }
+        }
+    }
+    close_stmt(move st_item, mut db)
+    close_stmt(move st_ref, mut db)
+    close_stmt(move st_post, mut db)
+    close_stmt(move st_df, mut db)
+    if run_res is .Err(e) {
+        fail BrainError.Db(e)
+    }
+
+    let max_n = if opts.max_results == 0u64 { 5u64 } else { opts.max_results }
+    let already_built = drain_sorted_hits(built_map, max_n)
+    let in_flight = drain_sorted_hits(flight_map, max_n)
+    let decisions = drain_sorted_hits(dec_map, max_n)
+
+    let status = if n_built_clauses > 0u64 && n_gap_clauses == 0u64 && n_flight_clauses == 0u64 {
+        "ALREADY_BUILT"
+    } else if (n_built_clauses > 0u64 && (n_gap_clauses > 0u64 || n_flight_clauses > 0u64))
+        || (n_flight_clauses > 0u64 && n_gap_clauses > 0u64)
+    {
+        "PARTIAL"
+    } else if n_flight_clauses > 0u64 {
+        "IN_FLIGHT"
+    } else {
+        "GAP"
+    }
+
+    let summary_parts: Vec<str> = []
+    if !built_labels.is_empty() {
+        let bj = std.text.join(built_labels, ", ")
+        summary_parts.push("foundation \"$bj\" exists")
+    }
+    if !flight_labels.is_empty() {
+        let fj = std.text.join(flight_labels, ", ")
+        summary_parts.push("\"$fj\" in flight")
+    }
+    if !gap_labels.is_empty() {
+        let gj = std.text.join(gap_labels, ", ")
+        summary_parts.push("\"$gj\" not found")
+    }
+    let summary = if summary_parts.is_empty() {
+        "no indexed evidence matched"
+    } else {
+        std.text.join(summary_parts, "; ")
+    }
+
+    let query_display = if !opts.query.is_empty() {
+        opts.query.clone()
+    } else {
+        let all_q: Vec<str> = []
+        for h in opts.have_clauses { all_q.push(h.clone()) }
+        for w in opts.want_clauses { all_q.push(w.clone()) }
+        std.text.join(all_q, " + ")
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    QueryReport {
+        status,
+        summary,
+        query: query_display,
+        clauses: clause_results,
+        already_built,
+        in_flight,
+        gaps,
+        decisions,
+        latency_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+fn format_hit_loc(path: str, line: i64) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    if line > 0 {
+        let s = path.clone()
+        s.push(":")
+        std.text.push_i64(mut s, line)
+        s
+    } else {
+        path.clone()
+    }
+}
+
+fn format_hit_line(h: QueryHit) -> str {
+    let loc = format_hit_loc(h.path, h.line)
+    let tag = match h.kind {
+        "todo_done" => "DONE",
+        "todo_open" => "OPEN",
+        "todo_doing" => "DOING",
+        "todo_dropped" => "DROPPED",
+        "spec" => "SPEC",
+        "commit" => "COMMIT",
+        "symbol" => "SYMBOL",
+        "decision" => "DECISION",
+        _ => h.status.clone(),
+    }
+    let title_short = truncate_utf8(h.title, 88u64)
+    if loc.is_empty() {
+        "- ${h.ref_id} [$tag] \"$title_short\""
+    } else {
+        "- ${h.ref_id} [$tag] \"$title_short\" -> $loc"
+    }
+}
+
+pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
+    let lines: Vec<str> = []
+    let ms = rep.latency_ms
+    lines.push("STATUS: ${rep.status} (${rep.summary}) [${ms} ms]")
+
+    if !rep.already_built.is_empty() {
+        lines.push("")
+        lines.push("ALREADY BUILT (reusable):")
+        for h in rep.already_built {
+            lines.push(format_hit_line(h))
+        }
+    }
+
+    if !rep.in_flight.is_empty() {
+        lines.push("")
+        lines.push("OPEN / IN FLIGHT:")
+        for h in rep.in_flight {
+            lines.push(format_hit_line(h))
+        }
+    }
+
+    if !rep.gaps.is_empty() {
+        lines.push("")
+        lines.push("GAP (not found in todos, commits, or code):")
+        for g in rep.gaps {
+            lines.push("- \"${g.clause}\" (${g.reason})")
+        }
+    }
+
+    if !rep.decisions.is_empty() {
+        lines.push("")
+        lines.push("PAST DECISIONS / VETOES:")
+        for d in rep.decisions {
+            lines.push(format_hit_line(d))
+        }
+    }
+
+    let limit = if budget_lines > 0u64 && lines.len() > budget_lines {
+        budget_lines
+    } else {
+        lines.len()
+    }
+    let out: Vec<str> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        out.push(lines[i].clone())
+    }
+    let joined = std.text.join(out, "\n")
+    "$joined\n"
+}
+
+fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
+    if q_toks.is_empty() {
+        return 0.0
+    }
+    let t_toks = dedup_strings(tokenize_index(title))
+    if t_toks.is_empty() {
+        return 0.0
+    }
+    let t_set: Set<str> = Set.new()
+    for t in t_toks {
+        t_set.insert(t.clone())
+    }
+    let shared: u64 = 0u64
+    for qt in q_toks {
+        if t_set.contains(qt) {
+            shared = shared + 1u64
+        }
+    }
+    let denom = if q_toks.len() < t_toks.len() { q_toks.len() } else { t_toks.len() }
+    if denom == 0u64 { 0.0 } else { shared.to_f64() / denom.to_f64() }
+}
+
+pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let db = match try bsqlite.Database.open(opts.db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    defer db.close()
+
+    let (total_docs, avg_dl) = match try read_corpus_stats(mut db) {
+        .Ok(pair) => pair,
+        .Err(e) => fail BrainError.Db(e),
+    }
+
+    let exclude_set: Set<str> = Set.new()
+    for ex in opts.excludes {
+        for part in ex.split(",") {
+            let p = to_lower_ascii(part.trim())
+            if !p.is_empty() {
+                exclude_set.insert(move p)
+            }
+        }
+    }
+
+    let q_toks = dedup_strings(tokenize_query(opts.title))
+    let exact_ids = extract_todo_ids(opts.title)
+    let exact_syms = extract_symbol_hints(opts.title)
+
+    let st_df = match try db.prepare("SELECT df FROM terms WHERE term = ?") {
+        .Ok(s) => s,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    let st_post = match try db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ?") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_ref = match try db.prepare("SELECT id, kind_code FROM items WHERE ref_key = ? LIMIT 8") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_post, mut db)
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_ref, mut db)
+            close_stmt(move st_post, mut db)
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+
+    let scored_res = try score_tokens_against_db(
+        mut db,
+        mut st_df,
+        mut st_post,
+        mut st_ref,
+        mut st_item,
+        q_toks,
+        exact_ids,
+        exact_syms,
+        total_docs,
+        avg_dl,
+        KIND_COMMIT, // checks todo_open, todo_doing, todo_done, todo_dropped, spec, AND merged commits!
+        30u64,
+    )
+    close_stmt(move st_item, mut db)
+    close_stmt(move st_ref, mut db)
+    close_stmt(move st_post, mut db)
+    close_stmt(move st_df, mut db)
+
+    let (scored, _missing) = match scored_res {
+        .Ok(pair) => pair,
+        .Err(e) => fail BrainError.Db(e),
+    }
+
+    let q_len = q_toks.len()
+    let by_ref: Map<str, DupeHit> = Map.new()
+
+    for item in move scored {
+        if exclude_set.contains(item.ref_key) {
+            continue
+        }
+        let overlap = title_token_overlap(q_toks, item.title)
+        let adj = item.score * (1.0 + 0.8 * overlap)
+        let passes = if item.exact_hit {
+            true
+        } else if q_len <= 1u64 {
+            item.matched_terms >= 1u64 && adj >= 2.0
+        } else if q_len == 2u64 {
+            item.matched_terms >= 2u64 && adj >= 2.4
+        } else {
+            let cov = item.matched_terms.to_f64() / q_len.to_f64()
+            (item.matched_terms >= 2u64 && cov >= 0.45 && adj >= 2.8)
+                || (overlap >= 0.5 && adj >= 2.5)
+        }
+        if !passes { continue }
+
+        let dedup_key = if !item.ref_key.is_empty() {
+            item.ref_key.clone()
+        } else {
+            let s: str = "id:"
+            std.text.push_i64(mut s, item.id)
+            s
+        }
+        let hit = DupeHit {
+            id: item.id,
+            kind: item.kind,
+            ref_id: item.ref_id,
+            status: item.status,
+            title: item.title,
+            path: item.path,
+            line: item.line,
+            score: round_score_f64(adj),
+            overlap: round_score_f64(overlap),
+            extra: item.extra,
+        }
+        if by_ref.get_view(dedup_key) is .Some(prev) {
+            // Prefer todo_* over spec for the same T<n>, otherwise keep higher score
+            let prev_is_spec = prev.kind == "spec"
+            let cur_is_spec = hit.kind == "spec"
+            if (prev_is_spec && !cur_is_spec) || (prev_is_spec == cur_is_spec && hit.score > prev.score) {
+                by_ref.insert(move dedup_key, move hit)
+            }
+        } else {
+            by_ref.insert(move dedup_key, move hit)
+        }
+    }
+
+    let matches: Vec<DupeHit> = Vec.with_capacity(by_ref.len())
+    let ks = by_ref.keys_view()
+    for k in ks {
+        if by_ref.get_view(k) is .Some(h) {
+            matches.push(DupeHit {
+                id: h.id,
+                kind: h.kind.clone(),
+                ref_id: h.ref_id.clone(),
+                status: h.status.clone(),
+                title: h.title.clone(),
+                path: h.path.clone(),
+                line: h.line,
+                score: h.score,
+                overlap: h.overlap,
+                extra: h.extra.clone(),
+            })
+        }
+    }
+    matches.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+
+    let max_n = if opts.max_results == 0u64 { 3u64 } else { opts.max_results }
+    let capped: Vec<DupeHit> = []
+    let lim = if matches.len() < max_n { matches.len() } else { max_n }
+    for i in 0u64..lim {
+        let h = matches[i]
+        capped.push(DupeHit {
+            id: h.id,
+            kind: h.kind.clone(),
+            ref_id: h.ref_id.clone(),
+            status: h.status.clone(),
+            title: h.title.clone(),
+            path: h.path.clone(),
+            line: h.line,
+            score: h.score,
+            overlap: h.overlap,
+            extra: h.extra.clone(),
+        })
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    DupeReport {
+        title: opts.title.clone(),
+        exclude: opts.excludes.clone(),
+        matches: capped,
+        latency_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+pub fn format_dupes_card(rep: DupeReport) -> str {
+    let lines: Vec<str> = []
+    if rep.matches.is_empty() {
+        lines.push("DUPES: none found for \"${rep.title}\" [${rep.latency_ms} ms]")
+    } else {
+        let cnt = rep.matches.len()
+        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [${rep.latency_ms} ms]:")
+        for m in rep.matches {
+            let tag = match m.kind {
+                "todo_done" => "DONE",
+                "todo_open" => "OPEN",
+                "todo_doing" => "DOING",
+                "todo_dropped" => "DROPPED",
+                "spec" => "SPEC",
+                "commit" => "COMMIT",
+                _ => m.status.clone(),
+            }
+            let loc = format_hit_loc(m.path, m.line)
+            let tshort = truncate_utf8(m.title, 88u64)
+            if loc.is_empty() {
+                lines.push("- ${m.ref_id} [$tag, score=${m.score}] \"$tshort\"")
+            } else {
+                lines.push("- ${m.ref_id} [$tag, score=${m.score}] \"$tshort\" -> $loc")
+            }
+        }
+    }
+    let joined = std.text.join(lines, "\n")
+    "$joined\n"
+}

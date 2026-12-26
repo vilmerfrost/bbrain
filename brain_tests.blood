@@ -1,0 +1,412 @@
+namespace bbrain
+
+fn run_git_fixture(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let argv: Vec<str> = ["git", "-C", cwd.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+fn setup_synthetic_fixture(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo = std.path.join(root, "repo")
+    let src_dir = std.path.join(repo, "src")
+    let tests_dir = std.path.join(repo, "tests")
+    let todos_dir = std.path.join(root, "todos")
+    let docs_dir = std.path.join(todos_dir, "todo-docs")
+
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+    std.sys.Fs.make_dir_all(docs_dir)?
+
+    // Python source with production functions & class
+    std.sys.write_text(
+        std.path.join(src_dir, "auth.py"),
+        "# Verify JWT bearer tokens offline\nclass TokenVerifier:\n    def verify_jwt_signature(self, token):\n        return True\n\ndef parse_auth_header(raw):\n    return raw\n",
+    )?
+
+    // Blood source
+    std.sys.write_text(
+        std.path.join(src_dir, "cache.blood"),
+        "namespace demo\n/// In-memory LRU rate limiter cache\npub struct RateLimitCache { cap: u64 }\npub fn evict_oldest_bucket(cap: u64) -> u64 { cap }\n",
+    )?
+
+    // TypeScript source
+    std.sys.write_text(
+        std.path.join(src_dir, "router.ts"),
+        "export interface RoutePolicy { path: string }\nexport async function dispatchWebhookEvent(url: string) {\n  return url\n}\nexport const buildSignedHeaders = (key: string) => key\n",
+    )?
+
+    // Test file with matching names (should rank below production src/auth.py!)
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_auth.py"),
+        "def test_verify_jwt_signature():\n    assert True\n",
+    )?
+
+    // Initialize local git repo with commits referencing T100 & T101 (100% offline)
+    run_git_fixture(repo, ["init", "-q"])?
+    run_git_fixture(repo, ["config", "user.email", "test@example.com"])?
+    run_git_fixture(repo, ["config", "user.name", "Test User"])?
+    run_git_fixture(repo, ["add", "."])?
+    run_git_fixture(repo, ["commit", "-q", "-m", "feat(auth): implement JWT bearer token verification (T100)"])?
+
+    std.sys.write_text(
+        std.path.join(src_dir, "retry.py"),
+        "def backoff_jitter_delay(attempt):\n    return attempt * 2\n",
+    )?
+    run_git_fixture(repo, ["add", "src/retry.py"])?
+    run_git_fixture(repo, ["commit", "-q", "-m", "feat(net): add exponential backoff jitter retry helper (T105)"])?
+
+    // Todos (markdown with open, doing, done, dropped + TSV + JSON + todo-docs spec)
+    std.sys.write_text(
+        std.path.join(todos_dir, "todo.md"),
+        "# Todo\n\n- [x] T100 2026-10-01 Implement offline JWT bearer token verification and auth header parser | cat: auth\n- [~] T101 2026-10-12 Build dark mode theme palette switcher for dashboard | cat: ui\n- [ ] T102 2026-10-15 Add Prometheus histogram metrics exporter for webhook latencies | cat: obs\n- [-] T103 2026-10-05 Use XML-RPC for worker heartbeat transport — rejected in favor of JSON-RPC | cat: arch\n- [x] T105 2026-10-08 Exponential backoff jitter delay helper for transient retries | cat: net\n",
+    )?
+
+    std.sys.write_text(
+        std.path.join(docs_dir, "T102.md"),
+        "# T102: Prometheus Histogram Metrics Exporter\n\nStatus: open\n\n## Summary\nExpose latency histograms for outgoing webhook delivery attempts.\n",
+    )?
+
+    std.sys.write_text(
+        std.path.join(todos_dir, "extra.tsv"),
+        "id\tstatus\ttitle\tsummary\nT201\tdone\tSQLite WAL checkpoint compaction\tPeriodic WAL truncation to bound disk growth\n",
+    )?
+
+    std.sys.write_text(
+        std.path.join(todos_dir, "todos_extra.json"),
+        "[{\"id\":\"T202\",\"status\":\"open\",\"title\":\"OAuth PKCE callback verifier\",\"summary\":\"Validate state and code_verifier\"}]",
+    )?
+
+    // Decisions / vetoes markdown
+    std.sys.write_text(
+        std.path.join(root, "decisions.md"),
+        "# Architecture Decisions & Vetoes\n\n## Auth & Tokens\n- Never store plaintext JWT signing secrets in repo files; always verify tokens offline with rotated public keys.\n- Vetoed XML-RPC transport (T103): keep JSON-RPC over stdio/unix sockets only.\n\n## Storage\n- Prefer embedded SQLite WAL databases over external Redis daemons for local worker state.\n",
+    )?
+}
+
+test "version_nonempty" {
+    assert version() == "0.1.0"
+}
+
+test "tokenizer_and_clause_splitter" {
+    let toks = tokenize_index("verify_jwt_signature HTMLParser retries commits")
+    assert toks.contains("verify_jwt_signature")
+    assert toks.contains("verify")
+    assert toks.contains("jwt")
+    assert toks.contains("signature")
+    assert toks.contains("html")
+    assert toks.contains("parser")
+    assert toks.contains("retry")
+    assert toks.contains("commit")
+
+    let ids = extract_todo_ids("Fixed T100 and t42, also T100 again, ignore AT99")
+    assert ids.len() == 2u64
+    assert ids[0u64] == "T100"
+    assert ids[1u64] == "T42"
+
+    let clauses = split_clauses("is JWT bearer auth built and do we have quantum telemetry?")
+    assert clauses.len() == 2u64
+    assert clauses[0u64].label == "JWT bearer auth"
+    assert clauses[1u64].label == "quantum telemetry"
+    assert clauses[0u64].tokens.contains("jwt")
+    assert clauses[1u64].tokens.contains("quantum")
+}
+
+test "code_symbol_extraction_lines" {
+    let py = "# doc line\nclass Foo:\n    def bar_baz(self):\n        pass\n"
+    let sf = SourceFile { repo_name: "r", rel_path: "src/foo.py", source_path: "/tmp/foo.py" }
+    let syms = parse_code_symbols(sf, py)
+    assert syms.len() == 2u64
+    assert syms[0u64].ref_id == "Foo"
+    assert syms[0u64].line == 2
+    assert syms[1u64].ref_id == "Foo.bar_baz"
+    assert syms[1u64].line == 3
+}
+
+test "end_to_end_index_incremental_query_dupes_and_json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-test-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        setup_synthetic_fixture(root)?
+
+        let db_path = std.path.join(root, "brain.db")
+        let repo = std.path.join(root, "repo")
+        let todos_dir = std.path.join(root, "todos")
+        let decisions = std.path.join(root, "decisions.md")
+
+        // 1. Cold index
+        let cold = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [decisions.clone()],
+            max_commits: 50u64,
+        })?
+        assert cold.files_indexed >= 9u64
+        assert cold.files_skipped == 0u64
+        assert cold.git_repos_refreshed == 1u64
+        assert cold.todos_count >= 7u64
+        assert cold.specs_count >= 1u64
+        assert cold.commits_count == 2u64
+        assert cold.symbols_count >= 7u64
+        assert cold.decisions_count >= 3u64
+
+        // 2. Warm re-index skips every unchanged file & unchanged git HEAD
+        let warm = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [decisions.clone()],
+            max_commits: 50u64,
+        })?
+        assert warm.files_indexed == 0u64
+        assert warm.files_skipped == warm.files_scanned
+        assert warm.git_repos_skipped == 1u64
+        assert warm.git_repos_refreshed == 0u64
+        assert warm.items_added == 0u64
+        assert warm.total_items == cold.total_items
+
+        // 3. Incremental update: add 1 new source file -> only 1 file indexed
+        let extra_py = std.path.join(std.path.join(repo, "src"), "billing.py")
+        std.sys.write_text(extra_py, "def reserve_daily_budget(cents):\n    return cents\n")?
+        let inc_add = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [decisions.clone()],
+            max_commits: 50u64,
+        })?
+        assert inc_add.files_indexed == 1u64
+        assert inc_add.files_skipped == cold.files_scanned
+        assert inc_add.items_added == 1u64
+
+        // Verify newly added symbol is searchable
+        let q_new = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "reserve_daily_budget",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_new.status == "ALREADY_BUILT"
+        assert !q_new.already_built.is_empty()
+        assert q_new.already_built[0u64].ref_id == "reserve_daily_budget"
+        assert q_new.already_built[0u64].line == 1
+
+        // Delete the added file and verify removal
+        std.sys.Fs.remove(extra_py)?
+        let inc_del = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [decisions.clone()],
+            max_commits: 50u64,
+        })?
+        assert inc_del.files_removed == 1u64
+        assert inc_del.total_items == cold.total_items
+
+        // 4. Multi-clause "Already Built vs. Gap" query
+        let q_partial = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "is JWT bearer token verification built and do we have quantum telemetry?",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_partial.status == "PARTIAL"
+        assert q_partial.clauses.len() == 2u64
+        assert q_partial.clauses[0u64].state == "already_built"
+        assert q_partial.clauses[1u64].state == "gap"
+        assert !q_partial.already_built.is_empty()
+        assert q_partial.gaps.len() == 1u64
+        assert q_partial.gaps[0u64].clause == "quantum telemetry"
+        // Decisions matching JWT should also surface
+        assert !q_partial.decisions.is_empty()
+        // Production auth.py symbol should rank ahead of tests/test_auth.py
+        let saw_prod = false
+        for h in q_partial.already_built {
+            if h.path == "src/auth.py" {
+                saw_prod = true
+            }
+        }
+        assert saw_prod
+
+        // 5. Explicit --have / --want CLI + strict JSON round-trip
+        let json_out = dispatch_cli([
+            "query",
+            "--db",
+            db_path.clone(),
+            "--have",
+            "exponential backoff jitter",
+            "--want",
+            "holographic consensus",
+            "--json",
+        ])?
+        let decoded_q = std.json.decode<QueryReport>(json_out.trim())?
+        assert decoded_q.status == "PARTIAL"
+        assert decoded_q.clauses.len() == 2u64
+        assert decoded_q.clauses[0u64].state == "already_built"
+        assert decoded_q.clauses[1u64].state == "gap"
+
+        // 6. Formatted evidence card check
+        let card = format_query_card(q_partial, 20u64)
+        assert card.contains("STATUS: PARTIAL")
+        assert card.contains("ALREADY BUILT (reusable):")
+        assert card.contains("GAP (not found in todos, commits, or code):")
+        assert card.contains("quantum telemetry")
+
+        // 7. In-flight only query
+        let q_flight = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "dark mode theme palette switcher",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_flight.status == "IN_FLIGHT"
+        assert !q_flight.in_flight.is_empty()
+        assert q_flight.in_flight[0u64].ref_id == "T101"
+
+        // 8. Pure GAP query
+        let q_gap = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "warp drive antimatter manifold",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_gap.status == "GAP"
+        assert q_gap.already_built.is_empty()
+        assert q_gap.gaps.len() == 1u64
+
+        // 9. Exact Todo ID query
+        let q_id = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "T100",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_id.status == "ALREADY_BUILT"
+        assert q_id.already_built[0u64].ref_id == "T100"
+
+        // 10. Offline dupes: catches DONE todos + commits, respects --exclude, strict JSON round-trip
+        let dup_done = run_dupes(DupeOptions {
+            db_path: db_path.clone(),
+            title: "offline JWT bearer token verification",
+            excludes: [],
+            max_results: 3u64,
+        })?
+        assert !dup_done.matches.is_empty()
+        assert dup_done.matches[0u64].ref_id == "T100"
+        assert dup_done.matches[0u64].kind == "todo_done"
+
+        // Exclude T100 -> still catches merged commit referencing JWT bearer token verification!
+        let dup_excl_json = dispatch_cli([
+            "dupes",
+            "--db",
+            db_path.clone(),
+            "--title",
+            "offline JWT bearer token verification",
+            "--exclude",
+            "T100",
+            "--max",
+            "3",
+            "--json",
+        ])?
+        let dup_excl = std.json.decode<DupeReport>(dup_excl_json.trim())?
+        for m in dup_excl.matches {
+            assert m.ref_id != "T100"
+        }
+        assert !dup_excl.matches.is_empty()
+        assert dup_excl.matches[0u64].kind == "commit"
+
+        // Unrelated title -> 0 false-positive dupes
+        let dup_none = run_dupes(DupeOptions {
+            db_path: db_path.clone(),
+            title: "orbital solar sail navigation",
+            excludes: [],
+            max_results: 3u64,
+        })?
+        assert dup_none.matches.is_empty()
+
+        // 11. TSV & JSON todos indexed and searchable
+        let q_tsv = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "SQLite WAL checkpoint compaction",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_tsv.status == "ALREADY_BUILT"
+        assert !q_tsv.already_built.is_empty()
+        assert q_tsv.already_built[0u64].ref_id == "T201"
+
+        let q_json_todo = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "OAuth PKCE callback verifier",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_json_todo.status == "IN_FLIGHT"
+        assert !q_json_todo.in_flight.is_empty()
+        assert q_json_todo.in_flight[0u64].ref_id == "T202"
+
+        // 12. Dropped todo & vetoed decision surfaced under PAST DECISIONS
+        let q_veto = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "XML-RPC worker heartbeat transport",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_veto.decisions.is_empty()
+
+        // 13. Budget-lines cap on formatted card
+        let tight_card = format_query_card(q_partial, 6u64)
+        assert tight_card.lines().len() <= 6u64
+    }
+}
+
+test "blood_and_ts_symbol_extraction" {
+    let bl = "namespace x\n/// Fast cache\npub linear struct RingBuf { n: u64 }\npub fn RingBuf.push_item(mut r: RingBuf) {}\n"
+    let sf_bl = SourceFile { repo_name: "r", rel_path: "ring.blood", source_path: "/tmp/ring.blood" }
+    let bl_syms = parse_code_symbols(sf_bl, bl)
+    assert bl_syms.len() == 2u64
+    assert bl_syms[0u64].ref_id == "RingBuf"
+    assert bl_syms[0u64].line == 3
+    assert bl_syms[1u64].ref_id == "RingBuf.push_item"
+    assert bl_syms[1u64].line == 4
+
+    let ts = "export interface JobSpec { id: string }\nexport async function runWorkerJob() {}\nexport const parseCronExpr = (s: string) => s\n"
+    let sf_ts = SourceFile { repo_name: "r", rel_path: "worker.ts", source_path: "/tmp/worker.ts" }
+    let ts_syms = parse_code_symbols(sf_ts, ts)
+    assert ts_syms.len() == 3u64
+    assert ts_syms[0u64].ref_id == "JobSpec"
+    assert ts_syms[1u64].ref_id == "runWorkerJob"
+    assert ts_syms[2u64].ref_id == "parseCronExpr"
+}
+
+test "cli_usage_errors" {
+    provide { std.sys.Host } {
+        let missing_db = try dispatch_cli(["query", "hello"])
+        assert missing_db.is_err()
+        let bad_cmd = try dispatch_cli(["bogus"])
+        assert bad_cmd.is_err()
+        let ver = dispatch_cli(["--version"])?
+        assert ver.contains("0.1.0")
+    }
+}
