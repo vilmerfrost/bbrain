@@ -18,6 +18,7 @@ pub struct IndexOptions {
     pub repos: Vec<str>,
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
+    pub vetoes_paths: Vec<str> = [],
     pub max_commits: u64,
     pub git_only: bool = false,
 }
@@ -177,15 +178,20 @@ pub fn kind_code_to_name(code: i64) -> str {
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Fast-path: if schema_version=2 is already initialized, skip re-running 15 DDL statements on warm open!
+    // Fast-path: if schema_version=3 is already initialized, skip re-running DDL statements on warm open!
     if (try db.query("SELECT v FROM meta WHERE k = 'schema_version'")) is .Ok(rows) {
         if rows.cell(0u64, 0u64) is .Some(v) {
-            if (v.as_str() ?? "") == "2" {
+            let ver = v.as_str() ?? ""
+            if ver == "3" {
+                return
+            }
+            if ver == "2" {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\n")?
                 return
             }
         }
     }
-    let sql = "CREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let sql = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
     let _ = db.exec(sql)?
 }
 
@@ -251,6 +257,14 @@ fn delete_source_items(
                 fail e
             }
         }
+        let del_vec = match try db.prepare("DELETE FROM item_vectors WHERE item_id = ?") {
+            .Ok(s) => s,
+            .Err(e) => {
+                close_stmt(move del_post, mut db)
+                close_stmt(move sel_post, mut db)
+                fail e
+            }
+        }
         let loop_res = try {
             for i in 0u64..id_rows.len() {
                 let item_id = if id_rows.cell(i, 0u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
@@ -274,9 +288,14 @@ fn delete_source_items(
                     del_post.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
                     while del_post.step(mut db)? is .Row { () }
                     del_post.reset(mut db)?
+
+                    del_vec.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+                    while del_vec.step(mut db)? is .Row { () }
+                    del_vec.reset(mut db)?
                 }
             }
         }
+        close_stmt(move del_vec, mut db)
         close_stmt(move del_post, mut db)
         close_stmt(move sel_post, mut db)
         if loop_res is .Err(e) {
@@ -389,11 +408,17 @@ fn insert_batch(
     move items: Vec<PendingItem>,
     mut st_item: bsqlite.Statement,
     mut st_post: bsqlite.Statement,
+    mut st_vec: bsqlite.Statement,
     mut delta: CorpusDelta,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let added: u64 = 0u64
     for item in move items {
         let (tmap, doc_len) = collect_term_counts(item)
+        let sem_text = "${item.title_text} ${item.body_text}"
+        let sem_vec = embed_text_vec(sem_text)
+        let q_blob = quantize_vec(sem_vec)
+        let concept_keys = top_concept_posting_keys(sem_text)
+
         st_item.bind(1u32, bsqlite.OwnedVal.text(item.kind))?
         st_item.bind(2u32, bsqlite.OwnedVal.Int(item.kind_code))?
         st_item.bind(3u32, bsqlite.OwnedVal.text(item.ref_id))?
@@ -415,6 +440,12 @@ fn insert_batch(
         add_kind_delta(mut delta, item.kind_code, 1)
 
         let item_id = db.last_insert_rowid()
+
+        st_vec.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+        st_vec.bind(2u32, bsqlite.OwnedVal.Blob(move q_blob))?
+        while st_vec.step(mut db)? is .Row { () }
+        st_vec.reset(mut db)?
+
         let keys = tmap.keys_view()
         for k in keys {
             if tmap.get_view(k) is .Some(info) {
@@ -429,6 +460,19 @@ fn insert_batch(
                 add_term_delta(mut delta, k, 1)
                 delta.postings = delta.postings + 1
             }
+        }
+        // Index compact semantic concept postings (`~c:<concept>`) for <1 ms paraphrase recall
+        for ck in concept_keys {
+            st_post.bind(1u32, bsqlite.OwnedVal.text(ck))?
+            st_post.bind(2u32, bsqlite.OwnedVal.Int(item_id))?
+            st_post.bind(3u32, bsqlite.OwnedVal.Int(1))?
+            st_post.bind(4u32, bsqlite.OwnedVal.Int(FIELD_BODY))?
+            st_post.bind(5u32, bsqlite.OwnedVal.Int(doc_len))?
+            st_post.bind(6u32, bsqlite.OwnedVal.Int(item.kind_code))?
+            while st_post.step(mut db)? is .Row { () }
+            st_post.reset(mut db)?
+            add_term_delta(mut delta, ck, 1)
+            delta.postings = delta.postings + 1
         }
         added = added + 1u64
     }
@@ -593,6 +637,92 @@ fn rel_path_of(root: str, full: str) -> str {
     full.clone()
 }
 
+/// Secret-fence path guard: strictly exclude `.env`, `*.pem`, `*.key`, `id_rsa`, credentials, and keystores
+/// across both indexing and live `pkg/watch` refreshes.
+pub fn is_secret_fenced_path(path: str) -> bool {
+    let base = to_lower_ascii(path_basename(path))
+    if base.is_empty() {
+        return false
+    }
+    if base == ".env"
+        || base.starts_with(".env.")
+        || base.ends_with(".env")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".secret")
+        || base.ends_with(".secrets")
+        || base == "id_rsa"
+        || base.starts_with("id_rsa.")
+        || base == "id_ed25519"
+        || base.starts_with("id_ed25519.")
+        || base == "id_ecdsa"
+        || base.starts_with("id_ecdsa.")
+        || base == "id_dsa"
+        || base == "authorized_keys"
+        || base == "credentials.json"
+        || base == "secrets.json"
+        || base == "secrets.yaml"
+        || base == "secrets.yml"
+        || base == "secrets.toml"
+        || base == ".npmrc"
+        || base == ".netrc"
+        || base == ".pypirc"
+    {
+        return true
+    }
+    let low_full = to_lower_ascii(path)
+    low_full.contains("/.ssh/") || low_full.contains("/.aws/") || low_full.contains("/.gnupg/")
+}
+
+/// Content secret guard: reject lines/records containing private keys, bearer tokens, API keys, or passwords
+/// so `--vetoes` ingestion NEVER stores secret material in the DB.
+pub fn contains_secret_material(text: str) -> bool {
+    if text.contains("BEGIN PRIVATE KEY")
+        || text.contains("BEGIN RSA PRIVATE KEY")
+        || text.contains("BEGIN OPENSSH PRIVATE KEY")
+        || text.contains("BEGIN EC PRIVATE KEY")
+        || text.contains("ghp_")
+        || text.contains("gho_")
+        || text.contains("github_pat_")
+        || text.contains("AKIA")
+        || text.contains("xoxb-")
+        || text.contains("xoxp-")
+        || text.contains("AIza")
+    {
+        return true
+    }
+    // Check `sk-` followed by >= 12 alnum chars (OpenAI/Stripe/etc. keys)
+    if (try text.find("sk-")) is .Ok(pos) {
+        let j = pos + 3u64
+        let alnum_run: u64 = 0u64
+        while j < text.len() && (is_ascii_alnum(text.byte(j)) || text.byte(j) == 45u8 || text.byte(j) == 95u8) {
+            alnum_run = alnum_run + 1u64
+            j = j + 1u64
+        }
+        if alnum_run >= 12u64 {
+            return true
+        }
+    }
+    let low = to_lower_ascii(text)
+    if low.contains("bearer ")
+        || low.contains("password=")
+        || low.contains("password:")
+        || low.contains("api_key=")
+        || low.contains("apikey=")
+        || low.contains("secret_key=")
+        || low.contains("client_secret=")
+        || low.contains("private_key=")
+        || low.contains("access_token=")
+    {
+        return true
+    }
+    false
+}
+
 fn is_skipped_dir(name: str) -> bool {
     if name.starts_with(".") {
         return true
@@ -605,7 +735,10 @@ fn is_skipped_dir(name: str) -> bool {
     }
 }
 
-fn is_code_file(name: str) -> bool {
+pub fn is_code_file(name: str) -> bool {
+    if is_secret_fenced_path(name) {
+        return false
+    }
     name.ends_with(".py")
         || name.ends_with(".blood")
         || name.ends_with(".ts")
@@ -790,6 +923,9 @@ fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } 
             continue
         }
         let full = std.path.join(dir, e.name)
+        if is_secret_fenced_path(full) {
+            continue
+        }
         match e.kind {
             .Dir => scan_code_files(root, full, mut out),
             .File => {
@@ -1503,6 +1639,9 @@ fn is_spec_filename(name: str) -> bool {
 }
 
 fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.sys.Fs } {
+    if is_secret_fenced_path(root) {
+        return
+    }
     let st = match try std.sys.Fs.stat(root) {
         .Ok(s) => s,
         .Err(_) => return,
@@ -1538,6 +1677,7 @@ fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.
     for e in move entries {
         if e.name.starts_with(".") { continue }
         let full = std.path.join(root, e.name)
+        if is_secret_fenced_path(full) { continue }
         match e.kind {
             .File => {
                 if is_todo_list_filename(e.name) {
@@ -1604,6 +1744,9 @@ fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.
 }
 
 fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if is_secret_fenced_path(root) {
+        return
+    }
     let st = match try std.sys.Fs.stat(root) {
         .Ok(s) => s,
         .Err(_) => return,
@@ -1619,6 +1762,7 @@ fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
     for e in move entries {
         if is_skipped_dir(e.name) { continue }
         let full = std.path.join(root, e.name)
+        if is_secret_fenced_path(full) { continue }
         match e.kind {
             .File => {
                 if e.name.ends_with(".md") {
@@ -1629,6 +1773,329 @@ fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
             _ => (),
         }
     }
+}
+
+fn discover_veto_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if is_secret_fenced_path(root) {
+        return
+    }
+    let st = match try std.sys.Fs.stat(root) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .File {
+        out.push(root.clone())
+        return
+    }
+    let entries = match try std.sys.Fs.list(root) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for e in move entries {
+        if is_skipped_dir(e.name) { continue }
+        let full = std.path.join(root, e.name)
+        if is_secret_fenced_path(full) { continue }
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".md") || e.name.ends_with(".jsonl") || e.name.ends_with(".ndjson") {
+                    out.push(move full)
+                }
+            }
+            .Dir => discover_veto_files(full, mut out),
+            _ => (),
+        }
+    }
+}
+
+fn extract_inline_date(text: str) -> str {
+    let n = text.len()
+    if n < 10u64 {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i + 10u64 <= n {
+        if is_ascii_digit(text.byte(i))
+            && is_ascii_digit(text.byte(i + 1u64))
+            && is_ascii_digit(text.byte(i + 2u64))
+            && is_ascii_digit(text.byte(i + 3u64))
+            && text.byte(i + 4u64) == 45u8
+            && is_ascii_digit(text.byte(i + 5u64))
+            && is_ascii_digit(text.byte(i + 6u64))
+            && text.byte(i + 7u64) == 45u8
+            && is_ascii_digit(text.byte(i + 8u64))
+            && is_ascii_digit(text.byte(i + 9u64))
+        {
+            let d: view str = text[i..(i + 10u64)]
+            return d.to_owned()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn extract_inline_source_ref(text: str) -> str {
+    let low = to_lower_ascii(text)
+    let tags: Vec<str> = ["source:", "ref:", "thread:", "src:"]
+    for tag in tags {
+        if (try low.find(tag)) is .Ok(pos) {
+            let start = pos + tag.len()
+            let j = start
+            while j < text.len() && (text.byte(j) == 32u8 || text.byte(j) == 9u8) {
+                j = j + 1u64
+            }
+            let s0 = j
+            while j < text.len() {
+                let b = text.byte(j)
+                if b == 32u8 || b == 9u8 || b == 124u8 || b == 41u8 || b == 93u8 || b == 59u8 || b == 44u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+            if j > s0 {
+                let sub: view str = text[s0..j]
+                return sub.to_owned()
+            }
+        }
+    }
+    ""
+}
+
+fn is_explicit_veto_text(text: str) -> bool {
+    let low = to_lower_ascii(text)
+    low.contains("never ")
+        || low.contains("do not ")
+        || low.contains("don't ")
+        || low.contains("must not ")
+        || low.contains("rejected ")
+        || low.contains("reject ")
+        || low.contains("vetoed ")
+        || low.contains("veto:")
+        || low.contains("veto ")
+        || low.contains("forbidden")
+        || low.contains("avoid ")
+        || low.contains("banned ")
+        || low.contains("ban ")
+        || low.contains("decision:")
+        || low.contains("prefer ")
+        || low.contains("no longer ")
+        || low.contains("instead of ")
+}
+
+@derive(std.Json)
+struct VetoJsonlEntry {
+    id: str = "",
+    date: str = "",
+    repo: str = "",
+    kind: str = "",
+    decision: str = "",
+    veto: str = "",
+    rule: str = "",
+    title: str = "",
+    text: str = "",
+    reason: str = "",
+    because: str = "",
+    source: str = "",
+    source_ref: str = "",
+    ref_id: str = "",
+    thread: str = "",
+    thread_id: str = "",
+}
+
+/// Read-only JSONL veto/decision extractor: captures explicit decisions & vetoes with date + source ref,
+/// strictly dropping any entry containing secret material.
+pub fn parse_vetoes_jsonl(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let lines = text.lines()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") {
+            continue
+        }
+        if contains_secret_material(trimmed) {
+            continue
+        }
+        let entry = match try std.json.decode<VetoJsonlEntry>(trimmed) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        let core = if !entry.veto.trim().is_empty() {
+            entry.veto.trim()
+        } else if !entry.decision.trim().is_empty() {
+            entry.decision.trim()
+        } else if !entry.rule.trim().is_empty() {
+            entry.rule.trim()
+        } else if !entry.title.trim().is_empty() {
+            entry.title.trim()
+        } else {
+            entry.text.trim()
+        }
+        if core.len() < 8u64 {
+            continue
+        }
+        let why = if !entry.reason.trim().is_empty() {
+            entry.reason.trim()
+        } else {
+            entry.because.trim()
+        }
+        let full_text = if why.is_empty() { core.clone() } else { "$core — because: $why" }
+        if contains_secret_material(full_text) {
+            continue
+        }
+
+        let line_no = (idx + 1u64).to_i64()
+        let date = if !entry.date.trim().is_empty() {
+            extract_inline_date(entry.date)
+        } else {
+            extract_inline_date(full_text)
+        }
+        let sref = if !entry.source_ref.trim().is_empty() {
+            entry.source_ref.trim()
+        } else if !entry.source.trim().is_empty() {
+            entry.source.trim()
+        } else if !entry.thread_id.trim().is_empty() {
+            entry.thread_id.trim()
+        } else if !entry.thread.trim().is_empty() {
+            entry.thread.trim()
+        } else {
+            "$rel_path:$line_no"
+        }
+
+        let tids = extract_todo_ids(full_text)
+        let ref_id = if !entry.id.trim().is_empty() {
+            entry.id.trim()
+        } else if !entry.ref_id.trim().is_empty() {
+            entry.ref_id.trim()
+        } else if !tids.is_empty() {
+            tids[0u64].clone()
+        } else {
+            "V$line_no"
+        }
+        let item_repo = if !entry.repo.trim().is_empty() { entry.repo.trim() } else { repo_name.clone() }
+        let extra = if !date.is_empty() {
+            "$date|$sref"
+        } else {
+            sref.clone()
+        }
+        let title = clean_one_line(full_text, 160u64)
+        let summary = clean_one_line(full_text, 400u64)
+        let tids_str = std.text.join(tids, " ")
+        let ref_text = "$ref_id $sref $tids_str"
+        out.push(PendingItem {
+            kind: "decision",
+            kind_code: KIND_DECISION,
+            ref_id: ref_id.clone(),
+            ref_key: to_lower_ascii(ref_id),
+            repo: item_repo,
+            title,
+            summary: summary.clone(),
+            path: rel_path.clone(),
+            line: line_no,
+            status: "veto",
+            source_path: source_path.clone(),
+            extra,
+            title_text: full_text.clone(),
+            ref_text,
+            body_text: "$summary $sref",
+        })
+    }
+    out
+}
+
+/// Read-only Markdown veto/decision extractor: extracts explicit "never do X" / "rejected Y because Z"
+/// decisions with date + source ref, strictly skipping any secret-bearing lines.
+pub fn parse_vetoes_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
+    let repo_name = src.repo_name
+    let rel_path = src.rel_path
+    let source_path = src.source_path
+    let out: Vec<PendingItem> = []
+    let lines = text.lines()
+    let current_heading = ""
+    let heading_date = ""
+    let heading_is_veto_section = false
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        let line_no = (idx + 1u64).to_i64()
+        if trimmed.is_empty() { continue }
+        if contains_secret_material(trimmed) { continue }
+
+        if trimmed.starts_with("#") {
+            let k: u64 = 0u64
+            while k < trimmed.len() && trimmed.byte(k) == 35u8 {
+                k = k + 1u64
+            }
+            let h: view str = trimmed[k..trimmed.len()]
+            current_heading = clean_one_line(h, 120u64)
+            let hd = extract_inline_date(current_heading)
+            if !hd.is_empty() {
+                heading_date = hd
+            }
+            let hl = to_lower_ascii(current_heading)
+            heading_is_veto_section = hl.contains("veto")
+                || hl.contains("decision")
+                || hl.contains("reject")
+                || hl.contains("never")
+                || hl.contains("policy")
+                || hl.contains("rule")
+            continue
+        }
+
+        let is_bullet = trimmed.starts_with("- ") || trimmed.starts_with("* ")
+        let is_num_bullet = is_ascii_digit(trimmed.byte(0u64)) && (trimmed.contains(". ") || trimmed.contains(") "))
+        let body = if is_bullet {
+            let sub: view str = trimmed[2u64..trimmed.len()]
+            sub.trim()
+        } else {
+            trimmed.clone()
+        }
+        if body.len() < 12u64 { continue }
+
+        let keep = is_explicit_veto_text(body) || ((is_bullet || is_num_bullet) && heading_is_veto_section)
+        if !keep { continue }
+
+        let line_date = extract_inline_date(body)
+        let date = if !line_date.is_empty() { line_date } else { heading_date.clone() }
+        let inline_ref = extract_inline_source_ref(body)
+        let sref = if !inline_ref.is_empty() { inline_ref } else { "$rel_path:$line_no" }
+
+        let tids = extract_todo_ids("$current_heading $body")
+        let ref_id = if !tids.is_empty() { tids[0u64].clone() } else { "V$line_no" }
+        let title = if current_heading.is_empty() {
+            clean_one_line(body, 160u64)
+        } else {
+            clean_one_line("[$current_heading] $body", 160u64)
+        }
+        let summary = clean_one_line(body, 400u64)
+        let extra = if !date.is_empty() {
+            "$date|$sref"
+        } else {
+            sref.clone()
+        }
+        let tids_str = std.text.join(tids, " ")
+        let ref_text = "$ref_id $sref $tids_str"
+        out.push(PendingItem {
+            kind: "decision",
+            kind_code: KIND_DECISION,
+            ref_id: ref_id.clone(),
+            ref_key: to_lower_ascii(ref_id),
+            repo: repo_name.clone(),
+            title,
+            summary: summary.clone(),
+            path: rel_path.clone(),
+            line: line_no,
+            status: "veto",
+            source_path: source_path.clone(),
+            extra,
+            title_text: "$current_heading $body",
+            ref_text,
+            body_text: "$summary $sref",
+        })
+    }
+    out
 }
 
 fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
@@ -1688,12 +2155,12 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             let probe_res = try {
                 let m = load_meta_map(mut ro_db)?
                 let ver = m.get_view("schema_version") ?? ""
-                if ver == "2" {
+                if ver == "3" {
                     need_schema_init = false
                 }
                 meta_map = move m
                 // Skip loading all `sources` rows if `--git-only` and every repo HEAD is unchanged!
-                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && !opts.repos.is_empty() {
+                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && !opts.repos.is_empty() {
                     let max_str_fast: str = ""
                     std.text.push_u64(mut max_str_fast, opts.max_commits)
                     for repo in opts.repos {
@@ -1764,8 +2231,9 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     // Stage 1: discover changed files & parse outside transaction for clean separation
     let updates: Vec<FileUpdate> = []
     let meta_updates: Vec<(str, str)> = []
+    let repo_as_of_parts: Vec<str> = []
 
-    // 1A. Repos: code symbols + git history
+    // 1A. Repos: code symbols + git history (supports repeatable `--repo` with exact repo tagging!)
     for repo in opts.repos {
         let root_key = "repo:$repo"
         active_roots.insert(root_key.clone())
@@ -1847,6 +2315,17 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
 
         if skip_git {
             git_skipped = git_skipped + 1u64
+            if head_opt is .Some(h) {
+                let s7 = if h.len() >= 7u64 {
+                    let sub: view str = h[0u64..7u64]
+                    sub.to_owned()
+                } else { h }
+                if opts.repos.len() > 1u64 {
+                    repo_as_of_parts.push("$repo_name@$s7")
+                } else {
+                    repo_as_of_parts.push(s7)
+                }
+            }
         } else {
             let do_incremental = try_incremental && is_git_ancestor(repo, prev_head_sha)
             let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
@@ -1880,6 +2359,11 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 } else {
                     new_head.clone()
                 }
+                if opts.repos.len() > 1u64 {
+                    repo_as_of_parts.push("$repo_name@$short_as_of")
+                } else {
+                    repo_as_of_parts.push(short_as_of.clone())
+                }
                 let total_commit_cnt = if do_incremental {
                     let prev_cnt = match existing_sources.get_view(git_source_key) {
                         .Some(ps) => ps.doc_count,
@@ -1901,12 +2385,18 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 })
                 meta_updates.push((meta_head_key, new_head))
                 meta_updates.push((meta_max_key, max_str))
-                meta_updates.push(("as_of_sha", short_as_of))
                 git_refreshed = git_refreshed + 1u64
                 if do_incremental {
                     git_incremental = git_incremental + 1u64
                 }
             }
+        }
+    }
+    if !repo_as_of_parts.is_empty() {
+        let combined_as_of = std.text.join(repo_as_of_parts, ",")
+        let prev_as_of = meta_map.get_view("as_of_sha") ?? ""
+        if combined_as_of != prev_as_of {
+            meta_updates.push(("as_of_sha", combined_as_of))
         }
     }
 
@@ -2017,6 +2507,62 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         }
     }
 
+    // 1D. Transcript / structured vetoes (`--vetoes PATH`: markdown or JSONL, read-only, secret-filtered)
+    for vpath in opts.vetoes_paths {
+        let root_key = "vetoes:$vpath"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(vpath)
+        let vfiles: Vec<str> = []
+        discover_veto_files(vpath, mut vfiles)
+        for fp in move vfiles {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(fp.clone())
+            let st = match try std.sys.Fs.stat(fp) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(fp) is .Some(prev) {
+                if prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            if read_text_bounded(fp, 4_194_304u64) is .Some(txt) {
+                let rel = if fp == vpath { path_basename(fp) } else { rel_path_of(vpath, fp) }
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                let is_jsonl = fp.ends_with(".jsonl") || fp.ends_with(".ndjson")
+                let vitems = if is_jsonl {
+                    parse_vetoes_jsonl(sf, txt)
+                } else {
+                    parse_vetoes_markdown(sf, txt)
+                }
+                let v_sigs: Vec<PendingSignal> = []
+                for it in vitems {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        v_sigs.push(move sg)
+                    }
+                }
+                updates.push(FileUpdate {
+                    source_path: fp,
+                    root: root_key.clone(),
+                    kind: "veto",
+                    mtime_ns,
+                    size,
+                    append_only: false,
+                    items: vitems,
+                    signals: v_sigs,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
+
     // Identify removed files within active roots (skip code-file pruning during `--git-only`)
     let to_remove: Vec<str> = []
     if !opts.git_only {
@@ -2078,11 +2624,22 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         fail e
                     }
                 }
+                let st_vec = match try d.prepare(
+                    "INSERT OR REPLACE INTO item_vectors (item_id, vec) VALUES (?, ?)"
+                ) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        close_stmt(move st_post, mut d)
+                        close_stmt(move st_item, mut d)
+                        fail e
+                    }
+                }
                 let st_sig = match try d.prepare(
                     "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?)"
                 ) {
                     .Ok(s) => s,
                     .Err(e) => {
+                        close_stmt(move st_vec, mut d)
                         close_stmt(move st_post, mut d)
                         close_stmt(move st_item, mut d)
                         fail e
@@ -2094,6 +2651,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     .Ok(s) => s,
                     .Err(e) => {
                         close_stmt(move st_sig, mut d)
+                        close_stmt(move st_vec, mut d)
                         close_stmt(move st_post, mut d)
                         close_stmt(move st_item, mut d)
                         fail e
@@ -2107,7 +2665,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                             delete_source_items(mut d, u.source_path, mut delta)?
                         }
                         let doc_cnt = if u.append_only { u.size } else { u.items.len().to_i64() }
-                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut delta)?
+                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut st_vec, mut delta)?
                         if !u.signals.is_empty() {
                             insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
                         }
@@ -2117,6 +2675,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 }
                 close_stmt(move st_sig_term, mut d)
                 close_stmt(move st_sig, mut d)
+                close_stmt(move st_vec, mut d)
                 close_stmt(move st_post, mut d)
                 close_stmt(move st_item, mut d)
                 if write_res is .Err(e) {
@@ -2173,7 +2732,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 set_meta(mut d, "count_commits", cms)?
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "2")?
+                set_meta(mut d, "schema_version", "3")?
 
                 added_local
             })?
@@ -2214,6 +2773,410 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         commits_count,
         symbols_count,
         decisions_count,
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+/// One changed or deleted file queued by `bbrain watch` for sub-20ms targeted incremental re-indexing.
+pub struct WatchFileSpec {
+    pub full_path: str,
+    pub root_key: str,
+    pub root_dir: str,
+    pub repo_name: str,
+    pub category: str, // "code" | "todo" | "decision" | "veto"
+    pub deleted: bool,
+}
+
+@derive(Copy, std.Json, std.Show)
+pub struct WatchDeltaStats {
+    pub files_updated: u64,
+    pub files_removed: u64,
+    pub git_repos_updated: u64,
+    pub items_added: u64,
+    pub elapsed_ms: f64,
+}
+
+fn parse_single_watched_file(spec: WatchFileSpec) -> Option<FileUpdate> needs { std.sys.Fs } {
+    if is_secret_fenced_path(spec.full_path) {
+        return .None
+    }
+    let st = match try std.sys.Fs.stat(spec.full_path) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    let mtime_ns = st.modified.ns
+    let size = st.len.to_i64()
+    let base = path_basename(spec.full_path)
+    let rel = if spec.full_path == spec.root_dir { base.clone() } else { rel_path_of(spec.root_dir, spec.full_path) }
+
+    if spec.category == "code" {
+        if !is_code_file(base) && !is_config_file(base) {
+            return .None
+        }
+        let txt = match read_text_bounded(spec.full_path, 1_048_576u64) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+        let syms = if is_code_file(base) { parse_code_symbols(sf, txt) } else { [] }
+        let sf2 = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel, source_path: spec.full_path.clone() }
+        let flag_sigs = extract_flag_off_signals(sf2, txt)
+        return .Some(FileUpdate {
+            source_path: spec.full_path.clone(),
+            root: spec.root_key.clone(),
+            kind: "code",
+            mtime_ns,
+            size,
+            append_only: false,
+            items: syms,
+            signals: flag_sigs,
+        })
+    }
+
+    if spec.category == "todo" {
+        let mode = if base.ends_with(".tsv") {
+            "tsv"
+        } else if base.ends_with(".json") && to_lower_ascii(base).contains("todo") {
+            "json"
+        } else if is_todo_list_filename(base) {
+            "todo_md"
+        } else if base.ends_with(".md") {
+            "spec_md"
+        } else {
+            return .None
+        }
+        let txt = match read_text_bounded(spec.full_path, 16_777_216u64) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let def_st = default_status_for_filename(base)
+        let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+        let parsed = match mode {
+            "todo_md" => parse_todo_markdown(sf, txt, def_st),
+            "tsv" => parse_todo_tsv(sf, txt),
+            "json" => parse_todo_json(sf, txt),
+            _ => parse_spec_markdown(sf, txt, def_st),
+        }
+        let todo_sigs: Vec<PendingSignal> = []
+        for it in parsed {
+            let sf_sig = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+            let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+            for sg in move sgs { todo_sigs.push(move sg) }
+        }
+        return .Some(FileUpdate {
+            source_path: spec.full_path.clone(),
+            root: spec.root_key.clone(),
+            kind: mode,
+            mtime_ns,
+            size,
+            append_only: false,
+            items: parsed,
+            signals: todo_sigs,
+        })
+    }
+
+    if spec.category == "decision" {
+        if !base.ends_with(".md") { return .None }
+        let txt = match read_text_bounded(spec.full_path, 2_097_152u64) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+        let decs = parse_decisions_markdown(sf, txt)
+        let dec_sigs: Vec<PendingSignal> = []
+        for it in decs {
+            let sf_sig = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+            let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+            for sg in move sgs { dec_sigs.push(move sg) }
+        }
+        return .Some(FileUpdate {
+            source_path: spec.full_path.clone(),
+            root: spec.root_key.clone(),
+            kind: "decision",
+            mtime_ns,
+            size,
+            append_only: false,
+            items: decs,
+            signals: dec_sigs,
+        })
+    }
+
+    if spec.category == "veto" {
+        if !base.ends_with(".md") && !base.ends_with(".jsonl") && !base.ends_with(".ndjson") {
+            return .None
+        }
+        let txt = match read_text_bounded(spec.full_path, 4_194_304u64) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+        let is_jsonl = base.ends_with(".jsonl") || base.ends_with(".ndjson")
+        let vitems = if is_jsonl { parse_vetoes_jsonl(sf, txt) } else { parse_vetoes_markdown(sf, txt) }
+        let v_sigs: Vec<PendingSignal> = []
+        for it in vitems {
+            let sf_sig = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+            let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+            for sg in move sgs { v_sigs.push(move sg) }
+        }
+        return .Some(FileUpdate {
+            source_path: spec.full_path.clone(),
+            root: spec.root_key.clone(),
+            kind: "veto",
+            mtime_ns,
+            size,
+            append_only: false,
+            items: vitems,
+            signals: v_sigs,
+        })
+    }
+
+    .None
+}
+
+/// Apply ONLY the changed/deleted files and dirty git repos from a `pkg/watch` event batch in ONE SQLite transaction.
+/// Strictly read-only on target repos and skips secret-fenced paths.
+pub fn apply_watch_incremental_update(
+    db_path: str,
+    specs: Vec<WatchFileSpec>,
+    dirty_git_repos: Vec<str>,
+) -> WatchDeltaStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let updates: Vec<FileUpdate> = []
+    let to_remove: Vec<str> = []
+
+    for sp in specs {
+        if is_secret_fenced_path(sp.full_path) {
+            continue
+        }
+        let exists = std.sys.Fs.exists(sp.full_path) ?? false
+        if sp.deleted || !exists {
+            to_remove.push(sp.full_path.clone())
+        } else if parse_single_watched_file(sp) is .Some(u) {
+            updates.push(move u)
+        }
+    }
+
+    let git_updated: u64 = 0u64
+    let meta_updates: Vec<(str, str)> = []
+    let db = match try bsqlite.Database.open_rw(db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    defer db.close()
+
+    // Fast WAL + NORMAL synchronous mode: <5 ms incremental watch commits without blocking concurrent readers!
+    if (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")) is .Err(e) {
+        fail BrainError.Db(e)
+    }
+
+    let meta_map = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(_) => {
+            if (try init_schema(mut db)) is .Err(e) {
+                fail BrainError.Db(e)
+            }
+            match try load_meta_map(mut db) {
+                .Ok(m2) => m2,
+                .Err(e) => fail BrainError.Db(e),
+            }
+        }
+    }
+    let ver = meta_map.get_view("schema_version") ?? ""
+    if ver != "3" {
+        if (try init_schema(mut db)) is .Err(e) {
+            fail BrainError.Db(e)
+        }
+    }
+
+    // Check dirty git repos for new commits via fast `<last_sha>..HEAD` incremental git log
+    for repo in dirty_git_repos {
+        let head_opt = read_git_head_fast(repo)
+        let meta_head_key = "git_head:$repo"
+        let prev_head = meta_map.get_view(meta_head_key) ?? ""
+        if head_opt is .Some(head_sha) {
+            if head_sha != prev_head {
+                let repo_name = path_basename(repo)
+                let git_source_key = "git:$repo"
+                let do_inc = prev_head.len() >= 12u64 && is_git_ancestor(repo, prev_head)
+                let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
+                if do_inc {
+                    argv.push("$prev_head..HEAD")
+                }
+                argv.push("--name-only")
+                argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
+                let cmd = std.sys.argv_command(argv)
+                cmd.stdout = std.sys.Stream.Capture
+                let run_opt: Option<std.sys.Output> = try {
+                    .Some(std.sys.Process.run(cmd)?)
+                } catch {
+                    std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+                }
+                if run_opt is .Some(out) {
+                    let (c_items, c_sigs) = parse_git_log_output(repo_name, git_source_key, out.stdout)
+                    let short_sha = if head_sha.len() >= 7u64 {
+                        let s7: view str = head_sha[0u64..7u64]
+                        s7.to_owned()
+                    } else { head_sha.clone() }
+                    updates.push(FileUpdate {
+                        source_path: git_source_key,
+                        root: "repo:$repo",
+                        kind: "git",
+                        mtime_ns: 0,
+                        size: c_items.len().to_i64(),
+                        append_only: do_inc,
+                        items: c_items,
+                        signals: c_sigs,
+                    })
+                    meta_updates.push((meta_head_key, head_sha))
+                    meta_updates.push(("git_max:$repo", "0"))
+                    meta_updates.push(("as_of_sha", short_sha))
+                    git_updated = git_updated + 1u64
+                }
+            }
+        }
+    }
+
+    if updates.is_empty() && to_remove.is_empty() && meta_updates.is_empty() {
+        let elapsed_ns = std.perf.now_ns() - t0
+        return WatchDeltaStats {
+            files_updated: 0u64,
+            files_removed: 0u64,
+            git_repos_updated: 0u64,
+            items_added: 0u64,
+            elapsed_ms: round_ms_f64(elapsed_ns),
+        }
+    }
+
+    let files_updated: u64 = 0u64
+    for u in updates {
+        if u.kind != "git" {
+            files_updated = files_updated + 1u64
+        }
+    }
+    let files_removed = to_remove.len()
+
+    let base_docs = meta_u64(meta_map, "total_docs")
+    let base_sum_dl = meta_u64(meta_map, "sum_dl")
+    let base_postings = meta_u64(meta_map, "count_postings")
+    let base_terms = meta_u64(meta_map, "count_terms")
+    let base_todos = meta_u64(meta_map, "count_todos")
+    let base_specs = meta_u64(meta_map, "count_specs")
+    let base_commits = meta_u64(meta_map, "count_commits")
+    let base_symbols = meta_u64(meta_map, "count_symbols")
+    let base_decisions = meta_u64(meta_map, "count_decisions")
+
+    let items_added = try {
+        db.transaction(|mut d| {
+            let delta = new_corpus_delta()
+            for rm_path in to_remove {
+                delete_source_items(mut d, rm_path, mut delta)?
+            }
+
+            let st_item = d.prepare(
+                "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )?
+            let st_post = match try d.prepare(
+                "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code) VALUES (?, ?, ?, ?, ?, ?)"
+            ) {
+                .Ok(s) => s,
+                .Err(e) => { close_stmt(move st_item, mut d); fail e }
+            }
+            let st_vec = match try d.prepare(
+                "INSERT OR REPLACE INTO item_vectors (item_id, vec) VALUES (?, ?)"
+            ) {
+                .Ok(s) => s,
+                .Err(e) => { close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
+            }
+            let st_sig = match try d.prepare(
+                "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ) {
+                .Ok(s) => s,
+                .Err(e) => { close_stmt(move st_vec, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
+            }
+            let st_sig_term = match try d.prepare(
+                "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
+            ) {
+                .Ok(s) => s,
+                .Err(e) => { close_stmt(move st_sig, mut d); close_stmt(move st_vec, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
+            }
+
+            let added_local: u64 = 0u64
+            let write_res = try {
+                for u in move updates {
+                    if !u.append_only {
+                        delete_source_items(mut d, u.source_path, mut delta)?
+                    }
+                    let doc_cnt = u.items.len().to_i64()
+                    let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut st_vec, mut delta)?
+                    if !u.signals.is_empty() {
+                        insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
+                    }
+                    added_local = added_local + n_ins
+                    upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
+                }
+            }
+            close_stmt(move st_sig_term, mut d)
+            close_stmt(move st_sig, mut d)
+            close_stmt(move st_vec, mut d)
+            close_stmt(move st_post, mut d)
+            close_stmt(move st_item, mut d)
+            if write_res is .Err(e) { fail e }
+
+            for mu in move meta_updates {
+                let (mk, mv) = move mu
+                set_meta(mut d, mk, mv)?
+            }
+
+            let terms_delta = apply_term_deltas(mut d, delta, false)?
+
+            let total_docs = clamp_add_u64(base_docs, delta.docs)
+            let sum_dl = clamp_add_u64(base_sum_dl, delta.dl)
+            let avg_dl_x100 = if total_docs > 0u64 { (sum_dl * 100u64) / total_docs } else { 1000u64 }
+            let post_cnt = clamp_add_u64(base_postings, delta.postings)
+            let term_cnt = clamp_add_u64(base_terms, terms_delta)
+            let todos_cnt = clamp_add_u64(base_todos, delta.todos)
+            let specs_cnt = clamp_add_u64(base_specs, delta.specs)
+            let commits_cnt = clamp_add_u64(base_commits, delta.commits)
+            let symbols_cnt = clamp_add_u64(base_symbols, delta.symbols)
+            let decisions_cnt = clamp_add_u64(base_decisions, delta.decisions)
+
+            let td_s: str = ""; std.text.push_u64(mut td_s, total_docs)
+            let sdl_s: str = ""; std.text.push_u64(mut sdl_s, sum_dl)
+            let avg_s: str = ""; std.text.push_u64(mut avg_s, avg_dl_x100)
+            let ps: str = ""; std.text.push_u64(mut ps, post_cnt)
+            let ts: str = ""; std.text.push_u64(mut ts, term_cnt)
+            let tds: str = ""; std.text.push_u64(mut tds, todos_cnt)
+            let sps: str = ""; std.text.push_u64(mut sps, specs_cnt)
+            let cms: str = ""; std.text.push_u64(mut cms, commits_cnt)
+            let sys: str = ""; std.text.push_u64(mut sys, symbols_cnt)
+            let dcs: str = ""; std.text.push_u64(mut dcs, decisions_cnt)
+
+            set_meta(mut d, "total_docs", td_s)?
+            set_meta(mut d, "sum_dl", sdl_s)?
+            set_meta(mut d, "avg_dl_x100", avg_s)?
+            set_meta(mut d, "count_postings", ps)?
+            set_meta(mut d, "count_terms", ts)?
+            set_meta(mut d, "count_todos", tds)?
+            set_meta(mut d, "count_specs", sps)?
+            set_meta(mut d, "count_commits", cms)?
+            set_meta(mut d, "count_symbols", sys)?
+            set_meta(mut d, "count_decisions", dcs)?
+            set_meta(mut d, "schema_version", "3")?
+            added_local
+        })?
+    } catch {
+        e => fail BrainError.Db(e),
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    WatchDeltaStats {
+        files_updated,
+        files_removed,
+        git_repos_updated: git_updated,
+        items_added,
         elapsed_ms: round_ms_f64(elapsed_ns),
     }
 }

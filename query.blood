@@ -14,6 +14,7 @@ pub struct QueryHit {
     pub id: i64,
     pub kind: str,
     pub ref_id: str,
+    pub repo: str = "",
     pub status: str,
     pub live_status: str = "",
     pub live_evidence: str = "",
@@ -23,6 +24,8 @@ pub struct QueryHit {
     pub path: str,
     pub line: i64,
     pub score: f64,
+    pub semantic_score: f64 = 0.0,
+    pub match_mode: str = "lexical",
     pub clause: str,
     pub extra: str,
 }
@@ -71,6 +74,7 @@ pub struct DupeHit {
     pub id: i64,
     pub kind: str,
     pub ref_id: str,
+    pub repo: str = "",
     pub status: str,
     pub live_status: str = "",
     pub live_evidence: str = "",
@@ -82,6 +86,7 @@ pub struct DupeHit {
     pub path: str,
     pub line: i64,
     pub score: f64,
+    pub semantic_score: f64 = 0.0,
     pub overlap: f64,
     pub extra: str,
 }
@@ -110,6 +115,7 @@ struct ScoredItem {
     kind_code: i64,
     ref_id: str,
     ref_key: str,
+    repo: str,
     title: str,
     summary: str,
     path: str,
@@ -117,6 +123,10 @@ struct ScoredItem {
     status: str,
     extra: str,
     score: f64,
+    semantic_score: f64,
+    shared_concepts: u64,
+    concept_cov: f64,
+    match_mode: str,
     matched_terms: u64,
     title_or_ref_hits: u64,
     exact_hit: bool,
@@ -128,6 +138,7 @@ struct RawItemRow {
     kind_code: i64,
     ref_id: str,
     ref_key: str,
+    repo: str,
     title: str,
     summary: str,
     path: str,
@@ -157,11 +168,12 @@ struct IdScore {
     exact_hit: bool,
 }
 
-fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha')")?
+fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version')")?
     let total_docs: f64 = 1.0
     let avg_dl: f64 = 12.0
     let as_of_sha = "no-git"
+    let has_v3 = false
     for i in 0u64..rows.len() {
         let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
         let val = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -173,10 +185,12 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str) needs { std.sy
             if n > 0u64 { avg_dl = n.to_f64() / 100.0 }
         } else if k == "as_of_sha" && !val.is_empty() {
             as_of_sha = move val
+        } else if k == "schema_version" && val == "3" {
+            has_v3 = true
         }
     }
     if avg_dl < 1.0 { avg_dl = 1.0 }
-    (total_docs, avg_dl, as_of_sha)
+    (total_docs, avg_dl, as_of_sha, has_v3)
 }
 
 fn extract_date_from_extra(extra: str) -> str {
@@ -224,18 +238,41 @@ fn fetch_item_by_id(
         let kind_code = st_item.column(2u32)?.as_i64() ?? 0
         let ref_id = st_item.column(3u32)?.as_str() ?? ""
         let ref_key = st_item.column(4u32)?.as_str() ?? ""
-        let title = st_item.column(5u32)?.as_str() ?? ""
-        let summary = st_item.column(6u32)?.as_str() ?? ""
-        let path = st_item.column(7u32)?.as_str() ?? ""
-        let line = st_item.column(8u32)?.as_i64() ?? 0
-        let status = st_item.column(9u32)?.as_str() ?? ""
-        let extra = st_item.column(10u32)?.as_str() ?? ""
+        let repo = st_item.column(5u32)?.as_str() ?? ""
+        let title = st_item.column(6u32)?.as_str() ?? ""
+        let summary = st_item.column(7u32)?.as_str() ?? ""
+        let path = st_item.column(8u32)?.as_str() ?? ""
+        let line = st_item.column(9u32)?.as_i64() ?? 0
+        let status = st_item.column(10u32)?.as_str() ?? ""
+        let extra = st_item.column(11u32)?.as_str() ?? ""
         res = .Some(RawItemRow {
-            id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra,
+            id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra,
         })
     }
     st_item.reset(mut db)?
     res
+}
+
+fn fetch_item_vec(
+    mut db: bsqlite.Database,
+    mut st_vec: bsqlite.Statement,
+    item_id: i64,
+    fallback_text: str,
+) -> Vec<f32> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_vec.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+    let out_opt: Option<Vec<f32>> = .None
+    if st_vec.step(mut db)? is .Row {
+        if st_vec.column(0u32)?.as_blob() is .Some(raw) {
+            if raw.len == SEM_DIM {
+                out_opt = .Some(dequantize_vec(raw))
+            }
+        }
+    }
+    st_vec.reset(mut db)?
+    if out_opt is .Some(v) {
+        return v
+    }
+    embed_text_vec(fallback_text)
 }
 
 fn build_signal_toks(actor_ref: str, detail: str) -> Vec<str> {
@@ -568,12 +605,42 @@ fn scan_postings_range(
     st_post.reset(mut db)?
 }
 
+fn scan_semantic_postings_ids(
+    mut db: bsqlite.Database,
+    mut st_post: bsqlite.Statement,
+    mut sem_ids: Map<i64, u64>,
+    existing: Map<i64, CandAcc>,
+    term_key: str,
+    min_kind: i64,
+    max_kind: i64,
+    max_rows: u64,
+    weight_inc: u64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_post.bind(1u32, bsqlite.OwnedVal.text(term_key))?
+    st_post.bind(2u32, bsqlite.OwnedVal.Int(min_kind))?
+    st_post.bind(3u32, bsqlite.OwnedVal.Int(max_kind))?
+    let scanned: u64 = 0u64
+    while scanned < max_rows && st_post.step(mut db)? is .Row {
+        scanned = scanned + 1u64
+        let item_id = st_post.column(0u32)?.as_i64() ?? 0
+        if item_id > 0 && !existing.contains(item_id) {
+            let prev = sem_ids.get_view(item_id) ?? 0u64
+            sem_ids.insert(item_id, prev + weight_inc)
+        }
+    }
+    st_post.reset(mut db)?
+    scanned
+}
+
 fn score_tokens_against_db(
     mut db: bsqlite.Database,
     mut st_df: bsqlite.Statement,
     mut st_post: bsqlite.Statement,
     mut st_ref: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
+    mut st_vec: bsqlite.Statement,
+    has_v3: bool,
+    clause_text: str,
     tokens: Vec<str>,
     exact_ids: Vec<str>,
     exact_symbols: Vec<str>,
@@ -581,7 +648,7 @@ fn score_tokens_against_db(
     avg_dl: f64,
     max_kind_code: i64,
     top_k: u64,
-) -> (Vec<ScoredItem>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (Vec<ScoredItem>, u64, u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let cands: Map<i64, CandAcc> = Map.new()
     let missing_tokens: u64 = 0u64
 
@@ -653,11 +720,71 @@ fn score_tokens_against_db(
         }
     }
 
-    if cands.is_empty() {
-        return ([], missing_tokens)
+    // 3. Offline hybrid semantic candidate recall (`~c:<concept>` postings + bridge fallback on legacy v2 DBs)
+    let (q_concepts, mapped_toks, content_toks) = extract_text_concepts(clause_text)
+    let q_vec = embed_text_vec(clause_text)
+    let sem_only_ids: Map<i64, u64> = Map.new()
+
+    let best_lex_terms: u64 = 0u64
+    let has_lex_exact = false
+    let ck_pre = cands.keys_view()
+    for cid in ck_pre {
+        if cands.get_view(cid) is .Some(acc) {
+            if acc.exact_hit { has_lex_exact = true }
+            if acc.matched_terms > best_lex_terms { best_lex_terms = acc.matched_terms }
+        }
+    }
+    // Only invoke extra semantic candidate recall when lexical hits are absent or weak (<60% coverage)
+    let strong_lex_present = has_lex_exact
+        || (tokens.len() > 0u64 && best_lex_terms >= tokens.len())
+        || (tokens.len() >= 3u64 && best_lex_terms * 5u64 >= tokens.len() * 3u64)
+    let need_sem_recall = !q_concepts.is_empty() && !strong_lex_present
+    if need_sem_recall {
+        let concept_rows_found: u64 = 0u64
+        if has_v3 {
+            let c_lim = if q_concepts.len() < 2u64 { q_concepts.len() } else { 2u64 }
+            let hi_todos = if max_kind_code < KIND_SPEC { max_kind_code } else { KIND_SPEC }
+            for ci in 0u64..c_lim {
+                let ckey = "${SEM_CONCEPT_PREFIX}${q_concepts[ci].name}"
+                let cdf = lookup_df(mut db, mut st_df, ckey)?
+                if cdf > 0u64 {
+                    let w_inc: u64 = if ci == 0u64 { 3u64 } else { 2u64 }
+                    concept_rows_found = concept_rows_found
+                        + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, 0, hi_todos, 60u64, w_inc)?
+                    if max_kind_code >= KIND_COMMIT {
+                        concept_rows_found = concept_rows_found
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_COMMIT, KIND_COMMIT, 30u64, w_inc)?
+                    }
+                    if max_kind_code >= KIND_SYMBOL {
+                        concept_rows_found = concept_rows_found
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_SYMBOL, KIND_SYMBOL, 30u64, w_inc)?
+                    }
+                    if max_kind_code >= KIND_DECISION {
+                        concept_rows_found = concept_rows_found
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_DECISION, KIND_DECISION, 30u64, w_inc)?
+                    }
+                }
+            }
+        }
+        // Fallback for legacy v2 DBs without `~c:*` postings: probe up to 2 canonical bridge terms when lexical recall is empty/tiny
+        if concept_rows_found == 0u64 && best_lex_terms <= 1u64 {
+            let bridges = concept_bridge_terms(q_concepts[0u64].name)
+            let b_lim = if bridges.len() < 2u64 { bridges.len() } else { 2u64 }
+            for bi in 0u64..b_lim {
+                let bt = bridges[bi]
+                if tokens.contains(bt) { continue }
+                let bdf = lookup_df(mut db, mut st_df, bt)?
+                if bdf == 0u64 { continue }
+                let _ = scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, bt, 0, max_kind_code, 35u64, 2u64)?
+            }
+        }
     }
 
-    // 3. Apply coverage boost & hydrate top-K item rows
+    if cands.is_empty() && sem_only_ids.is_empty() {
+        return ([], missing_tokens, mapped_toks, content_toks)
+    }
+
+    // 4. Rank lexical candidates, hydrate top-K + top-12 semantic-only candidates, and apply L2 vector cosine via `pkg/blas`
     let q_len_f = if tokens.is_empty() { 1.0 } else { tokens.len().to_f64() }
     let ranked_ids: Vec<IdScore> = Vec.with_capacity(cands.len())
     let cand_keys = cands.keys_view()
@@ -678,11 +805,43 @@ fn score_tokens_against_db(
     ranked_ids.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
 
     let limit = if ranked_ids.len() < top_k { ranked_ids.len() } else { top_k }
-    let hydrated: Vec<ScoredItem> = Vec.with_capacity(limit)
+    let hydrated: Vec<ScoredItem> = Vec.with_capacity(limit + 12u64)
+    // Score top-8 lexical candidates with semantic cosine bonus (keeping BM25 + exact symbol/ID boosts dominant!)
+    let sem_rerank_cap: u64 = 8u64
     for i in 0u64..limit {
         let entry = ranked_ids[i]
         if fetch_item_by_id(mut db, mut st_item, entry.id)? is .Some(row) {
             let adj_score = entry.score
+            let sem_cos: f64 = 0.0
+            let shared_c: u64 = 0u64
+            let c_cov: f64 = 0.0
+            let mode = "lexical"
+            if i < sem_rerank_cap {
+                let dtxt = "${row.title} ${row.summary}"
+                let dvec = if has_v3 {
+                    fetch_item_vec(mut db, mut st_vec, row.id, dtxt)?
+                } else {
+                    let (v_onfly, dc_onfly) = embed_text_with_concepts(dtxt)
+                    if !q_concepts.is_empty() {
+                        let (sc, cc) = count_shared_concepts_vecs(q_concepts, dc_onfly)
+                        shared_c = sc
+                        c_cov = cc
+                    }
+                    v_onfly
+                }
+                sem_cos = semantic_cosine(q_vec, dvec)
+                if has_v3 && !q_concepts.is_empty() {
+                    let (sc, cc) = count_shared_concepts(q_concepts, dtxt)
+                    shared_c = sc
+                    c_cov = cc
+                }
+                if sem_cos > 0.15 {
+                    adj_score = adj_score + sem_cos * 1.8
+                }
+                if sem_cos >= 0.45 {
+                    mode = "hybrid"
+                }
+            }
             if row.kind_code == KIND_SYMBOL && row.extra.starts_with("test|") {
                 adj_score = adj_score * 0.22
             }
@@ -692,6 +851,7 @@ fn score_tokens_against_db(
                 kind_code: row.kind_code,
                 ref_id: row.ref_id,
                 ref_key: row.ref_key,
+                repo: row.repo,
                 title: row.title,
                 summary: row.summary,
                 path: row.path,
@@ -699,18 +859,108 @@ fn score_tokens_against_db(
                 status: row.status,
                 extra: row.extra,
                 score: adj_score,
+                semantic_score: sem_cos,
+                shared_concepts: shared_c,
+                concept_cov: c_cov,
+                match_mode: mode,
                 matched_terms: entry.matched_terms,
                 title_or_ref_hits: entry.title_or_ref_hits,
                 exact_hit: entry.exact_hit,
             })
         }
     }
+
+    // Hydrate & score top-12 zero-lexical-overlap semantic candidates
+    if !sem_only_ids.is_empty() {
+        let sem_list: Vec<(i64, u64)> = Vec.with_capacity(sem_only_ids.len())
+        let sks = sem_only_ids.keys_view()
+        for sid in sks {
+            let w: u64 = match sem_only_ids.get_view(sid) {
+                .Some(v) => v.to_owned(),
+                .None => 0u64,
+            }
+            sem_list.push((sid, w))
+        }
+        sem_list.sort_by(|a, b| {
+            let (_, wa) = a
+            let (_, wb) = b
+            if wa > wb { .Less } else if wa < wb { .Greater } else { .Equal }
+        })
+        let sem_cap = if sem_list.len() < 12u64 { sem_list.len() } else { 12u64 }
+        for si in 0u64..sem_cap {
+            let (sid, _) = sem_list[si]
+            if fetch_item_by_id(mut db, mut st_item, sid)? is .Some(row) {
+                let dtxt = "${row.title} ${row.summary}"
+                let (dvec, doc_concepts) = if has_v3 {
+                    let v = fetch_item_vec(mut db, mut st_vec, row.id, dtxt)?
+                    let (dc, _, _) = extract_text_concepts(dtxt)
+                    (v, dc)
+                } else {
+                    embed_text_with_concepts(dtxt)
+                }
+                let cos = semantic_cosine(q_vec, dvec)
+                let (shared_c, c_cov) = count_shared_concepts_vecs(q_concepts, doc_concepts)
+                if cos >= 0.46 && shared_c >= 1u64 && c_cov >= 0.45 {
+                    let s_score = cos * 6.5 + shared_c.to_f64() * 0.8
+                    if row.kind_code == KIND_SYMBOL && row.extra.starts_with("test|") {
+                        s_score = s_score * 0.22
+                    }
+                    hydrated.push(ScoredItem {
+                        id: row.id,
+                        kind: row.kind,
+                        kind_code: row.kind_code,
+                        ref_id: row.ref_id,
+                        ref_key: row.ref_key,
+                        repo: row.repo,
+                        title: row.title,
+                        summary: row.summary,
+                        path: row.path,
+                        line: row.line,
+                        status: row.status,
+                        extra: row.extra,
+                        score: s_score,
+                        semantic_score: cos,
+                        shared_concepts: shared_c,
+                        concept_cov: c_cov,
+                        match_mode: "semantic",
+                        matched_terms: 0u64,
+                        title_or_ref_hits: 0u64,
+                        exact_hit: false,
+                    })
+                }
+            }
+        }
+    }
+
     hydrated.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
-    (hydrated, missing_tokens)
+    (hydrated, missing_tokens, mapped_toks, content_toks)
 }
 
-fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64) -> bool {
+fn is_strong_semantic_paraphrase(item: ScoredItem, mapped_toks: u64, content_toks: u64) -> bool {
+    if content_toks == 0u64 || item.shared_concepts == 0u64 {
+        return false
+    }
+    // Strict concept coverage gate so partial/unrelated terms like "quantum telemetry" or
+    // "dependency lane park auto-wake" are NEVER falsely promoted!
+    let query_mapped_ok = if content_toks <= 2u64 {
+        mapped_toks >= content_toks
+    } else {
+        mapped_toks * 3u64 >= content_toks * 2u64
+    }
+    if !query_mapped_ok {
+        return false
+    }
+    if item.matched_terms == 0u64 {
+        return item.semantic_score >= 0.50 && item.concept_cov >= 0.50
+    }
+    item.semantic_score >= 0.58 && item.concept_cov >= 0.65 && mapped_toks >= content_toks
+}
+
+fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64, mapped_toks: u64, content_toks: u64) -> bool {
     if item.exact_hit {
+        return true
+    }
+    if is_strong_semantic_paraphrase(item, mapped_toks, content_toks) {
         return true
     }
     if q_len == 0u64 {
@@ -771,6 +1021,7 @@ fn make_query_hit(
         id: item.id,
         kind: item.kind.clone(),
         ref_id: item.ref_id.clone(),
+        repo: item.repo.clone(),
         status: item.status.clone(),
         live_status: live_status.clone(),
         live_evidence: live_evidence.clone(),
@@ -780,6 +1031,8 @@ fn make_query_hit(
         path: item.path.clone(),
         line: item.line,
         score: item.score,
+        semantic_score: round_score_f64(item.semantic_score),
+        match_mode: item.match_mode.clone(),
         clause: clause_label.clone(),
         extra: item.extra.clone(),
     }
@@ -800,6 +1053,7 @@ fn clone_hit_rounded(h: QueryHit) -> QueryHit {
         id: h.id,
         kind: h.kind.clone(),
         ref_id: h.ref_id.clone(),
+        repo: h.repo.clone(),
         status: h.status.clone(),
         live_status: h.live_status.clone(),
         live_evidence: h.live_evidence.clone(),
@@ -809,6 +1063,8 @@ fn clone_hit_rounded(h: QueryHit) -> QueryHit {
         path: h.path.clone(),
         line: h.line,
         score: round_score_f64(h.score),
+        semantic_score: round_score_f64(h.semantic_score),
+        match_mode: h.match_mode.clone(),
         clause: h.clause.clone(),
         extra: h.extra.clone(),
     }
@@ -857,8 +1113,8 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     }
     defer db.close()
 
-    let (total_docs, avg_dl, as_of_sha) = match try read_corpus_stats(mut db) {
-        .Ok(triple) => triple,
+    let (total_docs, avg_dl, as_of_sha, has_v3) = match try read_corpus_stats(mut db) {
+        .Ok(quad) => quad,
         .Err(e) => fail BrainError.Db(e),
     }
 
@@ -893,13 +1149,26 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             fail BrainError.Db(e)
         }
     }
-    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE id = ?") {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
+        }
+    }
+    let st_vec = match try db.prepare("SELECT vec FROM item_vectors WHERE item_id = ?") {
+        .Ok(s) => s,
+        .Err(_) => match try db.prepare("SELECT NULL WHERE 0 = ?") {
+            .Ok(s2) => s2,
+            .Err(e) => {
+                close_stmt(move st_item, mut db)
+                close_stmt(move st_ref, mut db)
+                close_stmt(move st_post, mut db)
+                close_stmt(move st_df, mut db)
+                fail BrainError.Db(e)
+            }
         }
     }
 
@@ -926,19 +1195,22 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
 
     let run_res = try {
         for cl in clauses {
-            let (scored, missing_toks) = score_tokens_against_db(
+            let (scored, missing_toks, mapped_toks, content_toks) = score_tokens_against_db(
                 mut db,
                 mut st_df,
                 mut st_post,
                 mut st_ref,
                 mut st_item,
+                mut st_vec,
+                has_v3,
+                cl.label,
                 cl.tokens,
                 cl.exact_ids,
                 cl.exact_symbols,
                 total_docs,
                 avg_dl,
                 KIND_DECISION,
-                32u64,
+                20u64,
             )?
 
             // Gather refs & paths ONLY from top-12 strong/partial candidates for fast (<0.3ms) Done != Live signal resolution
@@ -954,7 +1226,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             let sig_scan_lim = if scored.len() < 12u64 { scored.len() } else { 12u64 }
             for si in 0u64..sig_scan_lim {
                 let it = scored[si]
-                if !is_strong_clause_hit(it, q_len, missing_toks) && !is_partial_overlap_hit(it, q_len) {
+                if !is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) && !is_partial_overlap_hit(it, q_len) {
                     continue
                 }
                 if !it.ref_key.is_empty() && !seen_r.contains(it.ref_key) {
@@ -977,7 +1249,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
 
             // Check if any strong hit is a live production code symbol (un-reverted and not flag-OFF)
             let has_live_symbol = for it in scored {
-                if it.kind_code == KIND_SYMBOL && is_strong_clause_hit(it, q_len, missing_toks) {
+                if it.kind_code == KIND_SYMBOL && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
                     let (ls, _) = resolve_item_live_status(it, sigs, true)
                     if ls == "shipped & ON" {
                         break true
@@ -998,7 +1270,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             let partial_hits: Vec<ScoredItem> = []
 
             for item in move scored {
-                let strong = is_strong_clause_hit(item, q_len, missing_toks)
+                let strong = is_strong_clause_hit(item, q_len, missing_toks, mapped_toks, content_toks)
                 if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
                     if strong || (item.matched_terms >= 1u64 && item.score >= 3.2) {
                         let (ls, le) = resolve_item_live_status(item, sigs, false)
@@ -1132,6 +1404,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             }
         }
     }
+    close_stmt(move st_vec, mut db)
     close_stmt(move st_item, mut db)
     close_stmt(move st_ref, mut db)
     close_stmt(move st_post, mut db)
@@ -1248,6 +1521,8 @@ fn format_hit_line(h: QueryHit) -> str {
         _ => h.status.clone(),
     }
     let ls_part = if h.live_status.is_empty() { "" } else { " | ${h.live_status}" }
+    let repo_part = if h.repo.is_empty() { "" } else { " | repo:${h.repo}" }
+    let sem_part = if h.match_mode == "semantic" { " | semantic" } else { "" }
     let dt_part = if h.date.is_empty() { "" } else { " (${h.date})" }
     let title_short = truncate_utf8(h.title, 80u64)
     let ev_part = if !h.live_evidence.is_empty() && (h.live_status == "reverted" || h.live_status == "flag OFF" || h.live_status == "superseded") {
@@ -1257,9 +1532,9 @@ fn format_hit_line(h: QueryHit) -> str {
         ""
     }
     if loc.is_empty() {
-        "- ${h.ref_id} [$tag$ls_part]$dt_part \"$title_short\"$ev_part"
+        "- ${h.ref_id} [$tag$ls_part$repo_part$sem_part]$dt_part \"$title_short\"$ev_part"
     } else {
-        "- ${h.ref_id} [$tag$ls_part]$dt_part \"$title_short\" -> $loc$ev_part"
+        "- ${h.ref_id} [$tag$ls_part$repo_part$sem_part]$dt_part \"$title_short\" -> $loc$ev_part"
     }
 }
 
@@ -1351,8 +1626,8 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     }
     defer db.close()
 
-    let (total_docs, avg_dl, as_of_sha) = match try read_corpus_stats(mut db) {
-        .Ok(triple) => triple,
+    let (total_docs, avg_dl, as_of_sha, has_v3) = match try read_corpus_stats(mut db) {
+        .Ok(quad) => quad,
         .Err(e) => fail BrainError.Db(e),
     }
 
@@ -1389,13 +1664,26 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             fail BrainError.Db(e)
         }
     }
-    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE id = ?") {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
+        }
+    }
+    let st_vec = match try db.prepare("SELECT vec FROM item_vectors WHERE item_id = ?") {
+        .Ok(s) => s,
+        .Err(_) => match try db.prepare("SELECT NULL WHERE 0 = ?") {
+            .Ok(s2) => s2,
+            .Err(e) => {
+                close_stmt(move st_item, mut db)
+                close_stmt(move st_ref, mut db)
+                close_stmt(move st_post, mut db)
+                close_stmt(move st_df, mut db)
+                fail BrainError.Db(e)
+            }
         }
     }
 
@@ -1405,21 +1693,25 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         mut st_post,
         mut st_ref,
         mut st_item,
+        mut st_vec,
+        has_v3,
+        opts.title,
         q_toks,
         exact_ids,
         exact_syms,
         total_docs,
         avg_dl,
         KIND_COMMIT,
-        30u64,
+        24u64,
     )
+    close_stmt(move st_vec, mut db)
     close_stmt(move st_item, mut db)
     close_stmt(move st_ref, mut db)
     close_stmt(move st_post, mut db)
     close_stmt(move st_df, mut db)
 
-    let (scored, _missing) = match scored_res {
-        .Ok(pair) => pair,
+    let (scored, _missing, mapped_toks, content_toks) = match scored_res {
+        .Ok(quad) => quad,
         .Err(e) => fail BrainError.Db(e),
     }
 
@@ -1447,6 +1739,8 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         let adj = item.score * (1.0 + 0.8 * overlap)
         let passes = if item.exact_hit {
             true
+        } else if is_strong_semantic_paraphrase(item, mapped_toks, content_toks) {
+            true
         } else if q_len <= 1u64 {
             item.matched_terms >= 1u64 && adj >= 2.0
         } else if q_len == 2u64 {
@@ -1460,6 +1754,8 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
 
         let relation = if item.exact_hit || overlap >= 0.60 || (distinct_terms.is_empty() && shared_terms.len() >= 2u64) {
             "likely_duplicate"
+        } else if item.matched_terms == 0u64 && is_strong_semantic_paraphrase(item, mapped_toks, content_toks) {
+            "semantic_duplicate"
         } else {
             "related_foundation"
         }
@@ -1477,6 +1773,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             id: item.id,
             kind: item.kind,
             ref_id: item.ref_id,
+            repo: item.repo,
             status: item.status,
             live_status: ls,
             live_evidence: le,
@@ -1488,6 +1785,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             path: item.path,
             line: item.line,
             score: round_score_f64(adj),
+            semantic_score: round_score_f64(item.semantic_score),
             overlap: round_score_f64(overlap),
             extra: item.extra,
         }
@@ -1510,6 +1808,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
                 id: h.id,
                 kind: h.kind.clone(),
                 ref_id: h.ref_id.clone(),
+                repo: h.repo.clone(),
                 status: h.status.clone(),
                 live_status: h.live_status.clone(),
                 live_evidence: h.live_evidence.clone(),
@@ -1521,6 +1820,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
                 path: h.path.clone(),
                 line: h.line,
                 score: h.score,
+                semantic_score: h.semantic_score,
                 overlap: h.overlap,
                 extra: h.extra.clone(),
             })
@@ -1537,6 +1837,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             id: h.id,
             kind: h.kind.clone(),
             ref_id: h.ref_id.clone(),
+            repo: h.repo.clone(),
             status: h.status.clone(),
             live_status: h.live_status.clone(),
             live_evidence: h.live_evidence.clone(),
@@ -1548,6 +1849,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             path: h.path.clone(),
             line: h.line,
             score: h.score,
+            semantic_score: h.semantic_score,
             overlap: h.overlap,
             extra: h.extra.clone(),
         })
@@ -1582,7 +1884,12 @@ pub fn format_dupes_card(rep: DupeReport) -> str {
             }
             let loc = format_hit_loc(m.path, m.line)
             let tshort = truncate_utf8(m.title, 76u64)
-            let rel_lbl = if m.relation == "related_foundation" { " | related" } else { "" }
+            let rel_lbl = if m.relation == "related_foundation" {
+                " | related"
+            } else if m.relation == "semantic_duplicate" {
+                " | semantic"
+            } else { "" }
+            let repo_lbl = if m.repo.is_empty() { "" } else { " | repo:${m.repo}" }
             let ls_lbl = if m.live_status.is_empty() { "" } else { " | ${m.live_status}" }
             let diff_lbl = if !m.distinct_terms.is_empty() {
                 let dstr = std.text.join(m.distinct_terms, ", ")
@@ -1591,9 +1898,9 @@ pub fn format_dupes_card(rep: DupeReport) -> str {
                 ""
             }
             if loc.is_empty() {
-                lines.push("- ${m.ref_id} [$tag$ls_lbl$rel_lbl, score=${m.score}] \"$tshort\"$diff_lbl")
+                lines.push("- ${m.ref_id} [$tag$ls_lbl$repo_lbl$rel_lbl, score=${m.score}] \"$tshort\"$diff_lbl")
             } else {
-                lines.push("- ${m.ref_id} [$tag$ls_lbl$rel_lbl, score=${m.score}] \"$tshort\" -> $loc$diff_lbl")
+                lines.push("- ${m.ref_id} [$tag$ls_lbl$repo_lbl$rel_lbl, score=${m.score}] \"$tshort\" -> $loc$diff_lbl")
             }
         }
     }

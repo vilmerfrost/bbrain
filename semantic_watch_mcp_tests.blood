@@ -1,0 +1,554 @@
+namespace bbrain
+
+fn run_git_s12(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let argv: Vec<str> = ["git", "-C", cwd.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+// =============================================================================
+// 1. Multi-Repo Cross-Precedent Retrieval (`repo_a` + `repo_b`) + `--vetoes`
+// =============================================================================
+test "multi_repo_cross_precedent_and_vetoes_ingestion" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-multirepo-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let repo_a = std.path.join(root, "repo_a")
+        let repo_b = std.path.join(root, "repo_b")
+        let vetoes_dir = std.path.join(root, "vetoes")
+        let db_path = std.path.join(root, "multi.db")
+
+        std.sys.Fs.make_dir_all(std.path.join(repo_a, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_b, "src"))?
+        std.sys.Fs.make_dir_all(vetoes_dir)?
+
+        // repo_a has UI dashboard widgets
+        std.sys.write_text(
+            std.path.join(std.path.join(repo_a, "src"), "panel.ts"),
+            "export function renderMetricsPanel(data: string) { return data }\n",
+        )?
+        run_git_s12(repo_a, ["init", "-q"])?
+        run_git_s12(repo_a, ["config", "user.email", "a@example.com"])?
+        run_git_s12(repo_a, ["config", "user.name", "Repo A"])?
+        run_git_s12(repo_a, ["add", "."])?
+        run_git_s12(repo_a, ["commit", "-q", "-m", "feat(ui): render metrics panel (T801)"])?
+
+        // repo_b ALREADY solved distributed lease fencing & webhook signature rotation!
+        std.sys.write_text(
+            std.path.join(std.path.join(repo_b, "src"), "fencing.py"),
+            "# Monotonic fencing token guard for distributed locks\ndef issue_monotonic_fencing_token(lease_id):\n    return lease_id\n",
+        )?
+        run_git_s12(repo_b, ["init", "-q"])?
+        run_git_s12(repo_b, ["config", "user.email", "b@example.com"])?
+        run_git_s12(repo_b, ["config", "user.name", "Repo B"])?
+        run_git_s12(repo_b, ["add", "."])?
+        run_git_s12(repo_b, ["commit", "-q", "-m", "feat(lock): ship monotonic fencing token in repo_b (T802)"])?
+
+        // Structured vetoes: both Markdown and JSONL, including a secret-bearing line that MUST be excluded!
+        std.sys.write_text(
+            std.path.join(vetoes_dir, "vetoes.md"),
+            "# Engineering Vetoes\n\n## Transport Policies (2026-11-15)\n- Never use polling loops for filesystem refresh; always use native FSEvents/inotify watcher (ref: thread-arch-42).\n- Rejected GraphQL federation because it adds runtime gateway latency (2026-11-18, source: adr-019).\n- Never commit api_key=sk-testsecretvalue9876543210abcdef into logs.\n",
+        )?
+        std.sys.write_text(
+            std.path.join(vetoes_dir, "decisions.jsonl"),
+            "{\"id\":\"V901\",\"date\":\"2026-11-20\",\"repo\":\"repo_b\",\"veto\":\"Never allow force-push to protected branches\",\"reason\":\"breaks immutable audit trail\",\"source_ref\":\"thread-sec-09\"}\n{\"id\":\"V902\",\"date\":\"2026-11-21\",\"veto\":\"Do not store Bearer secret_token_xyz123456 in cache\",\"reason\":\"secret leak\"}\n",
+        )?
+
+        // Index both repos + vetoes in one CLI invocation with repeatable `--repo`
+        let idx_json = dispatch_cli([
+            "index",
+            "--db",
+            db_path.clone(),
+            "--repo",
+            repo_a.clone(),
+            "--repo",
+            repo_b.clone(),
+            "--vetoes",
+            vetoes_dir.clone(),
+            "--json",
+        ])?
+        let stats = std.json.decode<IndexStats>(idx_json.trim())?
+        assert stats.commits_count == 2u64
+        assert stats.symbols_count >= 2u64
+        // Exactly 3 safe vetoes (2 from markdown + 1 from jsonl); both secret-bearing entries dropped!
+        assert stats.decisions_count == 3u64
+
+        // Cross-repo precedent query: asking about monotonic fencing token surfaces exact `repo == "repo_b"`
+        let q_cross = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "monotonic fencing token",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_cross.status == "ALREADY_BUILT"
+        assert q_cross.as_of_sha.contains("repo_a@")
+        assert q_cross.as_of_sha.contains("repo_b@")
+        let saw_repo_b = false
+        for h in q_cross.already_built {
+            if h.repo == "repo_b" { saw_repo_b = true }
+        }
+        assert saw_repo_b
+        let card = format_query_card(q_cross, 0u64)
+        assert card.contains("repo:repo_b")
+
+        // Verify repo_a item is tagged with `repo == "repo_a"`
+        let q_a = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "renderMetricsPanel",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_a.status == "ALREADY_BUILT"
+        assert !q_a.already_built.is_empty()
+        assert q_a.already_built[0u64].repo == "repo_a"
+
+        // Verify JSONL veto surfaced with date + source ref
+        let q_veto = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "force-push protected branches",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_veto.decisions.is_empty()
+        assert q_veto.decisions[0u64].date == "2026-11-20"
+        assert q_veto.decisions[0u64].extra.contains("thread-sec-09")
+
+        // Verify Markdown veto ("rejected GraphQL federation because...") surfaced with date + source ref
+        let q_gql = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "GraphQL federation gateway",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_gql.decisions.is_empty()
+        assert q_gql.decisions[0u64].date == "2026-11-18"
+        assert q_gql.decisions[0u64].extra.contains("adr-019")
+
+        // Verify secret-bearing veto entries were NEVER stored!
+        let q_sec1 = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "testsecretvalue9876543210abcdef",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_sec1.decisions.is_empty()
+        assert q_sec1.already_built.is_empty()
+    }
+}
+
+// =============================================================================
+// 2. Paraphrased Semantic Retrieval (ZERO Exact Keyword Overlap!)
+// =============================================================================
+test "paraphrased_semantic_retrieval_zero_keyword_overlap" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-semantic-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let todos_dir = std.path.join(root, "todos")
+        let db_path = std.path.join(root, "sem.db")
+
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(todos_dir)?
+
+        std.sys.write_text(
+            std.path.join(std.path.join(repo, "src"), "queue.py"),
+            "# Exactly-once idempotent queue commit processor\ndef idempotent_queue_commit(tx_id, payload):\n    return tx_id\n",
+        )?
+        std.sys.write_text(
+            std.path.join(std.path.join(repo, "src"), "lease.py"),
+            "# Distributed monotonic fencing token generator\ndef monotonic_fencing_token(epoch):\n    return epoch + 1\n",
+        )?
+        std.sys.write_text(
+            std.path.join(std.path.join(repo, "src"), "theme.py"),
+            "def render_dark_palette_colors():\n    return []\n",
+        )?
+        std.sys.write_text(
+            std.path.join(todos_dir, "todo.md"),
+            "# Todos\n\n- [x] T401 2026-11-01 Implement idempotent queue commit handler | cat: queue\n- [x] T402 2026-11-02 Ship monotonic fencing token for distributed leases | cat: lock\n",
+        )?
+
+        let _ = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        // Verify raw L2 cosine via pkg/blas is high for paraphrases & near-zero for unrelated text
+        let v_q1 = embed_text_vec("prevent double billing")
+        let v_d1 = embed_text_vec("idempotent queue commit")
+        let v_un = embed_text_vec("dark palette colors")
+        assert semantic_cosine(v_q1, v_d1) >= 0.50
+        assert semantic_cosine(v_q1, v_un) < 0.25
+
+        // Paraphrase A: "prevent double billing" -> "idempotent queue commit" (ZERO shared keywords!)
+        let q1 = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "prevent double billing",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q1.status == "ALREADY_BUILT"
+        assert !q1.already_built.is_empty()
+        let saw_idemp = false
+        for h in q1.already_built {
+            if h.ref_id == "T401" || h.ref_id == "idempotent_queue_commit" {
+                saw_idemp = true
+                assert h.match_mode == "semantic"
+                assert h.semantic_score >= 0.50
+            }
+        }
+        assert saw_idemp
+
+        // Paraphrase B: "stop stale lock takeover" -> "monotonic fencing token" (ZERO shared keywords!)
+        let q2 = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "stop stale lock takeover",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q2.status == "ALREADY_BUILT"
+        assert !q2.already_built.is_empty()
+        let saw_fence = false
+        for h in q2.already_built {
+            if h.ref_id == "T402" || h.ref_id == "monotonic_fencing_token" {
+                saw_fence = true
+                assert h.semantic_score >= 0.50
+            }
+        }
+        assert saw_fence
+
+        // Paraphrase duplicate detection in `bbrain dupes`
+        let dup_sem = run_dupes(DupeOptions {
+            db_path: db_path.clone(),
+            title: "prevent double billing",
+            excludes: [],
+            max_results: 3u64,
+        })?
+        assert !dup_sem.matches.is_empty()
+        assert dup_sem.matches[0u64].ref_id == "T401"
+        assert dup_sem.matches[0u64].relation == "semantic_duplicate"
+
+        // Exact identifier query stays dominant (BM25 + exact ref_key boost > semantic)
+        let q_exact = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "idempotent_queue_commit",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_exact.status == "ALREADY_BUILT"
+        assert q_exact.already_built[0u64].ref_id == "idempotent_queue_commit"
+        assert q_exact.already_built[0u64].score > 15.0
+
+        // Unrelated query still produces clean GAP (zero false positives!)
+        let q_gap = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "orbital plasma thruster guidance",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_gap.status == "GAP"
+        assert q_gap.already_built.is_empty()
+    }
+}
+
+// =============================================================================
+// 3. Live `pkg/watch` Incremental Update (<20 ms) + 4. Secret-Fence Exclusion
+// =============================================================================
+test "live_watch_incremental_update_and_secret_fence_exclusion" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-watch-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let src_dir = std.path.join(repo, "src")
+        let todos_dir = std.path.join(root, "todos")
+        let db_path = std.path.join(root, "watch.db")
+
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(todos_dir)?
+
+        std.sys.write_text(
+            std.path.join(src_dir, "base.py"),
+            "def baseline_helper():\n    return 1\n",
+        )?
+        std.sys.write_text(
+            std.path.join(todos_dir, "todo.md"),
+            "# Todos\n\n- [x] T100 2026-11-01 Initial baseline helper\n",
+        )?
+        // Secret-fenced files placed BEFORE initial index — must NEVER be indexed!
+        std.sys.write_text(
+            std.path.join(repo, ".env"),
+            "CANARY_ENV_SECRET_FLAG_ENABLED = False\nAPI_KEY=CANARY_DOTENV_SECRET_TOKEN\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "server.pem"),
+            "-----BEGIN PRIVATE KEY-----\nCANARY_PEM_KEY_DATA\n-----END PRIVATE KEY-----\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "deploy.key"),
+            "CANARY_DEPLOY_KEY_MATERIAL\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "id_rsa"),
+            "CANARY_ID_RSA_MATERIAL\n",
+        )?
+
+        // Initial index via `bbrain watch --once --json`
+        let once_json = dispatch_cli([
+            "watch",
+            "--db",
+            db_path.clone(),
+            "--repo",
+            repo.clone(),
+            "--todos-dir",
+            todos_dir.clone(),
+            "--once",
+            "--json",
+        ])?
+        let once_rep = std.json.decode<WatchReport>(once_json.trim())?
+        assert once_rep.cycles == 1u64
+        assert once_rep.files_updated == 2u64 // ONLY base.py + todo.md, ZERO secret files!
+
+        // Verify secret-fenced files were NOT indexed
+        let q_env = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "CANARY_DOTENV_SECRET_TOKEN",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_env.status == "GAP"
+        assert q_env.already_built.is_empty()
+
+        // Open real native `pkg/watch` watcher on repo + todos_dir
+        let cfg = watch.Config {
+            ignore: ["node_modules", "__pycache__", ".git/objects"],
+            coalesce_ms: 40u64,
+            gitignore: false,
+        }
+        let w = watch.Watch.open(move cfg)?
+        defer watch.Watch.close(move w)
+
+        let roots: Vec<WatchedRoot> = []
+        let attached: Set<str> = Set.new()
+        register_watched_root(mut w, mut roots, mut attached, repo, "repo:$repo", "code")
+        register_watched_root(mut w, mut roots, mut attached, todos_dir, "todos:$todos_dir", "todo")
+        assert w.count() >= 2u64
+
+        // Save a new Python function, a new todo, AND touch secret-fenced files while watcher is live!
+        std.sys.write_text(
+            std.path.join(src_dir, "live_guard.py"),
+            "def live_saved_webhook_guard(req):\n    return req\n",
+        )?
+        std.sys.write_text(
+            std.path.join(todos_dir, "todo.md"),
+            "# Todos\n\n- [x] T100 2026-11-01 Initial baseline helper\n- [ ] T901 2026-12-01 Live watched webhook guard rollout\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, ".env.local"),
+            "CANARY_LIVE_ENV_LOCAL_SECRET=12345\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "extra.pem"),
+            "CANARY_LIVE_PEM_SECRET\n",
+        )?
+
+        // Collect live kernel events (`FSEvents` / `inotify`) within 2 seconds
+        let all_events: Vec<watch.Event> = []
+        let tries: u64 = 0u64
+        while tries < 20u64 {
+            let batch: Vec<watch.Event> = []
+            let n = w.next_batch(mut batch, 120u64)?
+            if n > 0u64 {
+                for ev in move batch {
+                    all_events.push(move ev)
+                }
+                // Check if both live_guard.py and todo.md arrived
+                let saw_py = false
+                let saw_td = false
+                for e in all_events {
+                    if e.path.ends_with("live_guard.py") { saw_py = true }
+                    if e.path.ends_with("todo.md") { saw_td = true }
+                }
+                if saw_py && saw_td { break }
+            }
+            tries = tries + 1u64
+        }
+
+        let (specs, dirty_git, sec_skipped) = classify_watch_events(all_events, roots)
+        // Secret-fenced `.env.local` / `extra.pem` MUST be skipped and never turned into specs!
+        assert sec_skipped >= 1u64
+        for sp in specs {
+            assert !is_secret_fenced_path(sp.full_path)
+        }
+        assert specs.len() >= 2u64
+
+        // Apply incremental watch update (well under <20 ms in release; bounded cleanly in -O0 debug test)
+        let delta = apply_watch_incremental_update(db_path, specs, dirty_git)?
+        assert delta.files_updated >= 2u64
+        assert delta.items_added >= 2u64
+        assert delta.elapsed_ms < 100.0
+
+        // Both newly saved function and newly saved todo are immediately queryable!
+        let q_fn = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "live_saved_webhook_guard",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_fn.status == "ALREADY_BUILT"
+        assert !q_fn.already_built.is_empty()
+        assert q_fn.already_built[0u64].ref_id == "live_saved_webhook_guard"
+
+        let q_td = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "T901",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_td.status == "IN_FLIGHT"
+        assert !q_td.in_flight.is_empty()
+        assert q_td.in_flight[0u64].ref_id == "T901"
+
+        // Secret-fenced live files still absent from index!
+        let q_live_sec = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "CANARY_LIVE_ENV_LOCAL_SECRET",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_live_sec.status == "GAP"
+    }
+}
+
+// =============================================================================
+// 5. End-to-End `bbrain mcp` JSON-RPC Round-Trip + `BBRAIN_OFF=1` Kill Switch
+// =============================================================================
+test "mcp_jsonrpc_ndjson_content_length_and_kill_switch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-mcp-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let todos_dir = std.path.join(root, "todos")
+        let db_path = std.path.join(root, "mcp.db")
+
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(todos_dir)?
+
+        std.sys.write_text(
+            std.path.join(std.path.join(repo, "src"), "limiter.py"),
+            "def token_bucket_rate_limiter(cap):\n    return cap\n",
+        )?
+        std.sys.write_text(
+            std.path.join(todos_dir, "todo.md"),
+            "# Todos\n\n- [x] T777 2026-11-10 Token bucket rate limiter for burst traffic | cat: rate\n",
+        )?
+
+        let _ = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        // --- Mode A: Newline-delimited JSON (NDJSON) round-trip via real `serve_mcp_stdio_with_flag` ---
+        let ndjson_in = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"token bucket rate limiter\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"Token bucket rate limiter for burst traffic\"}}}\n"
+        let nd_out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(ndjson_in)
+            serve_mcp_stdio_with_flag(db_path, false)?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let lines = nd_out.trim().lines()
+        // 4 responses (notifications/initialized produces 0 responses!)
+        assert lines.len() == 4u64
+
+        // 1. initialize
+        let c0 = std.json.Cursor.new(lines[0u64])
+        assert c0.field("id")?.as_u64()? == 1u64
+        assert c0.field("result")?.field("serverInfo")?.field("name")?.as_str()? == "bbrain"
+
+        // 2. tools/list exposes bbrain_query and bbrain_dupes
+        assert lines[1u64].contains("bbrain_query")
+        assert lines[1u64].contains("bbrain_dupes")
+
+        // 3. tools/call bbrain_query decodes back into QueryReport!
+        let c2 = std.json.Cursor.new(lines[2u64])
+        let q_text = c2.field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?
+        let q_rep = std.json.decode<QueryReport>(q_text)?
+        assert q_rep.status == "ALREADY_BUILT"
+        assert !q_rep.already_built.is_empty()
+
+        // 4. tools/call bbrain_dupes decodes back into DupeReport!
+        let c3 = std.json.Cursor.new(lines[3u64])
+        let d_text = c3.field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?
+        let d_rep = std.json.decode<DupeReport>(d_text)?
+        assert !d_rep.matches.is_empty()
+        assert d_rep.matches[0u64].ref_id == "T777"
+
+        // --- Mode B: `Content-Length` framing round-trip ---
+        let req_list = "{\"jsonrpc\":\"2.0\",\"id\":\"cl-1\",\"method\":\"tools/list\"}"
+        let cl_len_s: str = ""
+        std.text.push_u64(mut cl_len_s, req_list.len())
+        let cl_wire = "Content-Length: $cl_len_s\r\n\r\n$req_list"
+        let cl_out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(cl_wire)
+            serve_mcp_stdio_with_flag(db_path, false)?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert cl_out.starts_with("Content-Length: ")
+        assert cl_out.contains("\r\n\r\n")
+        assert cl_out.contains("\"id\":\"cl-1\"")
+        assert cl_out.contains("bbrain_query")
+        assert cl_out.contains("bbrain_dupes")
+
+        // --- Mode C: `BBRAIN_OFF=1` kill switch returns instant disabled payload without touching DB! ---
+        let off_req = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"anything\"}}}\n"
+        let off_out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(off_req)
+            serve_mcp_stdio_with_flag("/nonexistent/should-not-open.db", true)?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let coff = std.json.Cursor.new(off_out.trim())
+        let off_text = coff.field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?
+        assert off_text.contains("\"disabled\":true")
+        assert off_text.contains("BBRAIN_OFF=1")
+    }
+}

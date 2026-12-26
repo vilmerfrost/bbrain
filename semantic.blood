@@ -1,0 +1,613 @@
+namespace bbrain
+
+/// Compact 64-dimensional L2-normalized semantic vector space:
+/// - dims  0..24 : canonical software/systems concept-cluster projection
+/// - dims 24..44 : signed hashed stemmed-token projection
+/// - dims 44..64 : signed hashed character 3-gram & 4-gram projection
+/// Scored via Blood's `pkg/blas` (`blas.Blas.sdot` / `snrm2` / `sscal`), 100% offline.
+pub const SEM_DIM: u64 = 64u64
+pub const SEM_CONCEPT_DIM: u64 = 24u64
+pub const SEM_STEM_DIM: u64 = 20u64
+pub const SEM_NGRAM_DIM: u64 = 20u64
+
+pub const SEM_CONCEPT_PREFIX: str = "~c:"
+
+pub struct ConceptHit {
+    pub name: str,
+    pub weight: f32,
+}
+
+/// Lightweight deterministic English stemmer for semantic projection (keeps BM25 tokens untouched).
+pub fn stem_word(tok: str) -> str {
+    let n = tok.len()
+    if n < 5u64 {
+        return tok.clone()
+    }
+    // Preserve todo IDs and snake_case identifiers
+    if tok.byte(0u64) == 116u8 && is_ascii_digit(tok.byte(1u64)) {
+        return tok.clone()
+    }
+    for i in 0u64..n {
+        let b = tok.byte(i)
+        if b == 95u8 || is_ascii_digit(b) {
+            return tok.clone()
+        }
+    }
+    if n >= 8u64 && (tok.ends_with("ation") || tok.ends_with("ition")) {
+        let s: view str = tok[0u64..(n - 5u64)]
+        return s.to_owned()
+    }
+    if n >= 7u64 && (tok.ends_with("tion") || tok.ends_with("sion") || tok.ends_with("ment") || tok.ends_with("ness")) {
+        let s: view str = tok[0u64..(n - 4u64)]
+        return s.to_owned()
+    }
+    if n >= 6u64 && tok.ends_with("ing") {
+        let s: view str = tok[0u64..(n - 3u64)]
+        // Collapse doubled trailing consonant (e.g. "billing" -> "bill" stays, "locking" -> "lock", "running" -> "run")
+        let sl = s.len()
+        if sl >= 3u64 && s.byte(sl - 1u64) == s.byte(sl - 2u64) && s.byte(sl - 1u64) != 108u8 && s.byte(sl - 1u64) != 115u8 {
+            let s2: view str = s[0u64..(sl - 1u64)]
+            return s2.to_owned()
+        }
+        return s.to_owned()
+    }
+    if n >= 6u64 && tok.ends_with("ies") {
+        let stem: view str = tok[0u64..(n - 3u64)]
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        out.push_str(stem)
+        out.push_byte(121u8)
+        return out.to_str() ?? tok.clone()
+    }
+    if n >= 6u64 && (tok.ends_with("ity") || tok.ends_with("ize") || tok.ends_with("ise") || tok.ends_with("ous")) {
+        let s: view str = tok[0u64..(n - 3u64)]
+        return s.to_owned()
+    }
+    if n >= 5u64 && (tok.ends_with("ed") || tok.ends_with("er") || tok.ends_with("or") || tok.ends_with("ly") || tok.ends_with("es")) {
+        let s: view str = tok[0u64..(n - 2u64)]
+        return s.to_owned()
+    }
+    if n >= 5u64 && tok.byte(n - 1u64) == 115u8 {
+        let prev = tok.byte(n - 2u64)
+        if prev != 115u8 && prev != 117u8 && prev != 105u8 && prev != 111u8 {
+            let s: view str = tok[0u64..(n - 1u64)]
+            return s.to_owned()
+        }
+    }
+    tok.clone()
+}
+
+fn push_concept_weight(mut acc: Map<str, f32>, name: str, w: f32) {
+    let prev = match acc.get_view(name) {
+        .Some(v) => v.to_owned(),
+        .None => 0.0f32,
+    }
+    acc.insert(name.clone(), prev + w)
+}
+
+/// Map a normalized lowercase token to canonical semantic concept weights. Returns true if mapped.
+fn add_word_concepts(mut acc: Map<str, f32>, tok: str) -> bool {
+    match tok {
+        // 1. Idempotency / Deduplication / Exactly-Once
+        "idempotent" | "idempotency" | "idemp" | "dedup" | "dedupe" | "deduplicate"
+        | "deduplication" | "exactly" | "outbox" | "double" | "duplicate" | "replay" => {
+            push_concept_weight(mut acc, "idempotency", 1.35f32)
+            true
+        }
+        // 2. Transactions / Billing / Queue Commit / Ledger
+        "billing" | "bill" | "charge" | "charged" | "charges" | "payment" | "invoice"
+        | "debit" | "credit" | "settlement" | "settle" | "ledger" | "wallet" | "spend" => {
+            push_concept_weight(mut acc, "txn_commit", 1.15f32)
+            push_concept_weight(mut acc, "idempotency", 0.55f32)
+            true
+        }
+        "transaction" | "txn" | "atomic" | "atomicity" | "commit" | "committing" => {
+            push_concept_weight(mut acc, "txn_commit", 1.05f32)
+            push_concept_weight(mut acc, "idempotency", 0.45f32)
+            true
+        }
+        // 3. Distributed Fencing / Locks / Leases / Stale Takeover
+        "fencing" | "monotonic" | "epoch" | "generation" | "lease" | "lock" | "locks"
+        | "locked" | "locking" | "mutex" | "takeover" | "stale" | "preempt" | "preemption"
+        | "zombie" | "lockfile" | "flock" | "contention" | "exclusive" | "owner"
+        | "ownership" | "holder" | "leader" | "cas" | "acquire" => {
+            push_concept_weight(mut acc, "fencing_lock", 1.35f32)
+            true
+        }
+        // 4. Rate Limiting / Throttling / Burst / Quota
+        "limiter" | "throttle" | "throttling" | "burst" | "quota" | "bucket"
+        | "backpressure" | "flood" | "rps" | "qps" | "ratelimit" | "traffic" => {
+            push_concept_weight(mut acc, "rate_limit", 1.35f32)
+            true
+        }
+        "rate" | "limit" | "budget" | "cap" => {
+            push_concept_weight(mut acc, "rate_limit", 0.75f32)
+            true
+        }
+        // 5. Retry / Backoff / Jitter / Resilience
+        "retry" | "backoff" | "jitter" | "exponential" | "transient" | "flaky"
+        | "resilient" | "resilience" | "reconnect" | "breaker" | "circuit" => {
+            push_concept_weight(mut acc, "retry_backoff", 1.35f32)
+            true
+        }
+        "timeout" | "deadline" | "recover" | "recovery" | "attempt" => {
+            push_concept_weight(mut acc, "retry_backoff", 0.70f32)
+            true
+        }
+        // 6. Authentication / Tokens / Signatures / RBAC
+        "auth" | "authenticate" | "authentication" | "authorize" | "authorization"
+        | "jwt" | "oauth" | "pkce" | "bearer" | "signature" | "verifier" | "rbac"
+        | "jwks" | "login" | "acl" => {
+            push_concept_weight(mut acc, "auth_token", 1.35f32)
+            true
+        }
+        "verify" | "session" | "permission" | "scope" | "claim" => {
+            push_concept_weight(mut acc, "auth_token", 0.65f32)
+            true
+        }
+        "token" => {
+            push_concept_weight(mut acc, "fencing_lock", 0.55f32)
+            push_concept_weight(mut acc, "auth_token", 0.55f32)
+            push_concept_weight(mut acc, "rate_limit", 0.40f32)
+            true
+        }
+        // 7. Secret Fence / Redaction / Credentials
+        "secret" | "credential" | "password" | "passwd" | "apikey" | "pem" | "rsa"
+        | "ed25519" | "dotenv" | "redact" | "redaction" | "leak" | "leaking"
+        | "sanitize" | "pii" | "vault" | "keystore" | "keychain" | "sensitive" => {
+            push_concept_weight(mut acc, "secret_fence", 1.35f32)
+            true
+        }
+        "private" | "encrypt" | "encrypted" | "mask" | "env" => {
+            push_concept_weight(mut acc, "secret_fence", 0.65f32)
+            true
+        }
+        // 8. Cache / LRU / Eviction / Prefetch
+        "cache" | "caching" | "lru" | "lfu" | "evict" | "eviction" | "prefetch"
+        | "memoize" | "ttl" | "invalidation" | "invalidate" | "ring" => {
+            push_concept_weight(mut acc, "cache_evict", 1.35f32)
+            true
+        }
+        // 9. Live Watch / Incremental Refresh / Daemon
+        "watch" | "watcher" | "watching" | "fsevents" | "inotify" | "debounce"
+        | "coalesce" | "autorefresh" | "reload" | "fsnotify" | "incremental" => {
+            push_concept_weight(mut acc, "live_watch", 1.35f32)
+            true
+        }
+        "refresh" | "live" | "daemon" | "notify" | "monitor" | "save" | "saved" => {
+            push_concept_weight(mut acc, "live_watch", 0.65f32)
+            true
+        }
+        // 10. SQLite / Storage / Indexing / Compaction
+        "sqlite" | "bsqlite" | "wal" | "checkpoint" | "compaction" | "compact"
+        | "database" | "schema" | "migration" | "btree" | "posting" | "inverted"
+        | "vacuum" | "pragma" => {
+            push_concept_weight(mut acc, "sqlite_storage", 1.35f32)
+            true
+        }
+        // 11. Health / Heartbeat / Watchdog / Liveness
+        "heartbeat" | "watchdog" | "liveness" | "readiness" | "probe" | "ping"
+        | "alive" | "stall" | "stalled" | "deadlock" | "orphan" | "reap" => {
+            push_concept_weight(mut acc, "health_watchdog", 1.35f32)
+            true
+        }
+        "health" | "hang" | "hung" | "crash" => {
+            push_concept_weight(mut acc, "health_watchdog", 0.70f32)
+            true
+        }
+        // 12. Observability / Metrics / Tracing / Audit
+        "metric" | "prometheus" | "histogram" | "telemetry" | "trace" | "tracing"
+        | "otel" | "span" | "audit" | "latency" | "benchmark" | "profile" => {
+            push_concept_weight(mut acc, "observability", 1.30f32)
+            true
+        }
+        // 13. RPC / MCP / Webhook / Transport
+        "webhook" | "rpc" | "jsonrpc" | "xmlrpc" | "mcp" | "stdio" | "grpc"
+        | "socket" | "ipc" | "transport" | "framing" => {
+            push_concept_weight(mut acc, "rpc_protocol", 1.35f32)
+            true
+        }
+        "protocol" | "endpoint" | "router" | "http" => {
+            push_concept_weight(mut acc, "rpc_protocol", 0.65f32)
+            true
+        }
+        // 14. Veto / Decision / Policy / Prohibition
+        "veto" | "vetoed" | "reject" | "rejected" | "forbid" | "forbidden"
+        | "ban" | "banned" | "prohibit" | "prohibited" | "disallow" => {
+            push_concept_weight(mut acc, "veto_decision", 1.35f32)
+            true
+        }
+        "never" | "decision" | "policy" | "prefer" | "avoid" => {
+            push_concept_weight(mut acc, "veto_decision", 0.65f32)
+            true
+        }
+        // 15. Feature Flag / Toggle / Switch / Rollout
+        "flag" | "toggle" | "switch" | "rollout" | "canary" | "killswitch"
+        | "optin" | "experimental" => {
+            push_concept_weight(mut acc, "feature_flag", 1.35f32)
+            true
+        }
+        "gate" | "disabled" | "disable" | "enabled" | "enable" => {
+            push_concept_weight(mut acc, "feature_flag", 0.60f32)
+            true
+        }
+        // 16. Scheduler / Batch / Queue / Worker
+        "scheduler" | "schedule" | "cron" | "batch" | "worker" | "pipeline"
+        | "orchestrate" | "parallel" | "concurrent" | "concurrency" => {
+            push_concept_weight(mut acc, "scheduler_batch", 1.25f32)
+            true
+        }
+        "queue" | "enqueue" | "dequeue" => {
+            push_concept_weight(mut acc, "scheduler_batch", 0.70f32)
+            push_concept_weight(mut acc, "txn_commit", 0.75f32)
+            push_concept_weight(mut acc, "idempotency", 0.65f32)
+            true
+        }
+        // 17. Search / Semantic / Vector / Ranking
+        "semantic" | "vector" | "embedding" | "cosine" | "bm25" | "ranking"
+        | "fuzzy" | "ngram" | "trigram" | "similarity" | "hybrid" => {
+            push_concept_weight(mut acc, "search_semantic", 1.35f32)
+            true
+        }
+        // 18. Git / VCS / History / Revert
+        "git" | "revert" | "reverted" | "rebase" | "worktree" | "checkout"
+        | "cherry" | "stash" | "merge" | "branch" => {
+            push_concept_weight(mut acc, "git_history", 1.25f32)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Bigram phrase rules boost high-precision paraphrase concepts (e.g. "double billing", "stale lock", "queue commit").
+fn add_phrase_concepts(mut acc: Map<str, f32>, w1: str, w2: str) -> bool {
+    if (w1 == "double" || w1 == "duplicate") && (w2 == "billing" || w2 == "charge" || w2 == "payment" || w2 == "commit" || w2 == "debit" || w2 == "spend") {
+        push_concept_weight(mut acc, "idempotency", 2.0f32)
+        push_concept_weight(mut acc, "txn_commit", 1.4f32)
+        true
+    } else if (w1 == "prevent" || w1 == "avoid" || w1 == "stop") && (w2 == "double" || w2 == "duplicate" || w2 == "replay") {
+        push_concept_weight(mut acc, "idempotency", 1.8f32)
+        true
+    } else if w1 == "queue" && (w2 == "commit" || w2 == "outbox" || w2 == "ledger") {
+        push_concept_weight(mut acc, "idempotency", 1.5f32)
+        push_concept_weight(mut acc, "txn_commit", 1.5f32)
+        true
+    } else if w1 == "idempotent" && (w2 == "queue" || w2 == "commit" || w2 == "payment" || w2 == "billing" || w2 == "ledger" || w2 == "write") {
+        push_concept_weight(mut acc, "idempotency", 2.0f32)
+        push_concept_weight(mut acc, "txn_commit", 1.4f32)
+        true
+    } else if (w1 == "stale" && (w2 == "lock" || w2 == "lease" || w2 == "owner" || w2 == "takeover" || w2 == "writer"))
+        || (w1 == "lock" && (w2 == "takeover" || w2 == "fencing" || w2 == "lease" || w2 == "epoch"))
+        || (w1 == "monotonic" && (w2 == "fencing" || w2 == "epoch" || w2 == "token" || w2 == "lease"))
+        || (w1 == "fencing" && (w2 == "token" || w2 == "lock" || w2 == "lease" || w2 == "epoch"))
+        || (w1 == "split" && w2 == "brain")
+    {
+        push_concept_weight(mut acc, "fencing_lock", 2.2f32)
+        true
+    } else if (w1 == "burst" || w1 == "traffic") && (w2 == "limit" || w2 == "limiter" || w2 == "control" || w2 == "throttle") {
+        push_concept_weight(mut acc, "rate_limit", 1.8f32)
+        true
+    } else if w1 == "token" && w2 == "bucket" {
+        push_concept_weight(mut acc, "rate_limit", 2.0f32)
+        true
+    } else if (w1 == "secret" || w1 == "credential" || w1 == "key") && (w2 == "leak" || w2 == "fence" || w2 == "redact" || w2 == "exclude" || w2 == "exclusion") {
+        push_concept_weight(mut acc, "secret_fence", 2.0f32)
+        true
+    } else if (w1 == "auto" || w1 == "live") && (w2 == "refresh" || w2 == "watch" || w2 == "reload" || w2 == "index") {
+        push_concept_weight(mut acc, "live_watch", 1.8f32)
+        true
+    } else if w1 == "transient" && (w2 == "failure" || w2 == "error" || w2 == "retry") {
+        push_concept_weight(mut acc, "retry_backoff", 1.8f32)
+        true
+    } else {
+        false
+    }
+}
+
+fn is_intent_modifier_word(tok: str) -> bool {
+    match tok {
+        "prevent" | "stop" | "avoid" | "block" | "eliminate" | "mitigate"
+        | "ensure" | "enforce" | "guard" | "protect" | "safeguard" | "auto" => true,
+        _ => false,
+    }
+}
+
+/// Canonical lexical bridge terms per concept (used as fast fallback on legacy v2 DBs lacking `~c:*` postings).
+pub fn concept_bridge_terms(concept: str) -> Vec<str> {
+    match concept {
+        "idempotency" => ["idempotent", "dedup", "outbox", "billing", "commit", "queue"],
+        "txn_commit" => ["commit", "billing", "ledger", "transaction", "queue", "payment"],
+        "fencing_lock" => ["fencing", "monotonic", "lease", "lock", "epoch", "mutex"],
+        "rate_limit" => ["limiter", "bucket", "throttle", "quota", "burst", "rate"],
+        "retry_backoff" => ["retry", "backoff", "jitter", "exponential", "circuit", "timeout"],
+        "auth_token" => ["jwt", "oauth", "pkce", "bearer", "signature", "auth"],
+        "secret_fence" => ["secret", "credential", "redact", "pem", "vault", "sanitize"],
+        "cache_evict" => ["cache", "lru", "evict", "prefetch", "ttl"],
+        "live_watch" => ["watch", "watcher", "incremental", "debounce", "fsevents", "inotify"],
+        "sqlite_storage" => ["sqlite", "bsqlite", "wal", "checkpoint", "compaction"],
+        "health_watchdog" => ["heartbeat", "watchdog", "liveness", "probe", "deadlock"],
+        "observability" => ["prometheus", "histogram", "telemetry", "metric", "audit"],
+        "rpc_protocol" => ["jsonrpc", "mcp", "webhook", "stdio", "rpc"],
+        "veto_decision" => ["veto", "reject", "never", "decision", "policy"],
+        "feature_flag" => ["flag", "toggle", "switch", "killswitch", "rollout"],
+        "scheduler_batch" => ["scheduler", "batch", "worker", "cron", "pipeline"],
+        "search_semantic" => ["semantic", "vector", "cosine", "bm25", "hybrid"],
+        "git_history" => ["revert", "worktree", "commit", "rebase", "merge"],
+        _ => [],
+    }
+}
+
+fn concept_basis_slot(concept: str) -> u64 {
+    match concept {
+        "idempotency" => 0u64,
+        "txn_commit" => 1u64,
+        "fencing_lock" => 2u64,
+        "rate_limit" => 3u64,
+        "retry_backoff" => 4u64,
+        "auth_token" => 5u64,
+        "secret_fence" => 6u64,
+        "cache_evict" => 7u64,
+        "live_watch" => 8u64,
+        "sqlite_storage" => 9u64,
+        "health_watchdog" => 10u64,
+        "observability" => 11u64,
+        "rpc_protocol" => 12u64,
+        "veto_decision" => 13u64,
+        "feature_flag" => 14u64,
+        "scheduler_batch" => 15u64,
+        "search_semantic" => 16u64,
+        "git_history" => 17u64,
+        _ => 18u64,
+    }
+}
+
+/// Extract weighted semantic concepts from text in O(N) time, plus mapped/total content token counts.
+pub fn extract_text_concepts(text: str) -> (Vec<ConceptHit>, u64, u64) {
+    let toks = tokenize_index(text)
+    extract_concepts_from_tokens(toks)
+}
+
+fn extract_concepts_from_tokens(toks: Vec<str>) -> (Vec<ConceptHit>, u64, u64) {
+    let acc: Map<str, f32> = Map.new()
+    let content_toks: u64 = 0u64
+    let mapped_toks: u64 = 0u64
+    let prev_tok = ""
+    let lim = if toks.len() < 48u64 { toks.len() } else { 48u64 }
+
+    for i in 0u64..lim {
+        let t = toks[i]
+        let has_us = t.contains("_")
+        let hit_w = add_word_concepts(mut acc, t)
+        let hit_p = if !prev_tok.is_empty() && !has_us {
+            add_phrase_concepts(mut acc, prev_tok, t)
+        } else {
+            false
+        }
+        if !has_us {
+            if !is_intent_modifier_word(t) {
+                content_toks = content_toks + 1u64
+                if hit_w || hit_p {
+                    mapped_toks = mapped_toks + 1u64
+                }
+            }
+            prev_tok = t.clone()
+        }
+    }
+
+    let out: Vec<ConceptHit> = Vec.with_capacity(acc.len())
+    let ks = acc.keys_view()
+    for k in ks {
+        let w = match acc.get_view(k) {
+            .Some(v) => v.to_owned(),
+            .None => 0.0f32,
+        }
+        if w >= 0.50f32 {
+            out.push(ConceptHit { name: k.clone(), weight: w })
+        }
+    }
+    out.sort_by(|a, b| {
+        if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { .Equal }
+    })
+    (out, mapped_toks, content_toks)
+}
+
+/// Single-pass embedding + concept extraction (avoids double tokenization in hot query rerank).
+pub fn embed_text_with_concepts(text: str) -> (Vec<f32>, Vec<ConceptHit>) {
+    let toks = tokenize_index(text)
+    let (concepts, _, _) = extract_concepts_from_tokens(toks)
+    let vec = embed_from_tokens_and_concepts(toks, concepts)
+    (vec, concepts)
+}
+
+/// Project text into a compact 64-dim L2-normalized `f32` semantic vector using:
+/// - concept-cluster orthogonal basis (`dims 0..24`),
+/// - signed-hash stemmed tokens (`dims 24..44`),
+/// - signed-hash character 3-grams & 4-grams (`dims 44..64`),
+/// normalized via `blas.Blas.snrm2` + `blas.Blas.sscal`.
+pub fn embed_text_vec(text: str) -> Vec<f32> {
+    let toks = tokenize_index(text)
+    let (concepts, _, _) = extract_concepts_from_tokens(toks)
+    embed_from_tokens_and_concepts(toks, concepts)
+}
+
+fn embed_from_tokens_and_concepts(toks: Vec<str>, concepts: Vec<ConceptHit>) -> Vec<f32> {
+    let vec: Vec<f32> = Vec.filled(SEM_DIM, 0.0f32)
+
+    // 1. Concept-cluster projection (dims 0..24, orthogonal primary slot + cross-slot)
+    for ch in concepts {
+        let slot = concept_basis_slot(ch.name)
+        let scaled = (1.0 + std.f64.ln(1.0 + ch.weight.to_f64())).to_f32() * 2.8f32
+        vec[slot] = vec[slot] + scaled
+        let h = hash_bytes_fnv(ch.name)
+        let sec = 18u64 + (h % 6u64)
+        let sign: f32 = if (h & 64u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+        vec[sec] = vec[sec] + sign * scaled * 0.35f32
+    }
+
+    // 2. Stemmed tokens + character 3-grams/4-grams (dims 24..64)
+    let tok_lim = if toks.len() < 40u64 { toks.len() } else { 40u64 }
+    for i in 0u64..tok_lim {
+        let t = toks[i]
+        if t.contains("_") { continue }
+        let st = stem_word(t)
+        let hs = hash_bytes_fnv(st)
+        let s_idx = SEM_CONCEPT_DIM + (hs % SEM_STEM_DIM)
+        let s_sign: f32 = if (hs & 256u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+        vec[s_idx] = vec[s_idx] + s_sign * 0.85f32
+
+        let padded = std.bytes.Bytes.with_capacity(st.len() + 2u64)
+        padded.push_byte(94u8)
+        padded.push_str(st)
+        padded.push_byte(36u8)
+        let pb = padded.view_of()
+        let plen = pb.len
+        if plen >= 3u64 {
+            let g3_lim = if plen - 2u64 < 10u64 { plen - 2u64 } else { 10u64 }
+            for k in 0u64..g3_lim {
+                let h3 = hash_bytes_fnv(pb[k..(k + 3u64)])
+                let idx3 = SEM_CONCEPT_DIM + SEM_STEM_DIM + (h3 % SEM_NGRAM_DIM)
+                let sg3: f32 = if (h3 & 512u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+                vec[idx3] = vec[idx3] + sg3 * 0.25f32
+            }
+        }
+        if plen >= 4u64 {
+            let g4_lim = if plen - 3u64 < 8u64 { plen - 3u64 } else { 8u64 }
+            for k in 0u64..g4_lim {
+                let h4 = hash_bytes_fnv(pb[k..(k + 4u64)])
+                let idx4 = SEM_CONCEPT_DIM + SEM_STEM_DIM + (h4 % SEM_NGRAM_DIM)
+                let sg4: f32 = if (h4 & 1024u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+                vec[idx4] = vec[idx4] + sg4 * 0.20f32
+            }
+        }
+    }
+
+    // L2 normalize using `pkg/blas` (`snrm2` + `sscal`)
+    provide { blas.Ref } {
+        let norm = match try blas.Blas.snrm2(SEM_DIM, vec, 1u64) {
+            .Ok(n) => n,
+            .Err(_) => 0.0f32,
+        }
+        if norm > 1.0e-6f32 {
+            let inv = 1.0f32 / norm
+            match try blas.Blas.sscal(SEM_DIM, inv, mut vec, 1u64) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+    vec
+}
+
+/// Count how many concepts overlap between pre-extracted query concepts and document concepts.
+pub fn count_shared_concepts_vecs(q_concepts: Vec<ConceptHit>, doc_concepts: Vec<ConceptHit>) -> (u64, f64) {
+    if q_concepts.is_empty() || doc_concepts.is_empty() {
+        return (0u64, 0.0)
+    }
+    let shared: u64 = 0u64
+    let q_total_w: f64 = 0.0
+    let shared_w: f64 = 0.0
+    for qc in q_concepts {
+        let w = qc.weight.to_f64()
+        q_total_w = q_total_w + w
+        let found = for dc in doc_concepts {
+            if dc.name == qc.name { break true }
+        } else {
+            false
+        }
+        if found {
+            shared = shared + 1u64
+            shared_w = shared_w + w
+        }
+    }
+    let cov = if q_total_w > 0.0 { shared_w / q_total_w } else { 0.0 }
+    (shared, cov)
+}
+
+/// Return top-3 concept posting keys (`~c:<name>`) for fast inverted-index candidate retrieval.
+pub fn top_concept_posting_keys(text: str) -> Vec<str> {
+    let (hits, _, _) = extract_text_concepts(text)
+    let out: Vec<str> = []
+    let lim = if hits.len() < 3u64 { hits.len() } else { 3u64 }
+    for i in 0u64..lim {
+        if hits[i].weight >= 0.70f32 {
+            out.push("${SEM_CONCEPT_PREFIX}${hits[i].name}")
+        }
+    }
+    out
+}
+
+fn hash_bytes_fnv(data: [u8]) -> u64 {
+    std.hash.fnv1a(data)
+}
+
+/// Cosine similarity between two L2-normalized `SEM_DIM` vectors via `pkg/blas` `sdot`.
+pub fn semantic_cosine(a: [f32], b: [f32]) -> f64 {
+    if a.len < SEM_DIM || b.len < SEM_DIM {
+        return 0.0
+    }
+    let dot = provide { blas.Ref } {
+        match try blas.Blas.sdot(SEM_DIM, a, 1u64, b, 1u64) {
+            .Ok(v) => v.to_f64(),
+            .Err(_) => 0.0,
+        }
+    }
+    if dot > 1.0 {
+        1.0
+    } else if dot < -1.0 {
+        -1.0
+    } else {
+        dot
+    }
+}
+
+/// Quantize a normalized `[-1.0, 1.0]` `SEM_DIM` f32 vector into a compact 64-byte `Vec<u8>`.
+pub fn quantize_vec(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(SEM_DIM, 128u8)
+    let lim = if v.len < SEM_DIM { v.len } else { SEM_DIM }
+    for i in 0u64..lim {
+        let x = v[i].to_f64()
+        let clamped = if x > 1.0 { 1.0 } else if x < -1.0 { -1.0 } else { x }
+        let q = (clamped * 127.0 + 128.5).to_i64()
+        let b = if q < 1 { 1u8 } else if q > 255 { 255u8 } else { q.to_u8() }
+        out[i] = b
+    }
+    out
+}
+
+/// Dequantize a 64-byte BLOB back into a `SEM_DIM` `f32` vector.
+pub fn dequantize_vec(raw: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(SEM_DIM, 0.0f32)
+    let lim = if raw.len < SEM_DIM { raw.len } else { SEM_DIM }
+    for i in 0u64..lim {
+        let v = (raw[i].to_i64() - 128).to_f64() / 127.0
+        out[i] = v.to_f32()
+    }
+    out
+}
+
+/// Count how many concepts overlap between query concepts and a document's text.
+pub fn count_shared_concepts(q_concepts: Vec<ConceptHit>, doc_text: str) -> (u64, f64) {
+    if q_concepts.is_empty() {
+        return (0u64, 0.0)
+    }
+    let (doc_concepts, _, _) = extract_text_concepts(doc_text)
+    if doc_concepts.is_empty() {
+        return (0u64, 0.0)
+    }
+    let doc_set: Set<str> = Set.new()
+    for dc in doc_concepts {
+        doc_set.insert(dc.name.clone())
+    }
+    let shared: u64 = 0u64
+    let q_total_w: f64 = 0.0
+    let shared_w: f64 = 0.0
+    for qc in q_concepts {
+        let w = qc.weight.to_f64()
+        q_total_w = q_total_w + w
+        if doc_set.contains(qc.name) {
+            shared = shared + 1u64
+            shared_w = shared_w + w
+        }
+    }
+    let cov = if q_total_w > 0.0 { shared_w / q_total_w } else { 0.0 }
+    (shared, cov)
+}

@@ -1,0 +1,362 @@
+namespace bbrain
+
+/// Check the `BBRAIN_OFF=1` kill switch from environment.
+pub fn is_bbrain_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BBRAIN_OFF") {
+        .Some(v) => {
+            let low = to_lower_ascii(v.trim())
+            low == "1" || low == "true" || low == "yes" || low == "on"
+        }
+        .None => false,
+    }
+}
+
+fn json_quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+fn mcp_error_json(id_raw: str, code: i64, msg: str) -> str {
+    let qmsg = json_quote_str(msg)
+    let code_s: str = ""
+    std.text.push_i64(mut code_s, code)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code_s,\"message\":$qmsg}}"
+}
+
+fn mcp_result_json(id_raw: str, result_raw: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_raw}"
+}
+
+fn mcp_tool_text_result(id_raw: str, text_payload: str, is_error: bool) -> str {
+    let qtext = json_quote_str(text_payload)
+    let err_s = if is_error { "true" } else { "false" }
+    mcp_result_json(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":$qtext}],\"isError\":$err_s}")
+}
+
+fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try c.opt_field(key)) is .Ok(.Some(arr_c)) {
+        if (try arr_c.decode<Vec<str>>()) is .Ok(v) {
+            return v
+        }
+    }
+    out
+}
+
+fn mcp_tools_list_payload() -> str {
+    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
+}
+
+/// Handle one JSON-RPC 2.0 MCP message. Returns `.None` for notifications (requests without `"id"`).
+/// Strictly offline (`needs { std.sys.Fs }`, zero network capability).
+pub fn handle_mcp_request(
+    req_json: str,
+    default_db: str,
+    disabled: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(req_json)
+    let id_opt: Option<str> = match try cur.opt_field("id") {
+        .Ok(.Some(id_c)) => match try id_c.raw() {
+            .Ok(raw_bytes) => match try std.text.from_utf8_slice(raw_bytes) {
+                .Ok(s) => .Some(s),
+                .Err(_) => .Some("null"),
+            },
+            .Err(_) => .Some("null"),
+        },
+        .Ok(.None) => .None,
+        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+    }
+
+    let method = match try cur.str_or("method", "") {
+        .Ok(m) => m,
+        .Err(_) => {
+            let id_s = id_opt ?? "null"
+            return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
+        }
+    }
+
+    // Notifications (no `id` field) receive no JSON-RPC response
+    let id_raw = match id_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+
+    if method == "initialize" {
+        let ver = version()
+        let qver = json_quote_str(ver)
+        let dis_s = if disabled { "true" } else { "false" }
+        return .Some(mcp_result_json(
+            id_raw,
+            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bbrain\",\"version\":$qver,\"disabled\":$dis_s}}",
+        ))
+    }
+
+    if method == "ping" {
+        return .Some(mcp_result_json(id_raw, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(mcp_result_json(id_raw, mcp_tools_list_payload()))
+    }
+
+    if method == "tools/call" {
+        let params_c = match try cur.opt_field("params") {
+            .Ok(.Some(p)) => p,
+            _ => return .Some(mcp_error_json(id_raw, -32602, "missing params for tools/call")),
+        }
+        let tool_name = match try params_c.str_or("name", "") {
+            .Ok(n) => n,
+            .Err(_) => return .Some(mcp_error_json(id_raw, -32602, "missing tool name")),
+        }
+        if disabled {
+            let qtool = json_quote_str(tool_name)
+            return .Some(mcp_tool_text_result(
+                id_raw,
+                "{\"disabled\":true,\"reason\":\"BBRAIN_OFF=1\",\"tool\":$qtool}",
+                false,
+            ))
+        }
+        let args_c = match try params_c.opt_field("arguments") {
+            .Ok(.Some(a)) => a,
+            _ => std.json.Cursor.new("{}"),
+        }
+
+        if tool_name == "bbrain_query" {
+            let q = args_c.str_or("query", "") ?? ""
+            let have_clauses = cursor_opt_str_array(args_c, "have")
+            let want_clauses = cursor_opt_str_array(args_c, "want")
+            let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
+            let budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64
+            let db_override = args_c.str_or("db", "") ?? ""
+            let db_path = if db_override.is_empty() { default_db.clone() } else { db_override }
+
+            if db_path.is_empty() {
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
+            }
+            if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
+            }
+
+            return match try run_query(QueryOptions {
+                db_path,
+                query: q,
+                have_clauses,
+                want_clauses,
+                max_results,
+                budget_lines,
+            }) {
+                .Ok(rep) => {
+                    let encoded = std.json.encode<QueryReport>(rep)
+                    .Some(mcp_tool_text_result(id_raw, encoded, false))
+                }
+                .Err(e) => {
+                    let msg = json_quote_str(brain_error_message(e))
+                    .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                }
+            }
+        }
+
+        if tool_name == "bbrain_dupes" {
+            let title = args_c.str_or("title", "") ?? ""
+            let excludes = cursor_opt_str_array(args_c, "exclude")
+            let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
+            let db_override = args_c.str_or("db", "") ?? ""
+            let db_path = if db_override.is_empty() { default_db.clone() } else { db_override }
+
+            if db_path.is_empty() {
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
+            }
+            if title.trim().is_empty() {
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_dupes requires title\"}", true))
+            }
+
+            return match try run_dupes(DupeOptions {
+                db_path,
+                title,
+                excludes,
+                max_results,
+            }) {
+                .Ok(rep) => {
+                    let encoded = std.json.encode<DupeReport>(rep)
+                    .Some(mcp_tool_text_result(id_raw, encoded, false))
+                }
+                .Err(e) => {
+                    let msg = json_quote_str(brain_error_message(e))
+                    .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                }
+            }
+        }
+
+        return .Some(mcp_error_json(id_raw, -32602, "unknown tool: $tool_name"))
+    }
+
+    .Some(mcp_error_json(id_raw, -32601, "method not found: $method"))
+}
+
+fn find_bytes_subseq(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 || hay.len < needle.len || from > hay.len - needle.len {
+        return .None
+    }
+    let lim = hay.len - needle.len + 1u64
+    let i = from
+    while i < lim {
+        let ok = for j in 0u64..needle.len {
+            if hay[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn parse_content_length_header(hdr_text: str) -> Option<u64> {
+    for ln in hdr_text.lines() {
+        let low = to_lower_ascii(ln.trim())
+        if low.starts_with("content-length:") {
+            let tail: view str = low[15u64..low.len()]
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(tail.trim())?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+/// Extract one complete JSON-RPC message from `buf` starting at `offset`, auto-detecting
+/// either NDJSON (`{...}\n`) or `Content-Length: N\r\n\r\n<body>` framing.
+/// Returns `Option<(body_json, use_content_length_reply, next_offset)>`.
+fn try_pop_mcp_frame(data: [u8], start: u64, eof: bool) -> Option<(str, bool, u64)> {
+    let n = data.len
+    let i = start
+    while i < n && (data[i] == 10u8 || data[i] == 13u8 || data[i] == 32u8 || data[i] == 9u8) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return .None
+    }
+
+    // Mode A: Newline-delimited JSON (`{...}\n`)
+    if data[i] == 123u8 { // '{'
+        let j = i
+        while j < n && data[j] != 10u8 {
+            j = j + 1u64
+        }
+        if j == n && !eof {
+            return .None
+        }
+        let end_trim = if j > i && data[j - 1u64] == 13u8 { j - 1u64 } else { j }
+        let body = std.text.from_utf8_slice(data[i..end_trim]) ?? ""
+        let next_pos = if j < n { j + 1u64 } else { n }
+        return .Some((body, false, next_pos))
+    }
+
+    // Mode B: `Content-Length: N\r\n\r\n<body>` (or `\n\n`)
+    let sep_pos: Option<(u64, u64)> = match find_bytes_subseq(data, b"\r\n\r\n", i) {
+        .Some(p) => .Some((p, 4u64)),
+        .None => match find_bytes_subseq(data, b"\n\n", i) {
+            .Some(p2) => .Some((p2, 2u64)),
+            .None => .None,
+        },
+    }
+    let (hdr_end, sep_len) = match sep_pos {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let hdr_str = std.text.from_utf8_slice(data[i..hdr_end]) ?? ""
+    let body_len = match parse_content_length_header(hdr_str) {
+        .Some(l) => l,
+        .None => {
+            // Skip unrecognized line cleanly on malformed header
+            return .Some(("", false, hdr_end + sep_len))
+        }
+    }
+    let body_start = hdr_end + sep_len
+    let body_end = body_start + body_len
+    if body_end > n {
+        return .None
+    }
+    let body = std.text.from_utf8_slice(data[body_start..body_end]) ?? ""
+    .Some((body, true, body_end))
+}
+
+fn encode_mcp_reply(resp_json: str, use_content_length: bool) -> str {
+    if use_content_length {
+        let len_s: str = ""
+        std.text.push_u64(mut len_s, resp_json.len())
+        "Content-Length: $len_s\r\n\r\n$resp_json"
+    } else {
+        "$resp_json\n"
+    }
+}
+
+fn compact_buffer_from(mut buf: std.bytes.Bytes, consumed: u64) {
+    if consumed == 0u64 {
+        return
+    }
+    if consumed >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = buf.len() - consumed
+    let next = std.bytes.Bytes.with_capacity(rem)
+    next.push_bytes(buf.view_of()[consumed..buf.len()])
+    buf = move next
+}
+
+/// Interactive stdio JSON-RPC 2.0 MCP server loop (shared by `serve_mcp_stdio` and tests).
+/// Supports both NDJSON and `Content-Length` framing, zero network, honors `disabled` (`BBRAIN_OFF=1`).
+pub fn serve_mcp_stdio_with_flag(
+    default_db: str,
+    disabled: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        chunk.clear()
+        let n = match try std.sys.Stdio.read_in(mut chunk) {
+            .Ok(cnt) => cnt,
+            .Err(e) => fail BrainError.Io(e),
+        }
+        let eof = n == 0u64
+        if n > 0u64 {
+            buf.push_bytes(chunk.view_of())
+        }
+
+        let pos: u64 = 0u64
+        let keep_draining = true
+        while keep_draining {
+            match try_pop_mcp_frame(buf.view_of(), pos, eof) {
+                .Some((body, cl_mode, next_pos)) => {
+                    pos = next_pos
+                    if !body.trim().is_empty() {
+                        if handle_mcp_request(body, default_db, disabled) is .Some(resp) {
+                            let wire = encode_mcp_reply(resp, cl_mode)
+                            if (try std.sys.Stdio.write_out(wire)) is .Err(e) {
+                                fail BrainError.Io(e)
+                            }
+                        }
+                    }
+                }
+                .None => keep_draining = false,
+            }
+        }
+        compact_buffer_from(mut buf, pos)
+        if eof {
+            break
+        }
+    }
+}
+
+/// Interactive stdio JSON-RPC 2.0 MCP server (`bbrain mcp --db PATH`).
+/// Supports both NDJSON and `Content-Length` framing, zero network, honors `BBRAIN_OFF=1`.
+pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+    let disabled = is_bbrain_disabled()
+    serve_mcp_stdio_with_flag(default_db, disabled)?
+}

@@ -1,0 +1,354 @@
+namespace bbrain
+
+pub struct WatchOptions {
+    pub db_path: str,
+    pub repos: Vec<str>,
+    pub todos_dirs: Vec<str> = [],
+    pub decisions_paths: Vec<str> = [],
+    pub vetoes_paths: Vec<str> = [],
+    pub debounce_ms: u64 = 500u64,
+    pub once: bool = false,
+    pub max_cycles: u64 = 0u64,
+    pub poll_wait_ms: u64 = 250u64,
+    pub max_idle_polls: u64 = 0u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct WatchReport {
+    pub db_path: str,
+    pub cycles: u64,
+    pub files_updated: u64,
+    pub files_removed: u64,
+    pub git_repos_updated: u64,
+    pub items_added: u64,
+    pub secret_files_skipped: u64,
+    pub last_update_ms: f64,
+    pub elapsed_ms: f64,
+}
+
+struct WatchedRoot {
+    orig_path: str,
+    norm_path: str,
+    root_key: str,
+    repo_name: str,
+    category: str, // "code" | "todo" | "decision" | "veto"
+    is_file: bool,
+}
+
+fn strip_trailing_slash(p: str) -> str {
+    let n = p.len()
+    while n > 1u64 && p.byte(n - 1u64) == 47u8 {
+        n = n - 1u64
+    }
+    let sub: view str = p[0u64..n]
+    sub.to_owned()
+}
+
+/// Normalize paths across macOS `/private/var` / `/private/tmp` symlinks so `FSEvents`
+/// paths match caller-supplied roots cleanly.
+pub fn normalize_watch_path(p: str) -> str {
+    let n = strip_trailing_slash(std.path.normalize(p))
+    if n.starts_with("/private/var/") || n == "/private/var"
+        || n.starts_with("/private/tmp/") || n == "/private/tmp"
+    {
+        let rest: view str = n[8u64..n.len()]
+        return rest.to_owned()
+    }
+    n
+}
+
+fn path_has_skipped_segment(rel: str) -> bool {
+    for seg in rel.split("/") {
+        if !seg.is_empty() && is_skipped_dir(seg) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_git_head_event(rel: str) -> bool {
+    rel == ".git/HEAD"
+        || rel == ".git/packed-refs"
+        || rel == ".git/logs/HEAD"
+        || rel.starts_with(".git/refs/")
+}
+
+fn map_event_to_root(ev_norm: str, r: WatchedRoot) -> Option<(str, str)> {
+    if r.is_file {
+        if ev_norm == r.norm_path {
+            return .Some((r.orig_path.clone(), path_basename(r.orig_path)))
+        }
+        return .None
+    }
+    if ev_norm == r.norm_path {
+        return .None
+    }
+    let rn = r.norm_path.len()
+    if ev_norm.len() > rn && ev_norm.starts_with(r.norm_path) && ev_norm.byte(rn) == 47u8 {
+        let rel_v: view str = ev_norm[(rn + 1u64)..ev_norm.len()]
+        let rel = rel_v.to_owned()
+        let canonical_full = std.path.join(r.orig_path, rel)
+        return .Some((canonical_full, rel))
+    }
+    .None
+}
+
+fn register_watched_root(
+    mut w: watch.Watch,
+    mut roots: Vec<WatchedRoot>,
+    mut attached_dirs: Set<str>,
+    orig_path: str,
+    root_key: str,
+    category: str,
+) needs { std.sys.Fs } {
+    let trimmed = strip_trailing_slash(orig_path)
+    let st = match try std.sys.Fs.stat(trimmed) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let is_file = st.kind is .File
+    let dir_to_attach = if is_file {
+        match try std.path.parent(trimmed) {
+            .Ok(p) => p,
+            .Err(_) => ".",
+        }
+    } else {
+        trimmed.clone()
+    }
+    let norm_dir = normalize_watch_path(dir_to_attach)
+    if !attached_dirs.contains(norm_dir) {
+        if w.attach(dir_to_attach) is .Some(_) {
+            attached_dirs.insert(norm_dir)
+        }
+    }
+    roots.push(WatchedRoot {
+        orig_path: trimmed.clone(),
+        norm_path: normalize_watch_path(trimmed),
+        root_key: root_key.clone(),
+        repo_name: path_basename(trimmed),
+        category: category.clone(),
+        is_file,
+    })
+}
+
+/// Process a batch of raw `watch.Event`s into deduplicated incremental file updates,
+/// dirty git repos, and skipped-secret counts (strictly read-only on target repos).
+pub fn classify_watch_events(
+    events: Vec<watch.Event>,
+    roots: Vec<WatchedRoot>,
+) -> (Vec<WatchFileSpec>, Vec<str>, u64) {
+    let specs: Vec<WatchFileSpec> = []
+    let seen_files: Set<str> = Set.new()
+    let dirty_git: Vec<str> = []
+    let seen_git: Set<str> = Set.new()
+    let secrets_skipped: u64 = 0u64
+
+    for ev in events {
+        if is_secret_fenced_path(ev.path) {
+            secrets_skipped = secrets_skipped + 1u64
+            continue
+        }
+        let ev_norm = normalize_watch_path(ev.path)
+        for r in roots {
+            if map_event_to_root(ev_norm, r) is .Some((full_path, rel)) {
+                if r.category == "code" {
+                    if rel.starts_with(".git/") {
+                        if is_git_head_event(rel) && !seen_git.contains(r.orig_path) {
+                            seen_git.insert(r.orig_path.clone())
+                            dirty_git.push(r.orig_path.clone())
+                        }
+                        continue
+                    }
+                    if path_has_skipped_segment(rel) {
+                        continue
+                    }
+                    let base = path_basename(full_path)
+                    if !is_code_file(base) && !is_config_file(base) {
+                        continue
+                    }
+                } else {
+                    if path_has_skipped_segment(rel) {
+                        continue
+                    }
+                }
+                if !seen_files.contains(full_path) {
+                    seen_files.insert(full_path.clone())
+                    let deleted = ev.kind == watch.Kind.Delete
+                    specs.push(WatchFileSpec {
+                        full_path,
+                        root_key: r.root_key.clone(),
+                        root_dir: r.orig_path.clone(),
+                        repo_name: r.repo_name.clone(),
+                        category: r.category.clone(),
+                        deleted,
+                    })
+                }
+            }
+        }
+    }
+    (specs, dirty_git, secrets_skipped)
+}
+
+/// Live incremental refresher powered by Blood's native `pkg/watch` (`FSEvents` / `inotify` / IOCP).
+/// - `--once`: runs one fast incremental index pass and returns immediately.
+/// - Live mode: attaches watched roots and incrementally updates ONLY changed files / new commits (`<20 ms` per update).
+/// - Strictly read-only on target repos; skips secret-fenced files (`.env`, `*.pem`, `*.key`, `id_rsa`, etc.).
+pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+
+    // One-shot mode (`--once`): run a single fast incremental sync pass and exit cleanly.
+    if opts.once {
+        let stats = run_index(IndexOptions {
+            db_path: opts.db_path.clone(),
+            repos: opts.repos.clone(),
+            todos_dirs: opts.todos_dirs.clone(),
+            decisions_paths: opts.decisions_paths.clone(),
+            vetoes_paths: opts.vetoes_paths.clone(),
+            max_commits: 0u64,
+        })?
+        let elapsed_ns = std.perf.now_ns() - t0
+        return WatchReport {
+            db_path: opts.db_path.clone(),
+            cycles: 1u64,
+            files_updated: stats.files_indexed,
+            files_removed: stats.files_removed,
+            git_repos_updated: stats.git_repos_refreshed,
+            items_added: stats.items_added,
+            secret_files_skipped: 0u64,
+            last_update_ms: stats.elapsed_ms,
+            elapsed_ms: round_ms_f64(elapsed_ns),
+        }
+    }
+
+    // Ensure initial DB exists before entering live watch loop
+    let db_exists = std.sys.Fs.exists(opts.db_path) ?? false
+    if !db_exists {
+        let _ = run_index(IndexOptions {
+            db_path: opts.db_path.clone(),
+            repos: opts.repos.clone(),
+            todos_dirs: opts.todos_dirs.clone(),
+            decisions_paths: opts.decisions_paths.clone(),
+            vetoes_paths: opts.vetoes_paths.clone(),
+            max_commits: 0u64,
+        })?
+    }
+
+    let cfg = watch.Config {
+        ignore: [
+            "node_modules",
+            "__pycache__",
+            ".venv",
+            "venv",
+            "target",
+            "dist",
+            "build",
+            "vendor",
+            ".blood",
+            ".git/objects",
+        ],
+        coalesce_ms: if opts.debounce_ms > 0u64 { opts.debounce_ms } else { 500u64 },
+        gitignore: false,
+    }
+    let w = match try watch.Watch.open(move cfg) {
+        .Ok(watcher) => watcher,
+        .Err(e) => fail BrainError.Io(e),
+    }
+    defer watch.Watch.close(move w)
+
+    let roots: Vec<WatchedRoot> = []
+    let attached_dirs: Set<str> = Set.new()
+    for r in opts.repos {
+        register_watched_root(mut w, mut roots, mut attached_dirs, r, "repo:$r", "code")
+    }
+    for td in opts.todos_dirs {
+        register_watched_root(mut w, mut roots, mut attached_dirs, td, "todos:$td", "todo")
+    }
+    for dp in opts.decisions_paths {
+        register_watched_root(mut w, mut roots, mut attached_dirs, dp, "decisions:$dp", "decision")
+    }
+    for vp in opts.vetoes_paths {
+        register_watched_root(mut w, mut roots, mut attached_dirs, vp, "vetoes:$vp", "veto")
+    }
+
+    let cycles: u64 = 0u64
+    let total_files_updated: u64 = 0u64
+    let total_files_removed: u64 = 0u64
+    let total_git_updated: u64 = 0u64
+    let total_items_added: u64 = 0u64
+    let total_secrets_skipped: u64 = 0u64
+    let last_update_ms: f64 = 0.0
+    let idle_polls: u64 = 0u64
+
+    let batch: Vec<watch.Event> = []
+    let over: Vec<watch.Overflow> = []
+    let wait_ms = if opts.poll_wait_ms > 0u64 { opts.poll_wait_ms } else { 250u64 }
+
+    while true {
+        batch.clear()
+        over.clear()
+        let n_ev = match try w.next_batch(mut batch, wait_ms) {
+            .Ok(n) => n,
+            .Err(e) => fail BrainError.Io(e),
+        }
+        let n_over = w.take_overflow(mut over)
+
+        if n_over > 0u64 {
+            let st = run_index(IndexOptions {
+                db_path: opts.db_path.clone(),
+                repos: opts.repos.clone(),
+                todos_dirs: opts.todos_dirs.clone(),
+                decisions_paths: opts.decisions_paths.clone(),
+                vetoes_paths: opts.vetoes_paths.clone(),
+                max_commits: 0u64,
+            })?
+            cycles = cycles + 1u64
+            total_files_updated = total_files_updated + st.files_indexed
+            total_files_removed = total_files_removed + st.files_removed
+            total_git_updated = total_git_updated + st.git_repos_refreshed
+            total_items_added = total_items_added + st.items_added
+            last_update_ms = st.elapsed_ms
+            idle_polls = 0u64
+        } else if n_ev > 0u64 {
+            let (specs, dirty_git, sec_skip) = classify_watch_events(batch, roots)
+            total_secrets_skipped = total_secrets_skipped + sec_skip
+            if !specs.is_empty() || !dirty_git.is_empty() {
+                let delta = apply_watch_incremental_update(opts.db_path, specs, dirty_git)?
+                cycles = cycles + 1u64
+                total_files_updated = total_files_updated + delta.files_updated
+                total_files_removed = total_files_removed + delta.files_removed
+                total_git_updated = total_git_updated + delta.git_repos_updated
+                total_items_added = total_items_added + delta.items_added
+                last_update_ms = delta.elapsed_ms
+                idle_polls = 0u64
+            } else {
+                idle_polls = idle_polls + 1u64
+            }
+        } else {
+            idle_polls = idle_polls + 1u64
+        }
+
+        if opts.max_cycles > 0u64 && cycles >= opts.max_cycles {
+            break
+        }
+        if opts.max_idle_polls > 0u64 && idle_polls >= opts.max_idle_polls {
+            break
+        }
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    WatchReport {
+        db_path: opts.db_path.clone(),
+        cycles,
+        files_updated: total_files_updated,
+        files_removed: total_files_removed,
+        git_repos_updated: total_git_updated,
+        items_added: total_items_added,
+        secret_files_skipped: total_secrets_skipped,
+        last_update_ms,
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+pub fn format_watch_report(rep: WatchReport) -> str {
+    "WATCH ${rep.db_path}: cycles=${rep.cycles} updated=${rep.files_updated} removed=${rep.files_removed} git=${rep.git_repos_updated} added=${rep.items_added} secrets_skipped=${rep.secret_files_skipped} (last=${rep.last_update_ms} ms, total=${rep.elapsed_ms} ms)\n"
+}
