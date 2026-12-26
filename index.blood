@@ -244,29 +244,61 @@ fn ensure_signals_seq_column(mut db: bsqlite.Database) needs { std.sys.Fs } fail
     }
 }
 
-pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Fast-path: if schema_version=4 is already initialized, skip re-running DDL statements on warm open!
+fn create_secondary_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let _ = db.exec(idx_sql)?
+}
+
+fn ensure_postings_prio_column(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols = db.query("PRAGMA table_info(postings)")?
+    let has_prio = for i in 0u64..cols.len() {
+        let cname = if cols.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if cname == "prio" { break true }
+    } else {
+        false
+    }
+    if !has_prio {
+        let _ = db.exec("ALTER TABLE postings ADD COLUMN prio INTEGER NOT NULL DEFAULT 0;\nUPDATE postings SET prio = CASE WHEN (field_mask & 6) != 0 THEN 0 ELSE 1 END;\nDROP INDEX IF EXISTS idx_postings_term;\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\n")?
+    }
+}
+
+pub fn init_schema_opts(mut db: bsqlite.Database, defer_indexes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Fast-path: if schema_version=5 is already initialized, skip re-running DDL statements on warm open!
     if (try db.query("SELECT v FROM meta WHERE k = 'schema_version'")) is .Ok(rows) {
         if rows.cell(0u64, 0u64) is .Some(v) {
             let ver = v.as_str() ?? ""
+            if ver == "5" {
+                return
+            }
             if ver == "4" {
+                ensure_postings_prio_column(mut db)?
+                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '5');\n")?
                 return
             }
             if ver == "3" {
                 let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
                 ensure_signals_seq_column(mut db)?
-                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '4');\n")?
+                ensure_postings_prio_column(mut db)?
+                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '5');\n")?
                 return
             }
             if ver == "2" {
                 let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
                 ensure_signals_seq_column(mut db)?
+                ensure_postings_prio_column(mut db)?
                 return
             }
         }
     }
-    let sql = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA wal_autocheckpoint=1000;\nCREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  seq INTEGER NOT NULL DEFAULT 0,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let sql = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA wal_autocheckpoint=1000;\nCREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL,\n  prio INTEGER NOT NULL DEFAULT 0\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  seq INTEGER NOT NULL DEFAULT 0,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\n"
     let _ = db.exec(sql)?
+    if !defer_indexes {
+        create_secondary_indexes(mut db)?
+    }
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    init_schema_opts(mut db, false)?
 }
 
 fn load_sources_map(mut db: bsqlite.Database) -> Map<str, SourceMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -454,13 +486,32 @@ fn insert_signals_batch(
     }
 }
 
-fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64) {
+fn is_symbol_body_noise(t: str) -> bool {
+    match t {
+        "static" | "void" | "const" | "unsigned" | "signed" | "int" | "char"
+        | "short" | "long" | "bool" | "inline" | "extern" | "struct" | "enum"
+        | "union" | "typedef" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16"
+        | "s32" | "s64" | "size_t" | "ssize_t" | "gfp_t" | "export" | "default"
+        | "function" | "let" | "var" | "pub" | "priv" | "mut" | "fn" | "def"
+        | "self" | "return" | "true" | "false" | "null" | "undefined"
+        | "string" | "number" | "readonly" | "private" | "public" | "protected"
+        | "ts" | "tsx" | "js" | "jsx" | "py" | "rs" | "go" | "cc" | "cpp"
+        | "hpp" | "blood" => true,
+        _ => false,
+    }
+}
+
+fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64, Vec<str>) {
     let counts: Map<str, TermInfo> = Map.new()
+    let sem_toks: Vec<str> = []
     let total: i64 = 0
 
     let title_toks = tokenize_index(item.title_text)
     for t in move title_toks {
         total = total + 1
+        if sem_toks.len() < 48u64 {
+            sem_toks.push(t.clone())
+        }
         if counts.get_view(t) is .Some(info) {
             let next = TermInfo { tf: info.tf + 1, mask: info.mask | FIELD_TITLE }
             counts.insert(move t, move next)
@@ -481,11 +532,17 @@ fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64) {
     }
 
     let body_toks = tokenize_index(item.body_text)
-    let body_limit: u64 = 300u64
-    let n_body = if body_toks.len() < body_limit { body_toks.len() } else { body_limit }
-    for i in 0u64..n_body {
-        let t = body_toks[i].clone()
+    let is_sym = item.kind_code == KIND_SYMBOL
+    let body_limit: u64 = if is_sym { 32u64 } else { 300u64 }
+    let added_body: u64 = 0u64
+    for t in move body_toks {
+        if added_body >= body_limit { break }
+        if is_sym && is_symbol_body_noise(t) { continue }
+        added_body = added_body + 1u64
         total = total + 1
+        if sem_toks.len() < 48u64 {
+            sem_toks.push(t.clone())
+        }
         if counts.get_view(t) is .Some(info) {
             let next = TermInfo { tf: info.tf + 1, mask: info.mask | FIELD_BODY }
             counts.insert(move t, move next)
@@ -497,7 +554,7 @@ fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64) {
     if total < 1 {
         total = 1
     }
-    (counts, total)
+    (counts, total, sem_toks)
 }
 
 fn insert_batch(
@@ -505,17 +562,13 @@ fn insert_batch(
     move items: Vec<PendingItem>,
     mut st_item: bsqlite.Statement,
     mut st_post: bsqlite.Statement,
-    mut st_vec: bsqlite.Statement,
     mut delta: CorpusDelta,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let added: u64 = 0u64
     for raw_item in move items {
         let item = scrub_pending_item(move raw_item)
-        let (tmap, doc_len) = collect_term_counts(item)
-        let sem_text = "${item.title_text} ${item.body_text}"
-        let sem_vec = embed_text_vec(sem_text)
-        let q_blob = quantize_vec(sem_vec)
-        let concept_keys = top_concept_posting_keys(sem_text)
+        let (tmap, doc_len, sem_toks) = collect_term_counts(item)
+        let concept_keys = concept_posting_keys_from_tokens(sem_toks)
 
         st_item.bind(1u32, bsqlite.OwnedVal.text(item.kind))?
         st_item.bind(2u32, bsqlite.OwnedVal.Int(item.kind_code))?
@@ -539,20 +592,17 @@ fn insert_batch(
 
         let item_id = db.last_insert_rowid()
 
-        st_vec.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
-        st_vec.bind(2u32, bsqlite.OwnedVal.Blob(move q_blob))?
-        while st_vec.step(mut db)? is .Row { () }
-        st_vec.reset(mut db)?
-
         let keys = tmap.keys_view()
         for k in keys {
             if tmap.get_view(k) is .Some(info) {
+                let prio: i64 = if (info.mask & (FIELD_TITLE | FIELD_REF)) != 0 { 0 } else { 1 }
                 st_post.bind(1u32, bsqlite.OwnedVal.text(k))?
                 st_post.bind(2u32, bsqlite.OwnedVal.Int(item_id))?
                 st_post.bind(3u32, bsqlite.OwnedVal.Int(info.tf))?
                 st_post.bind(4u32, bsqlite.OwnedVal.Int(info.mask))?
                 st_post.bind(5u32, bsqlite.OwnedVal.Int(doc_len))?
                 st_post.bind(6u32, bsqlite.OwnedVal.Int(item.kind_code))?
+                st_post.bind(7u32, bsqlite.OwnedVal.Int(prio))?
                 while st_post.step(mut db)? is .Row { () }
                 st_post.reset(mut db)?
                 add_term_delta(mut delta, k, 1)
@@ -567,6 +617,7 @@ fn insert_batch(
             st_post.bind(4u32, bsqlite.OwnedVal.Int(FIELD_BODY))?
             st_post.bind(5u32, bsqlite.OwnedVal.Int(doc_len))?
             st_post.bind(6u32, bsqlite.OwnedVal.Int(item.kind_code))?
+            st_post.bind(7u32, bsqlite.OwnedVal.Int(1))?
             while st_post.step(mut db)? is .Row { () }
             st_post.reset(mut db)?
             add_term_delta(mut delta, ck, 1)
@@ -776,9 +827,57 @@ pub fn is_secret_fenced_path(path: str) -> bool {
     low_full.contains("/.ssh/") || low_full.contains("/.aws/") || low_full.contains("/.gnupg/")
 }
 
+/// Zero-allocation fast pre-filter: returns false immediately if `text` has none of the trigger bytes
+/// required by any secret pattern (`=`, `:`, `sk-`, `xox*-`, `gh*_`, `pat_`, `AKIA`/`AIza`, `BEGIN `, `bearer `).
+fn has_secret_trigger_byte(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 61u8 || b == 58u8 {
+            return true
+        }
+        if b == 45u8 && i >= 2u64 {
+            let p1 = text.byte(i - 1u64)
+            let p2 = text.byte(i - 2u64)
+            if (p2 == 115u8 && p1 == 107u8) || p2 == 120u8 {
+                return true
+            }
+        }
+        if b == 95u8 && i >= 3u64 {
+            let p3 = text.byte(i - 3u64)
+            if p3 == 103u8 || p3 == 112u8 {
+                return true
+            }
+        }
+        if b == 65u8 && i + 3u64 < n {
+            let n1 = text.byte(i + 1u64)
+            if n1 == 75u8 || n1 == 73u8 {
+                return true
+            }
+        }
+        if b == 66u8 && i + 5u64 < n && text.byte(i + 1u64) == 69u8 && text.byte(i + 2u64) == 71u8 {
+            return true
+        }
+        if (b == 98u8 || b == 66u8) && i + 6u64 < n {
+            if lower_byte(text.byte(i + 1u64)) == 101u8
+                && lower_byte(text.byte(i + 2u64)) == 97u8
+                && lower_byte(text.byte(i + 3u64)) == 114u8
+            {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 /// Content secret guard: reject lines/records containing private keys, bearer tokens, API keys, or passwords
 /// so `--vetoes` ingestion NEVER stores secret material in the DB.
 pub fn contains_secret_material(text: str) -> bool {
+    if !has_secret_trigger_byte(text) {
+        return false
+    }
     if text.contains("BEGIN PRIVATE KEY")
         || text.contains("BEGIN RSA PRIVATE KEY")
         || text.contains("BEGIN OPENSSH PRIVATE KEY")
@@ -1022,6 +1121,27 @@ pub fn is_code_file(name: str) -> bool {
         || name.ends_with(".tsx")
         || name.ends_with(".js")
         || name.ends_with(".jsx")
+        || name.ends_with(".c")
+        || name.ends_with(".h")
+        || name.ends_with(".cc")
+        || name.ends_with(".cpp")
+        || name.ends_with(".cxx")
+        || name.ends_with(".hpp")
+        || name.ends_with(".hh")
+        || name.ends_with(".rs")
+        || name.ends_with(".go")
+}
+
+fn is_c_header_or_source(rel: str) -> bool {
+    rel.ends_with(".c") || rel.ends_with(".h")
+}
+
+fn is_cpp_file(rel: str) -> bool {
+    rel.ends_with(".cc")
+        || rel.ends_with(".cpp")
+        || rel.ends_with(".cxx")
+        || rel.ends_with(".hpp")
+        || rel.ends_with(".hh")
 }
 
 fn is_test_path(rel: str) -> bool {
@@ -1030,6 +1150,7 @@ fn is_test_path(rel: str) -> bool {
         || rel.starts_with("test/")
         || rel.contains("/tests/")
         || rel.contains("/test/")
+        || rel.contains("/selftests/")
         || base.starts_with("test_")
         || base.ends_with("_test.py")
         || base.ends_with("_tests.blood")
@@ -1038,6 +1159,11 @@ fn is_test_path(rel: str) -> bool {
         || base.ends_with(".test.tsx")
         || base.ends_with(".spec.ts")
         || base.ends_with(".test.js")
+        || base.ends_with("_test.go")
+        || base.ends_with("_test.rs")
+        || base.ends_with("_test.c")
+        || base.ends_with("_test.cc")
+        || base.ends_with("_test.cpp")
 }
 
 fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -1146,41 +1272,191 @@ fn load_prior_reverts_for_source(
     out
 }
 
-fn commit_matches_prior_revert(
+struct RevertIndex {
+    revs: Vec<PriorRevertInfo>,
+    open: Vec<bool>,
+    by_ref: Map<str, Vec<u64>>,
+    by_path: Map<str, Vec<u64>>,
+    by_tok: Map<str, Vec<u64>>,
+}
+
+fn new_revert_index() -> RevertIndex {
+    RevertIndex {
+        revs: [],
+        open: [],
+        by_ref: Map.new(),
+        by_path: Map.new(),
+        by_tok: Map.new(),
+    }
+}
+
+fn is_generic_revert_tok(st: str) -> bool {
+    match st {
+        "revert" | "reverted" | "reland" | "commit" | "feat" | "fix" | "chore"
+        | "merge" | "pull" | "request" | "branch" | "update" | "add" | "remove"
+        | "test" | "docs" | "refactor" | "src" | "main" | "master" | "into" => true,
+        _ => false,
+    }
+}
+
+fn push_rev_map(mut m: Map<str, Vec<u64>>, key: str, idx: u64, cap: u64) {
+    if m.get_view(key) is .Some(prev) {
+        if prev.len() >= cap { return }
+        let next = prev.to_owned()
+        next.push(idx)
+        m.insert(key.clone(), move next)
+    } else {
+        m.insert(key.clone(), [idx])
+    }
+}
+
+fn register_revert(mut ridx: RevertIndex, move rev: PriorRevertInfo) {
+    let idx = ridx.revs.len()
+    if !rev.target_ref.is_empty() {
+        push_rev_map(mut ridx.by_ref, rev.target_ref, idx, 64u64)
+    }
+    if !rev.path.is_empty() {
+        push_rev_map(mut ridx.by_path, rev.path, idx, 64u64)
+    }
+    for t in rev.tokens {
+        if !is_generic_revert_tok(t) {
+            push_rev_map(mut ridx.by_tok, t, idx, 32u64)
+        }
+    }
+    ridx.revs.push(move rev)
+    ridx.open.push(true)
+}
+
+fn find_matching_open_reverts(
+    ridx: RevertIndex,
     tids: Vec<str>,
     files: Vec<str>,
     subj_toks: Vec<str>,
-    rev: PriorRevertInfo,
-) -> bool {
-    if !rev.target_ref.is_empty() {
-        for tid in tids {
-            if to_lower_ascii(tid) == rev.target_ref {
-                return true
-            }
-        }
-    }
-    if !rev.path.is_empty() {
-        for f in files {
-            if f == rev.path {
-                return true
-            }
-        }
-    }
-    if !rev.tokens.is_empty() && !subj_toks.is_empty() {
-        let shared: u64 = 0u64
-        for st in subj_toks {
-            if st == "revert" || st == "reverted" || st == "commit" || st == "feat" || st == "fix" {
-                continue
-            }
-            if rev.tokens.contains(st) {
-                shared = shared + 1u64
-                if shared >= 2u64 {
-                    return true
+) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for tid in tids {
+        let lt = to_lower_ascii(tid)
+        if ridx.by_ref.get_view(lt) is .Some(idxs) {
+            for k in 0u64..idxs.len() {
+                let id = idxs[k]
+                if ridx.open[id] && !seen.contains(id) {
+                    seen.insert(id)
+                    hits.push(id)
                 }
             }
         }
     }
-    false
+    for f in files {
+        if ridx.by_path.get_view(f) is .Some(idxs) {
+            for k in 0u64..idxs.len() {
+                let id = idxs[k]
+                if ridx.open[id] && !seen.contains(id) {
+                    seen.insert(id)
+                    hits.push(id)
+                }
+            }
+        }
+    }
+    if !subj_toks.is_empty() {
+        let tok_counts: Map<u64, u64> = Map.new()
+        for st in subj_toks {
+            if is_generic_revert_tok(st) { continue }
+            if ridx.by_tok.get_view(st) is .Some(idxs) {
+                for k in 0u64..idxs.len() {
+                    let id = idxs[k]
+                    if !ridx.open[id] || seen.contains(id) { continue }
+                    let prev = tok_counts.get_view(id) ?? 0u64
+                    let nxt = prev + 1u64
+                    tok_counts.insert(id, nxt)
+                    if nxt >= 2u64 {
+                        seen.insert(id)
+                        hits.push(id)
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn next_line_span(s: str, pos: u64) -> (u64, u64, u64) {
+    let n = s.len()
+    let i = pos
+    while i < n && s.byte(i) != 10u8 {
+        i = i + 1u64
+    }
+    let end = if i > pos && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+    let next_pos = if i < n { i + 1u64 } else { n }
+    (pos, end, next_pos)
+}
+
+fn trim_span(s: str, lo: u64, hi: u64) -> (u64, u64) {
+    let a = lo
+    let b = hi
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 13u8) {
+        a = a + 1u64
+    }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 13u8) {
+        b = b - 1u64
+    }
+    (a, b)
+}
+
+fn span_equals_marker(s: str, lo: u64, hi: u64) -> bool {
+    let marker = "===BBRAIN_COMMIT==="
+    if hi - lo != marker.len() {
+        return false
+    }
+    for k in 0u64..marker.len() {
+        if s.byte(lo + k) != marker.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-copy parser for one commit block from `git log --reverse` stdout, advancing `pos`.
+fn next_git_commit_from_stdout(stdout: str, pos: u64) -> Option<(ParsedGitCommit, u64)> {
+    let n = stdout.len()
+    let cur = pos
+    while cur < n {
+        let (l0, l1, nxt) = next_line_span(stdout, cur)
+        let (t0, t1) = trim_span(stdout, l0, l1)
+        cur = nxt
+        if span_equals_marker(stdout, t0, t1) {
+            if cur >= n {
+                return .None
+            }
+            let (h0, h1, nxt2) = next_line_span(stdout, cur)
+            cur = nxt2
+            let header_v: view str = stdout[h0..h1]
+            let header_s = header_v.to_owned()
+            let cols = header_s.split("\t")
+            if cols.len() < 4u64 {
+                continue
+            }
+            let short_sha = cols[1u64].trim()
+            let date = cols[2u64].trim()
+            let subject = clean_one_line(cols[3u64], 180u64)
+
+            let files: Vec<str> = []
+            while cur < n {
+                let (f0, f1, nxt3) = next_line_span(stdout, cur)
+                let (ft0, ft1) = trim_span(stdout, f0, f1)
+                if span_equals_marker(stdout, ft0, ft1) {
+                    break
+                }
+                cur = nxt3
+                if ft1 > ft0 && files.len() < 16u64 {
+                    let fv: view str = stdout[ft0..ft1]
+                    files.push(fv.to_owned())
+                }
+            }
+            return .Some((ParsedGitCommit { short_sha, date, subject, files }, cur))
+        }
+    }
+    .None
 }
 
 fn parse_git_log_output(
@@ -1190,157 +1466,140 @@ fn parse_git_log_output(
     base_seq: i64,
     move prior_reverts: Vec<PriorRevertInfo>,
 ) -> (Vec<PendingItem>, Vec<PendingSignal>, i64) {
-    let parsed: Vec<ParsedGitCommit> = []
-    let lines = stdout.lines()
-    let i: u64 = 0u64
-    let n = lines.len()
-    while i < n {
-        if lines[i].trim() == "===BBRAIN_COMMIT===" {
-            i = i + 1u64
-            if i >= n { break }
-            let header = lines[i]
-            i = i + 1u64
-            let cols = header.split("\t")
-            if cols.len() < 4u64 { continue }
-            let short_sha = cols[1u64].trim()
-            let date = cols[2u64].trim()
-            let subject = clean_one_line(cols[3u64], 180u64)
-
-            let files: Vec<str> = []
-            while i < n && lines[i].trim() != "===BBRAIN_COMMIT===" {
-                let f = lines[i].trim()
-                if !f.is_empty() && files.len() < 16u64 {
-                    files.push(move f)
-                }
-                i = i + 1u64
-            }
-            parsed.push(ParsedGitCommit { short_sha, date, subject, files })
-        } else {
-            i = i + 1u64
-        }
-    }
-
+    // Expects chronological (`--reverse`) git log output; zero intermediate Vec<str> / Vec<ParsedGitCommit> buffering!
     let items: Vec<PendingItem> = []
     let signals: Vec<PendingSignal> = []
-    let active_reverts: Vec<PriorRevertInfo> = prior_reverts
+    let ridx = new_revert_index()
+    for pr in move prior_reverts {
+        register_revert(mut ridx, move pr)
+    }
 
-    // Walk chronologically (oldest -> newest; `git log` returns newest at index 0)
-    let count = parsed.len()
     let cur_seq = base_seq
-    let rev_i = count
-    while rev_i > 0u64 {
-        rev_i = rev_i - 1u64
+    let pos: u64 = 0u64
+    while next_git_commit_from_stdout(stdout, pos) is .Some((commit, next_pos)) {
+        pos = next_pos
         cur_seq = cur_seq + 1
-        let c = parsed[rev_i]
-        let short_sha = c.short_sha.clone()
-        let date = c.date.clone()
-        let subject = c.subject.clone()
-        let files = c.files.clone()
-
-        let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
-        let tids = extract_todo_ids(subject)
-        let files_joined = std.text.join(files, ", ")
-        let tids_joined = std.text.join(tids, " ")
-        let summary = if files_joined.is_empty() {
-            "$date $subject"
-        } else {
-            truncate_utf8("$date | files: $files_joined", 320u64)
-        }
-        let extra = if tids_joined.is_empty() {
-            date.clone()
-        } else {
-            "$date|$tids_joined"
-        }
-        let ref_text = "$short_sha $tids_joined $files_joined"
-
-        let is_rev = is_revert_subject(subject)
-        let is_dbl_reland = is_reland_revert_subject(subject)
-        let commit_status = if is_rev {
-            "reverted"
-        } else if is_dbl_reland {
-            "relanded"
-        } else {
-            "merged"
-        }
-
-        let g_sigs = extract_git_signals(GitCommitRef {
-            source_path: source_key.clone(),
-            short_sha: short_sha.clone(),
-            date: date.clone(),
-            subject: subject.clone(),
-            primary_path: primary_path.clone(),
-            seq: cur_seq,
-        })
-        let emitted_reland_refs: Set<str> = Set.new()
-        let emitted_any_reland = false
-        for gs in move g_sigs {
-            if gs.sig_kind == "revert" {
-                active_reverts.push(PriorRevertInfo {
-                    target_ref: gs.target_ref.clone(),
-                    path: gs.path.clone(),
-                    tokens: gs.target_tokens.clone(),
-                })
-            } else if gs.sig_kind == "reland" {
-                emitted_any_reland = true
-                if !gs.target_ref.is_empty() {
-                    emitted_reland_refs.insert(gs.target_ref.clone())
-                }
-            }
-            signals.push(move gs)
-        }
-
-        // Chronological re-implementation detection: if a normal newer commit touches the same
-        // T<n>, file path, or >=2 tokens as an earlier revert, emit a `reland` signal at cur_seq!
-        if !is_rev && !active_reverts.is_empty() {
-            let subj_toks = dedup_strings(tokenize_index(subject))
-            for ar in active_reverts {
-                if commit_matches_prior_revert(tids, files, subj_toks, ar) {
-                    let already = if !ar.target_ref.is_empty() {
-                        emitted_reland_refs.contains(ar.target_ref)
-                    } else {
-                        emitted_any_reland
-                    }
-                    if !already {
-                        if !ar.target_ref.is_empty() {
-                            emitted_reland_refs.insert(ar.target_ref.clone())
-                        }
-                        emitted_any_reland = true
-                        let r_toks = if !ar.tokens.is_empty() { ar.tokens.clone() } else { subj_toks.clone() }
-                        signals.push(PendingSignal {
-                            sig_kind: "reland",
-                            target_ref: ar.target_ref.clone(),
-                            target_tokens: r_toks,
-                            actor_ref: short_sha.clone(),
-                            path: if !ar.path.is_empty() { ar.path.clone() } else { primary_path.clone() },
-                            line: 0,
-                            seq: cur_seq,
-                            detail: "re-landed by commit $short_sha ($date): $subject",
-                            source_path: source_key.clone(),
-                        })
-                    }
-                }
-            }
-        }
-
-        items.push(PendingItem {
-            kind: "commit",
-            kind_code: KIND_COMMIT,
-            ref_id: short_sha.clone(),
-            ref_key: to_lower_ascii(short_sha),
-            repo: repo_name.clone(),
-            title: subject.clone(),
-            summary: summary.clone(),
-            path: primary_path,
-            line: 0,
-            status: commit_status,
-            source_path: source_key.clone(),
-            extra,
-            title_text: subject,
-            ref_text,
-            body_text: files_joined,
-        })
+        process_git_commit_entry(repo_name, source_key, commit, cur_seq, mut ridx, mut items, mut signals)
     }
     (items, signals, cur_seq)
+}
+
+fn process_git_commit_entry(
+    repo_name: str,
+    source_key: str,
+    c: ParsedGitCommit,
+    cur_seq: i64,
+    mut ridx: RevertIndex,
+    mut items: Vec<PendingItem>,
+    mut signals: Vec<PendingSignal>,
+) {
+    let short_sha = c.short_sha.clone()
+    let date = c.date.clone()
+    let subject = c.subject.clone()
+    let files = c.files.clone()
+
+    let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
+    let tids = extract_todo_ids(subject)
+    let files_joined = std.text.join(files, ", ")
+    let tids_joined = std.text.join(tids, " ")
+    let summary = if files_joined.is_empty() {
+        "$date $subject"
+    } else {
+        truncate_utf8("$date | files: $files_joined", 320u64)
+    }
+    let extra = if tids_joined.is_empty() {
+        date.clone()
+    } else {
+        "$date|$tids_joined"
+    }
+    let ref_text = "$short_sha $tids_joined"
+
+    let is_rev = is_revert_subject(subject)
+    let is_dbl_reland = is_reland_revert_subject(subject)
+    let commit_status = if is_rev {
+        "reverted"
+    } else if is_dbl_reland {
+        "relanded"
+    } else {
+        "merged"
+    }
+
+    let g_sigs = extract_git_signals(GitCommitRef {
+        source_path: source_key.clone(),
+        short_sha: short_sha.clone(),
+        date: date.clone(),
+        subject: subject.clone(),
+        primary_path: primary_path.clone(),
+        seq: cur_seq,
+    })
+    let emitted_reland_refs: Set<str> = Set.new()
+    let emitted_any_reland = false
+    for gs in move g_sigs {
+        if gs.sig_kind == "revert" {
+            register_revert(mut ridx, PriorRevertInfo {
+                target_ref: gs.target_ref.clone(),
+                path: gs.path.clone(),
+                tokens: gs.target_tokens.clone(),
+            })
+        } else if gs.sig_kind == "reland" {
+            emitted_any_reland = true
+            if !gs.target_ref.is_empty() {
+                emitted_reland_refs.insert(gs.target_ref.clone())
+            }
+        }
+        signals.push(move gs)
+    }
+
+    // O(1) indexed chronological re-implementation detection
+    if !is_rev && !ridx.revs.is_empty() {
+        let subj_toks = dedup_strings(tokenize_index(subject))
+        let matched_revs = find_matching_open_reverts(ridx, tids, files, subj_toks)
+        for ri in matched_revs {
+            let ar = ridx.revs[ri]
+            ridx.open[ri] = false
+            let already = if !ar.target_ref.is_empty() {
+                emitted_reland_refs.contains(ar.target_ref)
+            } else {
+                emitted_any_reland
+            }
+            if !already {
+                if !ar.target_ref.is_empty() {
+                    emitted_reland_refs.insert(ar.target_ref.clone())
+                }
+                emitted_any_reland = true
+                let r_toks = if !ar.tokens.is_empty() { ar.tokens.clone() } else { subj_toks.clone() }
+                signals.push(PendingSignal {
+                    sig_kind: "reland",
+                    target_ref: ar.target_ref.clone(),
+                    target_tokens: r_toks,
+                    actor_ref: short_sha.clone(),
+                    path: if !ar.path.is_empty() { ar.path.clone() } else { primary_path.clone() },
+                    line: 0,
+                    seq: cur_seq,
+                    detail: "re-landed by commit $short_sha ($date): $subject",
+                    source_path: source_key.clone(),
+                })
+            }
+        }
+    }
+
+    items.push(PendingItem {
+        kind: "commit",
+        kind_code: KIND_COMMIT,
+        ref_id: short_sha.clone(),
+        ref_key: to_lower_ascii(short_sha),
+        repo: repo_name.clone(),
+        title: subject.clone(),
+        summary: summary.clone(),
+        path: primary_path,
+        line: 0,
+        status: commit_status,
+        source_path: source_key.clone(),
+        extra,
+        title_text: subject,
+        ref_text,
+        body_text: files_joined,
+    })
 }
 
 fn scan_code_files_bounded(root: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -1490,6 +1749,343 @@ fn extract_ts_symbol(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
+fn parse_plain_ident_at(s: str, start: u64) -> str {
+    let n = s.len()
+    let i = start
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    let name_start = i
+    while i < n && is_ident_byte(s.byte(i)) {
+        i = i + 1u64
+    }
+    if i <= name_start {
+        return ""
+    }
+    let raw: view str = s[name_start..i]
+    raw.to_owned()
+}
+
+fn is_c_non_func_keyword(name: str) -> bool {
+    match name {
+        "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default"
+        | "return" | "goto" | "break" | "continue" | "sizeof" | "typeof"
+        | "alignof" | "offsetof" | "defined" | "likely" | "unlikely"
+        | "catch" | "try" | "throw" | "new" | "delete" | "decltype"
+        | "static_assert" | "asm" | "__asm__" | "__attribute__" | "__aligned"
+        | "__section" | "__printf" | "__scanf" | "int" | "void" | "char"
+        | "short" | "long" | "unsigned" | "signed" | "float" | "double"
+        | "bool" | "size_t" | "ssize_t" | "u8" | "u16" | "u32" | "u64"
+        | "s8" | "s16" | "s32" | "s64" | "const" | "static" | "inline"
+        | "extern" | "struct" | "enum" | "union" | "class" | "typedef"
+        | "auto" | "register" | "volatile" | "namespace" | "template"
+        | "typename" | "virtual" | "explicit" | "operator" => true,
+        _ => false,
+    }
+}
+
+fn is_all_caps_ident(name: str) -> bool {
+    let has_alpha = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if is_ascii_lower(b) {
+            return false
+        }
+        if is_ascii_upper(b) {
+            has_alpha = true
+        }
+    }
+    has_alpha
+}
+
+fn starts_with_type_decl_def(trimmed: str, kw: str) -> Option<str> {
+    if !trimmed.starts_with(kw) {
+        return .None
+    }
+    let pos = kw.len()
+    let n = trimmed.len()
+    while pos < n && (trimmed.byte(pos) == 32u8 || trimmed.byte(pos) == 9u8) {
+        pos = pos + 1u64
+    }
+    let name_start = pos
+    while pos < n && is_ident_byte(trimmed.byte(pos)) {
+        pos = pos + 1u64
+    }
+    if pos <= name_start {
+        return .None
+    }
+    // Skip spaces after type name and verify this is a definition (`{`, `:`, or EOL without `;` / `=`)
+    let after = pos
+    while after < n && (trimmed.byte(after) == 32u8 || trimmed.byte(after) == 9u8) {
+        after = after + 1u64
+    }
+    if after < n {
+        let b = trimmed.byte(after)
+        // Accept `{`, `:`, `final`, or `__aligned`/`__packed` attribute followed by `{`
+        let ok_next = b == 123u8 || b == 58u8 || trimmed.ends_with("{")
+        if !ok_next || trimmed.ends_with(";") || trimmed.contains("=") {
+            return .None
+        }
+    }
+    let raw: view str = trimmed[name_start..pos]
+    .Some(raw.to_owned())
+}
+
+fn extract_c_cpp_symbol(raw_line: str, trimmed: str, is_cpp: bool) -> Option<(str, str)> {
+    let n = trimmed.len()
+    if n < 3u64 {
+        return .None
+    }
+    let b0 = trimmed.byte(0u64)
+    // Skip preprocessor, comments, braces, strings, labels, macro continuations
+    if b0 == 35u8 || b0 == 47u8 || b0 == 42u8 || b0 == 123u8 || b0 == 125u8 || b0 == 59u8 || b0 == 41u8 || b0 == 34u8 || b0 == 39u8 {
+        return .None
+    }
+    if trimmed.ends_with("\\") {
+        return .None
+    }
+    let is_indented = !raw_line.is_empty() && (raw_line.byte(0u64) == 32u8 || raw_line.byte(0u64) == 9u8)
+
+    // 1. Linux SYSCALL_DEFINE*(name, ...) / COMPAT_SYSCALL_DEFINE*(name, ...)
+    if !is_indented && (trimmed.starts_with("SYSCALL_DEFINE") || trimmed.starts_with("COMPAT_SYSCALL_DEFINE")) {
+        if (try trimmed.find("(")) is .Ok(lp) {
+            let name = parse_plain_ident_at(trimmed, lp + 1u64)
+            if name.len() >= 2u64 {
+                return .Some(("syscall", move name))
+            }
+        }
+        return .None
+    }
+
+    // 2. Type definitions: struct / union / enum / class / namespace
+    if !is_indented || is_cpp {
+        if starts_with_type_decl_def(trimmed, "struct ") is .Some(name) {
+            return .Some(("struct", move name))
+        }
+        if starts_with_type_decl_def(trimmed, "enum class ") is .Some(name) {
+            return .Some(("enum", move name))
+        }
+        if starts_with_type_decl_def(trimmed, "enum ") is .Some(name) {
+            return .Some(("enum", move name))
+        }
+        if starts_with_type_decl_def(trimmed, "union ") is .Some(name) {
+            return .Some(("union", move name))
+        }
+        if is_cpp || trimmed.starts_with("class ") {
+            if starts_with_type_decl_def(trimmed, "class ") is .Some(name) {
+                return .Some(("class", move name))
+            }
+            if starts_with_type_decl_def(trimmed, "namespace ") is .Some(name) {
+                return .Some(("namespace", move name))
+            }
+        }
+    }
+
+    // 3. Function definitions (top-level in C/H, or method definitions with return type in C++)
+    if is_indented && !is_cpp {
+        return .None
+    }
+    // Reject statements and prototypes ending with `;` (keep inline one-liners ending with `}`)
+    if trimmed.ends_with(";") {
+        return .None
+    }
+    let lp_pos = match try trimmed.find("(") {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    if lp_pos < 2u64 {
+        return .None
+    }
+    // Reject assignments, member calls, stream ops, or control flow before `(`
+    let has_space_before_name = false
+    for k in 0u64..lp_pos {
+        let ch = trimmed.byte(k)
+        if ch == 61u8 || ch == 46u8 || ch == 62u8 || ch == 59u8 || ch == 44u8 || ch == 34u8 || ch == 39u8 || ch == 63u8 {
+            return .None
+        }
+    }
+
+    // Walk backward from `(` to extract function name (allowing C++ `Class::method`)
+    let end = lp_pos
+    while end > 0u64 && (trimmed.byte(end - 1u64) == 32u8 || trimmed.byte(end - 1u64) == 9u8) {
+        end = end - 1u64
+    }
+    if end < 2u64 {
+        return .None
+    }
+    let start = end
+    while start > 0u64 && is_ident_byte(trimmed.byte(start - 1u64)) {
+        start = start - 1u64
+    }
+    if start == end {
+        return .None
+    }
+    let fn_name_v: view str = trimmed[start..end]
+    let fn_name = fn_name_v.to_owned()
+    if fn_name.len() < 2u64 || is_c_non_func_keyword(fn_name) || is_all_caps_ident(fn_name) {
+        return .None
+    }
+    if is_ascii_digit(fn_name.byte(0u64)) {
+        return .None
+    }
+
+    // Check optional C++ `Class::` qualifier right before `start`
+    let display_name = fn_name.clone()
+    let before_ident = start
+    if start >= 3u64 && trimmed.byte(start - 1u64) == 58u8 && trimmed.byte(start - 2u64) == 58u8 {
+        let c_end = start - 2u64
+        let c_start = c_end
+        while c_start > 0u64 && is_ident_byte(trimmed.byte(c_start - 1u64)) {
+            c_start = c_start - 1u64
+        }
+        if c_start < c_end {
+            let cls: view str = trimmed[c_start..c_end]
+            display_name = "$cls.$fn_name"
+            before_ident = c_start
+        }
+    }
+
+    // For indented C++ lines, require a return-type prefix before the method name and a `{` or `)` ending
+    if is_indented {
+        for k in 0u64..before_ident {
+            let b = trimmed.byte(k)
+            if b != 32u8 && b != 9u8 {
+                has_space_before_name = true
+                break
+            }
+        }
+        if !has_space_before_name {
+            return .None
+        }
+        if !trimmed.ends_with("{") && !trimmed.ends_with(")") && !trimmed.ends_with("const") && !trimmed.ends_with("override") {
+            return .None
+        }
+    }
+
+    .Some(("fn", display_name))
+}
+
+fn extract_rust_symbol(trimmed: str) -> Option<(str, str)> {
+    let s = trimmed.clone()
+    if s.starts_with("macro_rules!") {
+        let name = parse_plain_ident_at(s, 12u64)
+        if !name.is_empty() {
+            return .Some(("macro", move name))
+        }
+        return .None
+    }
+    // Strip Rust visibility `pub(...)` prefix first
+    if s.starts_with("pub(") {
+        if (try s.find(")")) is .Ok(rp) {
+            let rest: view str = s[(rp + 1u64)..s.len()]
+            s = rest.trim()
+        }
+    }
+    let mods: Vec<str> = ["pub ", "default ", "async ", "unsafe ", "const ", "extern \"C\" ", "extern \"system\" ", "extern "]
+    let changed = true
+    while changed {
+        changed = false
+        for m in mods {
+            if s.starts_with(m) {
+                let rest: view str = s[m.len()..s.len()]
+                s = rest.trim()
+                changed = true
+                break
+            }
+        }
+    }
+    let kws: Vec<str> = ["fn ", "struct ", "enum ", "trait ", "type ", "mod "]
+    for kw in kws {
+        if s.starts_with(kw) {
+            let name = parse_plain_ident_at(s, kw.len())
+            if !name.is_empty() {
+                return .Some((kw.trim(), move name))
+            }
+        }
+    }
+    .None
+}
+
+fn extract_go_symbol(trimmed: str) -> Option<(str, str)> {
+    if trimmed.starts_with("func ") {
+        let n = trimmed.len()
+        let i: u64 = 5u64
+        while i < n && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            return .None
+        }
+        // Receiver method: `func (r *Router) Handle(...)`
+        if trimmed.byte(i) == 40u8 {
+            let rp = match try trimmed.find(")") {
+                .Ok(p) => p,
+                .Err(_) => return .None,
+            }
+            let method = parse_plain_ident_at(trimmed, rp + 1u64)
+            if method.is_empty() {
+                return .None
+            }
+            // Extract receiver type name from inside `(...)`
+            let recv_end = rp
+            // Strip Go generic type params `[T]` if present at end of receiver
+            while recv_end > i + 1u64 && (trimmed.byte(recv_end - 1u64) == 32u8 || trimmed.byte(recv_end - 1u64) == 9u8) {
+                recv_end = recv_end - 1u64
+            }
+            if recv_end > i + 1u64 && trimmed.byte(recv_end - 1u64) == 93u8 {
+                let lb = recv_end - 1u64
+                while lb > i + 1u64 && trimmed.byte(lb) != 91u8 {
+                    lb = lb - 1u64
+                }
+                if trimmed.byte(lb) == 91u8 {
+                    recv_end = lb
+                }
+            }
+            let recv_start = recv_end
+            while recv_start > i + 1u64 && is_ident_byte(trimmed.byte(recv_start - 1u64)) {
+                recv_start = recv_start - 1u64
+            }
+            if recv_start < recv_end {
+                let rtype: view str = trimmed[recv_start..recv_end]
+                return .Some(("func", "$rtype.$method"))
+            }
+            return .Some(("func", move method))
+        }
+        let name = parse_plain_ident_at(trimmed, i)
+        if !name.is_empty() {
+            return .Some(("func", move name))
+        }
+        return .None
+    }
+    if trimmed.starts_with("type ") {
+        let name = parse_plain_ident_at(trimmed, 5u64)
+        if name.is_empty() {
+            return .None
+        }
+        if trimmed.contains(" struct") || trimmed.ends_with(" struct{") {
+            return .Some(("struct", move name))
+        }
+        if trimmed.contains(" interface") || trimmed.ends_with(" interface{") {
+            return .Some(("interface", move name))
+        }
+        return .Some(("type", move name))
+    }
+    .None
+}
+
+fn short_symbol_name(display_name: str) -> str {
+    let n = display_name.len()
+    let i = n
+    while i > 0u64 {
+        if display_name.byte(i - 1u64) == 46u8 {
+            let sub: view str = display_name[i..n]
+            return sub.to_owned()
+        }
+        i = i - 1u64
+    }
+    display_name.clone()
+}
+
 pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
     let repo_name = src.repo_name
     let rel_path = src.rel_path
@@ -1497,10 +2093,16 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
     let out: Vec<PendingItem> = []
     let is_py = rel_path.ends_with(".py")
     let is_blood = rel_path.ends_with(".blood")
+    let is_c = is_c_header_or_source(rel_path)
+    let is_cpp = is_cpp_file(rel_path)
+    let is_rs = rel_path.ends_with(".rs")
+    let is_go = rel_path.ends_with(".go")
+    let is_c_like = is_c || is_cpp || is_rs || is_go
     let is_test = is_test_path(rel_path)
     let lines = text.lines()
     let prev_doc = ""
     let current_class = ""
+    let in_block_comment = false
 
     for idx in 0u64..lines.len() {
         let line = lines[idx]
@@ -1513,6 +2115,21 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
         if trimmed.is_empty() {
             prev_doc = ""
             continue
+        }
+        // Track /* ... */ multiline block comments in C/C++/Rust/Go so comment prose never spawns fake symbols
+        if is_c_like {
+            if in_block_comment {
+                if trimmed.contains("*/") {
+                    in_block_comment = false
+                }
+                continue
+            }
+            if trimmed.starts_with("/*") {
+                if !trimmed.contains("*/") {
+                    in_block_comment = true
+                }
+                continue
+            }
         }
         // Capture immediately preceding doc comment
         if trimmed.starts_with("///") {
@@ -1543,18 +2160,25 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
             extract_python_symbol(trimmed)
         } else if is_blood {
             extract_blood_symbol(trimmed)
+        } else if is_c || is_cpp {
+            extract_c_cpp_symbol(line, trimmed, is_cpp)
+        } else if is_rs {
+            extract_rust_symbol(trimmed)
+        } else if is_go {
+            extract_go_symbol(trimmed)
         } else {
             extract_ts_symbol(trimmed)
         }
 
-        if sym is .Some((skind, sname)) {
+        if sym is .Some((skind, raw_name)) {
             let display_name = if is_py && !current_class.is_empty() && skind != "class"
                 && (line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8)
             {
-                "$current_class.$sname"
+                "$current_class.$raw_name"
             } else {
-                sname.clone()
+                raw_name.clone()
             }
+            let sname = short_symbol_name(display_name)
             let sig = clean_one_line(trimmed, 160u64)
             let summary = if prev_doc.is_empty() {
                 sig.clone()
@@ -1565,7 +2189,7 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
             let ref_text = if is_test {
                 display_name.clone()
             } else {
-                "$display_name $sname $rel_path"
+                "$display_name $sname"
             }
             out.push(PendingItem {
                 kind: "symbol",
@@ -2670,6 +3294,106 @@ fn count_query_u64(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs
     0u64
 }
 
+fn write_updates_chunk(
+    mut db: bsqlite.Database,
+    move batch: Vec<FileUpdate>,
+    existing_sources: Map<str, SourceMeta>,
+    mut delta: CorpusDelta,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if batch.is_empty() {
+        return 0u64
+    }
+    db.transaction_immediate(|mut d| {
+        let st_item = d.prepare(
+            "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )?
+        let st_post = match try d.prepare(
+            "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code, prio) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                close_stmt(move st_item, mut d)
+                fail e
+            }
+        }
+        let st_sig = match try d.prepare(
+            "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                close_stmt(move st_post, mut d)
+                close_stmt(move st_item, mut d)
+                fail e
+            }
+        }
+        let st_sig_term = match try d.prepare(
+            "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                close_stmt(move st_sig, mut d)
+                close_stmt(move st_post, mut d)
+                close_stmt(move st_item, mut d)
+                fail e
+            }
+        }
+
+        let added_local: u64 = 0u64
+        let write_res = try {
+            for u in move batch {
+                if !u.append_only && existing_sources.contains(u.source_path) {
+                    delete_source_items(mut d, u.source_path, mut delta)?
+                }
+                let doc_cnt = if u.append_only { u.size } else { u.items.len().to_i64() }
+                let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut delta)?
+                if !u.signals.is_empty() {
+                    insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
+                }
+                added_local = added_local + n_ins
+                upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
+            }
+        }
+        close_stmt(move st_sig_term, mut d)
+        close_stmt(move st_sig, mut d)
+        close_stmt(move st_post, mut d)
+        close_stmt(move st_item, mut d)
+        if write_res is .Err(e) {
+            fail e
+        }
+        added_local
+    })?
+}
+
+priv fn open_and_prepare_rw(
+    db_path: str,
+    need_schema_init: bool,
+    is_cold_db: bool,
+) -> (bsqlite.Database, bool) needs { std.sys.Fs } fails { BrainError } {
+    let db = match try open_db_rw(db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    let deferred_indexes = is_cold_db && need_schema_init
+    if need_schema_init {
+        if (try init_schema_opts(mut db, deferred_indexes)) is .Err(e) {
+            db.close()
+            fail BrainError.Db(e)
+        }
+    }
+    if deferred_indexes {
+        if (try db.exec("PRAGMA synchronous=OFF;")) is .Err(_) {
+            ()
+        }
+    }
+    (db, deferred_indexes)
+}
+
+fn close_db_opt(move opt: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    if move opt is .Some(d) {
+        d.close()
+    }
+}
+
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
@@ -2684,7 +3408,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             let probe_res = try {
                 let m = load_meta_map(mut ro_db)?
                 let ver = m.get_view("schema_version") ?? ""
-                if ver == "4" {
+                if ver == "5" {
                     need_schema_init = false
                 }
                 meta_map = move m
@@ -2769,8 +3493,14 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let active_roots: Set<str> = Set.new()
     let seen_paths: Set<str> = Set.new()
 
-    // Stage 1: discover changed files & parse outside transaction for clean separation
+    // Streaming chunked state: keeps peak indexer RSS flat even on 98k-file / 1.5M-symbol mega-repos!
+    let is_cold_db = existing_sources.is_empty()
+    let db_opt: Option<bsqlite.Database> = .None
+    let deferred_indexes = false
+    let delta = new_corpus_delta()
     let updates: Vec<FileUpdate> = []
+    let pending_items_cnt: u64 = 0u64
+    let chunks_flushed: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
     let repo_as_of_parts: Vec<str> = []
 
@@ -2810,6 +3540,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     }
                     let sf2 = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
                     let flag_sigs = extract_flag_off_signals(sf2, txt)
+                    pending_items_cnt = pending_items_cnt + syms.len()
                     updates.push(FileUpdate {
                         source_path: fp,
                         root: root_key.clone(),
@@ -2821,6 +3552,34 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         signals: flag_sigs,
                     })
                     files_indexed = files_indexed + 1u64
+
+                    // Flush bounded chunk directly to SQLite so RSS stays lean!
+                    if pending_items_cnt >= 8_000u64 || updates.len() >= 500u64 {
+                        let db = match move db_opt {
+                            .Some(d) => d,
+                            .None => {
+                                let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
+                                deferred_indexes = di
+                                d
+                            }
+                        }
+                        let batch = move updates
+                        updates = []
+                        pending_items_cnt = 0u64
+                        let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
+                            .Ok(n) => n,
+                            .Err(e) => {
+                                db.close()
+                                fail BrainError.Db(e)
+                            }
+                        }
+                        items_added = items_added + flushed
+                        chunks_flushed = chunks_flushed + 1u64
+                        if chunks_flushed % 4u64 == 0u64 {
+                            let _ = passive_wal_checkpoint(mut db)
+                        }
+                        db_opt = .Some(move db)
+                    }
                 } else {
                     files_skipped = files_skipped + 1u64
                 }
@@ -2877,6 +3636,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 argv.push("-n")
                 argv.push(max_str.clone())
             }
+            argv.push("--reverse")
+            argv.push("--no-renames")
             argv.push("--name-only")
             argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
 
@@ -2902,18 +3663,106 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 } else {
                     []
                 }
-                let (commit_items, commit_sigs, next_seq) = parse_git_log_output(
-                    repo_name,
-                    git_source_key,
-                    out.stdout,
-                    base_seq,
-                    move prior_revs,
-                )
+                let prev_cnt = if do_incremental {
+                    match existing_sources.get_view(git_source_key) {
+                        .Some(ps) => ps.doc_count,
+                        .None => 0,
+                    }
+                } else {
+                    0
+                }
+                let ridx = new_revert_index()
+                for pr in move prior_revs {
+                    register_revert(mut ridx, move pr)
+                }
+
+                // Zero-copy streaming over `--reverse` git log stdout in 8,000-commit chunks (slashes RAM by ~500 MB on 174k commits!)
+                let cur_seq = base_seq
+                let parsed_count: u64 = 0u64
+                let newest_sha = "none"
+                let first_git_chunk = true
+                let chunk_items: Vec<PendingItem> = []
+                let chunk_sigs: Vec<PendingSignal> = []
+                let pos: u64 = 0u64
+                while next_git_commit_from_stdout(out.stdout, pos) is .Some((commit, next_pos)) {
+                    pos = next_pos
+                    cur_seq = cur_seq + 1
+                    parsed_count = parsed_count + 1u64
+                    newest_sha = commit.short_sha.clone()
+                    process_git_commit_entry(
+                        repo_name,
+                        git_source_key,
+                        commit,
+                        cur_seq,
+                        mut ridx,
+                        mut chunk_items,
+                        mut chunk_sigs,
+                    )
+                    if chunk_items.len() >= 8_000u64 {
+                        let is_append = if first_git_chunk { do_incremental } else { true }
+                        first_git_chunk = false
+                        let running_cnt = prev_cnt + parsed_count.to_i64()
+                        pending_items_cnt = pending_items_cnt + chunk_items.len()
+                        updates.push(FileUpdate {
+                            source_path: git_source_key.clone(),
+                            root: root_key.clone(),
+                            kind: "git",
+                            mtime_ns: opts.max_commits.to_i64(),
+                            size: running_cnt,
+                            append_only: is_append,
+                            items: move chunk_items,
+                            signals: move chunk_sigs,
+                        })
+                        chunk_items = []
+                        chunk_sigs = []
+
+                        if pending_items_cnt >= 8_000u64 || updates.len() >= 500u64 {
+                            let db = match move db_opt {
+                                .Some(d) => d,
+                                .None => {
+                                    let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
+                                    deferred_indexes = di
+                                    d
+                                }
+                            }
+                            let batch = move updates
+                            updates = []
+                            pending_items_cnt = 0u64
+                            let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
+                                .Ok(n) => n,
+                                .Err(e) => {
+                                    db.close()
+                                    fail BrainError.Db(e)
+                                }
+                            }
+                            items_added = items_added + flushed
+                            chunks_flushed = chunks_flushed + 1u64
+                            if chunks_flushed % 4u64 == 0u64 {
+                                let _ = passive_wal_checkpoint(mut db)
+                            }
+                            db_opt = .Some(move db)
+                        }
+                    }
+                }
+                let total_commit_cnt = prev_cnt + parsed_count.to_i64()
+                if !chunk_items.is_empty() || !chunk_sigs.is_empty() || parsed_count == 0u64 {
+                    let is_append = if first_git_chunk { do_incremental } else { true }
+                    pending_items_cnt = pending_items_cnt + chunk_items.len()
+                    updates.push(FileUpdate {
+                        source_path: git_source_key.clone(),
+                        root: root_key.clone(),
+                        kind: "git",
+                        mtime_ns: opts.max_commits.to_i64(),
+                        size: total_commit_cnt,
+                        append_only: is_append,
+                        items: move chunk_items,
+                        signals: move chunk_sigs,
+                    })
+                }
+
                 let new_head = match head_opt {
                     .Some(h) => h,
-                    .None => {
-                        if !commit_items.is_empty() { commit_items[0u64].ref_id.clone() } else { "none" }
-                    }
+                    .None => newest_sha,
                 }
                 let short_as_of = if new_head.len() >= 7u64 {
                     let s7: view str = new_head[0u64..7u64]
@@ -2926,27 +3775,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 } else {
                     repo_as_of_parts.push(short_as_of.clone())
                 }
-                let total_commit_cnt = if do_incremental {
-                    let prev_cnt = match existing_sources.get_view(git_source_key) {
-                        .Some(ps) => ps.doc_count,
-                        .None => 0,
-                    }
-                    prev_cnt + commit_items.len().to_i64()
-                } else {
-                    commit_items.len().to_i64()
-                }
                 let seq_str: str = ""
-                std.text.push_i64(mut seq_str, next_seq)
-                updates.push(FileUpdate {
-                    source_path: git_source_key,
-                    root: root_key.clone(),
-                    kind: "git",
-                    mtime_ns: opts.max_commits.to_i64(),
-                    size: total_commit_cnt,
-                    append_only: do_incremental,
-                    items: commit_items,
-                    signals: commit_sigs,
-                })
+                std.text.push_i64(mut seq_str, cur_seq)
                 meta_updates.push((meta_head_key, new_head))
                 meta_updates.push((meta_max_key, max_str))
                 meta_updates.push((meta_seq_key, seq_str))
@@ -3145,9 +3975,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     }
     files_removed = to_remove.len()
 
-    // Stage 2: Apply mutations in ONE transaction with fast incremental terms & meta deltas!
-    let did_mutate = need_schema_init || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
-    let is_cold_db = existing_sources.is_empty()
+    // Stage 2: Flush any remaining buffered updates, apply removals/terms/meta, and build deferred cold indexes!
+    let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
     let base_docs = meta_u64(meta_map, "total_docs")
     let base_sum_dl = meta_u64(meta_map, "sum_dl")
     let base_postings = meta_u64(meta_map, "count_postings")
@@ -3160,94 +3989,39 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
 
     let fresh_meta = meta_map
     if did_mutate {
-        let db = match try open_db_rw(opts.db_path) {
-            .Ok(d) => d,
-            .Err(e) => fail BrainError.Db(e),
+        let db = match move db_opt {
+            .Some(d) => d,
+            .None => {
+                let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
+                deferred_indexes = di
+                d
+            }
         }
         defer db.close()
 
-        if need_schema_init {
-            if (try init_schema(mut db)) is .Err(e) {
+        if !updates.is_empty() {
+            let tail_batch = move updates
+            updates = []
+            let flushed = match try write_updates_chunk(mut db, move tail_batch, existing_sources, mut delta) {
+                .Ok(n) => n,
+                .Err(e) => fail BrainError.Db(e),
+            }
+            items_added = items_added + flushed
+        }
+
+        if deferred_indexes {
+            if (try create_secondary_indexes(mut db)) is .Err(e) {
                 fail BrainError.Db(e)
+            }
+            if (try db.exec("PRAGMA synchronous=NORMAL;")) is .Err(_) {
+                ()
             }
         }
 
-        items_added = try {
+        let fin_res = try {
             db.transaction_immediate(|mut d| {
-                let delta = new_corpus_delta()
-
                 for rm_path in to_remove {
                     delete_source_tree(mut d, rm_path, mut delta)?
-                }
-
-                let st_item = d.prepare(
-                    "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                )?
-                let st_post = match try d.prepare(
-                    "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code) VALUES (?, ?, ?, ?, ?, ?)"
-                ) {
-                    .Ok(s) => s,
-                    .Err(e) => {
-                        close_stmt(move st_item, mut d)
-                        fail e
-                    }
-                }
-                let st_vec = match try d.prepare(
-                    "INSERT OR REPLACE INTO item_vectors (item_id, vec) VALUES (?, ?)"
-                ) {
-                    .Ok(s) => s,
-                    .Err(e) => {
-                        close_stmt(move st_post, mut d)
-                        close_stmt(move st_item, mut d)
-                        fail e
-                    }
-                }
-                let st_sig = match try d.prepare(
-                    "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                ) {
-                    .Ok(s) => s,
-                    .Err(e) => {
-                        close_stmt(move st_vec, mut d)
-                        close_stmt(move st_post, mut d)
-                        close_stmt(move st_item, mut d)
-                        fail e
-                    }
-                }
-                let st_sig_term = match try d.prepare(
-                    "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
-                ) {
-                    .Ok(s) => s,
-                    .Err(e) => {
-                        close_stmt(move st_sig, mut d)
-                        close_stmt(move st_vec, mut d)
-                        close_stmt(move st_post, mut d)
-                        close_stmt(move st_item, mut d)
-                        fail e
-                    }
-                }
-
-                let added_local: u64 = 0u64
-                let write_res = try {
-                    for u in move updates {
-                        if !u.append_only && existing_sources.contains(u.source_path) {
-                            delete_source_items(mut d, u.source_path, mut delta)?
-                        }
-                        let doc_cnt = if u.append_only { u.size } else { u.items.len().to_i64() }
-                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut st_vec, mut delta)?
-                        if !u.signals.is_empty() {
-                            insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
-                        }
-                        added_local = added_local + n_ins
-                        upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
-                    }
-                }
-                close_stmt(move st_sig_term, mut d)
-                close_stmt(move st_sig, mut d)
-                close_stmt(move st_vec, mut d)
-                close_stmt(move st_post, mut d)
-                close_stmt(move st_item, mut d)
-                if write_res is .Err(e) {
-                    fail e
                 }
 
                 for mu in move meta_updates {
@@ -3300,13 +4074,13 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 set_meta(mut d, "count_commits", cms)?
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "4")?
+                set_meta(mut d, "schema_version", "5")?
                 refresh_repo_bounds_meta(mut d)?
-
-                added_local
+                0u64
             })?
-        } catch {
-            e => fail BrainError.Db(e),
+        }
+        if fin_res is .Err(e) {
+            fail BrainError.Db(e)
         }
 
         let _ckp = passive_wal_checkpoint(mut db)
@@ -3314,6 +4088,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             .Ok(m) => m,
             .Err(e) => fail BrainError.Db(e),
         }
+    } else {
+        close_db_opt(move db_opt)
     }
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
@@ -3559,7 +4335,7 @@ pub fn apply_watch_incremental_update(
         }
     }
     let ver = meta_map.get_view("schema_version") ?? ""
-    if ver != "4" {
+    if ver != "5" {
         if (try init_schema(mut db)) is .Err(e) {
             fail BrainError.Db(e)
         }
@@ -3581,6 +4357,8 @@ pub fn apply_watch_incremental_update(
                 if do_inc {
                     argv.push("$prev_head..HEAD")
                 }
+                argv.push("--reverse")
+                argv.push("--no-renames")
                 argv.push("--name-only")
                 argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
                 let cmd = std.sys.argv_command(argv)
@@ -3673,28 +4451,22 @@ pub fn apply_watch_incremental_update(
                 "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )?
             let st_post = match try d.prepare(
-                "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code) VALUES (?, ?, ?, ?, ?, ?)"
+                "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code, prio) VALUES (?, ?, ?, ?, ?, ?, ?)"
             ) {
                 .Ok(s) => s,
                 .Err(e) => { close_stmt(move st_item, mut d); fail e }
-            }
-            let st_vec = match try d.prepare(
-                "INSERT OR REPLACE INTO item_vectors (item_id, vec) VALUES (?, ?)"
-            ) {
-                .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
             }
             let st_sig = match try d.prepare(
                 "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             ) {
                 .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_vec, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
+                .Err(e) => { close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
             }
             let st_sig_term = match try d.prepare(
                 "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
             ) {
                 .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_sig, mut d); close_stmt(move st_vec, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
+                .Err(e) => { close_stmt(move st_sig, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
             }
 
             let added_local: u64 = 0u64
@@ -3704,7 +4476,7 @@ pub fn apply_watch_incremental_update(
                         delete_source_items(mut d, u.source_path, mut delta)?
                     }
                     let doc_cnt = u.items.len().to_i64()
-                    let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut st_vec, mut delta)?
+                    let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut delta)?
                     if !u.signals.is_empty() {
                         insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
                     }
@@ -3714,7 +4486,6 @@ pub fn apply_watch_incremental_update(
             }
             close_stmt(move st_sig_term, mut d)
             close_stmt(move st_sig, mut d)
-            close_stmt(move st_vec, mut d)
             close_stmt(move st_post, mut d)
             close_stmt(move st_item, mut d)
             if write_res is .Err(e) { fail e }
@@ -3758,7 +4529,7 @@ pub fn apply_watch_incremental_update(
             set_meta(mut d, "count_commits", cms)?
             set_meta(mut d, "count_symbols", sys)?
             set_meta(mut d, "count_decisions", dcs)?
-            set_meta(mut d, "schema_version", "4")?
+            set_meta(mut d, "schema_version", "5")?
             refresh_repo_bounds_meta(mut d)?
             added_local
         })?

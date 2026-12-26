@@ -189,13 +189,36 @@ struct IdScore {
     exact_hit: bool,
 }
 
-fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str, bool, bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+struct CorpusStats {
+    total_docs: f64,
+    avg_dl: f64,
+    as_of_sha: str,
+    has_v3: bool,
+    has_v4: bool,
+    has_v5: bool,
+    repo_bounds: str,
+}
+
+struct TokenDf {
+    tok: str,
+    df: u64,
+    idf: f64,
+}
+
+struct TruncatedToken {
+    tok: str,
+    idf: f64,
+    seen: Set<i64>,
+}
+
+fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds')")?
     let total_docs: f64 = 1.0
     let avg_dl: f64 = 12.0
     let as_of_sha = "no-git"
     let has_v3 = false
     let has_v4 = false
+    let has_v5 = false
     let repo_bounds = ""
     for i in 0u64..rows.len() {
         let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -211,7 +234,11 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str, bool, bool, st
         } else if k == "repo_bounds" {
             repo_bounds = move val
         } else if k == "schema_version" {
-            if val == "4" {
+            if val == "5" {
+                has_v3 = true
+                has_v4 = true
+                has_v5 = true
+            } else if val == "4" {
                 has_v3 = true
                 has_v4 = true
             } else if val == "3" {
@@ -220,7 +247,7 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> (f64, f64, str, bool, bool, st
         }
     }
     if avg_dl < 1.0 { avg_dl = 1.0 }
-    (total_docs, avg_dl, as_of_sha, has_v3, has_v4, repo_bounds)
+    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds }
 }
 
 fn scope_as_of_sha(as_of_sha: str, repo_filter: str) -> str {
@@ -820,19 +847,26 @@ fn bind_post_scope_params(
     tok: str,
     min_kind: i64,
     max_kind: i64,
+    prio: i64,
+    has_v5: bool,
     repo_scope: RepoScope,
 ) fails { bsqlite.Error } {
     st_post.bind(1u32, bsqlite.OwnedVal.text(tok))?
     st_post.bind(2u32, bsqlite.OwnedVal.Int(min_kind))?
     st_post.bind(3u32, bsqlite.OwnedVal.Int(max_kind))?
+    let next_idx: u32 = 4u32
+    if has_v5 {
+        st_post.bind(next_idx, bsqlite.OwnedVal.Int(prio))?
+        next_idx = next_idx + 1u32
+    }
     if repo_scope.active {
-        st_post.bind(4u32, bsqlite.OwnedVal.Int(repo_scope.min_id))?
-        st_post.bind(5u32, bsqlite.OwnedVal.Int(repo_scope.max_id))?
+        st_post.bind(next_idx, bsqlite.OwnedVal.Int(repo_scope.min_id))?
+        st_post.bind(next_idx + 1u32, bsqlite.OwnedVal.Int(repo_scope.max_id))?
         if !repo_scope.disjoint {
             if repo_scope.exact_single {
-                st_post.bind(6u32, bsqlite.OwnedVal.text(repo_scope.canonical_repo))?
+                st_post.bind(next_idx + 2u32, bsqlite.OwnedVal.text(repo_scope.canonical_repo))?
             } else {
-                st_post.bind(6u32, bsqlite.OwnedVal.text(repo_scope.filter_low))?
+                st_post.bind(next_idx + 2u32, bsqlite.OwnedVal.text(repo_scope.filter_low))?
             }
         }
     }
@@ -841,11 +875,23 @@ fn bind_post_scope_params(
 fn prepare_scoped_postings_stmt(
     mut db: bsqlite.Database,
     repo_scope: RepoScope,
+    has_v5: bool,
 ) -> bsqlite.Statement needs { std.sys.Fs } fails { bsqlite.Error } {
+    if has_v5 {
+        if !repo_scope.active {
+            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND prio = ?")?
+        }
+        if repo_scope.disjoint {
+            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND prio = ? AND item_id >= ? AND item_id <= ?")?
+        }
+        if repo_scope.exact_single {
+            return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND i.repo = ?")?
+        }
+        return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND lower(i.repo) = ?")?
+    }
     if !repo_scope.active {
         return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ?")?
     }
-    // Pure covering-index B-tree range seek when repo IDs are disjoint (ZERO `JOIN items`, <2 ms on 100k items!)
     if repo_scope.disjoint {
         return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND item_id >= ? AND item_id <= ?")?
     }
@@ -853,6 +899,12 @@ fn prepare_scoped_postings_stmt(
         return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.item_id >= ? AND p.item_id <= ? AND i.repo = ?")?
     }
     db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.item_id >= ? AND p.item_id <= ? AND lower(i.repo) = ?")?
+}
+
+fn prepare_probe_postings_stmt(
+    mut db: bsqlite.Database,
+) -> bsqlite.Statement needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.prepare("SELECT term, tf, field_mask, doc_len, kind_code FROM postings WHERE item_id = ?")?
 }
 
 fn prepare_scoped_ref_stmt(
@@ -868,21 +920,73 @@ fn prepare_scoped_ref_stmt(
     db.prepare("SELECT id, kind_code FROM items WHERE ref_key = ? AND lower(repo) = ? LIMIT 8")?
 }
 
-fn scan_postings_range(
+fn add_bm25_hit(
+    mut cands: Map<i64, CandAcc>,
+    item_id: i64,
+    tf: i64,
+    mask: i64,
+    doc_len: i64,
+    kcode: i64,
+    idf: f64,
+    avg_dl: f64,
+) {
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let tf_f = if tf > 0 { tf.to_f64() } else { 1.0 }
+    let dl_f = if doc_len > 0 { doc_len.to_f64() } else { 1.0 }
+    let denom = tf_f + k1 * (1.0 - b + b * (dl_f / avg_dl))
+    let bm25 = idf * ((tf_f * (k1 + 1.0)) / denom)
+
+    let has_title = (mask & FIELD_TITLE) != 0
+    let has_ref = (mask & FIELD_REF) != 0
+    let field_boost = if has_title && has_ref {
+        2.2
+    } else if has_title {
+        1.7
+    } else if has_ref {
+        1.5
+    } else {
+        1.0
+    }
+    let add_score = bm25 * field_boost
+    let tr_inc: u64 = if has_title || has_ref { 1u64 } else { 0u64 }
+
+    if cands.get_view(item_id) is .Some(prev) {
+        cands.insert(item_id, CandAcc {
+            score: prev.score + add_score,
+            matched_terms: prev.matched_terms + 1u64,
+            title_or_ref_hits: prev.title_or_ref_hits + tr_inc,
+            exact_hit: prev.exact_hit,
+            kind_code: kcode,
+        })
+    } else {
+        cands.insert(item_id, CandAcc {
+            score: add_score,
+            matched_terms: 1u64,
+            title_or_ref_hits: tr_inc,
+            exact_hit: false,
+            kind_code: kcode,
+        })
+    }
+}
+
+priv fn scan_postings_single_prio(
     mut db: bsqlite.Database,
     mut st_post: bsqlite.Statement,
     mut cands: Map<i64, CandAcc>,
+    mut seen_tok: Set<i64>,
+    record_seen: bool,
     tok: str,
     min_kind: i64,
     max_kind: i64,
+    prio: i64,
+    has_v5: bool,
     max_rows: u64,
     idf: f64,
     avg_dl: f64,
     repo_scope: RepoScope,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let k1: f64 = 1.2
-    let b: f64 = 0.75
-    bind_post_scope_params(mut st_post, tok, min_kind, max_kind, repo_scope)?
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    bind_post_scope_params(mut st_post, tok, min_kind, max_kind, prio, has_v5, repo_scope)?
     let scanned: u64 = 0u64
     while scanned < max_rows && st_post.step(mut db)? is .Row {
         scanned = scanned + 1u64
@@ -891,45 +995,80 @@ fn scan_postings_range(
         let mask = st_post.column(2u32)?.as_i64() ?? 1
         let doc_len = st_post.column(3u32)?.as_i64() ?? 10
         let kcode = st_post.column(4u32)?.as_i64() ?? 0
-
-        let tf_f = if tf > 0 { tf.to_f64() } else { 1.0 }
-        let dl_f = if doc_len > 0 { doc_len.to_f64() } else { 1.0 }
-        let denom = tf_f + k1 * (1.0 - b + b * (dl_f / avg_dl))
-        let bm25 = idf * ((tf_f * (k1 + 1.0)) / denom)
-
-        let has_title = (mask & FIELD_TITLE) != 0
-        let has_ref = (mask & FIELD_REF) != 0
-        let field_boost = if has_title && has_ref {
-            2.2
-        } else if has_title {
-            1.7
-        } else if has_ref {
-            1.5
-        } else {
-            1.0
+        if record_seen {
+            seen_tok.insert(item_id)
         }
-        let add_score = bm25 * field_boost
-        let tr_inc: u64 = if has_title || has_ref { 1u64 } else { 0u64 }
-
-        if cands.get_view(item_id) is .Some(prev) {
-            cands.insert(item_id, CandAcc {
-                score: prev.score + add_score,
-                matched_terms: prev.matched_terms + 1u64,
-                title_or_ref_hits: prev.title_or_ref_hits + tr_inc,
-                exact_hit: prev.exact_hit,
-                kind_code: kcode,
-            })
-        } else {
-            cands.insert(item_id, CandAcc {
-                score: add_score,
-                matched_terms: 1u64,
-                title_or_ref_hits: tr_inc,
-                exact_hit: false,
-                kind_code: kcode,
-            })
-        }
+        add_bm25_hit(mut cands, item_id, tf, mask, doc_len, kcode, idf, avg_dl)
     }
     st_post.reset(mut db)?
+    scanned
+}
+
+priv fn scan_postings_range(
+    mut db: bsqlite.Database,
+    mut st_post: bsqlite.Statement,
+    mut cands: Map<i64, CandAcc>,
+    mut seen_tok: Set<i64>,
+    record_seen: bool,
+    tok: str,
+    min_kind: i64,
+    max_kind: i64,
+    has_v5: bool,
+    max_rows: u64,
+    idf: f64,
+    avg_dl: f64,
+    repo_scope: RepoScope,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_v5 {
+        let sc = scan_postings_single_prio(
+            mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+            tok, min_kind, max_kind, 0, false, max_rows, idf, avg_dl, repo_scope,
+        )?
+        return sc >= max_rows
+    }
+    // Schema v5: scan `prio = 0` (title/ref hits!) FIRST, then fill any remaining budget from `prio = 1` (body hits).
+    let sc0 = scan_postings_single_prio(
+        mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+        tok, min_kind, max_kind, 0, true, max_rows, idf, avg_dl, repo_scope,
+    )?
+    if sc0 >= max_rows {
+        return true
+    }
+    let rem = max_rows - sc0
+    let sc1 = scan_postings_single_prio(
+        mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+        tok, min_kind, max_kind, 1, true, rem, idf, avg_dl, repo_scope,
+    )?
+    sc1 >= rem
+}
+
+priv fn probe_cand_terms_batch(
+    mut db: bsqlite.Database,
+    mut st_probe: bsqlite.Statement,
+    mut cands: Map<i64, CandAcc>,
+    item_id: i64,
+    trunc_idfs: Map<str, f64>,
+    trunc_seen: Map<str, Set<i64>>,
+    avg_dl: f64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_probe.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+    while st_probe.step(mut db)? is .Row {
+        let t = st_probe.column(0u32)?.as_str() ?? ""
+        if trunc_idfs.get_view(t) is .Some(idf_v) {
+            let already = match trunc_seen.get_view(t) {
+                .Some(s) => s.contains(item_id),
+                .None => false,
+            }
+            if !already {
+                let tf = st_probe.column(1u32)?.as_i64() ?? 1
+                let mask = st_probe.column(2u32)?.as_i64() ?? 1
+                let doc_len = st_probe.column(3u32)?.as_i64() ?? 10
+                let kcode = st_probe.column(4u32)?.as_i64() ?? 0
+                add_bm25_hit(mut cands, item_id, tf, mask, doc_len, kcode, idf_v.to_owned(), avg_dl)
+            }
+        }
+    }
+    st_probe.reset(mut db)?
 }
 
 fn scan_semantic_postings_ids(
@@ -940,11 +1079,13 @@ fn scan_semantic_postings_ids(
     term_key: str,
     min_kind: i64,
     max_kind: i64,
+    prio: i64,
+    has_v5: bool,
     max_rows: u64,
     weight_inc: u64,
     repo_scope: RepoScope,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    bind_post_scope_params(mut st_post, term_key, min_kind, max_kind, repo_scope)?
+    bind_post_scope_params(mut st_post, term_key, min_kind, max_kind, prio, has_v5, repo_scope)?
     let scanned: u64 = 0u64
     while scanned < max_rows && st_post.step(mut db)? is .Row {
         scanned = scanned + 1u64
@@ -958,14 +1099,16 @@ fn scan_semantic_postings_ids(
     scanned
 }
 
-fn score_tokens_against_db(
+priv fn score_tokens_against_db(
     mut db: bsqlite.Database,
     mut st_df: bsqlite.Statement,
     mut st_post: bsqlite.Statement,
+    mut st_probe: bsqlite.Statement,
     mut st_ref: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
     mut st_vec: bsqlite.Statement,
     has_v3: bool,
+    has_v5: bool,
     repo_scope: RepoScope,
     clause_text: str,
     tokens: Vec<str>,
@@ -1027,7 +1170,8 @@ fn score_tokens_against_db(
         st_ref.reset(mut db)?
     }
 
-    // 2. BM25 posting scan using covering index (term, kind_code, ...)
+    // 2A. Look up DFs and sort query terms RAREST-FIRST for optimal selectivity on 10M+ postings!
+    let tok_dfs: Vec<TokenDf> = []
     for tok in tokens {
         let df = lookup_df(mut db, mut st_df, tok)?
         if df == 0u64 {
@@ -1038,19 +1182,88 @@ fn score_tokens_against_db(
         let num = total_docs - df_f + 0.5
         let idf_raw = std.f64.ln(1.0 + (if num > 0.5 { num } else { 0.5 }) / (df_f + 0.5))
         let idf = if idf_raw < 0.25 { 0.25 } else { idf_raw }
+        tok_dfs.push(TokenDf { tok: tok.clone(), df, idf })
+    }
+    tok_dfs.sort_by(|a, b| {
+        if a.df < b.df { .Less } else if a.df > b.df { .Greater } else { .Equal }
+    })
 
-        // Split posting scan cleanly by kind band so 12k commits & 66k symbols stay <4 ms p50
-        // without crowding out todos/specs!
+    // 2B. Phase A: Covering-index BM25 scan (`prio = 0` title/ref first on v5!)
+    let can_probe = has_v5 && tok_dfs.len() >= 2u64 && (!repo_scope.active || repo_scope.disjoint)
+    let truncated_toks: Vec<TruncatedToken> = []
+    for ti in 0u64..tok_dfs.len() {
+        let td = tok_dfs[ti]
+        let record_seen = can_probe && td.df > 250u64
+        let seen_tok: Set<i64> = Set.new()
+        let sym_cap: u64 = if ti < 2u64 { 450u64 } else { 250u64 }
+        let com_cap: u64 = if ti < 2u64 { 380u64 } else { 240u64 }
+
         let hi_todos = if max_kind_code < KIND_SPEC { max_kind_code } else { KIND_SPEC }
-        scan_postings_range(mut db, mut st_post, mut cands, tok, 0, hi_todos, 450u64, idf, avg_dl, repo_scope)?
-        if max_kind_code >= KIND_COMMIT {
-            scan_postings_range(mut db, mut st_post, mut cands, tok, KIND_COMMIT, KIND_COMMIT, 350u64, idf, avg_dl, repo_scope)?
+        let t0 = scan_postings_range(
+            mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+            td.tok, 0, hi_todos, has_v5, 450u64, td.idf, avg_dl, repo_scope,
+        )?
+        let t1 = if max_kind_code >= KIND_COMMIT {
+            scan_postings_range(
+                mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+                td.tok, KIND_COMMIT, KIND_COMMIT, has_v5, com_cap, td.idf, avg_dl, repo_scope,
+            )?
+        } else { false }
+        let t2 = if max_kind_code >= KIND_SYMBOL {
+            scan_postings_range(
+                mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+                td.tok, KIND_SYMBOL, KIND_SYMBOL, has_v5, sym_cap, td.idf, avg_dl, repo_scope,
+            )?
+        } else { false }
+        let t3 = if max_kind_code >= KIND_DECISION {
+            scan_postings_range(
+                mut db, mut st_post, mut cands, mut seen_tok, record_seen,
+                td.tok, KIND_DECISION, KIND_DECISION, has_v5, 150u64, td.idf, avg_dl, repo_scope,
+            )?
+        } else { false }
+
+        if record_seen && (t0 || t1 || t2 || t3) {
+            truncated_toks.push(TruncatedToken { tok: td.tok.clone(), idf: td.idf, seen: seen_tok })
         }
-        if max_kind_code >= KIND_SYMBOL {
-            scan_postings_range(mut db, mut st_post, mut cands, tok, KIND_SYMBOL, KIND_SYMBOL, 350u64, idf, avg_dl, repo_scope)?
+    }
+
+    // 2C. Phase B: Single-seek per-candidate posting intersection (`idx_postings_item`) for truncated high-DF terms!
+    // One contiguous ~10-row read per top candidate checks ALL truncated query terms at once (~16x fewer B-tree seeks!).
+    if can_probe && !truncated_toks.is_empty() && !cands.is_empty() {
+        let trunc_idfs: Map<str, f64> = Map.new()
+        let trunc_seen: Map<str, Set<i64>> = Map.new()
+        for tt in move truncated_toks {
+            trunc_idfs.insert(tt.tok.clone(), tt.idf)
+            trunc_seen.insert(move tt.tok, move tt.seen)
         }
-        if max_kind_code >= KIND_DECISION {
-            scan_postings_range(mut db, mut st_post, mut cands, tok, KIND_DECISION, KIND_DECISION, 150u64, idf, avg_dl, repo_scope)?
+        let probe_pool: Vec<(i64, u64, u64, f64)> = Vec.with_capacity(cands.len())
+        let cks = cands.keys_view()
+        for cid in cks {
+            if cands.get_view(cid) is .Some(acc) {
+                if acc.matched_terms < tok_dfs.len() {
+                    probe_pool.push((cid, acc.matched_terms, acc.title_or_ref_hits, acc.score))
+                }
+            }
+        }
+        probe_pool.sort_by(|a, b| {
+            let (_, ma, ta, sa) = a
+            let (_, mb, tb, sb) = b
+            if ma > mb {
+                .Less
+            } else if ma < mb {
+                .Greater
+            } else if ta > tb {
+                .Less
+            } else if ta < tb {
+                .Greater
+            } else {
+                cmp_f64_desc(sa, sb)
+            }
+        })
+        let p_lim = if probe_pool.len() < 48u64 { probe_pool.len() } else { 48u64 }
+        for pi in 0u64..p_lim {
+            let (cid, _, _, _) = probe_pool[pi]
+            probe_cand_terms_batch(mut db, mut st_probe, mut cands, cid, trunc_idfs, trunc_seen, avg_dl)?
         }
     }
 
@@ -1083,19 +1296,20 @@ fn score_tokens_against_db(
                 let cdf = lookup_df(mut db, mut st_df, ckey)?
                 if cdf > 0u64 {
                     let w_inc: u64 = if ci == 0u64 { 3u64 } else { 2u64 }
+                    // Concept postings are always indexed with prio=1 (`FIELD_BODY`)
                     concept_rows_found = concept_rows_found
-                        + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, 0, hi_todos, 60u64, w_inc, repo_scope)?
+                        + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, 0, hi_todos, 1, has_v5, 60u64, w_inc, repo_scope)?
                     if max_kind_code >= KIND_COMMIT {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_COMMIT, KIND_COMMIT, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_COMMIT, KIND_COMMIT, 1, has_v5, 30u64, w_inc, repo_scope)?
                     }
                     if max_kind_code >= KIND_SYMBOL {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_SYMBOL, KIND_SYMBOL, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_SYMBOL, KIND_SYMBOL, 1, has_v5, 30u64, w_inc, repo_scope)?
                     }
                     if max_kind_code >= KIND_DECISION {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_DECISION, KIND_DECISION, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_DECISION, KIND_DECISION, 1, has_v5, 30u64, w_inc, repo_scope)?
                     }
                 }
             }
@@ -1109,7 +1323,7 @@ fn score_tokens_against_db(
                 if tokens.contains(bt) { continue }
                 let bdf = lookup_df(mut db, mut st_df, bt)?
                 if bdf == 0u64 { continue }
-                let _ = scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, bt, 0, max_kind_code, 35u64, 2u64, repo_scope)?
+                let _ = scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, bt, 0, max_kind_code, 0, has_v5, 35u64, 2u64, repo_scope)?
             }
         }
     }
@@ -1152,7 +1366,7 @@ fn score_tokens_against_db(
             let mode = "lexical"
             if i < sem_rerank_cap {
                 let dtxt = "${row.title} ${row.summary}"
-                let dvec = if has_v3 {
+                let dvec = if has_v3 && !has_v5 {
                     fetch_item_vec(mut db, mut st_vec, row.id, dtxt)?
                 } else {
                     let (v_onfly, dc_onfly) = embed_text_with_concepts(dtxt)
@@ -1164,7 +1378,7 @@ fn score_tokens_against_db(
                     v_onfly
                 }
                 sem_cos = semantic_cosine(q_vec, dvec)
-                if has_v3 && !q_concepts.is_empty() {
+                if has_v3 && !has_v5 && !q_concepts.is_empty() {
                     let (sc, cc) = count_shared_concepts(q_concepts, dtxt)
                     shared_c = sc
                     c_cov = cc
@@ -1225,7 +1439,7 @@ fn score_tokens_against_db(
             let (sid, _) = sem_list[si]
             if fetch_item_by_id(mut db, mut st_item, sid)? is .Some(row) {
                 let dtxt = "${row.title} ${row.summary}"
-                let (dvec, doc_concepts) = if has_v3 {
+                let (dvec, doc_concepts) = if has_v3 && !has_v5 {
                     let v = fetch_item_vec(mut db, mut st_vec, row.id, dtxt)?
                     let (dc, _, _) = extract_text_concepts(dtxt)
                     (v, dc)
@@ -1467,10 +1681,17 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     }
     defer db.close()
 
-    let (total_docs, avg_dl, raw_as_of_sha, has_v3, has_v4, repo_bounds) = match try read_corpus_stats(mut db) {
-        .Ok(q6) => q6,
+    let cstats = match try read_corpus_stats(mut db) {
+        .Ok(cs) => cs,
         .Err(e) => fail BrainError.Db(e),
     }
+    let total_docs = cstats.total_docs
+    let avg_dl = cstats.avg_dl
+    let raw_as_of_sha = cstats.as_of_sha
+    let has_v3 = cstats.has_v3
+    let has_v4 = cstats.has_v4
+    let has_v5 = cstats.has_v5
+    let repo_bounds = cstats.repo_bounds
     let repo_scope = match try resolve_repo_scope(mut db, opts.repo_filter, repo_bounds) {
         .Ok(rs) => rs,
         .Err(e) => fail BrainError.Db(e),
@@ -1537,9 +1758,17 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         .Ok(s) => s,
         .Err(e) => fail BrainError.Db(e),
     }
-    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope) {
+    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, has_v5) {
         .Ok(s) => s,
         .Err(e) => {
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_probe = match try prepare_probe_postings_stmt(mut db) {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
         }
@@ -1547,6 +1776,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let st_ref = match try prepare_scoped_ref_stmt(mut db, repo_scope) {
         .Ok(s) => s,
         .Err(e) => {
+            close_stmt(move st_probe, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
@@ -1556,6 +1786,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
+            close_stmt(move st_probe, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
@@ -1568,6 +1799,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             .Err(e) => {
                 close_stmt(move st_item, mut db)
                 close_stmt(move st_ref, mut db)
+                close_stmt(move st_probe, mut db)
                 close_stmt(move st_post, mut db)
                 close_stmt(move st_df, mut db)
                 fail BrainError.Db(e)
@@ -1602,10 +1834,12 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 mut db,
                 mut st_df,
                 mut st_post,
+                mut st_probe,
                 mut st_ref,
                 mut st_item,
                 mut st_vec,
                 has_v3,
+                has_v5,
                 repo_scope,
                 cl.label,
                 cl.tokens,
@@ -1865,6 +2099,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     close_stmt(move st_vec, mut db)
     close_stmt(move st_item, mut db)
     close_stmt(move st_ref, mut db)
+    close_stmt(move st_probe, mut db)
     close_stmt(move st_post, mut db)
     close_stmt(move st_df, mut db)
     if run_res is .Err(e) {
@@ -2102,10 +2337,17 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     }
     defer db.close()
 
-    let (total_docs, avg_dl, raw_as_of_sha, has_v3, has_v4, repo_bounds) = match try read_corpus_stats(mut db) {
-        .Ok(q6) => q6,
+    let cstats = match try read_corpus_stats(mut db) {
+        .Ok(cs) => cs,
         .Err(e) => fail BrainError.Db(e),
     }
+    let total_docs = cstats.total_docs
+    let avg_dl = cstats.avg_dl
+    let raw_as_of_sha = cstats.as_of_sha
+    let has_v3 = cstats.has_v3
+    let has_v4 = cstats.has_v4
+    let has_v5 = cstats.has_v5
+    let repo_bounds = cstats.repo_bounds
     let repo_scope = match try resolve_repo_scope(mut db, opts.repo_filter, repo_bounds) {
         .Ok(rs) => rs,
         .Err(e) => fail BrainError.Db(e),
@@ -2142,9 +2384,17 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         .Ok(s) => s,
         .Err(e) => fail BrainError.Db(e),
     }
-    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope) {
+    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, has_v5) {
         .Ok(s) => s,
         .Err(e) => {
+            close_stmt(move st_df, mut db)
+            fail BrainError.Db(e)
+        }
+    }
+    let st_probe = match try prepare_probe_postings_stmt(mut db) {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
         }
@@ -2152,6 +2402,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     let st_ref = match try prepare_scoped_ref_stmt(mut db, repo_scope) {
         .Ok(s) => s,
         .Err(e) => {
+            close_stmt(move st_probe, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
@@ -2161,6 +2412,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
+            close_stmt(move st_probe, mut db)
             close_stmt(move st_post, mut db)
             close_stmt(move st_df, mut db)
             fail BrainError.Db(e)
@@ -2173,6 +2425,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             .Err(e) => {
                 close_stmt(move st_item, mut db)
                 close_stmt(move st_ref, mut db)
+                close_stmt(move st_probe, mut db)
                 close_stmt(move st_post, mut db)
                 close_stmt(move st_df, mut db)
                 fail BrainError.Db(e)
@@ -2184,10 +2437,12 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         mut db,
         mut st_df,
         mut st_post,
+        mut st_probe,
         mut st_ref,
         mut st_item,
         mut st_vec,
         has_v3,
+        has_v5,
         repo_scope,
         opts.title,
         q_toks,
@@ -2201,6 +2456,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     close_stmt(move st_vec, mut db)
     close_stmt(move st_item, mut db)
     close_stmt(move st_ref, mut db)
+    close_stmt(move st_probe, mut db)
     close_stmt(move st_post, mut db)
     close_stmt(move st_df, mut db)
 
