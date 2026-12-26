@@ -19,6 +19,7 @@ pub struct IndexOptions {
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
     pub max_commits: u64,
+    pub git_only: bool = false,
 }
 
 @derive(std.Json, std.Show)
@@ -29,6 +30,7 @@ pub struct IndexStats {
     pub files_indexed: u64,
     pub files_removed: u64,
     pub git_repos_refreshed: u64,
+    pub git_repos_incremental: u64 = 0u64,
     pub git_repos_skipped: u64,
     pub items_added: u64,
     pub total_items: u64,
@@ -86,7 +88,57 @@ struct FileUpdate {
     kind: str,
     mtime_ns: i64,
     size: i64,
+    append_only: bool,
     items: Vec<PendingItem>,
+    signals: Vec<PendingSignal>,
+}
+
+struct CorpusDelta {
+    term_deltas: Map<str, i64>,
+    docs: i64,
+    dl: i64,
+    postings: i64,
+    todos: i64,
+    specs: i64,
+    commits: i64,
+    symbols: i64,
+    decisions: i64,
+}
+
+fn new_corpus_delta() -> CorpusDelta {
+    CorpusDelta {
+        term_deltas: Map.new(),
+        docs: 0,
+        dl: 0,
+        postings: 0,
+        todos: 0,
+        specs: 0,
+        commits: 0,
+        symbols: 0,
+        decisions: 0,
+    }
+}
+
+fn add_kind_delta(mut delta: CorpusDelta, kind_code: i64, sign: i64) {
+    if kind_code <= KIND_TODO_DROPPED {
+        delta.todos = delta.todos + sign
+    } else if kind_code == KIND_SPEC {
+        delta.specs = delta.specs + sign
+    } else if kind_code == KIND_COMMIT {
+        delta.commits = delta.commits + sign
+    } else if kind_code == KIND_SYMBOL {
+        delta.symbols = delta.symbols + sign
+    } else if kind_code == KIND_DECISION {
+        delta.decisions = delta.decisions + sign
+    }
+}
+
+fn add_term_delta(mut delta: CorpusDelta, term: str, diff: i64) {
+    let prev = match delta.term_deltas.get_view(term) {
+        .Some(v) => v.to_owned(),
+        .None => 0i64,
+    }
+    delta.term_deltas.insert(term.clone(), prev + diff)
 }
 
 pub enum BrainError {
@@ -125,7 +177,15 @@ pub fn kind_code_to_name(code: i64) -> str {
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sql = "CREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\n"
+    // Fast-path: if schema_version=2 is already initialized, skip re-running 15 DDL statements on warm open!
+    if (try db.query("SELECT v FROM meta WHERE k = 'schema_version'")) is .Ok(rows) {
+        if rows.cell(0u64, 0u64) is .Some(v) {
+            if (v.as_str() ?? "") == "2" {
+                return
+            }
+        }
+    }
+    let sql = "CREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
     let _ = db.exec(sql)?
 }
 
@@ -175,31 +235,107 @@ pub fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { 
     }
 }
 
-fn delete_source_items(mut db: bsqlite.Database, source_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn delete_source_items(
+    mut db: bsqlite.Database,
+    source_path: str,
+    mut delta: CorpusDelta,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
-    let id_rows = db.query_params("SELECT id FROM items WHERE source_path = ?", params)?
+    let id_rows = db.query_params("SELECT id, kind_code, doc_len FROM items WHERE source_path = ?", params)?
     if !id_rows.is_empty() {
-        let del_post = db.prepare("DELETE FROM postings WHERE item_id = ?")?
+        let sel_post = db.prepare("SELECT term FROM postings WHERE item_id = ?")?
+        let del_post = match try db.prepare("DELETE FROM postings WHERE item_id = ?") {
+            .Ok(s) => s,
+            .Err(e) => {
+                close_stmt(move sel_post, mut db)
+                fail e
+            }
+        }
         let loop_res = try {
             for i in 0u64..id_rows.len() {
-                if id_rows.cell(i, 0u64) is .Some(v) {
-                    if v.as_i64() is .Some(item_id) {
-                        del_post.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
-                        while del_post.step(mut db)? is .Row { () }
-                        del_post.reset(mut db)?
+                let item_id = if id_rows.cell(i, 0u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let kcode = if id_rows.cell(i, 1u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let dlen = if id_rows.cell(i, 2u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                if item_id > 0 {
+                    delta.docs = delta.docs - 1
+                    delta.dl = delta.dl - dlen
+                    add_kind_delta(mut delta, kcode, -1)
+
+                    sel_post.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+                    while sel_post.step(mut db)? is .Row {
+                        let t = sel_post.column(0u32)?.as_str() ?? ""
+                        if !t.is_empty() {
+                            add_term_delta(mut delta, t, -1)
+                            delta.postings = delta.postings - 1
+                        }
                     }
+                    sel_post.reset(mut db)?
+
+                    del_post.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
+                    while del_post.step(mut db)? is .Row { () }
+                    del_post.reset(mut db)?
                 }
             }
         }
         close_stmt(move del_post, mut db)
+        close_stmt(move sel_post, mut db)
         if loop_res is .Err(e) {
             fail e
         }
         let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
         let _ = db.exec_params("DELETE FROM items WHERE source_path = ?", del_params)?
     }
+    let sig_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
+    let sig_rows = db.query_params("SELECT id FROM signals WHERE source_path = ?", sig_params)?
+    if !sig_rows.is_empty() {
+        let del_st = db.prepare("DELETE FROM signal_terms WHERE signal_id = ?")?
+        let sig_loop = try {
+            for i in 0u64..sig_rows.len() {
+                if sig_rows.cell(i, 0u64) is .Some(v) {
+                    if v.as_i64() is .Some(sig_id) {
+                        del_st.bind(1u32, bsqlite.OwnedVal.Int(sig_id))?
+                        while del_st.step(mut db)? is .Row { () }
+                        del_st.reset(mut db)?
+                    }
+                }
+            }
+        }
+        close_stmt(move del_st, mut db)
+        if sig_loop is .Err(e) {
+            fail e
+        }
+        let del_sp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
+        let _ = db.exec_params("DELETE FROM signals WHERE source_path = ?", del_sp)?
+    }
     let src_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_path)]
     let _ = db.exec_params("DELETE FROM sources WHERE path = ?", src_params)?
+}
+
+fn insert_signals_batch(
+    mut db: bsqlite.Database,
+    move sigs: Vec<PendingSignal>,
+    mut st_sig: bsqlite.Statement,
+    mut st_sig_term: bsqlite.Statement,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sig in move sigs {
+        st_sig.bind(1u32, bsqlite.OwnedVal.text(sig.sig_kind))?
+        st_sig.bind(2u32, bsqlite.OwnedVal.text(sig.target_ref))?
+        st_sig.bind(3u32, bsqlite.OwnedVal.text(sig.actor_ref))?
+        st_sig.bind(4u32, bsqlite.OwnedVal.text(sig.path))?
+        st_sig.bind(5u32, bsqlite.OwnedVal.Int(sig.line))?
+        st_sig.bind(6u32, bsqlite.OwnedVal.text(sig.detail))?
+        st_sig.bind(7u32, bsqlite.OwnedVal.text(sig.source_path))?
+        while st_sig.step(mut db)? is .Row { () }
+        st_sig.reset(mut db)?
+
+        let sig_id = db.last_insert_rowid()
+        for t in sig.target_tokens {
+            st_sig_term.bind(1u32, bsqlite.OwnedVal.text(t))?
+            st_sig_term.bind(2u32, bsqlite.OwnedVal.Int(sig_id))?
+            while st_sig_term.step(mut db)? is .Row { () }
+            st_sig_term.reset(mut db)?
+        }
+    }
 }
 
 fn collect_term_counts(item: PendingItem) -> (Map<str, TermInfo>, i64) {
@@ -253,6 +389,7 @@ fn insert_batch(
     move items: Vec<PendingItem>,
     mut st_item: bsqlite.Statement,
     mut st_post: bsqlite.Statement,
+    mut delta: CorpusDelta,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let added: u64 = 0u64
     for item in move items {
@@ -273,6 +410,10 @@ fn insert_batch(
         while st_item.step(mut db)? is .Row { () }
         st_item.reset(mut db)?
 
+        delta.docs = delta.docs + 1
+        delta.dl = delta.dl + doc_len
+        add_kind_delta(mut delta, item.kind_code, 1)
+
         let item_id = db.last_insert_rowid()
         let keys = tmap.keys_view()
         for k in keys {
@@ -285,11 +426,98 @@ fn insert_batch(
                 st_post.bind(6u32, bsqlite.OwnedVal.Int(item.kind_code))?
                 while st_post.step(mut db)? is .Row { () }
                 st_post.reset(mut db)?
+                add_term_delta(mut delta, k, 1)
+                delta.postings = delta.postings + 1
             }
         }
         added = added + 1u64
     }
     added
+}
+
+fn apply_term_deltas(
+    mut db: bsqlite.Database,
+    delta: CorpusDelta,
+    is_cold: bool,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms_delta: i64 = 0
+    if is_cold {
+        let st_ins = db.prepare("INSERT OR REPLACE INTO terms (term, df) VALUES (?, ?)")?
+        let r = try {
+            let ks = delta.term_deltas.keys_view()
+            for k in ks {
+                let d = match delta.term_deltas.get_view(k) {
+                    .Some(v) => v.to_owned(),
+                    .None => 0i64,
+                }
+                if d > 0 {
+                    st_ins.bind(1u32, bsqlite.OwnedVal.text(k))?
+                    st_ins.bind(2u32, bsqlite.OwnedVal.Int(d))?
+                    while st_ins.step(mut db)? is .Row { () }
+                    st_ins.reset(mut db)?
+                    terms_delta = terms_delta + 1
+                }
+            }
+        }
+        close_stmt(move st_ins, mut db)
+        if r is .Err(e) { fail e }
+        return terms_delta
+    }
+
+    let st_sel = db.prepare("SELECT df FROM terms WHERE term = ?")?
+    let st_up = match try db.prepare("INSERT OR REPLACE INTO terms (term, df) VALUES (?, ?)") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_sel, mut db)
+            fail e
+        }
+    }
+    let st_del = match try db.prepare("DELETE FROM terms WHERE term = ?") {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_stmt(move st_up, mut db)
+            close_stmt(move st_sel, mut db)
+            fail e
+        }
+    }
+    let r = try {
+        let ks = delta.term_deltas.keys_view()
+        for k in ks {
+            let d = match delta.term_deltas.get_view(k) {
+                .Some(v) => v.to_owned(),
+                .None => 0i64,
+            }
+            if d == 0 { continue }
+            st_sel.bind(1u32, bsqlite.OwnedVal.text(k))?
+            let cur: i64 = 0
+            let existed = false
+            if st_sel.step(mut db)? is .Row {
+                cur = st_sel.column(0u32)?.as_i64() ?? 0
+                existed = true
+            }
+            st_sel.reset(mut db)?
+            let next_df = cur + d
+            if next_df > 0 {
+                st_up.bind(1u32, bsqlite.OwnedVal.text(k))?
+                st_up.bind(2u32, bsqlite.OwnedVal.Int(next_df))?
+                while st_up.step(mut db)? is .Row { () }
+                st_up.reset(mut db)?
+                if !existed {
+                    terms_delta = terms_delta + 1
+                }
+            } else if existed {
+                st_del.bind(1u32, bsqlite.OwnedVal.text(k))?
+                while st_del.step(mut db)? is .Row { () }
+                st_del.reset(mut db)?
+                terms_delta = terms_delta - 1
+            }
+        }
+    }
+    close_stmt(move st_del, mut db)
+    close_stmt(move st_up, mut db)
+    close_stmt(move st_sel, mut db)
+    if r is .Err(e) { fail e }
+    terms_delta
 }
 
 fn upsert_source(
@@ -475,8 +703,9 @@ fn read_git_head_fast(repo: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> Vec<PendingItem> {
+fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> (Vec<PendingItem>, Vec<PendingSignal>) {
     let items: Vec<PendingItem> = []
+    let signals: Vec<PendingSignal> = []
     let lines = stdout.lines()
     let i: u64 = 0u64
     let n = lines.len()
@@ -516,6 +745,17 @@ fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> Vec<Pen
                 "$date|$tids_joined"
             }
             let ref_text = "$short_sha $tids_joined $files_joined"
+            let commit_status = if is_revert_subject(subject) { "reverted" } else { "merged" }
+            let g_sigs = extract_git_signals(GitCommitRef {
+                source_path: source_key.clone(),
+                short_sha: short_sha.clone(),
+                date: date.clone(),
+                subject: subject.clone(),
+                primary_path: primary_path.clone(),
+            })
+            for gs in move g_sigs {
+                signals.push(move gs)
+            }
             items.push(PendingItem {
                 kind: "commit",
                 kind_code: KIND_COMMIT,
@@ -526,7 +766,7 @@ fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> Vec<Pen
                 summary: summary.clone(),
                 path: primary_path,
                 line: 0,
-                status: "merged",
+                status: commit_status,
                 source_path: source_key.clone(),
                 extra,
                 title_text: subject,
@@ -537,7 +777,7 @@ fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> Vec<Pen
             i = i + 1u64
         }
     }
-    items
+    (items, signals)
 }
 
 fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -553,7 +793,7 @@ fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } 
         match e.kind {
             .Dir => scan_code_files(root, full, mut out),
             .File => {
-                if is_code_file(e.name) {
+                if is_code_file(e.name) || is_config_file(e.name) {
                     out.push(move full)
                 }
             }
@@ -1402,6 +1642,22 @@ fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.F
     read_text_opt(path)
 }
 
+fn is_git_ancestor(repo: str, old_sha: str) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = ["git", "-C", repo.clone(), "merge-base", "--is-ancestor", old_sha.clone(), "HEAD"]
+    let cmd = std.sys.argv_command(argv)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+}
+
+fn clamp_add_u64(base: u64, delta: i64) -> u64 {
+    let sum = base.to_i64() + delta
+    if sum > 0 { sum.to_u64() } else { 0u64 }
+}
+
 fn meta_u64(m: Map<str, str>, k: str) -> u64 {
     if m.get_view(k) is .Some(v) {
         return std.num.parse_u64(v) ?? 0u64
@@ -1421,23 +1677,75 @@ fn count_query_u64(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs
 
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
-    let db = match try bsqlite.Database.open_rw(opts.db_path) {
-        .Ok(d) => d,
-        .Err(e) => fail BrainError.Db(e),
-    }
-    defer db.close()
 
-    if (try init_schema(mut db)) is .Err(e) {
-        fail BrainError.Db(e)
-    }
+    // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
+    let existing_sources: Map<str, SourceMeta> = Map.new()
+    let meta_map: Map<str, str> = Map.new()
+    let need_schema_init = true
 
-    let existing_sources = match try load_sources_map(mut db) {
-        .Ok(m) => m,
-        .Err(e) => fail BrainError.Db(e),
-    }
-    let meta_map = match try load_meta_map(mut db) {
-        .Ok(m) => m,
-        .Err(e) => fail BrainError.Db(e),
+    if std.sys.Fs.exists(opts.db_path) ?? false {
+        if (try bsqlite.Database.open(opts.db_path)) is .Ok(ro_db) {
+            let probe_res = try {
+                let m = load_meta_map(mut ro_db)?
+                let ver = m.get_view("schema_version") ?? ""
+                if ver == "2" {
+                    need_schema_init = false
+                }
+                meta_map = move m
+                // Skip loading all `sources` rows if `--git-only` and every repo HEAD is unchanged!
+                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && !opts.repos.is_empty() {
+                    let max_str_fast: str = ""
+                    std.text.push_u64(mut max_str_fast, opts.max_commits)
+                    for repo in opts.repos {
+                        let head_opt = read_git_head_fast(repo)
+                        let meta_head_key = "git_head:$repo"
+                        let meta_max_key = "git_max:$repo"
+                        let same = if head_opt is .Some(h) {
+                            if meta_map.get_view(meta_head_key) is .Some(ph) {
+                                if meta_map.get_view(meta_max_key) is .Some(pm) {
+                                    ph == h && pm == max_str_fast
+                                } else { false }
+                            } else { false }
+                        } else { false }
+                        if !same { break false }
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+                if !skip_sources && !need_schema_init {
+                    existing_sources = load_sources_map(mut ro_db)?
+                }
+                skip_sources
+            }
+            ro_db.close()
+            if probe_res is .Ok(fast_git_done) {
+                if fast_git_done && !need_schema_init {
+                    let elapsed_ns = std.perf.now_ns() - t0
+                    return IndexStats {
+                        db_path: opts.db_path.clone(),
+                        files_scanned: 0u64,
+                        files_skipped: 0u64,
+                        files_indexed: 0u64,
+                        files_removed: 0u64,
+                        git_repos_refreshed: 0u64,
+                        git_repos_incremental: 0u64,
+                        git_repos_skipped: opts.repos.len(),
+                        items_added: 0u64,
+                        total_items: meta_u64(meta_map, "total_docs"),
+                        total_postings: meta_u64(meta_map, "count_postings"),
+                        total_terms: meta_u64(meta_map, "count_terms"),
+                        todos_count: meta_u64(meta_map, "count_todos"),
+                        specs_count: meta_u64(meta_map, "count_specs"),
+                        commits_count: meta_u64(meta_map, "count_commits"),
+                        symbols_count: meta_u64(meta_map, "count_symbols"),
+                        decisions_count: meta_u64(meta_map, "count_decisions"),
+                        elapsed_ms: round_ms_f64(elapsed_ns),
+                    }
+                }
+            }
+        }
     }
 
     let files_scanned: u64 = 0u64
@@ -1445,6 +1753,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let files_indexed: u64 = 0u64
     let files_removed: u64 = 0u64
     let git_refreshed: u64 = 0u64
+    let git_incremental: u64 = 0u64
     let git_skipped: u64 = 0u64
     let items_added: u64 = 0u64
 
@@ -1462,43 +1771,53 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         active_roots.insert(root_key.clone())
         let repo_name = path_basename(repo)
 
-        // Code files
-        let code_files: Vec<str> = []
-        scan_code_files(repo, repo, mut code_files)
-        for fp in move code_files {
-            files_scanned = files_scanned + 1u64
-            seen_paths.insert(fp.clone())
-            let st = match try std.sys.Fs.stat(fp) {
-                .Ok(s) => s,
-                .Err(_) => continue,
-            }
-            let mtime_ns = st.modified.ns
-            let size = st.len.to_i64()
-            if existing_sources.get_view(fp) is .Some(prev) {
-                if prev.mtime_ns == mtime_ns && prev.size == size {
-                    files_skipped = files_skipped + 1u64
-                    continue
+        // Code files (skipped when `--git-only` is set)
+        if !opts.git_only {
+            let code_files: Vec<str> = []
+            scan_code_files(repo, repo, mut code_files)
+            for fp in move code_files {
+                files_scanned = files_scanned + 1u64
+                seen_paths.insert(fp.clone())
+                let st = match try std.sys.Fs.stat(fp) {
+                    .Ok(s) => s,
+                    .Err(_) => continue,
                 }
-            }
-            if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
-                let rel = rel_path_of(repo, fp)
-                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
-                let syms = parse_code_symbols(sf, txt)
-                updates.push(FileUpdate {
-                    source_path: fp,
-                    root: root_key.clone(),
-                    kind: "code",
-                    mtime_ns,
-                    size,
-                    items: syms,
-                })
-                files_indexed = files_indexed + 1u64
-            } else {
-                files_skipped = files_skipped + 1u64
+                let mtime_ns = st.modified.ns
+                let size = st.len.to_i64()
+                if existing_sources.get_view(fp) is .Some(prev) {
+                    if prev.mtime_ns == mtime_ns && prev.size == size {
+                        files_skipped = files_skipped + 1u64
+                        continue
+                    }
+                }
+                if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
+                    let rel = rel_path_of(repo, fp)
+                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let syms = if is_code_file(path_basename(fp)) {
+                        parse_code_symbols(sf, txt)
+                    } else {
+                        []
+                    }
+                    let sf2 = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
+                    let flag_sigs = extract_flag_off_signals(sf2, txt)
+                    updates.push(FileUpdate {
+                        source_path: fp,
+                        root: root_key.clone(),
+                        kind: "code",
+                        mtime_ns,
+                        size,
+                        append_only: false,
+                        items: syms,
+                        signals: flag_sigs,
+                    })
+                    files_indexed = files_indexed + 1u64
+                } else {
+                    files_skipped = files_skipped + 1u64
+                }
             }
         }
 
-        // Git commits
+        // Git commits (max_commits == 0 => unlimited full history + fast incremental <last_sha>..HEAD!)
         let git_source_key = "git:$repo"
         seen_paths.insert(git_source_key.clone())
         let head_opt = read_git_head_fast(repo)
@@ -1507,12 +1826,20 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         let max_str: str = ""
         std.text.push_u64(mut max_str, opts.max_commits)
 
+        let prev_head_opt = meta_map.get_view(meta_head_key)
+        let prev_max_opt = meta_map.get_view(meta_max_key)
+
         let skip_git = false
-        if head_opt is .Some(head_sha) {
-            if meta_map.get_view(meta_head_key) is .Some(prev_head) {
-                if meta_map.get_view(meta_max_key) is .Some(prev_max) {
-                    if prev_head == head_sha && prev_max == max_str {
+        let try_incremental = false
+        let prev_head_sha = ""
+        if prev_head_opt is .Some(prev_h) {
+            if prev_max_opt is .Some(prev_m) {
+                if head_opt is .Some(head_sha) {
+                    if prev_h == head_sha && prev_m == max_str {
                         skip_git = true
+                    } else if opts.max_commits == 0u64 && prev_m == "0" && prev_h.len() >= 12u64 && existing_sources.contains(git_source_key) {
+                        try_incremental = true
+                        prev_head_sha = prev_h.to_owned()
                     }
                 }
             }
@@ -1521,16 +1848,17 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         if skip_git {
             git_skipped = git_skipped + 1u64
         } else {
-            let argv: Vec<str> = [
-                "git",
-                "-C",
-                repo.clone(),
-                "log",
-                "-n",
-                max_str.clone(),
-                "--name-only",
-                "--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s",
-            ]
+            let do_incremental = try_incremental && is_git_ancestor(repo, prev_head_sha)
+            let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
+            if do_incremental {
+                argv.push("$prev_head_sha..HEAD")
+            } else if opts.max_commits > 0u64 {
+                argv.push("-n")
+                argv.push(max_str.clone())
+            }
+            argv.push("--name-only")
+            argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
+
             let cmd = std.sys.argv_command(argv)
             cmd.stdout = std.sys.Stream.Capture
             let run_opt: Option<std.sys.Output> = try {
@@ -1539,25 +1867,45 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
             }
             if run_opt is .Some(out) {
-                let commit_items = parse_git_log_output(repo_name, git_source_key, out.stdout)
+                let (commit_items, commit_sigs) = parse_git_log_output(repo_name, git_source_key, out.stdout)
                 let new_head = match head_opt {
                     .Some(h) => h,
                     .None => {
-                        // Fallback: first commit hash if any
                         if !commit_items.is_empty() { commit_items[0u64].ref_id.clone() } else { "none" }
                     }
+                }
+                let short_as_of = if new_head.len() >= 7u64 {
+                    let s7: view str = new_head[0u64..7u64]
+                    s7.to_owned()
+                } else {
+                    new_head.clone()
+                }
+                let total_commit_cnt = if do_incremental {
+                    let prev_cnt = match existing_sources.get_view(git_source_key) {
+                        .Some(ps) => ps.doc_count,
+                        .None => 0,
+                    }
+                    prev_cnt + commit_items.len().to_i64()
+                } else {
+                    commit_items.len().to_i64()
                 }
                 updates.push(FileUpdate {
                     source_path: git_source_key,
                     root: root_key.clone(),
                     kind: "git",
                     mtime_ns: opts.max_commits.to_i64(),
-                    size: commit_items.len().to_i64(),
+                    size: total_commit_cnt,
+                    append_only: do_incremental,
                     items: commit_items,
+                    signals: commit_sigs,
                 })
                 meta_updates.push((meta_head_key, new_head))
                 meta_updates.push((meta_max_key, max_str))
+                meta_updates.push(("as_of_sha", short_as_of))
                 git_refreshed = git_refreshed + 1u64
+                if do_incremental {
+                    git_incremental = git_incremental + 1u64
+                }
             }
         }
     }
@@ -1593,13 +1941,23 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     "json" => parse_todo_json(sf, txt),
                     _ => parse_spec_markdown(sf, txt, df.default_status),
                 }
+                let todo_sigs: Vec<PendingSignal> = []
+                for it in parsed {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        todo_sigs.push(move sg)
+                    }
+                }
                 updates.push(FileUpdate {
                     source_path: df.full_path,
                     root: root_key.clone(),
                     kind: df.mode,
                     mtime_ns,
                     size,
+                    append_only: false,
                     items: parsed,
+                    signals: todo_sigs,
                 })
                 files_indexed = files_indexed + 1u64
             } else {
@@ -1632,15 +1990,25 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             }
             if read_text_bounded(fp, 2_097_152u64) is .Some(txt) {
                 let rel = if fp == dpath { path_basename(fp) } else { rel_path_of(dpath, fp) }
-                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
                 let decs = parse_decisions_markdown(sf, txt)
+                let dec_sigs: Vec<PendingSignal> = []
+                for it in decs {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        dec_sigs.push(move sg)
+                    }
+                }
                 updates.push(FileUpdate {
                     source_path: fp,
                     root: root_key.clone(),
                     kind: "decision",
                     mtime_ns,
                     size,
+                    append_only: false,
                     items: decs,
+                    signals: dec_sigs,
                 })
                 files_indexed = files_indexed + 1u64
             } else {
@@ -1649,25 +2017,53 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         }
     }
 
-    // Identify removed files within active roots
+    // Identify removed files within active roots (skip code-file pruning during `--git-only`)
     let to_remove: Vec<str> = []
-    let existing_keys = existing_sources.keys_view()
-    for ek in existing_keys {
-        if existing_sources.get_view(ek) is .Some(meta) {
-            if active_roots.contains(meta.root) && !seen_paths.contains(ek) {
-                to_remove.push(ek.clone())
+    if !opts.git_only {
+        let existing_keys = existing_sources.keys_view()
+        for ek in existing_keys {
+            if existing_sources.get_view(ek) is .Some(meta) {
+                if active_roots.contains(meta.root) && !seen_paths.contains(ek) {
+                    to_remove.push(ek.clone())
+                }
             }
         }
     }
     files_removed = to_remove.len()
 
-    // Stage 2: Apply mutations in ONE transaction (skip completely if warm with 0 changes!)
-    let did_mutate = !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
+    // Stage 2: Apply mutations in ONE transaction with fast incremental terms & meta deltas!
+    let did_mutate = need_schema_init || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
+    let is_cold_db = existing_sources.is_empty()
+    let base_docs = meta_u64(meta_map, "total_docs")
+    let base_sum_dl = meta_u64(meta_map, "sum_dl")
+    let base_postings = meta_u64(meta_map, "count_postings")
+    let base_terms = meta_u64(meta_map, "count_terms")
+    let base_todos = meta_u64(meta_map, "count_todos")
+    let base_specs = meta_u64(meta_map, "count_specs")
+    let base_commits = meta_u64(meta_map, "count_commits")
+    let base_symbols = meta_u64(meta_map, "count_symbols")
+    let base_decisions = meta_u64(meta_map, "count_decisions")
+
+    let fresh_meta = meta_map
     if did_mutate {
+        let db = match try bsqlite.Database.open_rw(opts.db_path) {
+            .Ok(d) => d,
+            .Err(e) => fail BrainError.Db(e),
+        }
+        defer db.close()
+
+        if need_schema_init {
+            if (try init_schema(mut db)) is .Err(e) {
+                fail BrainError.Db(e)
+            }
+        }
+
         items_added = try {
             db.transaction(|mut d| {
+                let delta = new_corpus_delta()
+
                 for rm_path in to_remove {
-                    delete_source_items(mut d, rm_path)?
+                    delete_source_items(mut d, rm_path, mut delta)?
                 }
 
                 let st_item = d.prepare(
@@ -1682,19 +2078,45 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         fail e
                     }
                 }
+                let st_sig = match try d.prepare(
+                    "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                ) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        close_stmt(move st_post, mut d)
+                        close_stmt(move st_item, mut d)
+                        fail e
+                    }
+                }
+                let st_sig_term = match try d.prepare(
+                    "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
+                ) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        close_stmt(move st_sig, mut d)
+                        close_stmt(move st_post, mut d)
+                        close_stmt(move st_item, mut d)
+                        fail e
+                    }
+                }
 
                 let added_local: u64 = 0u64
                 let write_res = try {
                     for u in move updates {
-                        if existing_sources.contains(u.source_path) {
-                            delete_source_items(mut d, u.source_path)?
+                        if !u.append_only && existing_sources.contains(u.source_path) {
+                            delete_source_items(mut d, u.source_path, mut delta)?
                         }
-                        let doc_cnt = u.items.len().to_i64()
-                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post)?
+                        let doc_cnt = if u.append_only { u.size } else { u.items.len().to_i64() }
+                        let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut delta)?
+                        if !u.signals.is_empty() {
+                            insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
+                        }
                         added_local = added_local + n_ins
                         upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
                     }
                 }
+                close_stmt(move st_sig_term, mut d)
+                close_stmt(move st_sig, mut d)
                 close_stmt(move st_post, mut d)
                 close_stmt(move st_item, mut d)
                 if write_res is .Err(e) {
@@ -1706,23 +2128,24 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     set_meta(mut d, mk, mv)?
                 }
 
-                // Rebuild compact DF table & global corpus stats
-                let _ = d.exec("DELETE FROM terms")?
-                let _ = d.exec("INSERT INTO terms (term, df) SELECT term, COUNT(*) FROM postings GROUP BY term")?
+                // Incrementally update `terms` DF table & cached corpus stats (0 full table scans!)
+                let terms_delta = apply_term_deltas(mut d, delta, is_cold_db)?
 
-                let total_docs = count_query_u64(mut d, "SELECT COUNT(*) FROM items")?
-                let sum_dl = count_query_u64(mut d, "SELECT COALESCE(SUM(doc_len), 0) FROM items")?
+                let total_docs = clamp_add_u64(if is_cold_db { 0u64 } else { base_docs }, delta.docs)
+                let sum_dl = clamp_add_u64(if is_cold_db { 0u64 } else { base_sum_dl }, delta.dl)
                 let avg_dl_x100 = if total_docs > 0u64 { (sum_dl * 100u64) / total_docs } else { 1000u64 }
-                let post_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM postings")?
-                let term_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM terms")?
-                let todos_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code <= 3")?
-                let specs_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 4")?
-                let commits_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 5")?
-                let symbols_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 6")?
-                let decisions_cnt = count_query_u64(mut d, "SELECT COUNT(*) FROM items WHERE kind_code = 7")?
+                let post_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_postings }, delta.postings)
+                let term_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_terms }, terms_delta)
+                let todos_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_todos }, delta.todos)
+                let specs_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_specs }, delta.specs)
+                let commits_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_commits }, delta.commits)
+                let symbols_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_symbols }, delta.symbols)
+                let decisions_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_decisions }, delta.decisions)
 
                 let td_s: str = ""
                 std.text.push_u64(mut td_s, total_docs)
+                let sdl_s: str = ""
+                std.text.push_u64(mut sdl_s, sum_dl)
                 let avg_s: str = ""
                 std.text.push_u64(mut avg_s, avg_dl_x100)
                 let ps: str = ""
@@ -1741,6 +2164,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 std.text.push_u64(mut dcs, decisions_cnt)
 
                 set_meta(mut d, "total_docs", td_s)?
+                set_meta(mut d, "sum_dl", sdl_s)?
                 set_meta(mut d, "avg_dl_x100", avg_s)?
                 set_meta(mut d, "count_postings", ps)?
                 set_meta(mut d, "count_terms", ts)?
@@ -1749,23 +2173,18 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 set_meta(mut d, "count_commits", cms)?
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "1")?
+                set_meta(mut d, "schema_version", "2")?
 
                 added_local
             })?
         } catch {
             e => fail BrainError.Db(e),
         }
-    }
 
-    // Read cached summary counts from meta (0ms on warm runs!)
-    let fresh_meta = if did_mutate {
-        match try load_meta_map(mut db) {
+        fresh_meta = match try load_meta_map(mut db) {
             .Ok(m) => m,
             .Err(e) => fail BrainError.Db(e),
         }
-    } else {
-        meta_map
     }
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
@@ -1784,6 +2203,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         files_indexed,
         files_removed,
         git_repos_refreshed: git_refreshed,
+        git_repos_incremental: git_incremental,
         git_repos_skipped: git_skipped,
         items_added,
         total_items,

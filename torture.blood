@@ -1,0 +1,383 @@
+namespace bbrain
+
+@derive(std.Json, std.Show)
+pub struct TortureCaseResult {
+    pub name: str,
+    pub passed: bool,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct TortureReport {
+    pub ok: bool,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub cases: Vec<TortureCaseResult>,
+    pub elapsed_ms: f64,
+}
+
+fn run_git_cmd(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { BrainError } {
+    let argv: Vec<str> = ["git", "-C", cwd.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail BrainError.Usage("git failed to execute in torture fixture"),
+        std.sys.Nonzero { .. } => fail BrainError.Usage("git command returned nonzero in torture fixture"),
+    }
+}
+
+fn write_fixture_file(path: str, content: str) needs { std.sys.Fs } fails { BrainError } {
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        e => fail BrainError.Io(e),
+    }
+}
+
+fn make_fixture_dir(path: str) needs { std.sys.Fs } fails { BrainError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail BrainError.Io(e),
+    }
+}
+
+fn check_case(mut cases: Vec<TortureCaseResult>, name: str, cond: bool, detail: str) {
+    cases.push(TortureCaseResult { name: name.clone(), passed: cond, detail: detail.clone() })
+}
+
+fn contains_live_status(hits: Vec<QueryHit>, want: str) -> bool {
+    for h in hits {
+        if h.live_status == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Execute both adversarial torture suites in a fresh isolated TempDir:
+///   1. "Done != Live": reverted feature, flag-OFF engine, superseded feature,
+///      merged-on-main / adoption unknown, and shipped & ON.
+///   2. "Near-Collision False-Suppression": "lane park CLI command" vs
+///      "dependency lane park auto-wake" with full evidence & as_of_sha freshness stamp.
+pub fn run_torture_check() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let tmp = match try std.r#test.TempDir.with_prefix("bbrain-torture-") {
+        .Ok(t) => t,
+        .Err(e) => fail BrainError.Io(e),
+    }
+    defer { let _ = try tmp.close() }
+
+    let root = tmp.path()
+    let repo = std.path.join(root, "repo")
+    let src_dir = std.path.join(repo, "src")
+    let cfg_dir = std.path.join(repo, "config")
+    let todos_dir = std.path.join(root, "todos")
+    let db_path = std.path.join(root, "torture.db")
+
+    make_fixture_dir(src_dir)?
+    make_fixture_dir(cfg_dir)?
+    make_fixture_dir(todos_dir)?
+
+    // --- Setup Suite 1 ("Done != Live") synthetic git repo ---
+    run_git_cmd(repo, ["init", "-q"])?
+    run_git_cmd(repo, ["config", "user.email", "torture@example.com"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture Fixture"])?
+
+    // 1A. Reverted feature (T501): commit adds speculative prefetch cache, then a later git Revert removes it!
+    let prefetch_py = std.path.join(src_dir, "prefetch.py")
+    write_fixture_file(prefetch_py, "def speculative_prefetch_cache(key):\n    return key\n")?
+    run_git_cmd(repo, ["add", "src/prefetch.py"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(cache): add speculative prefetch cache (T501)"])?
+    run_git_cmd(repo, ["revert", "--no-edit", "HEAD"])?
+    // git revert removed the last file in src/ and pruned the empty directory
+    make_fixture_dir(src_dir)?
+
+    // 1B. Flag-OFF engine (T502): merged & present in code, but parked behind default-OFF flag in code & config!
+    write_fixture_file(
+        std.path.join(src_dir, "turbo_scheduler.py"),
+        "import os\nTURBO_BATCH_SCHEDULER_ENABLED = False\nTURBO_ENV_GATE = os.environ.get(\"TURBO_BATCH_SCHEDULER\", \"0\") == \"1\"\n\ndef run_turbo_batch_scheduler(jobs):\n    return jobs\n",
+    )?
+    write_fixture_file(
+        std.path.join(cfg_dir, "engine.toml"),
+        "[features]\nturbo_batch_scheduler_enabled = false\n",
+    )?
+    run_git_cmd(repo, ["add", "src/turbo_scheduler.py", "config/engine.toml"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(engine): add turbo batch scheduler behind OFF switch (T502)"])?
+
+    // 1C. Superseded feature (T503): original polling heartbeat replaced by evented watchdog (supersedes T503)
+    write_fixture_file(
+        std.path.join(src_dir, "heartbeat.py"),
+        "def run_evented_watchdog_heartbeat():\n    return True\n",
+    )?
+    run_git_cmd(repo, ["add", "src/heartbeat.py"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(health): replace legacy polling heartbeat with evented watchdog (supersedes T503)"])?
+
+    // 1D. Merged on main / adoption unknown (T504): merged doc/config commit with no live code symbol
+    write_fixture_file(
+        std.path.join(cfg_dir, "audit_notes.txt"),
+        "CSV audit ledger export format specification\n",
+    )?
+    run_git_cmd(repo, ["add", "config/audit_notes.txt"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "docs(audit): export csv audit ledger specification (T504)"])?
+
+    // 1E. Shipped & ON (T505): live code symbol with no revert, no supersede, no OFF flag
+    write_fixture_file(
+        std.path.join(src_dir, "limiter.py"),
+        "def check_token_bucket_limiter(bucket, cost):\n    return bucket >= cost\n",
+    )?
+    run_git_cmd(repo, ["add", "src/limiter.py"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(rate): ship local token bucket limiter (T505)"])?
+
+    // --- Setup Suite 2 (Near-Collision False-Suppression) ---
+    // "lane park CLI command" IS built (T601 + src/lane_park.py + commit),
+    // while "dependency lane park auto-wake" is a DISTINCT unbuilt sub-feature.
+    // Also put "dependency" in an unrelated file so df("dependency") > 0 (adversarial!).
+    write_fixture_file(
+        std.path.join(src_dir, "lane_park.py"),
+        "# Park an active lane via CLI\ndef run_lane_park_cli(lane_id):\n    return lane_id\n",
+    )?
+    write_fixture_file(
+        std.path.join(src_dir, "dep_graph.py"),
+        "def resolve_dependency_graph(nodes):\n    return nodes\n",
+    )?
+    run_git_cmd(repo, ["add", "src/lane_park.py", "src/dep_graph.py"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(lane): add lane park CLI command (T601)"])?
+
+    // Todos file with all [x] done cards (including the reverted/flag-OFF/superseded ones!)
+    write_fixture_file(
+        std.path.join(todos_dir, "todo.md"),
+        "# Todo\n\n- [x] T501 2026-11-01 Add speculative prefetch cache for hot keys | cat: cache\n- [x] T502 2026-11-02 Add turbo batch scheduler engine behind default-off switch | cat: engine\n- [x] T503 2026-11-03 Legacy polling heartbeat daemon for worker liveness | cat: health\n- [x] T504 2026-11-04 Export CSV audit ledger report | cat: audit\n- [x] T505 2026-11-05 Local token bucket limiter for burst control | cat: rate\n- [x] T601 2026-11-06 Lane park CLI command to pause an active lane | cat: lane\n",
+    )?
+
+    // Index the torture fixture (unlimited git history default: max_commits = 0)
+    let _stats = run_index(IndexOptions {
+        db_path: db_path.clone(),
+        repos: [repo.clone()],
+        todos_dirs: [todos_dir.clone()],
+        decisions_paths: [],
+        max_commits: 0u64,
+    })?
+
+    let cases: Vec<TortureCaseResult> = []
+
+    // =========================================================================
+    // TORTURE SUITE 1: Done != Live
+    // =========================================================================
+
+    // 1.1 Reverted feature must report REVERTED / live_status == "reverted", NEVER flat ALREADY_BUILT
+    let q_rev = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "speculative prefetch cache",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let rev_card = format_query_card(q_rev, 0u64)
+    let rev_ok = q_rev.status == "REVERTED"
+        && contains_live_status(q_rev.already_built, "reverted")
+        && !contains_live_status(q_rev.already_built, "shipped & ON")
+        && rev_card.contains("reverted")
+        && rev_card.contains("as_of_sha:")
+    check_case(
+        mut cases,
+        "done_ne_live:reverted_feature",
+        rev_ok,
+        "status=${q_rev.status}, as_of_sha=${q_rev.as_of_sha}, hits=${q_rev.already_built.len()}",
+    )
+
+    // 1.2 Flag-OFF engine must report FLAG_OFF / live_status == "flag OFF" with exact file:line evidence
+    let q_off = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "turbo batch scheduler",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let off_card = format_query_card(q_off, 0u64)
+    let off_ok = q_off.status == "FLAG_OFF"
+        && contains_live_status(q_off.already_built, "flag OFF")
+        && !contains_live_status(q_off.already_built, "shipped & ON")
+        && off_card.contains("flag OFF")
+        && off_card.contains("TURBO_BATCH_SCHEDULER")
+    check_case(
+        mut cases,
+        "done_ne_live:flag_off_engine",
+        off_ok,
+        "status=${q_off.status}, as_of_sha=${q_off.as_of_sha}, hits=${q_off.already_built.len()}",
+    )
+
+    // 1.3 Superseded feature must report SUPERSEDED / live_status == "superseded"
+    let q_sup = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "T503 legacy polling heartbeat daemon",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let sup_ok = q_sup.status == "SUPERSEDED"
+        && contains_live_status(q_sup.already_built, "superseded")
+    check_case(
+        mut cases,
+        "done_ne_live:superseded_feature",
+        sup_ok,
+        "status=${q_sup.status}, hits=${q_sup.already_built.len()}",
+    )
+
+    // 1.4 Merged commit / done todo without live symbol reports "merged on main / adoption unknown"
+    let q_unk = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "export CSV audit ledger",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let unk_ok = contains_live_status(q_unk.already_built, "merged on main / adoption unknown")
+    check_case(
+        mut cases,
+        "done_ne_live:merged_adoption_unknown",
+        unk_ok,
+        "status=${q_unk.status}, hits=${q_unk.already_built.len()}",
+    )
+
+    // 1.5 Live un-reverted, un-flagged symbol reports "shipped & ON"
+    let q_on = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "local token bucket limiter",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let on_ok = q_on.status == "ALREADY_BUILT"
+        && contains_live_status(q_on.already_built, "shipped & ON")
+    check_case(
+        mut cases,
+        "done_ne_live:shipped_and_on",
+        on_ok,
+        "status=${q_on.status}, hits=${q_on.already_built.len()}",
+    )
+
+    // =========================================================================
+    // TORTURE SUITE 2: Near-Collision False-Suppression
+    // =========================================================================
+
+    // 2.1 Distinct sub-feature "dependency lane park auto-wake" MUST NOT be suppressed as ALREADY_BUILT!
+    let q_near = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "dependency lane park auto-wake",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let near_card = format_query_card(q_near, 0u64)
+    let has_related_evidence = !q_near.related.is_empty()
+    let has_gap_missing = !q_near.gaps.is_empty() && !q_near.gaps[0u64].missing_terms.is_empty()
+    let near_ok = q_near.status != "ALREADY_BUILT"
+        && q_near.status == "GAP"
+        && has_related_evidence
+        && has_gap_missing
+        && q_near.as_of_sha != "no-git"
+        && !to_lower_ascii(near_card).contains("skip")
+        && near_card.contains("as_of_sha:")
+    check_case(
+        mut cases,
+        "near_collision:no_false_suppression_query",
+        near_ok,
+        "status=${q_near.status}, related=${q_near.related.len()}, gaps=${q_near.gaps.len()}, as_of_sha=${q_near.as_of_sha}",
+    )
+
+    // 2.2 Built baseline "lane park CLI command" returns FULL evidence (todo ID, file:line, symbol, commit SHA, date, as_of_sha) and NEVER bare "skip"
+    let q_base = run_query(QueryOptions {
+        db_path: db_path.clone(),
+        query: "lane park CLI command",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5u64,
+        budget_lines: 0u64,
+    })?
+    let base_card = format_query_card(q_base, 0u64)
+    let saw_todo = false
+    let saw_symbol = false
+    let saw_commit = false
+    let saw_date = false
+    for h in q_base.already_built {
+        if h.ref_id == "T601" && h.line > 0 { saw_todo = true }
+        if h.kind == "symbol" && h.path == "src/lane_park.py" && h.line > 0 { saw_symbol = true }
+        if h.kind == "commit" && !h.commit_sha.is_empty() { saw_commit = true }
+        if !h.date.is_empty() { saw_date = true }
+    }
+    let base_ok = q_base.status == "ALREADY_BUILT"
+        && saw_todo
+        && saw_symbol
+        && saw_commit
+        && saw_date
+        && q_base.as_of_sha != "no-git"
+        && !to_lower_ascii(base_card).contains("skip")
+        && base_card.contains("as_of_sha:")
+    check_case(
+        mut cases,
+        "near_collision:full_evidence_and_freshness_stamp",
+        base_ok,
+        "todo=$saw_todo symbol=$saw_symbol commit=$saw_commit date=$saw_date as_of_sha=${q_base.as_of_sha}",
+    )
+
+    // 2.3 Dupe check on "dependency lane park auto-wake" distinguishes related_foundation + distinct_terms (NOT exact duplicate!)
+    let dup_near = run_dupes(DupeOptions {
+        db_path: db_path.clone(),
+        title: "dependency lane park auto-wake",
+        excludes: [],
+        max_results: 3u64,
+    })?
+    let dup_near_ok = dup_near.as_of_sha != "no-git"
+        && !dup_near.matches.is_empty()
+        && dup_near.matches[0u64].relation == "related_foundation"
+        && !dup_near.matches[0u64].distinct_terms.is_empty()
+        && !dup_near.matches[0u64].shared_terms.is_empty()
+    check_case(
+        mut cases,
+        "near_collision:dupes_distinguishes_subfeature",
+        dup_near_ok,
+        "matches=${dup_near.matches.len()}, as_of_sha=${dup_near.as_of_sha}",
+    )
+
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for c in cases {
+        if c.passed {
+            passed_count = passed_count + 1u64
+        } else {
+            failed_count = failed_count + 1u64
+        }
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    TortureReport {
+        ok: failed_count == 0u64,
+        passed_count,
+        failed_count,
+        cases,
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+pub fn format_torture_report(rep: TortureReport) -> str {
+    let lines: Vec<str> = []
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    lines.push("TORTURE-CHECK: $verdict (${rep.passed_count} passed, ${rep.failed_count} failed) [${rep.elapsed_ms} ms]")
+    for c in rep.cases {
+        let tag = if c.passed { "PASS" } else { "FAIL" }
+        lines.push("  [$tag] ${c.name} — ${c.detail}")
+    }
+    let joined = std.text.join(lines, "\n")
+    "$joined\n"
+}

@@ -1,0 +1,520 @@
+namespace bbrain
+
+pub struct GitCommitRef {
+    pub source_path: str,
+    pub short_sha: str,
+    pub date: str,
+    pub subject: str,
+    pub primary_path: str,
+}
+
+pub struct PendingSignal {
+    pub sig_kind: str, // "revert" | "supersede" | "flag_off"
+    pub target_ref: str,
+    pub target_tokens: Vec<str>,
+    pub actor_ref: str,
+    pub path: str,
+    pub line: i64,
+    pub detail: str,
+    pub source_path: str,
+}
+
+fn is_flag_meta_word(tok: str) -> bool {
+    match tok {
+        "enable" | "enabled" | "disable" | "disabled" | "flag" | "feature" | "switch"
+        | "toggle" | "default" | "off" | "on" | "true" | "false" | "env" | "cfg"
+        | "config" | "opt" | "optin" | "use" | "allow" | "is" | "get" | "bool" | "str" => true,
+        _ => false,
+    }
+}
+
+fn is_flag_like_name(low_name: str) -> bool {
+    low_name.contains("enable")
+        || low_name.contains("disable")
+        || low_name.contains("flag")
+        || low_name.contains("feature")
+        || low_name.contains("switch")
+        || low_name.contains("toggle")
+        || low_name.contains("experimental")
+        || low_name.contains("beta")
+        || low_name.contains("opt_in")
+        || low_name.contains("optin")
+        || low_name.starts_with("use_")
+        || low_name.starts_with("allow_")
+        || low_name.ends_with("_on")
+        || low_name.ends_with("_off")
+        || low_name.ends_with("_mode")
+        || low_name.ends_with("_engine")
+}
+
+fn is_negative_flag_name(low_name: str) -> bool {
+    low_name.ends_with("_off")
+        || low_name.ends_with("_disabled")
+        || low_name.ends_with("_disable")
+        || low_name == "off"
+        || low_name == "disabled"
+}
+
+fn strip_inline_comment(s: str) -> str {
+    let n = s.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if b == 35u8 { // '#'
+                let head: view str = s[0u64..i]
+                return head.trim()
+            }
+            if b == 47u8 && i + 1u64 < n && s.byte(i + 1u64) == 47u8 { // '//'
+                let head: view str = s[0u64..i]
+                return head.trim()
+            }
+        }
+        i = i + 1u64
+    }
+    s.trim()
+}
+
+fn clean_rhs_atom(rhs: str) -> str {
+    let s = strip_inline_comment(rhs).trim()
+    while !s.is_empty() {
+        let last = s.byte(s.len() - 1u64)
+        if last == 44u8 || last == 59u8 { // ',' or ';'
+            let sub: view str = s[0u64..(s.len() - 1u64)]
+            s = sub.trim()
+        } else {
+            break
+        }
+    }
+    to_lower_ascii(s)
+}
+
+fn is_falsy_literal(low_rhs: str) -> bool {
+    match low_rhs {
+        "false" | "0" | "\"0\"" | "'0'" | "\"false\"" | "'false'" | "\"off\"" | "'off'"
+        | "\"no\"" | "'no'" | "0u8" | "0i64" | "0u64" => true,
+        _ => false,
+    }
+}
+
+fn is_truthy_literal(low_rhs: str) -> bool {
+    match low_rhs {
+        "true" | "1" | "\"1\"" | "'1'" | "\"true\"" | "'true'" | "\"on\"" | "'on'"
+        | "\"yes\"" | "'yes'" | "1u8" | "1i64" | "1u64" => true,
+        _ => false,
+    }
+}
+
+fn env_getter_off_name(line: str) -> Option<str> {
+    let low = to_lower_ascii(line)
+    let has_env_call = low.contains("environ.get(")
+        || low.contains("getenv(")
+        || low.contains("os.env(")
+        || low.contains("env.var(")
+        || low.contains("process.env.")
+    if !has_env_call {
+        return .None
+    }
+    let is_default_off = low.contains(", \"0\"")
+        || low.contains(", '0'")
+        || low.contains(",\"0\"")
+        || low.contains(",'0'")
+        || low.contains(", \"false\"")
+        || low.contains(", 'false'")
+        || low.contains(", false")
+        || low.contains(", \"off\"")
+        || low.contains(", 'off'")
+        || low.contains("?? \"0\"")
+        || low.contains("?? \"false\"")
+        || low.contains("=== \"1\"")
+        || low.contains("== \"1\"")
+        || low.contains("== '1'")
+        || low.contains("== \"true\"")
+    if !is_default_off {
+        return .None
+    }
+    // Extract first quoted UPPER/snake env var name on the line
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            let start = i + 1u64
+            let j = start
+            while j < n && line.byte(j) != quote {
+                j = j + 1u64
+            }
+            if j > start && (j - start) >= 3u64 && (j - start) <= 64u64 {
+                let cand: view str = line[start..j]
+                let ok = for k in 0u64..cand.len() {
+                    if !is_ident_byte(cand.byte(k)) { break false }
+                } else {
+                    true
+                }
+                if ok && !is_falsy_literal("\"$cand\"") && !is_truthy_literal("\"$cand\"") {
+                    return .Some(cand.to_owned())
+                }
+            }
+            i = j + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    // Fallback for `process.env.FOO_BAR === "1"`
+    if (try low.find("process.env.")) is .Ok(pos) {
+        let start = pos + 12u64
+        let j = start
+        while j < n && is_ident_byte(line.byte(j)) {
+            j = j + 1u64
+        }
+        if j > start {
+            let cand: view str = line[start..j]
+            return .Some(cand.to_owned())
+        }
+    }
+    .None
+}
+
+fn extract_lhs_ident(lhs: str) -> str {
+    let s = lhs.trim()
+    let prefixes: Vec<str> = ["export ", "pub ", "priv ", "const ", "let ", "var ", "static ", "final "]
+    let changed = true
+    while changed {
+        changed = false
+        for p in prefixes {
+            if s.starts_with(p) {
+                let rest: view str = s[p.len()..s.len()]
+                s = rest.trim()
+                changed = true
+                break
+            }
+        }
+    }
+    // Strip wrapping JSON quotes if any
+    if s.len() >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len() - 1u64) == 34u8 {
+        let inner: view str = s[1u64..(s.len() - 1u64)]
+        s = inner.trim()
+    }
+    // Strip type annotation (`FOO: bool` -> `FOO`)
+    if (try s.find(":")) is .Ok(colon) {
+        let head: view str = s[0u64..colon]
+        s = head.trim()
+    }
+    // Validate clean identifier
+    if s.is_empty() || s.len() > 64u64 {
+        return ""
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ident_byte(b) && b != 45u8 { // allow kebab-case in toml/yaml/json
+            return ""
+        }
+    }
+    s
+}
+
+fn feature_tokens_from_flag(flag_name: str, file_stem: str) -> Vec<str> {
+    let raw = tokenize_index("$flag_name $file_stem")
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for t in move raw {
+        if !is_flag_meta_word(t) && !seen.contains(t) {
+            seen.insert(t.clone())
+            out.push(move t)
+        }
+    }
+    out
+}
+
+pub fn is_config_file(name: str) -> bool {
+    name.ends_with(".toml")
+        || name.ends_with(".env")
+        || name.ends_with(".ini")
+        || name.ends_with(".cfg")
+        || name.ends_with(".yaml")
+        || name.ends_with(".yml")
+        || name == "config.json"
+        || name == "flags.json"
+        || name == "features.json"
+}
+
+/// Detect default-OFF feature switches / toggles in source & config files.
+pub fn extract_flag_off_signals(src: SourceFile, text: str) -> Vec<PendingSignal> {
+    let out: Vec<PendingSignal> = []
+    if is_test_path(src.rel_path) {
+        return out
+    }
+    let stem = strip_extension(path_basename(src.rel_path))
+    let is_cfg = is_config_file(path_basename(src.rel_path))
+    let lines = text.lines()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//") {
+            continue
+        }
+        let line_no = (idx + 1u64).to_i64()
+
+        // 1. Check env-var default-off lookups (`os.environ.get("X", "0")`, etc.)
+        if env_getter_off_name(trimmed) is .Some(env_name) {
+            let toks = feature_tokens_from_flag(env_name, stem)
+            if !toks.is_empty() {
+                out.push(PendingSignal {
+                    sig_kind: "flag_off",
+                    target_ref: to_lower_ascii(env_name),
+                    target_tokens: toks,
+                    actor_ref: env_name.clone(),
+                    path: src.rel_path.clone(),
+                    line: line_no,
+                    detail: "flag OFF by default ($env_name at ${src.rel_path}:$line_no)",
+                    source_path: src.source_path.clone(),
+                })
+                continue
+            }
+        }
+
+        // 2. Check assignment / key-value lines (`FOO = False`, `foo_enabled: false`, `FOO=0`)
+        let sep_pos: Option<u64> = match try trimmed.find("=") {
+            .Ok(p) => {
+                // Ignore `==`, `!=`, `<=`, `>=`, `=>`
+                let prev_op = p > 0u64 && (trimmed.byte(p - 1u64) == 61u8 || trimmed.byte(p - 1u64) == 33u8 || trimmed.byte(p - 1u64) == 60u8 || trimmed.byte(p - 1u64) == 62u8)
+                let next_op = p + 1u64 < trimmed.len() && (trimmed.byte(p + 1u64) == 61u8 || trimmed.byte(p + 1u64) == 62u8)
+                if prev_op || next_op { .None } else { .Some(p) }
+            }
+            .Err(_) => {
+                if is_cfg {
+                    match try trimmed.find(":") {
+                        .Ok(p) => .Some(p),
+                        .Err(_) => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+
+        if sep_pos is .Some(pos) {
+            let lhs_v: view str = trimmed[0u64..pos]
+            let rhs_v: view str = trimmed[(pos + 1u64)..trimmed.len()]
+            let ident = extract_lhs_ident(lhs_v.to_owned())
+            if ident.is_empty() { continue }
+            let low_name = to_lower_ascii(ident)
+            let low_rhs = clean_rhs_atom(rhs_v.to_owned())
+
+            let is_off_toggle = if is_negative_flag_name(low_name) {
+                is_truthy_literal(low_rhs)
+            } else if is_flag_like_name(low_name) {
+                is_falsy_literal(low_rhs)
+            } else {
+                false
+            }
+
+            if is_off_toggle {
+                let toks = feature_tokens_from_flag(ident, stem)
+                if !toks.is_empty() {
+                    out.push(PendingSignal {
+                        sig_kind: "flag_off",
+                        target_ref: low_name,
+                        target_tokens: toks,
+                        actor_ref: ident.clone(),
+                        path: src.rel_path.clone(),
+                        line: line_no,
+                        detail: "flag OFF by default ($ident at ${src.rel_path}:$line_no)",
+                        source_path: src.source_path.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_revert_subject(subject: str) -> bool {
+    let low = to_lower_ascii(subject.trim())
+    low.starts_with("revert ") || low.starts_with("revert:") || low.starts_with("revert\"")
+}
+
+fn find_marker_tail(text: str, markers: Vec<str>) -> Option<str> {
+    let low = to_lower_ascii(text)
+    for m in markers {
+        if (try low.find(m)) is .Ok(pos) {
+            let after = pos + m.len()
+            if after < text.len() {
+                let sub: view str = text[after..text.len()]
+                return .Some(sub.trim())
+            }
+        }
+    }
+    .None
+}
+
+/// Extract `revert` and `supersede` signals from a git commit header.
+pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
+    let source_path = c.source_path
+    let short_sha = c.short_sha
+    let date = c.date
+    let subject = c.subject
+    let primary_path = c.primary_path
+    let out: Vec<PendingSignal> = []
+
+    // 1. Git revert commit (`Revert "feat: ... (T501)"`)
+    if is_revert_subject(subject) {
+        let stripped = subject.trim()
+        let body = if stripped.len() > 7u64 {
+            let sub: view str = stripped[7u64..stripped.len()]
+            sub.trim()
+        } else {
+            stripped.clone()
+        }
+        let toks = dedup_strings(tokenize_index(body))
+        let tids = extract_todo_ids(subject)
+        let detail = "reverted by commit $short_sha ($date): $subject"
+        if tids.is_empty() {
+            if !toks.is_empty() {
+                out.push(PendingSignal {
+                    sig_kind: "revert",
+                    target_ref: "",
+                    target_tokens: toks,
+                    actor_ref: short_sha.clone(),
+                    path: primary_path.clone(),
+                    line: 0,
+                    detail,
+                    source_path: source_path.clone(),
+                })
+            }
+        } else {
+            for tid in tids {
+                out.push(PendingSignal {
+                    sig_kind: "revert",
+                    target_ref: to_lower_ascii(tid),
+                    target_tokens: toks.clone(),
+                    actor_ref: short_sha.clone(),
+                    path: primary_path.clone(),
+                    line: 0,
+                    detail: detail.clone(),
+                    source_path: source_path.clone(),
+                })
+            }
+        }
+        return out
+    }
+
+    // 2. Explicit supersede commit (`supersedes T503`, `replaces T503`, `obsoletes T503`)
+    let markers: Vec<str> = [
+        "supersedes ",
+        "supersede ",
+        "replaces ",
+        "replace ",
+        "obsoletes ",
+        "retires ",
+    ]
+    if find_marker_tail(subject, markers) is .Some(tail) {
+        let target_tids = extract_todo_ids(tail)
+        let toks = dedup_strings(tokenize_index(tail))
+        let detail = "superseded by commit $short_sha ($date): $subject"
+        if !target_tids.is_empty() {
+            for tid in target_tids {
+                out.push(PendingSignal {
+                    sig_kind: "supersede",
+                    target_ref: to_lower_ascii(tid),
+                    target_tokens: toks.clone(),
+                    actor_ref: short_sha.clone(),
+                    path: primary_path.clone(),
+                    line: 0,
+                    detail: detail.clone(),
+                    source_path: source_path.clone(),
+                })
+            }
+        } else if toks.len() >= 2u64 {
+            out.push(PendingSignal {
+                sig_kind: "supersede",
+                target_ref: "",
+                target_tokens: toks,
+                actor_ref: short_sha.clone(),
+                path: primary_path.clone(),
+                line: 0,
+                detail,
+                source_path: source_path.clone(),
+            })
+        }
+    }
+    out
+}
+
+fn extract_immediate_todo_ids(tail: str) -> Vec<str> {
+    // Only inspect the immediate phrase right after "supersedes "/"replaces "/"superseded by "
+    // (stop at newline, period, semicolon, or 32 bytes) so distant unrelated T<n> mentions aren't blamed.
+    let lim = if tail.len() < 32u64 { tail.len() } else { tail.floor_char_boundary(32u64) }
+    let end = lim
+    for i in 0u64..lim {
+        let b = tail.byte(i)
+        if b == 10u8 || b == 13u8 || b == 46u8 || b == 59u8 || b == 41u8 {
+            end = i
+            break
+        }
+    }
+    let slice: view str = tail[0u64..end]
+    extract_todo_ids(slice.to_owned())
+}
+
+/// Extract supersede signals from todos, specs, or decisions text.
+pub fn extract_text_supersede_signals(
+    src: SourceFile,
+    line: i64,
+    own_ref: str,
+    text: str,
+) -> Vec<PendingSignal> {
+    let out: Vec<PendingSignal> = []
+    let own_key = to_lower_ascii(own_ref)
+
+    // Case A: this item says "superseded by T510" / "replaced by T510" -> own_ref is superseded!
+    let passive: Vec<str> = ["superseded by ", "replaced by ", "deprecated in favor of ", "retired in favor of "]
+    if find_marker_tail(text, passive) is .Some(tail) {
+        let actors = extract_immediate_todo_ids(tail)
+        let actor = if !actors.is_empty() { actors[0u64].clone() } else { clean_one_line(tail, 48u64) }
+        let toks = dedup_strings(tokenize_index(text))
+        if !own_key.is_empty() {
+            out.push(PendingSignal {
+                sig_kind: "supersede",
+                target_ref: own_key.clone(),
+                target_tokens: toks,
+                actor_ref: actor.clone(),
+                path: src.rel_path.clone(),
+                line,
+                detail: "superseded by $actor (${src.rel_path}:$line)",
+                source_path: src.source_path.clone(),
+            })
+        }
+    }
+
+    // Case B: this item says "supersedes T503" / "replaces T503" -> T503 is superseded by own_ref!
+    let active: Vec<str> = ["supersedes ", "replaces ", "obsoletes "]
+    if find_marker_tail(text, active) is .Some(tail) {
+        let targets = extract_immediate_todo_ids(tail)
+        let toks = dedup_strings(tokenize_index(tail))
+        let actor = if !own_ref.is_empty() { own_ref.clone() } else { src.rel_path.clone() }
+        for tid in targets {
+            let tk = to_lower_ascii(tid)
+            if tk != own_key {
+                out.push(PendingSignal {
+                    sig_kind: "supersede",
+                    target_ref: move tk,
+                    target_tokens: toks.clone(),
+                    actor_ref: actor.clone(),
+                    path: src.rel_path.clone(),
+                    line,
+                    detail: "superseded by $actor (${src.rel_path}:$line)",
+                    source_path: src.source_path.clone(),
+                })
+            }
+        }
+    }
+    out
+}

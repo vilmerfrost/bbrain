@@ -257,7 +257,8 @@ test "end_to_end_index_incremental_query_dupes_and_json" {
         // 6. Formatted evidence card check
         let card = format_query_card(q_partial, 20u64)
         assert card.contains("STATUS: PARTIAL")
-        assert card.contains("ALREADY BUILT (reusable):")
+        assert card.contains("as_of_sha:")
+        assert card.contains("FOUNDATIONS / HISTORY")
         assert card.contains("GAP (not found in todos, commits, or code):")
         assert card.contains("quantum telemetry")
 
@@ -408,5 +409,146 @@ test "cli_usage_errors" {
         assert bad_cmd.is_err()
         let ver = dispatch_cli(["--version"])?
         assert ver.contains("0.1.0")
+    }
+}
+
+test "signal_extractors_revert_supersede_flag_off" {
+    let rev = extract_git_signals(GitCommitRef {
+        source_path: "git:r",
+        short_sha: "abc1234",
+        date: "2026-11-10",
+        subject: "Revert \"feat: add speculative prefetch cache (T501)\"",
+        primary_path: "src/prefetch.py",
+    })
+    assert rev.len() == 1u64
+    assert rev[0u64].sig_kind == "revert"
+    assert rev[0u64].target_ref == "t501"
+
+    let sup = extract_git_signals(GitCommitRef {
+        source_path: "git:r",
+        short_sha: "def5678",
+        date: "2026-11-12",
+        subject: "feat: evented watchdog (supersedes T503)",
+        primary_path: "src/heartbeat.py",
+    })
+    assert sup.len() == 1u64
+    assert sup[0u64].sig_kind == "supersede"
+    assert sup[0u64].target_ref == "t503"
+
+    let sf = SourceFile { repo_name: "r", rel_path: "src/engine.py", source_path: "/tmp/engine.py" }
+    let flags = extract_flag_off_signals(
+        sf,
+        "TURBO_ENGINE_ENABLED = False\nFAST_MODE = os.environ.get(\"FAST_SCHEDULER\", \"0\") == \"1\"\n",
+    )
+    assert flags.len() == 2u64
+    assert flags[0u64].sig_kind == "flag_off"
+    assert flags[0u64].actor_ref == "TURBO_ENGINE_ENABLED"
+    assert flags[0u64].line == 1
+    assert flags[1u64].actor_ref == "FAST_SCHEDULER"
+    assert flags[1u64].line == 2
+}
+
+test "adversarial_torture_done_ne_live_and_near_collision" {
+    provide { std.sys.Host } {
+        let rep = run_torture_check()?
+        assert rep.ok
+        assert rep.failed_count == 0u64
+        assert rep.passed_count == 8u64
+
+        // Verify CLI `torture-check --json` round-trips cleanly
+        let json_out = dispatch_cli(["torture-check", "--json"])?
+        let decoded = std.json.decode<TortureReport>(json_out.trim())?
+        assert decoded.ok
+        assert decoded.failed_count == 0u64
+        assert decoded.cases.len() == 8u64
+    }
+}
+
+test "unlimited_git_history_and_incremental_sha_range" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-git-inc-")?
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let db_path = std.path.join(root, "git.db")
+        std.sys.Fs.make_dir_all(repo)?
+
+        run_git_fixture(repo, ["init", "-q"])?
+        run_git_fixture(repo, ["config", "user.email", "test@example.com"])?
+        run_git_fixture(repo, ["config", "user.name", "Test User"])?
+
+        // Create 5 commits touching plain .txt files (so code symbol count stays 0 and commit delta is exact!)
+        for idx in 1u64..6u64 {
+            let fname = "note_${idx}.txt"
+            std.sys.write_text(std.path.join(repo, fname), "entry ${idx}\n")?
+            run_git_fixture(repo, ["add", fname])?
+            run_git_fixture(repo, ["commit", "-q", "-m", "feat(hist): add milestone alpha${idx} (T70${idx})"])?
+        }
+
+        // 1. Default CLI (max_commits == 0 => unlimited) indexes ALL 5 commits
+        let cold_json = dispatch_cli(["index", "--db", db_path.clone(), "--repo", repo.clone(), "--max-commits", "0", "--json"])?
+        let cold = std.json.decode<IndexStats>(cold_json.trim())?
+        assert cold.commits_count == 5u64
+        assert cold.items_added == 5u64
+        assert cold.git_repos_refreshed == 1u64
+        assert cold.git_repos_incremental == 0u64
+
+        // 2. Warm re-index with no new commits skips git completely
+        let warm = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+        assert warm.git_repos_skipped == 1u64
+        assert warm.git_repos_refreshed == 0u64
+        assert warm.items_added == 0u64
+        assert warm.commits_count == 5u64
+
+        // 3. Add 2 new commits -> incremental `git log <last_sha>..HEAD` adds ONLY those 2 commits!
+        std.sys.write_text(std.path.join(repo, "note_6.txt"), "entry 6\n")?
+        run_git_fixture(repo, ["add", "note_6.txt"])?
+        run_git_fixture(repo, ["commit", "-q", "-m", "feat(hist): add incremental delta beta6 (T706)"])?
+
+        std.sys.write_text(std.path.join(repo, "note_7.txt"), "entry 7\n")?
+        run_git_fixture(repo, ["add", "note_7.txt"])?
+        run_git_fixture(repo, ["commit", "-q", "-m", "feat(hist): add incremental delta gamma7 (T707)"])?
+
+        let inc = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+        assert inc.git_repos_refreshed == 1u64
+        assert inc.git_repos_incremental == 1u64
+        assert inc.items_added == 2u64
+        assert inc.commits_count == 7u64
+        assert inc.total_items == 7u64
+
+        // 4. Both oldest commit (#1) and newest incremental commit (#7) are queryable!
+        let q_old = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "milestone alpha1",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_old.already_built.is_empty()
+
+        let q_new = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "incremental delta gamma7",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_new.already_built.is_empty()
+        assert q_new.as_of_sha != "no-git"
     }
 }
