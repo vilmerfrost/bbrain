@@ -6,15 +6,17 @@ pub struct GitCommitRef {
     pub date: str,
     pub subject: str,
     pub primary_path: str,
+    pub seq: i64 = 0,
 }
 
 pub struct PendingSignal {
-    pub sig_kind: str, // "revert" | "supersede" | "flag_off"
+    pub sig_kind: str, // "revert" | "reland" | "supersede" | "flag_off"
     pub target_ref: str,
     pub target_tokens: Vec<str>,
     pub actor_ref: str,
     pub path: str,
     pub line: i64,
+    pub seq: i64 = 0,
     pub detail: str,
     pub source_path: str,
 }
@@ -98,9 +100,26 @@ fn clean_rhs_atom(rhs: str) -> str {
 fn is_falsy_literal(low_rhs: str) -> bool {
     match low_rhs {
         "false" | "0" | "\"0\"" | "'0'" | "\"false\"" | "'false'" | "\"off\"" | "'off'"
-        | "\"no\"" | "'no'" | "0u8" | "0i64" | "0u64" => true,
+        | "\"no\"" | "'no'" => true,
         _ => false,
     }
+}
+
+fn is_upper_snake_const(name: str) -> bool {
+    if name.len() < 3u64 {
+        return false
+    }
+    let has_upper = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if is_ascii_lower(b) {
+            return false
+        }
+        if is_ascii_upper(b) {
+            has_upper = true
+        }
+    }
+    has_upper
 }
 
 fn is_truthy_literal(low_rhs: str) -> bool {
@@ -303,11 +322,22 @@ pub fn extract_flag_off_signals(src: SourceFile, text: str) -> Vec<PendingSignal
         }
 
         if sep_pos is .Some(pos) {
+            let raw_line = lines[idx]
+            let is_indented = !raw_line.is_empty() && (raw_line.byte(0u64) == 32u8 || raw_line.byte(0u64) == 9u8)
             let lhs_v: view str = trimmed[0u64..pos]
             let rhs_v: view str = trimmed[(pos + 1u64)..trimmed.len()]
             let ident = extract_lhs_ident(lhs_v.to_owned())
             if ident.is_empty() { continue }
+            // In source code files, skip indented local state/counter variables (e.g. `let has_flag_off = false`);
+            // only treat top-level declarations, UPPER_SNAKE constants, or config-file keys as feature flags!
+            if !is_cfg && is_indented && !is_upper_snake_const(ident) {
+                continue
+            }
             let low_name = to_lower_ascii(ident)
+            // Never mistake local boolean/count trackers (`has_*`, `n_*`, `is_*`, `count_*`) for feature flags
+            if !is_cfg && (low_name.starts_with("has_") || low_name.starts_with("n_") || low_name.starts_with("count_")) {
+                continue
+            }
             let low_rhs = clean_rhs_atom(rhs_v.to_owned())
 
             let is_off_toggle = if is_negative_flag_name(low_name) {
@@ -338,9 +368,71 @@ pub fn extract_flag_off_signals(src: SourceFile, text: str) -> Vec<PendingSignal
     out
 }
 
+/// Unwrap nested `Revert "..."` prefixes and return `(revert_depth, inner_subject)`.
+/// - depth == 0: normal commit
+/// - odd depth (1, 3, ...): active revert
+/// - even depth >= 2 (2, 4, ...): double-revert / re-land (`Revert "Revert ..."`)
+pub fn unwrap_revert_subject(subject: str) -> (u64, str) {
+    let s = subject.trim()
+    let depth: u64 = 0u64
+    while depth < 8u64 {
+        let low = to_lower_ascii(s)
+        let advance: u64 = if low.starts_with("revert ") {
+            7u64
+        } else if low.starts_with("revert:") {
+            7u64
+        } else if low.starts_with("revert\"") {
+            6u64
+        } else {
+            0u64
+        }
+        if advance == 0u64 {
+            break
+        }
+        depth = depth + 1u64
+        let tail: view str = s[advance..s.len()]
+        let next = tail.trim()
+        // Strip matching outer quote or escaped quote `\"...\"`
+        if next.len() >= 2u64 {
+            let b0 = next.byte(0u64)
+            let bn = next.byte(next.len() - 1u64)
+            if (b0 == 34u8 && bn == 34u8) || (b0 == 39u8 && bn == 39u8) {
+                let inner: view str = next[1u64..(next.len() - 1u64)]
+                next = inner.trim()
+            } else if next.starts_with("\\\"") && next.ends_with("\\\"") && next.len() >= 4u64 {
+                let inner: view str = next[2u64..(next.len() - 2u64)]
+                next = inner.trim()
+            } else if b0 == 34u8 || b0 == 39u8 {
+                let inner: view str = next[1u64..next.len()]
+                next = inner.trim()
+            }
+        }
+        // Unescape `\"` inside git's nested Revert "..." messages
+        s = next.replace("\\\"", "\"")
+    }
+    (depth, s)
+}
+
 pub fn is_revert_subject(subject: str) -> bool {
-    let low = to_lower_ascii(subject.trim())
-    low.starts_with("revert ") || low.starts_with("revert:") || low.starts_with("revert\"")
+    let (depth, _) = unwrap_revert_subject(subject)
+    depth > 0u64 && (depth % 2u64 == 1u64)
+}
+
+pub fn is_reland_revert_subject(subject: str) -> bool {
+    let (depth, _) = unwrap_revert_subject(subject)
+    depth >= 2u64 && (depth % 2u64 == 0u64)
+}
+
+pub fn is_explicit_reland_subject(subject: str) -> bool {
+    let low = to_lower_ascii(subject)
+    low.contains("re-land")
+        || low.contains("reland")
+        || low.contains("re-implement")
+        || low.contains("reimplement")
+        || low.contains("reinstate")
+        || low.contains("re-enable")
+        || low.contains("reenable")
+        || low.contains("restore ")
 }
 
 fn find_marker_tail(text: str, markers: Vec<str>) -> Option<str> {
@@ -357,25 +449,21 @@ fn find_marker_tail(text: str, markers: Vec<str>) -> Option<str> {
     .None
 }
 
-/// Extract `revert` and `supersede` signals from a git commit header.
+/// Extract `revert`, `reland`, and `supersede` signals from a git commit header.
 pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
     let source_path = c.source_path
     let short_sha = c.short_sha
     let date = c.date
     let subject = c.subject
     let primary_path = c.primary_path
+    let seq = c.seq
     let out: Vec<PendingSignal> = []
 
-    // 1. Git revert commit (`Revert "feat: ... (T501)"`)
-    if is_revert_subject(subject) {
-        let stripped = subject.trim()
-        let body = if stripped.len() > 7u64 {
-            let sub: view str = stripped[7u64..stripped.len()]
-            sub.trim()
-        } else {
-            stripped.clone()
-        }
-        let toks = dedup_strings(tokenize_index(body))
+    let (rev_depth, inner_body) = unwrap_revert_subject(subject)
+
+    // 1A. Odd-depth git revert commit (`Revert "feat: ... (T501)"`)
+    if rev_depth > 0u64 && (rev_depth % 2u64 == 1u64) {
+        let toks = dedup_strings(tokenize_index(inner_body))
         let tids = extract_todo_ids(subject)
         let detail = "reverted by commit $short_sha ($date): $subject"
         if tids.is_empty() {
@@ -387,6 +475,7 @@ pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
                     actor_ref: short_sha.clone(),
                     path: primary_path.clone(),
                     line: 0,
+                    seq,
                     detail,
                     source_path: source_path.clone(),
                 })
@@ -400,12 +489,52 @@ pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
                     actor_ref: short_sha.clone(),
                     path: primary_path.clone(),
                     line: 0,
+                    seq,
                     detail: detail.clone(),
                     source_path: source_path.clone(),
                 })
             }
         }
         return out
+    }
+
+    // 1B. Even-depth double-revert (`Revert "Revert ..."`) OR explicit re-land commit
+    if (rev_depth >= 2u64 && (rev_depth % 2u64 == 0u64)) || is_explicit_reland_subject(subject) {
+        let toks = dedup_strings(tokenize_index(inner_body))
+        let tids = extract_todo_ids(subject)
+        let detail = "re-landed by commit $short_sha ($date): $subject"
+        if tids.is_empty() {
+            if !toks.is_empty() {
+                out.push(PendingSignal {
+                    sig_kind: "reland",
+                    target_ref: "",
+                    target_tokens: toks,
+                    actor_ref: short_sha.clone(),
+                    path: primary_path.clone(),
+                    line: 0,
+                    seq,
+                    detail,
+                    source_path: source_path.clone(),
+                })
+            }
+        } else {
+            for tid in tids {
+                out.push(PendingSignal {
+                    sig_kind: "reland",
+                    target_ref: to_lower_ascii(tid),
+                    target_tokens: toks.clone(),
+                    actor_ref: short_sha.clone(),
+                    path: primary_path.clone(),
+                    line: 0,
+                    seq,
+                    detail: detail.clone(),
+                    source_path: source_path.clone(),
+                })
+            }
+        }
+        if rev_depth >= 2u64 {
+            return out
+        }
     }
 
     // 2. Explicit supersede commit (`supersedes T503`, `replaces T503`, `obsoletes T503`)
@@ -430,6 +559,7 @@ pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
                     actor_ref: short_sha.clone(),
                     path: primary_path.clone(),
                     line: 0,
+                    seq,
                     detail: detail.clone(),
                     source_path: source_path.clone(),
                 })
@@ -442,6 +572,7 @@ pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
                 actor_ref: short_sha.clone(),
                 path: primary_path.clone(),
                 line: 0,
+                seq,
                 detail,
                 source_path: source_path.clone(),
             })

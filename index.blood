@@ -177,21 +177,95 @@ pub fn kind_code_to_name(code: i64) -> str {
     }
 }
 
+pub fn open_db_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempt: u64 = 0u64
+    while true {
+        match try bsqlite.Database.open(path) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+                return db
+            }
+            .Err(bsqlite.Error.Busy) => {
+                if attempt >= 40u64 {
+                    fail bsqlite.Error.Busy
+                }
+                attempt = attempt + 1u64
+                // Brief monotonic spin backoff (1-5ms) without requiring extra Clock cap
+                let wait_ns = attempt * 1_000_000u64
+                let t_start = std.perf.now_ns()
+                while std.perf.now_ns() - t_start < wait_ns { () }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail bsqlite.Error.Busy
+}
+
+pub fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempt: u64 = 0u64
+    while true {
+        match try bsqlite.Database.open_rw(path) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+                return db
+            }
+            .Err(bsqlite.Error.Busy) => {
+                if attempt >= 40u64 {
+                    fail bsqlite.Error.Busy
+                }
+                attempt = attempt + 1u64
+                let wait_ns = attempt * 1_000_000u64
+                let t_start = std.perf.now_ns()
+                while std.perf.now_ns() - t_start < wait_ns { () }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail bsqlite.Error.Busy
+}
+
+fn passive_wal_checkpoint(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match try db.exec("PRAGMA wal_checkpoint(PASSIVE);") {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn ensure_signals_seq_column(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols = db.query("PRAGMA table_info(signals)")?
+    let has_seq = for i in 0u64..cols.len() {
+        let cname = if cols.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if cname == "seq" { break true }
+    } else {
+        false
+    }
+    if !has_seq {
+        let _ = db.exec("ALTER TABLE signals ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;\n")?
+    }
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Fast-path: if schema_version=3 is already initialized, skip re-running DDL statements on warm open!
+    // Fast-path: if schema_version=4 is already initialized, skip re-running DDL statements on warm open!
     if (try db.query("SELECT v FROM meta WHERE k = 'schema_version'")) is .Ok(rows) {
         if rows.cell(0u64, 0u64) is .Some(v) {
             let ver = v.as_str() ?? ""
+            if ver == "4" {
+                return
+            }
             if ver == "3" {
+                let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
+                ensure_signals_seq_column(mut db)?
+                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '4');\n")?
                 return
             }
             if ver == "2" {
-                let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\n")?
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
+                ensure_signals_seq_column(mut db)?
                 return
             }
         }
     }
-    let sql = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let sql = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA wal_autocheckpoint=1000;\nCREATE TABLE IF NOT EXISTS meta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS sources (\n  path TEXT PRIMARY KEY,\n  root TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  mtime_ns INTEGER NOT NULL,\n  size INTEGER NOT NULL,\n  doc_count INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL,\n  kind_code INTEGER NOT NULL,\n  ref_id TEXT NOT NULL,\n  ref_key TEXT NOT NULL,\n  repo TEXT NOT NULL,\n  title TEXT NOT NULL,\n  summary TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  status TEXT NOT NULL,\n  source_path TEXT NOT NULL,\n  doc_len INTEGER NOT NULL,\n  extra TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS postings (\n  term TEXT NOT NULL,\n  item_id INTEGER NOT NULL,\n  tf INTEGER NOT NULL,\n  field_mask INTEGER NOT NULL,\n  doc_len INTEGER NOT NULL,\n  kind_code INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS terms (\n  term TEXT PRIMARY KEY,\n  df INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signals (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sig_kind TEXT NOT NULL,\n  target_ref TEXT NOT NULL,\n  actor_ref TEXT NOT NULL,\n  path TEXT NOT NULL,\n  line INTEGER NOT NULL,\n  seq INTEGER NOT NULL DEFAULT 0,\n  detail TEXT NOT NULL,\n  source_path TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS signal_terms (\n  term TEXT NOT NULL,\n  signal_id INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
     let _ = db.exec(sql)?
 }
 
@@ -330,20 +404,43 @@ fn delete_source_items(
     let _ = db.exec_params("DELETE FROM sources WHERE path = ?", src_params)?
 }
 
+fn delete_source_tree(
+    mut db: bsqlite.Database,
+    source_path: str,
+    mut delta: CorpusDelta,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    delete_source_items(mut db, source_path, mut delta)?
+    // Also prune any indexed children if a watched directory itself was deleted or renamed!
+    let prefix = "$source_path/"
+    let hi = "${source_path}0" // '/' is ASCII 47, '0' is ASCII 48
+    let p_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(prefix), bsqlite.OwnedVal.text(hi)]
+    let child_rows = db.query_params("SELECT path FROM sources WHERE path >= ? AND path < ?", p_params)?
+    for i in 0u64..child_rows.len() {
+        if child_rows.cell(i, 0u64) is .Some(v) {
+            let cp = v.as_str() ?? ""
+            if !cp.is_empty() && cp != source_path {
+                delete_source_items(mut db, cp, mut delta)?
+            }
+        }
+    }
+}
+
 fn insert_signals_batch(
     mut db: bsqlite.Database,
     move sigs: Vec<PendingSignal>,
     mut st_sig: bsqlite.Statement,
     mut st_sig_term: bsqlite.Statement,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for sig in move sigs {
+    for raw_sig in move sigs {
+        let sig = scrub_pending_signal(move raw_sig)
         st_sig.bind(1u32, bsqlite.OwnedVal.text(sig.sig_kind))?
         st_sig.bind(2u32, bsqlite.OwnedVal.text(sig.target_ref))?
         st_sig.bind(3u32, bsqlite.OwnedVal.text(sig.actor_ref))?
         st_sig.bind(4u32, bsqlite.OwnedVal.text(sig.path))?
         st_sig.bind(5u32, bsqlite.OwnedVal.Int(sig.line))?
-        st_sig.bind(6u32, bsqlite.OwnedVal.text(sig.detail))?
-        st_sig.bind(7u32, bsqlite.OwnedVal.text(sig.source_path))?
+        st_sig.bind(6u32, bsqlite.OwnedVal.Int(sig.seq))?
+        st_sig.bind(7u32, bsqlite.OwnedVal.text(sig.detail))?
+        st_sig.bind(8u32, bsqlite.OwnedVal.text(sig.source_path))?
         while st_sig.step(mut db)? is .Row { () }
         st_sig.reset(mut db)?
 
@@ -412,7 +509,8 @@ fn insert_batch(
     mut delta: CorpusDelta,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let added: u64 = 0u64
-    for item in move items {
+    for raw_item in move items {
+        let item = scrub_pending_item(move raw_item)
         let (tmap, doc_len) = collect_term_counts(item)
         let sem_text = "${item.title_text} ${item.body_text}"
         let sem_vec = embed_text_vec(sem_text)
@@ -687,10 +785,14 @@ pub fn contains_secret_material(text: str) -> bool {
         || text.contains("BEGIN EC PRIVATE KEY")
         || text.contains("ghp_")
         || text.contains("gho_")
+        || text.contains("ghu_")
+        || text.contains("ghs_")
         || text.contains("github_pat_")
         || text.contains("AKIA")
         || text.contains("xoxb-")
         || text.contains("xoxp-")
+        || text.contains("xoxa-")
+        || text.contains("xoxs-")
         || text.contains("AIza")
     {
         return true
@@ -721,6 +823,181 @@ pub fn contains_secret_material(text: str) -> bool {
         return true
     }
     false
+}
+
+fn is_secret_token_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 43u8 || b == 61u8
+}
+
+fn bytes_match_at(text: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if text.len() < pos + nlen {
+        return false
+    }
+    for k in 0u64..nlen {
+        if text.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+fn match_secret_prefix_at(text: str, pos: u64) -> Option<u64> {
+    let rem = text.len() - pos
+    let prefixes: Vec<(str, u64)> = [
+        ("github_pat_", 8u64),
+        ("ghp_", 8u64),
+        ("gho_", 8u64),
+        ("ghu_", 8u64),
+        ("ghs_", 8u64),
+        ("AKIA", 12u64),
+        ("xoxb-", 8u64),
+        ("xoxp-", 8u64),
+        ("xoxa-", 8u64),
+        ("xoxs-", 8u64),
+        ("AIza", 12u64),
+        ("sk-", 12u64),
+    ]
+    for pair in prefixes {
+        let (pref, min_tail) = pair
+        let plen = pref.len()
+        if rem >= plen + min_tail && bytes_match_at(text, pos, pref) {
+            let j = pos + plen
+            let tail_len: u64 = 0u64
+            while j < text.len() && (is_ascii_alnum(text.byte(j)) || text.byte(j) == 95u8 || text.byte(j) == 45u8) {
+                tail_len = tail_len + 1u64
+                j = j + 1u64
+            }
+            if tail_len >= min_tail {
+                return .Some(j)
+            }
+        }
+    }
+    .None
+}
+
+fn match_kv_secret_at(low: str, pos: u64) -> Option<u64> {
+    let rem = low.len() - pos
+    let kvs: Vec<str> = [
+        "bearer ",
+        "password=",
+        "password:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "secret_key=",
+        "client_secret=",
+        "private_key=",
+        "access_token=",
+    ]
+    for kv in kvs {
+        let klen = kv.len()
+        if rem > klen && bytes_match_at(low, pos, kv) {
+            return .Some(pos + klen)
+        }
+    }
+    .None
+}
+
+/// Scrub inline API tokens (`ghp_...`, `sk-...`, `AKIA...`), PEM keys, Bearer tokens, and
+/// key-value secrets before storing ANY text in SQLite so 0 secret bytes ever reach the DB.
+pub fn redact_secrets_in_text(text: str) -> str {
+    if !contains_secret_material(text) {
+        return text.clone()
+    }
+    if text.contains("BEGIN PRIVATE KEY")
+        || text.contains("BEGIN RSA PRIVATE KEY")
+        || text.contains("BEGIN OPENSSH PRIVATE KEY")
+        || text.contains("BEGIN EC PRIVATE KEY")
+    {
+        return "[REDACTED_PRIVATE_KEY]"
+    }
+    let low = to_lower_ascii(text)
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if match_secret_prefix_at(text, i) is .Some(end_pos) {
+            out.push_str("[REDACTED]")
+            i = end_pos
+            continue
+        }
+        if match_kv_secret_at(low, i) is .Some(val_start) {
+            // Preserve the key label, redact the secret value token
+            for k in i..val_start {
+                out.push_byte(text.byte(k))
+            }
+            let j = val_start
+            while j < n && (text.byte(j) == 32u8 || text.byte(j) == 9u8 || text.byte(j) == 34u8 || text.byte(j) == 39u8) {
+                out.push_byte(text.byte(j))
+                j = j + 1u64
+            }
+            let v0 = j
+            while j < n && is_secret_token_byte(text.byte(j)) {
+                j = j + 1u64
+            }
+            if j > v0 {
+                out.push_str("[REDACTED]")
+            }
+            i = j
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i = i + 1u64
+    }
+    out.to_str() ?? "[REDACTED]"
+}
+
+fn scrub_pending_item(move item: PendingItem) -> PendingItem {
+    let title = redact_secrets_in_text(item.title)
+    let summary = redact_secrets_in_text(item.summary)
+    let title_text = redact_secrets_in_text(item.title_text)
+    let ref_text = redact_secrets_in_text(item.ref_text)
+    let body_text = redact_secrets_in_text(item.body_text)
+    let extra = redact_secrets_in_text(item.extra)
+    let ref_id = redact_secrets_in_text(item.ref_id)
+    let ref_key = to_lower_ascii(ref_id)
+    PendingItem {
+        kind: item.kind,
+        kind_code: item.kind_code,
+        ref_id,
+        ref_key,
+        repo: item.repo,
+        title,
+        summary,
+        path: item.path,
+        line: item.line,
+        status: item.status,
+        source_path: item.source_path,
+        extra,
+        title_text,
+        ref_text,
+        body_text,
+    }
+}
+
+fn scrub_pending_signal(move sig: PendingSignal) -> PendingSignal {
+    let detail = redact_secrets_in_text(sig.detail)
+    let target_ref = if contains_secret_material(sig.target_ref) { "" } else { sig.target_ref }
+    let actor_ref = redact_secrets_in_text(sig.actor_ref)
+    let clean_toks: Vec<str> = []
+    for t in move sig.target_tokens {
+        if !contains_secret_material(t) {
+            clean_toks.push(move t)
+        }
+    }
+    PendingSignal {
+        sig_kind: sig.sig_kind,
+        target_ref,
+        target_tokens: clean_toks,
+        actor_ref,
+        path: sig.path,
+        line: sig.line,
+        seq: sig.seq,
+        detail,
+        source_path: sig.source_path,
+    }
 }
 
 fn is_skipped_dir(name: str) -> bool {
@@ -836,9 +1113,84 @@ fn read_git_head_fast(repo: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> (Vec<PendingItem>, Vec<PendingSignal>) {
-    let items: Vec<PendingItem> = []
-    let signals: Vec<PendingSignal> = []
+struct ParsedGitCommit {
+    short_sha: str,
+    date: str,
+    subject: str,
+    files: Vec<str>,
+}
+
+struct PriorRevertInfo {
+    target_ref: str,
+    path: str,
+    tokens: Vec<str>,
+}
+
+fn load_prior_reverts_for_source(
+    mut db: bsqlite.Database,
+    source_key: str,
+) -> Vec<PriorRevertInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<PriorRevertInfo> = []
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source_key)]
+    let rows = db.query_params(
+        "SELECT target_ref, path, detail FROM signals WHERE source_path = ? AND sig_kind = 'revert'",
+        params,
+    )?
+    for i in 0u64..rows.len() {
+        let tref = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let path = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let detail = if rows.cell(i, 2u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let toks = dedup_strings(tokenize_index(detail))
+        out.push(PriorRevertInfo { target_ref: tref, path, tokens: toks })
+    }
+    out
+}
+
+fn commit_matches_prior_revert(
+    tids: Vec<str>,
+    files: Vec<str>,
+    subj_toks: Vec<str>,
+    rev: PriorRevertInfo,
+) -> bool {
+    if !rev.target_ref.is_empty() {
+        for tid in tids {
+            if to_lower_ascii(tid) == rev.target_ref {
+                return true
+            }
+        }
+    }
+    if !rev.path.is_empty() {
+        for f in files {
+            if f == rev.path {
+                return true
+            }
+        }
+    }
+    if !rev.tokens.is_empty() && !subj_toks.is_empty() {
+        let shared: u64 = 0u64
+        for st in subj_toks {
+            if st == "revert" || st == "reverted" || st == "commit" || st == "feat" || st == "fix" {
+                continue
+            }
+            if rev.tokens.contains(st) {
+                shared = shared + 1u64
+                if shared >= 2u64 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_git_log_output(
+    repo_name: str,
+    source_key: str,
+    stdout: str,
+    base_seq: i64,
+    move prior_reverts: Vec<PriorRevertInfo>,
+) -> (Vec<PendingItem>, Vec<PendingSignal>, i64) {
+    let parsed: Vec<ParsedGitCommit> = []
     let lines = stdout.lines()
     let i: u64 = 0u64
     let n = lines.len()
@@ -862,58 +1214,139 @@ fn parse_git_log_output(repo_name: str, source_key: str, stdout: str) -> (Vec<Pe
                 }
                 i = i + 1u64
             }
-
-            let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
-            let tids = extract_todo_ids(subject)
-            let files_joined = std.text.join(files, ", ")
-            let tids_joined = std.text.join(tids, " ")
-            let summary = if files_joined.is_empty() {
-                "$date $subject"
-            } else {
-                truncate_utf8("$date | files: $files_joined", 320u64)
-            }
-            let extra = if tids_joined.is_empty() {
-                date.clone()
-            } else {
-                "$date|$tids_joined"
-            }
-            let ref_text = "$short_sha $tids_joined $files_joined"
-            let commit_status = if is_revert_subject(subject) { "reverted" } else { "merged" }
-            let g_sigs = extract_git_signals(GitCommitRef {
-                source_path: source_key.clone(),
-                short_sha: short_sha.clone(),
-                date: date.clone(),
-                subject: subject.clone(),
-                primary_path: primary_path.clone(),
-            })
-            for gs in move g_sigs {
-                signals.push(move gs)
-            }
-            items.push(PendingItem {
-                kind: "commit",
-                kind_code: KIND_COMMIT,
-                ref_id: short_sha.clone(),
-                ref_key: to_lower_ascii(short_sha),
-                repo: repo_name.clone(),
-                title: subject.clone(),
-                summary: summary.clone(),
-                path: primary_path,
-                line: 0,
-                status: commit_status,
-                source_path: source_key.clone(),
-                extra,
-                title_text: subject,
-                ref_text,
-                body_text: files_joined,
-            })
+            parsed.push(ParsedGitCommit { short_sha, date, subject, files })
         } else {
             i = i + 1u64
         }
     }
-    (items, signals)
+
+    let items: Vec<PendingItem> = []
+    let signals: Vec<PendingSignal> = []
+    let active_reverts: Vec<PriorRevertInfo> = prior_reverts
+
+    // Walk chronologically (oldest -> newest; `git log` returns newest at index 0)
+    let count = parsed.len()
+    let cur_seq = base_seq
+    let rev_i = count
+    while rev_i > 0u64 {
+        rev_i = rev_i - 1u64
+        cur_seq = cur_seq + 1
+        let c = parsed[rev_i]
+        let short_sha = c.short_sha.clone()
+        let date = c.date.clone()
+        let subject = c.subject.clone()
+        let files = c.files.clone()
+
+        let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
+        let tids = extract_todo_ids(subject)
+        let files_joined = std.text.join(files, ", ")
+        let tids_joined = std.text.join(tids, " ")
+        let summary = if files_joined.is_empty() {
+            "$date $subject"
+        } else {
+            truncate_utf8("$date | files: $files_joined", 320u64)
+        }
+        let extra = if tids_joined.is_empty() {
+            date.clone()
+        } else {
+            "$date|$tids_joined"
+        }
+        let ref_text = "$short_sha $tids_joined $files_joined"
+
+        let is_rev = is_revert_subject(subject)
+        let is_dbl_reland = is_reland_revert_subject(subject)
+        let commit_status = if is_rev {
+            "reverted"
+        } else if is_dbl_reland {
+            "relanded"
+        } else {
+            "merged"
+        }
+
+        let g_sigs = extract_git_signals(GitCommitRef {
+            source_path: source_key.clone(),
+            short_sha: short_sha.clone(),
+            date: date.clone(),
+            subject: subject.clone(),
+            primary_path: primary_path.clone(),
+            seq: cur_seq,
+        })
+        let emitted_reland_refs: Set<str> = Set.new()
+        let emitted_any_reland = false
+        for gs in move g_sigs {
+            if gs.sig_kind == "revert" {
+                active_reverts.push(PriorRevertInfo {
+                    target_ref: gs.target_ref.clone(),
+                    path: gs.path.clone(),
+                    tokens: gs.target_tokens.clone(),
+                })
+            } else if gs.sig_kind == "reland" {
+                emitted_any_reland = true
+                if !gs.target_ref.is_empty() {
+                    emitted_reland_refs.insert(gs.target_ref.clone())
+                }
+            }
+            signals.push(move gs)
+        }
+
+        // Chronological re-implementation detection: if a normal newer commit touches the same
+        // T<n>, file path, or >=2 tokens as an earlier revert, emit a `reland` signal at cur_seq!
+        if !is_rev && !active_reverts.is_empty() {
+            let subj_toks = dedup_strings(tokenize_index(subject))
+            for ar in active_reverts {
+                if commit_matches_prior_revert(tids, files, subj_toks, ar) {
+                    let already = if !ar.target_ref.is_empty() {
+                        emitted_reland_refs.contains(ar.target_ref)
+                    } else {
+                        emitted_any_reland
+                    }
+                    if !already {
+                        if !ar.target_ref.is_empty() {
+                            emitted_reland_refs.insert(ar.target_ref.clone())
+                        }
+                        emitted_any_reland = true
+                        let r_toks = if !ar.tokens.is_empty() { ar.tokens.clone() } else { subj_toks.clone() }
+                        signals.push(PendingSignal {
+                            sig_kind: "reland",
+                            target_ref: ar.target_ref.clone(),
+                            target_tokens: r_toks,
+                            actor_ref: short_sha.clone(),
+                            path: if !ar.path.is_empty() { ar.path.clone() } else { primary_path.clone() },
+                            line: 0,
+                            seq: cur_seq,
+                            detail: "re-landed by commit $short_sha ($date): $subject",
+                            source_path: source_key.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        items.push(PendingItem {
+            kind: "commit",
+            kind_code: KIND_COMMIT,
+            ref_id: short_sha.clone(),
+            ref_key: to_lower_ascii(short_sha),
+            repo: repo_name.clone(),
+            title: subject.clone(),
+            summary: summary.clone(),
+            path: primary_path,
+            line: 0,
+            status: commit_status,
+            source_path: source_key.clone(),
+            extra,
+            title_text: subject,
+            ref_text,
+            body_text: files_joined,
+        })
+    }
+    (items, signals, cur_seq)
 }
 
-fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+fn scan_code_files_bounded(root: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth >= 64u64 {
+        return
+    }
     let entries = match try std.sys.Fs.list(dir) {
         .Ok(v) => v,
         .Err(_) => return,
@@ -926,8 +1359,18 @@ fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } 
         if is_secret_fenced_path(full) {
             continue
         }
+        // Strictly ignore symlinks (prevents symlink cycles and out-of-repo escapes!)
+        if e.kind is .Symlink {
+            continue
+        }
         match e.kind {
-            .Dir => scan_code_files(root, full, mut out),
+            .Dir => {
+                if (try std.sys.Fs.lstat(full)) is .Ok(lst) {
+                    if lst.kind is .Dir {
+                        scan_code_files_bounded(root, full, depth + 1u64, mut out)
+                    }
+                }
+            }
             .File => {
                 if is_code_file(e.name) || is_config_file(e.name) {
                     out.push(move full)
@@ -936,6 +1379,10 @@ fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } 
             _ => (),
         }
     }
+}
+
+fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    scan_code_files_bounded(root, dir, 0u64, mut out)
 }
 
 fn parse_ident_at(s: str, start: u64) -> str {
@@ -1057,6 +1504,11 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
 
     for idx in 0u64..lines.len() {
         let line = lines[idx]
+        // Guard against minified JS/code blobs with giant lines
+        if line.len() > 4096u64 {
+            prev_doc = ""
+            continue
+        }
         let trimmed = line.trim()
         if trimmed.is_empty() {
             prev_doc = ""
@@ -1642,9 +2094,12 @@ fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.
     if is_secret_fenced_path(root) {
         return
     }
-    let st = match try std.sys.Fs.stat(root) {
+    let st = match try std.sys.Fs.lstat(root) {
         .Ok(s) => s,
         .Err(_) => return,
+    }
+    if st.kind is .Symlink {
+        return
     }
     if st.kind is .File {
         let base = path_basename(root)
@@ -1743,13 +2198,16 @@ fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.
     }
 }
 
-fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    if is_secret_fenced_path(root) {
+fn discover_decision_files_bounded(root: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth >= 64u64 || is_secret_fenced_path(root) {
         return
     }
-    let st = match try std.sys.Fs.stat(root) {
+    let st = match try std.sys.Fs.lstat(root) {
         .Ok(s) => s,
         .Err(_) => return,
+    }
+    if st.kind is .Symlink {
+        return
     }
     if st.kind is .File {
         out.push(root.clone())
@@ -1760,7 +2218,7 @@ fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
         .Err(_) => return,
     }
     for e in move entries {
-        if is_skipped_dir(e.name) { continue }
+        if is_skipped_dir(e.name) || (e.kind is .Symlink) { continue }
         let full = std.path.join(root, e.name)
         if is_secret_fenced_path(full) { continue }
         match e.kind {
@@ -1769,19 +2227,26 @@ fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
                     out.push(move full)
                 }
             }
-            .Dir => discover_decision_files(full, mut out),
+            .Dir => discover_decision_files_bounded(full, depth + 1u64, mut out),
             _ => (),
         }
     }
 }
 
-fn discover_veto_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    if is_secret_fenced_path(root) {
+fn discover_decision_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    discover_decision_files_bounded(root, 0u64, mut out)
+}
+
+fn discover_veto_files_bounded(root: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth >= 64u64 || is_secret_fenced_path(root) {
         return
     }
-    let st = match try std.sys.Fs.stat(root) {
+    let st = match try std.sys.Fs.lstat(root) {
         .Ok(s) => s,
         .Err(_) => return,
+    }
+    if st.kind is .Symlink {
+        return
     }
     if st.kind is .File {
         out.push(root.clone())
@@ -1792,7 +2257,7 @@ fn discover_veto_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
         .Err(_) => return,
     }
     for e in move entries {
-        if is_skipped_dir(e.name) { continue }
+        if is_skipped_dir(e.name) || (e.kind is .Symlink) { continue }
         let full = std.path.join(root, e.name)
         if is_secret_fenced_path(full) { continue }
         match e.kind {
@@ -1801,10 +2266,14 @@ fn discover_veto_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
                     out.push(move full)
                 }
             }
-            .Dir => discover_veto_files(full, mut out),
+            .Dir => discover_veto_files_bounded(full, depth + 1u64, mut out),
             _ => (),
         }
     }
+}
+
+fn discover_veto_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    discover_veto_files_bounded(root, 0u64, mut out)
 }
 
 fn extract_inline_date(text: str) -> str {
@@ -2098,15 +2567,34 @@ pub fn parse_vetoes_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
     out
 }
 
+fn has_nul_byte_prefix(s: str) -> bool {
+    let lim = if s.len() < 8192u64 { s.len() } else { 8192u64 }
+    for i in 0u64..lim {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
 fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
-    let st = match try std.sys.Fs.stat(path) {
+    let st = match try std.sys.Fs.lstat(path) {
         .Ok(s) => s,
         .Err(_) => return .None,
+    }
+    if !(st.kind is .File) {
+        return .None
     }
     if st.len > max_bytes {
         return .None
     }
-    read_text_opt(path)
+    if read_text_opt(path) is .Some(txt) {
+        if has_nul_byte_prefix(txt) {
+            return .None
+        }
+        return .Some(move txt)
+    }
+    .None
 }
 
 fn is_git_ancestor(repo: str, old_sha: str) -> bool needs { std.sys.Process } {
@@ -2123,6 +2611,46 @@ fn is_git_ancestor(repo: str, old_sha: str) -> bool needs { std.sys.Process } {
 fn clamp_add_u64(base: u64, delta: i64) -> u64 {
     let sum = base.to_i64() + delta
     if sum > 0 { sum.to_u64() } else { 0u64 }
+}
+
+fn refresh_repo_bounds_meta(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT repo, MIN(id), MAX(id) FROM items GROUP BY repo")?
+    let repos: Vec<str> = []
+    let mins: Vec<i64> = []
+    let maxs: Vec<i64> = []
+    for i in 0u64..rows.len() {
+        let r = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let lo = if rows.cell(i, 1u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let hi = if rows.cell(i, 2u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if !r.is_empty() && lo > 0 && hi >= lo {
+            repos.push(move r)
+            mins.push(lo)
+            maxs.push(hi)
+        }
+    }
+    let lines: Vec<str> = []
+    let n = repos.len()
+    for i in 0u64..n {
+        let lo_i = mins[i]
+        let hi_i = maxs[i]
+        let is_disjoint = for j in 0u64..n {
+            if i != j && mins[j] <= hi_i && maxs[j] >= lo_i {
+                break false
+            }
+        } else {
+            true
+        }
+        let s = repos[i].clone()
+        s.push("\t")
+        std.text.push_i64(mut s, lo_i)
+        s.push("\t")
+        std.text.push_i64(mut s, hi_i)
+        s.push("\t")
+        s.push(if is_disjoint { "1" } else { "0" })
+        lines.push(move s)
+    }
+    let val = std.text.join(lines, "\n")
+    set_meta(mut db, "repo_bounds", val)?
 }
 
 fn meta_u64(m: Map<str, str>, k: str) -> u64 {
@@ -2148,14 +2676,15 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
     let existing_sources: Map<str, SourceMeta> = Map.new()
     let meta_map: Map<str, str> = Map.new()
+    let prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>> = Map.new()
     let need_schema_init = true
 
     if std.sys.Fs.exists(opts.db_path) ?? false {
-        if (try bsqlite.Database.open(opts.db_path)) is .Ok(ro_db) {
+        if (try open_db_ro(opts.db_path)) is .Ok(ro_db) {
             let probe_res = try {
                 let m = load_meta_map(mut ro_db)?
                 let ver = m.get_view("schema_version") ?? ""
-                if ver == "3" {
+                if ver == "4" {
                     need_schema_init = false
                 }
                 meta_map = move m
@@ -2163,7 +2692,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && !opts.repos.is_empty() {
                     let max_str_fast: str = ""
                     std.text.push_u64(mut max_str_fast, opts.max_commits)
-                    for repo in opts.repos {
+                    for raw_repo in opts.repos {
+                        let repo = strip_trailing_slash(raw_repo)
                         let head_opt = read_git_head_fast(repo)
                         let meta_head_key = "git_head:$repo"
                         let meta_max_key = "git_max:$repo"
@@ -2183,6 +2713,17 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 }
                 if !skip_sources && !need_schema_init {
                     existing_sources = load_sources_map(mut ro_db)?
+                    for raw_repo in opts.repos {
+                        let repo = strip_trailing_slash(raw_repo)
+                        let gkey = "git:$repo"
+                        if existing_sources.contains(gkey) {
+                            if (try load_prior_reverts_for_source(mut ro_db, gkey)) is .Ok(revs) {
+                                if !revs.is_empty() {
+                                    prior_reverts_by_src.insert(move gkey, move revs)
+                                }
+                            }
+                        }
+                    }
                 }
                 skip_sources
             }
@@ -2234,7 +2775,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let repo_as_of_parts: Vec<str> = []
 
     // 1A. Repos: code symbols + git history (supports repeatable `--repo` with exact repo tagging!)
-    for repo in opts.repos {
+    for raw_repo in opts.repos {
+        let repo = strip_trailing_slash(raw_repo)
         let root_key = "repo:$repo"
         active_roots.insert(root_key.clone())
         let repo_name = path_basename(repo)
@@ -2346,7 +2888,27 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
             }
             if run_opt is .Some(out) {
-                let (commit_items, commit_sigs) = parse_git_log_output(repo_name, git_source_key, out.stdout)
+                let meta_seq_key = "git_seq:$repo"
+                let base_seq: i64 = if do_incremental {
+                    meta_u64(meta_map, meta_seq_key).to_i64()
+                } else {
+                    0
+                }
+                let prior_revs: Vec<PriorRevertInfo> = if do_incremental {
+                    match prior_reverts_by_src.get_view(git_source_key) {
+                        .Some(rv) => rv.to_owned(),
+                        .None => [],
+                    }
+                } else {
+                    []
+                }
+                let (commit_items, commit_sigs, next_seq) = parse_git_log_output(
+                    repo_name,
+                    git_source_key,
+                    out.stdout,
+                    base_seq,
+                    move prior_revs,
+                )
                 let new_head = match head_opt {
                     .Some(h) => h,
                     .None => {
@@ -2373,6 +2935,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 } else {
                     commit_items.len().to_i64()
                 }
+                let seq_str: str = ""
+                std.text.push_i64(mut seq_str, next_seq)
                 updates.push(FileUpdate {
                     source_path: git_source_key,
                     root: root_key.clone(),
@@ -2385,6 +2949,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 })
                 meta_updates.push((meta_head_key, new_head))
                 meta_updates.push((meta_max_key, max_str))
+                meta_updates.push((meta_seq_key, seq_str))
                 git_refreshed = git_refreshed + 1u64
                 if do_incremental {
                     git_incremental = git_incremental + 1u64
@@ -2401,7 +2966,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     }
 
     // 1B. Todos & specs
-    for tdir in opts.todos_dirs {
+    for raw_tdir in opts.todos_dirs {
+        let tdir = strip_trailing_slash(raw_tdir)
         let root_key = "todos:$tdir"
         active_roots.insert(root_key.clone())
         let repo_name = path_basename(tdir)
@@ -2457,7 +3023,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     }
 
     // 1C. Decisions / lessons
-    for dpath in opts.decisions_paths {
+    for raw_dpath in opts.decisions_paths {
+        let dpath = strip_trailing_slash(raw_dpath)
         let root_key = "decisions:$dpath"
         active_roots.insert(root_key.clone())
         let repo_name = path_basename(dpath)
@@ -2508,7 +3075,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     }
 
     // 1D. Transcript / structured vetoes (`--vetoes PATH`: markdown or JSONL, read-only, secret-filtered)
-    for vpath in opts.vetoes_paths {
+    for raw_vpath in opts.vetoes_paths {
+        let vpath = strip_trailing_slash(raw_vpath)
         let root_key = "vetoes:$vpath"
         active_roots.insert(root_key.clone())
         let repo_name = path_basename(vpath)
@@ -2592,7 +3160,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
 
     let fresh_meta = meta_map
     if did_mutate {
-        let db = match try bsqlite.Database.open_rw(opts.db_path) {
+        let db = match try open_db_rw(opts.db_path) {
             .Ok(d) => d,
             .Err(e) => fail BrainError.Db(e),
         }
@@ -2605,11 +3173,11 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         }
 
         items_added = try {
-            db.transaction(|mut d| {
+            db.transaction_immediate(|mut d| {
                 let delta = new_corpus_delta()
 
                 for rm_path in to_remove {
-                    delete_source_items(mut d, rm_path, mut delta)?
+                    delete_source_tree(mut d, rm_path, mut delta)?
                 }
 
                 let st_item = d.prepare(
@@ -2635,7 +3203,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     }
                 }
                 let st_sig = match try d.prepare(
-                    "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 ) {
                     .Ok(s) => s,
                     .Err(e) => {
@@ -2732,7 +3300,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 set_meta(mut d, "count_commits", cms)?
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "3")?
+                set_meta(mut d, "schema_version", "4")?
+                refresh_repo_bounds_meta(mut d)?
 
                 added_local
             })?
@@ -2740,6 +3309,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             e => fail BrainError.Db(e),
         }
 
+        let _ckp = passive_wal_checkpoint(mut db)
         fresh_meta = match try load_meta_map(mut db) {
             .Ok(m) => m,
             .Err(e) => fail BrainError.Db(e),
@@ -2951,8 +3521,12 @@ pub fn apply_watch_incremental_update(
         if is_secret_fenced_path(sp.full_path) {
             continue
         }
-        let exists = std.sys.Fs.exists(sp.full_path) ?? false
-        if sp.deleted || !exists {
+        // Disk state is ground truth: handles delete, rename-away, AND atomic delete+recreate cleanly!
+        let exists = match try std.sys.Fs.lstat(sp.full_path) {
+            .Ok(st) => st.kind is .File,
+            .Err(_) => false,
+        }
+        if !exists {
             to_remove.push(sp.full_path.clone())
         } else if parse_single_watched_file(sp) is .Some(u) {
             updates.push(move u)
@@ -2961,14 +3535,14 @@ pub fn apply_watch_incremental_update(
 
     let git_updated: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
-    let db = match try bsqlite.Database.open_rw(db_path) {
+    let db = match try open_db_rw(db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
     }
     defer db.close()
 
     // Fast WAL + NORMAL synchronous mode: <5 ms incremental watch commits without blocking concurrent readers!
-    if (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")) is .Err(e) {
+    if (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")) is .Err(e) {
         fail BrainError.Db(e)
     }
 
@@ -2985,16 +3559,18 @@ pub fn apply_watch_incremental_update(
         }
     }
     let ver = meta_map.get_view("schema_version") ?? ""
-    if ver != "3" {
+    if ver != "4" {
         if (try init_schema(mut db)) is .Err(e) {
             fail BrainError.Db(e)
         }
     }
 
     // Check dirty git repos for new commits via fast `<last_sha>..HEAD` incremental git log
-    for repo in dirty_git_repos {
+    for raw_repo in dirty_git_repos {
+        let repo = strip_trailing_slash(raw_repo)
         let head_opt = read_git_head_fast(repo)
         let meta_head_key = "git_head:$repo"
+        let meta_seq_key = "git_seq:$repo"
         let prev_head = meta_map.get_view(meta_head_key) ?? ""
         if head_opt is .Some(head_sha) {
             if head_sha != prev_head {
@@ -3015,11 +3591,28 @@ pub fn apply_watch_incremental_update(
                     std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
                 }
                 if run_opt is .Some(out) {
-                    let (c_items, c_sigs) = parse_git_log_output(repo_name, git_source_key, out.stdout)
+                    let base_seq: i64 = if do_inc { meta_u64(meta_map, meta_seq_key).to_i64() } else { 0 }
+                    let prior_revs: Vec<PriorRevertInfo> = if do_inc {
+                        match try load_prior_reverts_for_source(mut db, git_source_key) {
+                            .Ok(rv) => rv,
+                            .Err(_) => [],
+                        }
+                    } else {
+                        []
+                    }
+                    let (c_items, c_sigs, next_seq) = parse_git_log_output(
+                        repo_name,
+                        git_source_key,
+                        out.stdout,
+                        base_seq,
+                        move prior_revs,
+                    )
                     let short_sha = if head_sha.len() >= 7u64 {
                         let s7: view str = head_sha[0u64..7u64]
                         s7.to_owned()
                     } else { head_sha.clone() }
+                    let seq_s: str = ""
+                    std.text.push_i64(mut seq_s, next_seq)
                     updates.push(FileUpdate {
                         source_path: git_source_key,
                         root: "repo:$repo",
@@ -3032,6 +3625,7 @@ pub fn apply_watch_incremental_update(
                     })
                     meta_updates.push((meta_head_key, head_sha))
                     meta_updates.push(("git_max:$repo", "0"))
+                    meta_updates.push((meta_seq_key, seq_s))
                     meta_updates.push(("as_of_sha", short_sha))
                     git_updated = git_updated + 1u64
                 }
@@ -3069,10 +3663,10 @@ pub fn apply_watch_incremental_update(
     let base_decisions = meta_u64(meta_map, "count_decisions")
 
     let items_added = try {
-        db.transaction(|mut d| {
+        db.transaction_immediate(|mut d| {
             let delta = new_corpus_delta()
             for rm_path in to_remove {
-                delete_source_items(mut d, rm_path, mut delta)?
+                delete_source_tree(mut d, rm_path, mut delta)?
             }
 
             let st_item = d.prepare(
@@ -3091,7 +3685,7 @@ pub fn apply_watch_incremental_update(
                 .Err(e) => { close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
             }
             let st_sig = match try d.prepare(
-                "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             ) {
                 .Ok(s) => s,
                 .Err(e) => { close_stmt(move st_vec, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
@@ -3164,12 +3758,15 @@ pub fn apply_watch_incremental_update(
             set_meta(mut d, "count_commits", cms)?
             set_meta(mut d, "count_symbols", sys)?
             set_meta(mut d, "count_decisions", dcs)?
-            set_meta(mut d, "schema_version", "3")?
+            set_meta(mut d, "schema_version", "4")?
+            refresh_repo_bounds_meta(mut d)?
             added_local
         })?
     } catch {
         e => fail BrainError.Db(e),
     }
+
+    let _ckp = passive_wal_checkpoint(mut db)
 
     let elapsed_ns = std.perf.now_ns() - t0
     WatchDeltaStats {

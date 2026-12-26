@@ -438,7 +438,7 @@ test "signal_extractors_revert_supersede_flag_off" {
     let sf = SourceFile { repo_name: "r", rel_path: "src/engine.py", source_path: "/tmp/engine.py" }
     let flags = extract_flag_off_signals(
         sf,
-        "TURBO_ENGINE_ENABLED = False\nFAST_MODE = os.environ.get(\"FAST_SCHEDULER\", \"0\") == \"1\"\n",
+        "TURBO_ENGINE_ENABLED = False\nFAST_MODE = os.environ.get(\"FAST_SCHEDULER\", \"0\") == \"1\"\n    let n_flag_off_clauses: u64 = 0u64\n    let has_flag_off = false\n",
     )
     assert flags.len() == 2u64
     assert flags[0u64].sig_kind == "flag_off"
@@ -453,14 +453,96 @@ test "adversarial_torture_done_ne_live_and_near_collision" {
         let rep = run_torture_check()?
         assert rep.ok
         assert rep.failed_count == 0u64
-        assert rep.passed_count == 8u64
+        assert rep.passed_count == 14u64
 
-        // Verify CLI `torture-check --json` round-trips cleanly
-        let json_out = dispatch_cli(["torture-check", "--json"])?
+        // Verify CLI `torture-check --all --json` round-trips cleanly
+        let json_out = dispatch_cli(["torture-check", "--all", "--json"])?
         let decoded = std.json.decode<TortureReport>(json_out.trim())?
         assert decoded.ok
         assert decoded.failed_count == 0u64
-        assert decoded.cases.len() == 8u64
+        assert decoded.cases.len() == 14u64
+    }
+}
+
+test "compound_clauses_repo_filter_and_secret_redaction" {
+    provide { std.sys.Host, std.os.Libc } {
+        // 1. Compound clause decomposition
+        let c1 = split_clauses("is lane park built and do we have dependency auto-wake?")
+        assert c1.len() == 2u64
+        assert c1[0u64].label == "lane park"
+        assert c1[1u64].label == "dependency auto-wake"
+
+        let c2 = split_clauses("we have filter compression, do we have Antigravity transcript audit?")
+        assert c2.len() == 2u64
+        assert c2[0u64].label == "filter compression"
+        assert c2[1u64].label == "Antigravity transcript audit"
+
+        // 2. Revert nesting depth
+        let (d0, _) = unwrap_revert_subject("feat: add cache")
+        assert d0 == 0u64
+        let (d1, _) = unwrap_revert_subject("Revert \"feat: add cache (T501)\"")
+        assert d1 == 1u64
+        assert is_revert_subject("Revert \"feat: add cache (T501)\"")
+        let (d2, _) = unwrap_revert_subject("Revert \"Revert \\\"feat: add cache (T501)\\\"\"")
+        assert d2 == 2u64
+        assert !is_revert_subject("Revert \"Revert \\\"feat: add cache (T501)\\\"\"")
+        assert is_reland_revert_subject("Revert \"Revert \\\"feat: add cache (T501)\\\"\"")
+
+        // 3. Inline secret redaction
+        let r1 = redact_secrets_in_text("rotate ghp_SecretToken1234567890abcd and sk-OpenAiKey1234567890abcdef and AKIA1234567890ABCDEF")
+        assert !r1.contains("ghp_SecretToken1234567890abcd")
+        assert !r1.contains("sk-OpenAiKey1234567890abcdef")
+        assert !r1.contains("AKIA1234567890ABCDEF")
+        assert r1.contains("[REDACTED]")
+
+        // 4. Multi-repo `--repo-filter` scoping
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-repofilter-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let repo_x = std.path.join(root, "alpha_repo")
+        let repo_y = std.path.join(root, "beta_repo")
+        let db_path = std.path.join(root, "rf.db")
+        std.sys.Fs.make_dir_all(std.path.join(repo_x, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_y, "src"))?
+        std.sys.write_text(std.path.join(std.path.join(repo_x, "src"), "a.py"), "def shared_dispatch_router(x):\n    return x\n")?
+        std.sys.write_text(std.path.join(std.path.join(repo_y, "src"), "b.py"), "def shared_dispatch_router(y):\n    return y\n")?
+        let _ = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo_x.clone(), repo_y.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        let q_global = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "shared_dispatch_router",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_global.already_built.len() == 2u64
+
+        let q_beta_json = dispatch_cli([
+            "query", "--db", db_path.clone(), "--repo-filter", "beta_repo", "shared_dispatch_router", "--json",
+        ])?
+        let q_beta = std.json.decode<QueryReport>(q_beta_json.trim())?
+        assert q_beta.repo_filter == "beta_repo"
+        assert q_beta.already_built.len() == 1u64
+        assert q_beta.already_built[0u64].repo == "beta_repo"
+
+        let q_missing = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "shared_dispatch_router",
+            have_clauses: [],
+            want_clauses: [],
+            repo_filter: "no_such_repo",
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert q_missing.status == "GAP"
+        assert q_missing.already_built.is_empty()
     }
 }
 

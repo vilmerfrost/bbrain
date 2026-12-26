@@ -43,7 +43,7 @@ fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
 }
 
 fn mcp_tools_list_payload() -> str {
-    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
+    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
 }
 
 /// Handle one JSON-RPC 2.0 MCP message. Returns `.None` for notifications (requests without `"id"`).
@@ -124,6 +124,7 @@ pub fn handle_mcp_request(
             let q = args_c.str_or("query", "") ?? ""
             let have_clauses = cursor_opt_str_array(args_c, "have")
             let want_clauses = cursor_opt_str_array(args_c, "want")
+            let repo_filter = args_c.str_or("repo_filter", "") ?? ""
             let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
             let budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64
             let db_override = args_c.str_or("db", "") ?? ""
@@ -141,6 +142,7 @@ pub fn handle_mcp_request(
                 query: q,
                 have_clauses,
                 want_clauses,
+                repo_filter,
                 max_results,
                 budget_lines,
             }) {
@@ -158,6 +160,7 @@ pub fn handle_mcp_request(
         if tool_name == "bbrain_dupes" {
             let title = args_c.str_or("title", "") ?? ""
             let excludes = cursor_opt_str_array(args_c, "exclude")
+            let repo_filter = args_c.str_or("repo_filter", "") ?? ""
             let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
             let db_override = args_c.str_or("db", "") ?? ""
             let db_path = if db_override.is_empty() { default_db.clone() } else { db_override }
@@ -173,6 +176,7 @@ pub fn handle_mcp_request(
                 db_path,
                 title,
                 excludes,
+                repo_filter,
                 max_results,
             }) {
                 .Ok(rep) => {
@@ -228,8 +232,22 @@ fn parse_content_length_header(hdr_text: str) -> Option<u64> {
     .None
 }
 
+fn starts_with_content_length_ci(data: [u8], pos: u64) -> bool {
+    let tag = b"content-length:"
+    if data.len < pos + tag.len {
+        return false
+    }
+    for k in 0u64..tag.len {
+        if lower_byte(data[pos + k]) != tag[k] {
+            return false
+        }
+    }
+    true
+}
+
 /// Extract one complete JSON-RPC message from `buf` starting at `offset`, auto-detecting
-/// either NDJSON (`{...}\n`) or `Content-Length: N\r\n\r\n<body>` framing.
+/// either `Content-Length: N\r\n\r\n<body>` framing or newline-delimited JSON (`...\n`).
+/// Malformed non-JSON lines are cleanly popped as NDJSON so the stream NEVER stalls!
 /// Returns `Option<(body_json, use_content_length_reply, next_offset)>`.
 fn try_pop_mcp_frame(data: [u8], start: u64, eof: bool) -> Option<(str, bool, u64)> {
     let n = data.len
@@ -241,48 +259,58 @@ fn try_pop_mcp_frame(data: [u8], start: u64, eof: bool) -> Option<(str, bool, u6
         return .None
     }
 
-    // Mode A: Newline-delimited JSON (`{...}\n`)
-    if data[i] == 123u8 { // '{'
-        let j = i
-        while j < n && data[j] != 10u8 {
-            j = j + 1u64
+    // Mode B: `Content-Length: N\r\n\r\n<body>` (or `\n\n`) — ONLY when starting with Content-Length header!
+    if starts_with_content_length_ci(data, i) {
+        let sep_pos: Option<(u64, u64)> = match find_bytes_subseq(data, b"\r\n\r\n", i) {
+            .Some(p) => .Some((p, 4u64)),
+            .None => match find_bytes_subseq(data, b"\n\n", i) {
+                .Some(p2) => .Some((p2, 2u64)),
+                .None => .None,
+            },
         }
-        if j == n && !eof {
+        let (hdr_end, sep_len) = match sep_pos {
+            .Some(pair) => pair,
+            .None => {
+                if !eof { return .None }
+                let j = i
+                while j < n && data[j] != 10u8 { j = j + 1u64 }
+                let body = std.text.from_utf8_slice(data[i..j]) ?? ""
+                return .Some((body, false, if j < n { j + 1u64 } else { n }))
+            }
+        }
+        let hdr_str = std.text.from_utf8_slice(data[i..hdr_end]) ?? ""
+        let body_len = match parse_content_length_header(hdr_str) {
+            .Some(l) => {
+                if l > 16_777_216u64 {
+                    return .Some(("{malformed-oversize}", true, hdr_end + sep_len))
+                }
+                l
+            }
+            .None => {
+                return .Some(("{malformed-header}", false, hdr_end + sep_len))
+            }
+        }
+        let body_start = hdr_end + sep_len
+        let body_end = body_start + body_len
+        if body_end > n {
             return .None
         }
-        let end_trim = if j > i && data[j - 1u64] == 13u8 { j - 1u64 } else { j }
-        let body = std.text.from_utf8_slice(data[i..end_trim]) ?? ""
-        let next_pos = if j < n { j + 1u64 } else { n }
-        return .Some((body, false, next_pos))
+        let body = std.text.from_utf8_slice(data[body_start..body_end]) ?? ""
+        return .Some((body, true, body_end))
     }
 
-    // Mode B: `Content-Length: N\r\n\r\n<body>` (or `\n\n`)
-    let sep_pos: Option<(u64, u64)> = match find_bytes_subseq(data, b"\r\n\r\n", i) {
-        .Some(p) => .Some((p, 4u64)),
-        .None => match find_bytes_subseq(data, b"\n\n", i) {
-            .Some(p2) => .Some((p2, 2u64)),
-            .None => .None,
-        },
+    // Mode A: Newline-delimited frame (`{...}\n` or malformed garbage line) — never stalls on bad input!
+    let j = i
+    while j < n && data[j] != 10u8 {
+        j = j + 1u64
     }
-    let (hdr_end, sep_len) = match sep_pos {
-        .Some(pair) => pair,
-        .None => return .None,
-    }
-    let hdr_str = std.text.from_utf8_slice(data[i..hdr_end]) ?? ""
-    let body_len = match parse_content_length_header(hdr_str) {
-        .Some(l) => l,
-        .None => {
-            // Skip unrecognized line cleanly on malformed header
-            return .Some(("", false, hdr_end + sep_len))
-        }
-    }
-    let body_start = hdr_end + sep_len
-    let body_end = body_start + body_len
-    if body_end > n {
+    if j == n && !eof {
         return .None
     }
-    let body = std.text.from_utf8_slice(data[body_start..body_end]) ?? ""
-    .Some((body, true, body_end))
+    let end_trim = if j > i && data[j - 1u64] == 13u8 { j - 1u64 } else { j }
+    let body = std.text.from_utf8_slice(data[i..end_trim]) ?? "{invalid-utf8}"
+    let next_pos = if j < n { j + 1u64 } else { n }
+    .Some((body, false, next_pos))
 }
 
 fn encode_mcp_reply(resp_json: str, use_content_length: bool) -> str {

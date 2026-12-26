@@ -59,12 +59,51 @@ fn contains_live_status(hits: Vec<QueryHit>, want: str) -> bool {
     false
 }
 
-/// Execute both adversarial torture suites in a fresh isolated TempDir:
-///   1. "Done != Live": reverted feature, flag-OFF engine, superseded feature,
-///      merged-on-main / adoption unknown, and shipped & ON.
-///   2. "Near-Collision False-Suppression": "lane park CLI command" vs
-///      "dependency lane park auto-wake" with full evidence & as_of_sha freshness stamp.
-pub fn run_torture_check() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn bytes_contain_ascii(hay: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() || hay.len < nb.len() {
+        return false
+    }
+    let lim = hay.len - nb.len() + 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        if hay[i] == nb[0u64] {
+            let ok = for j in 1u64..nb.len() {
+                if hay[i + j] != nb[j] { break false }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn db_files_contain_any(db_path: str, needles: Vec<str>) -> bool needs { std.sys.Fs } {
+    let paths: Vec<str> = [db_path.clone(), "${db_path}-wal", "${db_path}-shm"]
+    for p in paths {
+        if (try std.sys.Fs.read(p)) is .Ok(raw) {
+            for needle in needles {
+                if bytes_contain_ascii(raw, needle) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Execute all 14 adversarial torture checks in isolated TempDirs:
+///   1-5. Done != Live (reverted, flag OFF, superseded, merged adoption unknown, shipped & ON)
+///   6-8. Near-Collision False-Suppression (query, full evidence + as_of_sha, dupes)
+///   9.   watch_delete_rename_no_ghosts
+///   10.  hostile_files_20mb_binary_bad_utf8
+///   11.  secret_fence_zero_leak_db_and_output
+///   12.  revert_then_reland_is_live
+///   13.  compound_built_plus_gap_split
+///   14.  concurrent_wal_and_mcp_fail_open
+pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let tmp = match try std.r#test.TempDir.with_prefix("bbrain-torture-") {
         .Ok(t) => t,
@@ -349,6 +388,488 @@ pub fn run_torture_check() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         dup_near_ok,
         "matches=${dup_near.matches.len()}, as_of_sha=${dup_near.as_of_sha}",
     )
+
+    // =========================================================================
+    // TORTURE #9: watch_delete_rename_no_ghosts
+    // =========================================================================
+    {
+        let w_repo = std.path.join(root, "watch_ghost_repo")
+        let w_src = std.path.join(w_repo, "src")
+        let w_db = std.path.join(root, "watch_ghost.db")
+        make_fixture_dir(w_src)?
+        let ghost_del = std.path.join(w_src, "ghost_del.py")
+        let rename_old = std.path.join(w_src, "rename_old.py")
+        let rename_new = std.path.join(w_src, "rename_new.py")
+        write_fixture_file(ghost_del, "def phantom_ghost_to_delete(x):\n    return x\n")?
+        write_fixture_file(rename_old, "def legacy_old_name_fn(x):\n    return x\n")?
+
+        let _ = run_index(IndexOptions {
+            db_path: w_db.clone(),
+            repos: [w_repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        let cfg = watch.Config {
+            ignore: ["node_modules", ".git/objects"],
+            coalesce_ms: 40u64,
+            gitignore: false,
+        }
+        let w = match try watch.Watch.open(move cfg) {
+            .Ok(ww) => ww,
+            .Err(e) => fail BrainError.Io(e),
+        }
+        defer watch.Watch.close(move w)
+        let w_roots: Vec<WatchedRoot> = []
+        let w_att: Set<str> = Set.new()
+        register_watched_root(mut w, mut w_roots, mut w_att, w_repo, "repo:$w_repo", "code")
+
+        // Delete ghost_del.py and rename rename_old.py -> rename_new.py (with new symbol)
+        try {
+            std.sys.Fs.remove(ghost_del)?
+            std.sys.Fs.rename(rename_old, rename_new)?
+            std.sys.write_text(rename_new, "def fresh_renamed_symbol_fn(x):\n    return x + 1\n")?
+        } catch {
+            e => fail BrainError.Io(e),
+        }
+
+        let all_evs: Vec<watch.Event> = []
+        let tries: u64 = 0u64
+        while tries < 20u64 {
+            let batch: Vec<watch.Event> = []
+            let n = match try w.next_batch(mut batch, 100u64) {
+                .Ok(c) => c,
+                .Err(e) => fail BrainError.Io(e),
+            }
+            if n > 0u64 {
+                for ev in move batch { all_evs.push(move ev) }
+                let saw_del = false
+                let saw_old = false
+                let saw_new = false
+                for e in all_evs {
+                    if e.path.ends_with("ghost_del.py") { saw_del = true }
+                    if e.path.ends_with("rename_old.py") { saw_old = true }
+                    if e.path.ends_with("rename_new.py") { saw_new = true }
+                }
+                if saw_del && saw_old && saw_new { break }
+            }
+            tries = tries + 1u64
+        }
+
+        let (specs, dirty_git, _) = classify_watch_events(all_evs, w_roots)
+        let delta = apply_watch_incremental_update(w_db, specs, dirty_git)?
+
+        let q_del = run_query(QueryOptions {
+            db_path: w_db.clone(),
+            query: "phantom_ghost_to_delete",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_old = run_query(QueryOptions {
+            db_path: w_db.clone(),
+            query: "legacy_old_name_fn",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_new = run_query(QueryOptions {
+            db_path: w_db.clone(),
+            query: "fresh_renamed_symbol_fn",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let ghost_ok = q_del.status == "GAP"
+            && q_del.already_built.is_empty()
+            && q_old.status == "GAP"
+            && q_old.already_built.is_empty()
+            && q_new.status == "ALREADY_BUILT"
+            && !q_new.already_built.is_empty()
+            && q_new.already_built[0u64].path == "src/rename_new.py"
+        check_case(
+            mut cases,
+            "watch_delete_rename_no_ghosts",
+            ghost_ok,
+            "removed=${delta.files_removed}, del=${q_del.status}, old=${q_old.status}, new=${q_new.status}",
+        )
+    }
+
+    // =========================================================================
+    // TORTURE #10: hostile_files_20mb_binary_bad_utf8
+    // =========================================================================
+    {
+        let h_repo = std.path.join(root, "hostile_repo")
+        let h_src = std.path.join(h_repo, "src")
+        let h_db = std.path.join(root, "hostile.db")
+        make_fixture_dir(h_src)?
+
+        // 1. 20 MB binary/minified blob (using sparse/zero+minified write via dd or chunked write)
+        let huge_path = std.path.join(h_src, "huge_20mb.js")
+        let chunk_1m = std.bytes.Bytes.with_capacity(1_048_576u64)
+        for _ in 0u64..16384u64 {
+            chunk_1m.push_str("var a=1;function minified_junk_blob(){return 0;}/*\0\0\0\0\0\0*/123456")
+        }
+        // Write 20 MB via /bin/sh or Fs.write (20 x 1 MB)
+        let blob_20m: Vec<u8> = Vec.with_capacity(20_971_520u64)
+        let c_view = chunk_1m.view_of()
+        let rep_1m = c_view.len
+        for _ in 0u64..20u64 {
+            for bi in 0u64..rep_1m {
+                blob_20m.push(c_view[bi])
+            }
+        }
+        try {
+            std.sys.Fs.write(huge_path, blob_20m)?
+            // 2. Invalid UTF-8 file
+            let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8, 0xC0u8, 0x20u8, 0x64u8, 0x65u8, 0x66u8, 0x00u8, 0xF5u8]
+            std.sys.Fs.write(std.path.join(h_src, "bad_utf8.py"), bad_utf8)?
+            // 3. Broken syntax file
+            std.sys.write_text(
+                std.path.join(h_src, "broken_syntax.blood"),
+                "pub fn {{{[[[((( \"unclosed string \nfn )))) ====> $$$$ @@@@\nclass :: ::: def \n",
+            )?
+            // 4. Healthy sibling file
+            std.sys.write_text(
+                std.path.join(h_src, "healthy.py"),
+                "def healthy_hostile_survivor(val):\n    return val\n",
+            )?
+        } catch {
+            e => fail BrainError.Io(e),
+        }
+        // 5. Symlink cycle (`src/loop_parent -> ..`, `src/loop_self -> .`)
+        let ln_cmd1 = std.sys.argv_command(["ln", "-s", "..", std.path.join(h_src, "loop_parent")])
+        let ln1_ok = try { let _ = std.sys.Process.run(ln_cmd1)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+        let ln_cmd2 = std.sys.argv_command(["ln", "-s", ".", std.path.join(h_src, "loop_self")])
+        let ln2_ok = try { let _ = std.sys.Process.run(ln_cmd2)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+
+        let h_t0 = std.perf.now_ns()
+        let h_stats = run_index(IndexOptions {
+            db_path: h_db.clone(),
+            repos: [h_repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+        // Also verify `pkg/watch` attaches cleanly to the repo containing the symlink cycle & hostile files!
+        let hw_ok = match try watch.Watch.open(watch.Config { ignore: ["node_modules"], coalesce_ms: 40u64, gitignore: false }) {
+            .Ok(hw) => {
+                let hr: Vec<WatchedRoot> = []
+                let ha: Set<str> = Set.new()
+                register_watched_root(mut hw, mut hr, mut ha, h_repo, "repo:$h_repo", "code")
+                let ok_c = hw.count() >= 1u64
+                watch.Watch.close(move hw)
+                ok_c
+            }
+            .Err(_) => false,
+        }
+        let h_ms = round_ms_f64(std.perf.now_ns() - h_t0)
+
+        let q_surv = run_query(QueryOptions {
+            db_path: h_db.clone(),
+            query: "healthy_hostile_survivor",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_junk = run_query(QueryOptions {
+            db_path: h_db.clone(),
+            query: "minified_junk_blob",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let hostile_ok = ln1_ok
+            && ln2_ok
+            && hw_ok
+            && q_surv.status == "ALREADY_BUILT"
+            && q_junk.status == "GAP"
+            && h_stats.files_skipped >= 2u64
+        check_case(
+            mut cases,
+            "hostile_files_20mb_binary_bad_utf8",
+            hostile_ok,
+            "indexed=${h_stats.files_indexed}, skipped=${h_stats.files_skipped}, watch=$hw_ok, ms=$h_ms",
+        )
+    }
+
+    // =========================================================================
+    // TORTURE #11: secret_fence_zero_leak_db_and_output
+    // =========================================================================
+    {
+        let s_repo = std.path.join(root, "secret_repo")
+        let s_src = std.path.join(s_repo, "src")
+        let s_veto = std.path.join(root, "secret_vetoes")
+        let s_db = std.path.join(root, "secret_fence.db")
+        make_fixture_dir(s_src)?
+        make_fixture_dir(s_veto)?
+
+        let canaries: Vec<str> = [
+            "ghp_EnvCanarySecret1234567890abcd",
+            "CANARY_PEM_BODY_8822",
+            "CANARY_IDRSA_7733",
+            "ghp_InlineCodeSecret1234567890ab",
+            "sk-InlineOpenAiSecret9876543210abcd",
+            "AKIAINLINEKEY12345678",
+            "ghp_CommitMsgSecret1234567890xy",
+            "AKIA1234567890COMMIT",
+            "sk-VetoSecretToken1234567890zzzz",
+        ]
+
+        // Secret-fenced files
+        write_fixture_file(std.path.join(s_repo, ".env"), "GITHUB_TOKEN=ghp_EnvCanarySecret1234567890abcd\n")?
+        write_fixture_file(std.path.join(s_repo, "server.pem"), "-----BEGIN PRIVATE KEY-----\nCANARY_PEM_BODY_8822\n-----END PRIVATE KEY-----\n")?
+        write_fixture_file(std.path.join(s_repo, "id_rsa"), "CANARY_IDRSA_7733\n")?
+        // Inline tokens inside normal code file (doc comment + default param + AWS key)
+        write_fixture_file(
+            std.path.join(s_src, "client.py"),
+            "# auth token ghp_InlineCodeSecret1234567890ab and AKIAINLINEKEY12345678\ndef init_secret_fence_client(api_key=\"sk-InlineOpenAiSecret9876543210abcd\"):\n    return api_key\n",
+        )?
+        // Veto file with inline secret + clean veto
+        write_fixture_file(
+            std.path.join(s_veto, "vetoes.md"),
+            "# Vetoes\n- Never log sk-VetoSecretToken1234567890zzzz in CI.\n- Never bypass secret fence redaction.\n",
+        )?
+
+        run_git_cmd(s_repo, ["init", "-q"])?
+        run_git_cmd(s_repo, ["config", "user.email", "sec@example.com"])?
+        run_git_cmd(s_repo, ["config", "user.name", "Sec Fixture"])?
+        run_git_cmd(s_repo, ["add", "src/client.py"])?
+        run_git_cmd(s_repo, ["commit", "-q", "-m", "fix(auth): rotate ghp_CommitMsgSecret1234567890xy and AKIA1234567890COMMIT"])?
+
+        let _ = run_index(IndexOptions {
+            db_path: s_db.clone(),
+            repos: [s_repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            vetoes_paths: [s_veto.clone()],
+            max_commits: 0u64,
+        })?
+
+        // Raw byte scan of SQLite DB + WAL + SHM files on disk!
+        let db_leaked = db_files_contain_any(s_db, canaries)
+
+        // Check query, dupes, and MCP outputs for zero leaks!
+        let q_c = run_query(QueryOptions {
+            db_path: s_db.clone(),
+            query: "init_secret_fence_client",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_json = std.json.encode<QueryReport>(q_c)
+        let q_card = format_query_card(q_c, 0u64)
+        let d_c = run_dupes(DupeOptions {
+            db_path: s_db.clone(),
+            title: "rotate auth commit",
+            excludes: [],
+            max_results: 5u64,
+        })?
+        let d_json = std.json.encode<DupeReport>(d_c)
+        let mcp_q = handle_mcp_request(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"init_secret_fence_client\"}}}",
+            s_db,
+            false,
+        ) ?? ""
+        let all_out = "$q_json $q_card $d_json $mcp_q"
+        let out_leaked = for can in canaries {
+            if all_out.contains(can) {
+                break true
+            }
+        } else {
+            false
+        }
+        let sec_ok = !db_leaked && !out_leaked && q_c.status == "ALREADY_BUILT"
+        check_case(
+            mut cases,
+            "secret_fence_zero_leak_db_and_output",
+            sec_ok,
+            "db_leaked=$db_leaked, out_leaked=$out_leaked, client_indexed=${q_c.status}",
+        )
+    }
+
+    // =========================================================================
+    // TORTURE #12: revert_then_reland_is_live
+    // =========================================================================
+    {
+        let r_repo = std.path.join(root, "reland_repo")
+        let r_src = std.path.join(r_repo, "src")
+        let r_todos = std.path.join(root, "reland_todos")
+        let r_db = std.path.join(root, "reland.db")
+        make_fixture_dir(r_src)?
+        make_fixture_dir(r_todos)?
+
+        run_git_cmd(r_repo, ["init", "-q"])?
+        run_git_cmd(r_repo, ["config", "user.email", "reland@example.com"])?
+        run_git_cmd(r_repo, ["config", "user.name", "Reland Fixture"])?
+
+        // Case A: Commit -> Revert -> Double-Revert (`Revert "Revert ..."`) => shipped & ON!
+        let f_a = std.path.join(r_src, "reland_double.py")
+        write_fixture_file(f_a, "def double_revert_reland_engine(x):\n    return x\n")?
+        run_git_cmd(r_repo, ["add", "src/reland_double.py"])?
+        run_git_cmd(r_repo, ["commit", "-q", "-m", "feat(engine): add double revert reland engine (T610)"])?
+        run_git_cmd(r_repo, ["revert", "--no-edit", "HEAD"])?
+        run_git_cmd(r_repo, ["revert", "--no-edit", "HEAD"])?
+
+        // Case B: Commit -> Revert -> Fresh re-implementation commit => shipped & ON!
+        let f_b = std.path.join(r_src, "reland_reimpl.py")
+        write_fixture_file(f_b, "def fresh_reland_worker_pool(n):\n    return n\n")?
+        run_git_cmd(r_repo, ["add", "src/reland_reimpl.py"])?
+        run_git_cmd(r_repo, ["commit", "-q", "-m", "feat(pool): add fresh reland worker pool (T611)"])?
+        run_git_cmd(r_repo, ["revert", "--no-edit", "HEAD"])?
+        make_fixture_dir(r_src)?
+        write_fixture_file(f_b, "def fresh_reland_worker_pool(n):\n    return n * 2\n")?
+        run_git_cmd(r_repo, ["add", "src/reland_reimpl.py"])?
+        run_git_cmd(r_repo, ["commit", "-q", "-m", "feat(pool): re-land fresh worker pool with bounds check (T611)"])?
+
+        // Case C: Commit -> Revert (NOT re-landed) => stays REVERTED!
+        let f_c = std.path.join(r_src, "stay_reverted.py")
+        write_fixture_file(f_c, "def permanently_reverted_cache(k):\n    return k\n")?
+        run_git_cmd(r_repo, ["add", "src/stay_reverted.py"])?
+        run_git_cmd(r_repo, ["commit", "-q", "-m", "feat(cache): add permanently reverted cache (T612)"])?
+        run_git_cmd(r_repo, ["revert", "--no-edit", "HEAD"])?
+
+        write_fixture_file(
+            std.path.join(r_todos, "todo.md"),
+            "# Todos\n- [x] T610 2026-11-10 Double revert reland engine\n- [x] T611 2026-11-11 Fresh reland worker pool\n- [x] T612 2026-11-12 Permanently reverted cache\n",
+        )?
+
+        let _ = run_index(IndexOptions {
+            db_path: r_db.clone(),
+            repos: [r_repo.clone()],
+            todos_dirs: [r_todos.clone()],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        let q_a = run_query(QueryOptions {
+            db_path: r_db.clone(),
+            query: "double revert reland engine",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_b = run_query(QueryOptions {
+            db_path: r_db.clone(),
+            query: "fresh reland worker pool",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_c = run_query(QueryOptions {
+            db_path: r_db.clone(),
+            query: "permanently reverted cache",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let reland_ok = q_a.status == "ALREADY_BUILT"
+            && contains_live_status(q_a.already_built, "shipped & ON")
+            && q_b.status == "ALREADY_BUILT"
+            && contains_live_status(q_b.already_built, "shipped & ON")
+            && q_c.status == "REVERTED"
+            && contains_live_status(q_c.already_built, "reverted")
+        check_case(
+            mut cases,
+            "revert_then_reland_is_live",
+            reland_ok,
+            "double_rev=${q_a.status}, reimpl=${q_b.status}, un_relanded=${q_c.status}",
+        )
+    }
+
+    // =========================================================================
+    // TORTURE #13: compound_built_plus_gap_split
+    // =========================================================================
+    {
+        // Add filter compression to main torture repo & re-index incrementally
+        write_fixture_file(
+            std.path.join(src_dir, "filter_comp.py"),
+            "def apply_filter_compression(items):\n    return items\n",
+        )?
+        run_git_cmd(repo, ["add", "src/filter_comp.py"])?
+        run_git_cmd(repo, ["commit", "-q", "-m", "feat(filter): add filter compression pass (T602)"])?
+        let _ = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [todos_dir.clone()],
+            decisions_paths: [],
+            max_commits: 0u64,
+        })?
+
+        let q_cmp1 = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "is lane park built and do we have dependency auto-wake?",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let card1 = format_query_card(q_cmp1, 0u64)
+
+        let q_cmp2 = run_query(QueryOptions {
+            db_path: db_path.clone(),
+            query: "we have filter compression, do we have Antigravity transcript audit?",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+
+        let cmp_ok = q_cmp1.status == "PARTIAL"
+            && q_cmp1.clauses.len() == 2u64
+            && q_cmp1.clauses[0u64].state == "already_built"
+            && q_cmp1.clauses[0u64].live_status == "shipped & ON"
+            && q_cmp1.clauses[0u64].path == "src/lane_park.py"
+            && q_cmp1.clauses[0u64].line > 0
+            && !q_cmp1.clauses[0u64].commit_sha.is_empty()
+            && q_cmp1.clauses[1u64].state == "gap"
+            && q_cmp1.gaps.len() == 1u64
+            && card1.contains("BUILT / LIVE")
+            && card1.contains("GAP / UNBUILT")
+            && q_cmp2.status == "PARTIAL"
+            && q_cmp2.clauses.len() == 2u64
+            && q_cmp2.clauses[0u64].clause == "filter compression"
+            && q_cmp2.clauses[0u64].state == "already_built"
+            && q_cmp2.clauses[1u64].clause == "Antigravity transcript audit"
+            && q_cmp2.clauses[1u64].state == "gap"
+        check_case(
+            mut cases,
+            "compound_built_plus_gap_split",
+            cmp_ok,
+            "q1=${q_cmp1.status}(${q_cmp1.clauses.len()}cl), q2=${q_cmp2.status}(${q_cmp2.clauses.len()}cl)",
+        )
+    }
+
+    // =========================================================================
+    // TORTURE #14: concurrent_wal_and_mcp_fail_open
+    // =========================================================================
+    {
+        let wal = run_wal_storm("", 80u64, 4u64, 12u64)?
+        let mcp = run_mcp_hammer("", 60u64)?
+        let conc_ok = wal.passed
+            && wal.busy_errors == 0u64
+            && wal.other_errors == 0u64
+            && mcp.passed
+            && mcp.crashes == 0u64
+            && mcp.fail_open_ok > 0u64
+            && mcp.disabled_ok == 20u64
+        check_case(
+            mut cases,
+            "concurrent_wal_and_mcp_fail_open",
+            conc_ok,
+            "wal(${wal.mode}):busy=${wal.busy_errors} p50=${wal.p50_ms}ms, mcp:crashes=${mcp.crashes} fail_open=${mcp.fail_open_ok} p50=${mcp.p50_ms}ms",
+        )
+    }
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64
