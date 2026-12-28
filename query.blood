@@ -756,9 +756,7 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
     false
 }
 
-/// Resolve explicit Done != Live status for an item with chronological revert->reland accuracy:
-///   "reverted" | "reverted (later re-landed)" | "superseded" | "flag OFF" | "shipped & ON"
-///   | "merged on main / adoption unknown" | "in flight" | "veto / decision"
+// Read the indexed commit paths, preserving spaces within each filename.
 fn extract_commit_files_list(item_path: str, summary: str) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -770,9 +768,9 @@ fn extract_commit_files_list(item_path: str, summary: str) -> Vec<str> {
     let pos = try { summary.find(marker)? } catch { std.NotFound => std.u64.MAX }
     if pos != std.u64.MAX {
         let rest = summary[pos + marker.len()..summary.len()].clone()
-        for raw_seg in rest.split(",") {
+        for raw_seg in rest.split(", ") {
             let p = raw_seg.trim()
-            if p.is_empty() || p.ends_with("...") || p.contains(" ") {
+            if p.is_empty() || p.ends_with("...") {
                 continue
             }
             if seen.insert(p.clone()) {
@@ -951,6 +949,8 @@ fn cross_link_commit_live_symbol(
     best_opt
 }
 
+// Explicit reverts, supersession and flag signals precede the historical
+// commit fallback. Only unverified commits are candidates for removal.
 fn resolve_item_live_status(
     item: ScoredItem,
     signals: Vec<SignalRow>,
@@ -1872,6 +1872,241 @@ fn drain_sorted_hits(bucket: Map<i64, QueryHit>, max_n: u64) -> Vec<QueryHit> {
     trimmed
 }
 
+fn clause_live_evidence(
+    mut db: bsqlite.Database, has_v4: bool, repo_scope: RepoScope, cl: ClauseInput,
+    scored: Vec<ScoredItem>, missing_toks: u64, mapped_toks: u64, content_toks: u64,
+) -> (Vec<SignalRow>, bool, Option<ScoredItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Gather refs & paths ONLY from top-12 strong/partial candidates for fast (<0.3ms) Done != Live signal resolution
+    let q_len = cl.tokens.len()
+    let cand_refs: Vec<str> = []
+    let cand_paths: Vec<str> = []
+    let seen_r: Set<str> = Set.new()
+    let seen_p: Set<str> = Set.new()
+    for eid in cl.exact_ids {
+        let lr = to_lower_ascii(eid)
+        if !seen_r.contains(lr) { seen_r.insert(lr.clone()); cand_refs.push(move lr) }
+    }
+    let sig_scan_lim = if scored.len() < 12u64 { scored.len() } else { 12u64 }
+    for si in 0u64..sig_scan_lim {
+        let it = scored[si]
+        if !is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) && !is_partial_overlap_hit(it, q_len) {
+            continue
+        }
+        if !it.ref_key.is_empty() && !seen_r.contains(it.ref_key) {
+            seen_r.insert(it.ref_key.clone())
+            cand_refs.push(it.ref_key.clone())
+        }
+        if it.kind_code == KIND_COMMIT {
+            let etids = extract_todo_ids(it.extra)
+            for tid in etids {
+                let lr = to_lower_ascii(tid)
+                if !seen_r.contains(lr) { seen_r.insert(lr.clone()); cand_refs.push(move lr) }
+            }
+        }
+        if !it.path.is_empty() && !seen_p.contains(it.path) {
+            seen_p.insert(it.path.clone())
+            cand_paths.push(it.path.clone())
+        }
+    }
+    let sigs = collect_relevant_signals(mut db, has_v4, cl.tokens, cand_refs, cand_paths)?
+
+    // Check if any strong hit is a live production code symbol (un-reverted and not flag-OFF)
+    let has_live_symbol = for it in scored {
+        if it.kind_code == KIND_SYMBOL && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
+            let (ls, _) = resolve_item_live_status(it, sigs, true)
+            if ls == "shipped & ON" {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    // Cross-link non-reverted commit hits against live indexed code symbols in the commit's changed code files
+    let cross_linked_sym: Option<ScoredItem> = .None
+    if !has_live_symbol {
+        let commit_code_paths: Vec<str> = []
+        let best_commit_score: f64 = 0.0
+        for it in scored {
+            if it.kind_code == KIND_COMMIT && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
+                let (cls, _) = resolve_item_live_status(it, sigs, false)
+                if cls != "reverted" && cls != "flag OFF" && cls != "superseded" && cls != "reverted (later re-landed)" {
+                    if it.score > best_commit_score {
+                        best_commit_score = it.score
+                    }
+                    let cfiles = extract_commit_files_list(it.path, it.summary)
+                    for cf in move cfiles {
+                        commit_code_paths.push(move cf)
+                    }
+                }
+            }
+        }
+        if !commit_code_paths.is_empty() {
+            cross_linked_sym = cross_link_commit_live_symbol(
+                mut db,
+                repo_scope,
+                commit_code_paths,
+                cl.tokens,
+                sigs,
+                best_commit_score,
+            )?
+            if cross_linked_sym is .Some(_) {
+                has_live_symbol = true
+            }
+        }
+    }
+
+    (sigs, has_live_symbol, cross_linked_sym)
+}
+
+fn query_inputs(opts: QueryOptions) -> (Vec<ClauseInput>, str) {
+    let clauses: Vec<ClauseInput> = []
+    if !opts.have_clauses.is_empty() || !opts.want_clauses.is_empty() {
+        for h in opts.have_clauses {
+            clauses.push(make_clause(h))
+        }
+        for w in opts.want_clauses {
+            clauses.push(make_clause(w))
+        }
+    } else {
+        clauses = split_clauses(opts.query)
+    }
+
+    let query_display = if !opts.query.is_empty() {
+        opts.query.clone()
+    } else {
+        let all_q: Vec<str> = []
+        for h in opts.have_clauses { all_q.push(h.clone()) }
+        for w in opts.want_clauses { all_q.push(w.clone()) }
+        std.text.join(all_q, " + ")
+    }
+
+    (clauses, query_display)
+}
+
+fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_display: str, as_of_sha: str, ms: f64) -> QueryReport {
+    let empty_clauses: Vec<ClauseResult> = []
+    let empty_gaps: Vec<GapItem> = []
+    for cl in clauses {
+        empty_clauses.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "gap",
+            live_status: "not found",
+            top_score: 0.0,
+            matched_ref: "",
+            repo: opts.repo_filter.trim(),
+        })
+        empty_gaps.push(GapItem {
+            clause: cl.label.clone(),
+            reason: "no indexed items for repo '${opts.repo_filter}'",
+        })
+    }
+    QueryReport {
+        status: "GAP",
+        summary: "no indexed items matched repo '${opts.repo_filter}'",
+        query: query_display.clone(),
+        repo_filter: opts.repo_filter.trim(),
+        as_of_sha: as_of_sha.clone(),
+        clauses: empty_clauses,
+        already_built: [],
+        in_flight: [],
+        related: [],
+        gaps: empty_gaps,
+        decisions: [],
+        latency_ms: ms,
+        elapsed_ms: ms,
+    }
+}
+
+fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
+    let built_labels: Vec<str> = []
+    let reverted_labels: Vec<str> = []
+    let removed_labels: Vec<str> = []
+    let superseded_labels: Vec<str> = []
+    let flag_off_labels: Vec<str> = []
+    let flight_labels: Vec<str> = []
+    let gap_labels: Vec<str> = []
+    for cl in clauses {
+        match cl.state {
+            "already_built" => built_labels.push(cl.clause.clone()),
+            "reverted" => reverted_labels.push(cl.clause.clone()),
+            "removed" => removed_labels.push(cl.clause.clone()),
+            "superseded" => superseded_labels.push(cl.clause.clone()),
+            "flag_off" => flag_off_labels.push(cl.clause.clone()),
+            "in_flight" => flight_labels.push(cl.clause.clone()),
+            _ => gap_labels.push(cl.clause.clone()),
+        }
+    }
+    let n = clauses.len()
+    let status = if n == 0 || gap_labels.len() == n { "GAP" }
+        else if built_labels.len() == n { "ALREADY_BUILT" }
+        else if reverted_labels.len() == n { "REVERTED" }
+        else if removed_labels.len() == n { "REMOVED" }
+        else if flag_off_labels.len() == n { "FLAG_OFF" }
+        else if superseded_labels.len() == n { "SUPERSEDED" }
+        else if flight_labels.len() == n { "IN_FLIGHT" }
+        else { "PARTIAL" }
+    let summary_parts: Vec<str> = []
+    if !built_labels.is_empty() {
+        let bj = std.text.join(built_labels, ", ")
+        summary_parts.push("foundation \"$bj\" exists (see live_status)")
+    }
+    if !reverted_labels.is_empty() {
+        let rj = std.text.join(reverted_labels, ", ")
+        summary_parts.push("\"$rj\" REVERTED (not live)")
+    }
+    if !removed_labels.is_empty() {
+        let names = std.text.join(removed_labels, ", ")
+        summary_parts.push("\"$names\" REMOVED (deleted from HEAD)")
+    }
+    if !flag_off_labels.is_empty() {
+        let fj = std.text.join(flag_off_labels, ", ")
+        summary_parts.push("\"$fj\" parked behind flag OFF")
+    }
+    if !superseded_labels.is_empty() {
+        let sj = std.text.join(superseded_labels, ", ")
+        summary_parts.push("\"$sj\" superseded")
+    }
+    if !flight_labels.is_empty() {
+        let ij = std.text.join(flight_labels, ", ")
+        summary_parts.push("\"$ij\" in flight")
+    }
+    if !gap_labels.is_empty() {
+        let gj = std.text.join(gap_labels, ", ")
+        summary_parts.push("\"$gj\" not found")
+    }
+    let summary = if summary_parts.is_empty() {
+        "no indexed evidence matched"
+    } else {
+        std.text.join(summary_parts, "; ")
+    }
+
+    (status, summary)
+}
+
+// Resolve the exact source root by item id, even when repo basenames collide.
+// An empty file is still live. The sources table includes files with no symbols.
+fn commit_code_removed(mut db: bsqlite.Database, item: ScoredItem) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    // If the list is incomplete, a later path may still exist.
+    if item.summary.ends_with("...") { return false }
+    let paths = extract_commit_files_list(item.path, item.summary)
+    let roots = db.query_params("SELECT source_path FROM items WHERE id = ?", [bsqlite.OwnedVal.Int(item.id)])?
+    let source = if roots.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    if !source.starts_with("git:") { return false }
+    let repo = source[4..source.len()].clone()
+    let found_code = false
+    for path in paths {
+        if path_code_priority(path) < 3 { continue }
+        found_code = true
+        let full = std.path.join(repo, path)
+        let rows = db.query_params("SELECT 1 FROM sources WHERE path = ?", [bsqlite.OwnedVal.text(full)])?
+        if !rows.is_empty() { return false }
+        // Git-only, oversized and otherwise unparsed files can still exist.
+        if std.sys.Fs.exists(full) ?? true { return false }
+    }
+    found_code && (std.sys.Fs.exists(repo) ?? false)
+}
+
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
@@ -1897,62 +2132,9 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     }
     let as_of_sha = scope_as_of_sha(raw_as_of_sha, opts.repo_filter)
 
-    let clauses: Vec<ClauseInput> = []
-    if !opts.have_clauses.is_empty() || !opts.want_clauses.is_empty() {
-        for h in opts.have_clauses {
-            clauses.push(make_clause(h))
-        }
-        for w in opts.want_clauses {
-            clauses.push(make_clause(w))
-        }
-    } else {
-        clauses = split_clauses(opts.query)
-    }
-
-    let query_display = if !opts.query.is_empty() {
-        opts.query.clone()
-    } else {
-        let all_q: Vec<str> = []
-        for h in opts.have_clauses { all_q.push(h.clone()) }
-        for w in opts.want_clauses { all_q.push(w.clone()) }
-        std.text.join(all_q, " + ")
-    }
-
-    // Fast 0-result short-circuit when --repo-filter names a repo not present in this DB
+    let (clauses, query_display) = query_inputs(opts)
     if repo_scope.empty_match {
-        let empty_clauses: Vec<ClauseResult> = []
-        let empty_gaps: Vec<GapItem> = []
-        for cl in clauses {
-            empty_clauses.push(ClauseResult {
-                clause: cl.label.clone(),
-                state: "gap",
-                live_status: "not found",
-                top_score: 0.0,
-                matched_ref: "",
-                repo: opts.repo_filter.trim(),
-            })
-            empty_gaps.push(GapItem {
-                clause: cl.label.clone(),
-                reason: "no indexed items for repo '${opts.repo_filter}'",
-            })
-        }
-        let elapsed_ns = std.perf.now_ns() - t0
-        let ms = round_ms_f64(elapsed_ns)
-        return QueryReport {
-            status: "GAP",
-            summary: "no indexed items matched repo '${opts.repo_filter}'",
-            query: query_display,
-            repo_filter: opts.repo_filter.trim(),
-            as_of_sha,
-            clauses: empty_clauses,
-            already_built: [],
-            in_flight: [],
-            related: [],
-            gaps: empty_gaps,
-            decisions: [],
-            latency_ms: ms,
-            elapsed_ms: ms,
-        }
+        return empty_repo_report(opts, clauses, query_display, as_of_sha, round_ms_f64(std.perf.now_ns() - t0))
     }
 
     let st_df = match try db.prepare("SELECT df FROM terms WHERE term = ?") {
@@ -2015,20 +2197,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let clause_results: Vec<ClauseResult> = []
     let gaps: Vec<GapItem> = []
 
-    let n_built_clauses: u64 = 0u64
-    let n_reverted_clauses: u64 = 0u64
-    let n_superseded_clauses: u64 = 0u64
-    let n_flag_off_clauses: u64 = 0u64
-    let n_flight_clauses: u64 = 0u64
-    let n_gap_clauses: u64 = 0u64
-
-    let built_labels: Vec<str> = []
-    let reverted_labels: Vec<str> = []
-    let superseded_labels: Vec<str> = []
-    let flag_off_labels: Vec<str> = []
-    let flight_labels: Vec<str> = []
-    let gap_labels: Vec<str> = []
-
     let run_res = try {
         for cl in clauses {
             let (scored, missing_toks, mapped_toks, content_toks) = score_tokens_against_db(
@@ -2052,87 +2220,12 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 20u64,
             )?
 
-            // Gather refs & paths ONLY from top-12 strong/partial candidates for fast (<0.3ms) Done != Live signal resolution
             let q_len = cl.tokens.len()
-            let cand_refs: Vec<str> = []
-            let cand_paths: Vec<str> = []
-            let seen_r: Set<str> = Set.new()
-            let seen_p: Set<str> = Set.new()
-            for eid in cl.exact_ids {
-                let lr = to_lower_ascii(eid)
-                if !seen_r.contains(lr) { seen_r.insert(lr.clone()); cand_refs.push(move lr) }
-            }
-            let sig_scan_lim = if scored.len() < 12u64 { scored.len() } else { 12u64 }
-            for si in 0u64..sig_scan_lim {
-                let it = scored[si]
-                if !is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) && !is_partial_overlap_hit(it, q_len) {
-                    continue
-                }
-                if !it.ref_key.is_empty() && !seen_r.contains(it.ref_key) {
-                    seen_r.insert(it.ref_key.clone())
-                    cand_refs.push(it.ref_key.clone())
-                }
-                if it.kind_code == KIND_COMMIT {
-                    let etids = extract_todo_ids(it.extra)
-                    for tid in etids {
-                        let lr = to_lower_ascii(tid)
-                        if !seen_r.contains(lr) { seen_r.insert(lr.clone()); cand_refs.push(move lr) }
-                    }
-                }
-                if !it.path.is_empty() && !seen_p.contains(it.path) {
-                    seen_p.insert(it.path.clone())
-                    cand_paths.push(it.path.clone())
-                }
-            }
-            let sigs = collect_relevant_signals(mut db, has_v4, cl.tokens, cand_refs, cand_paths)?
-
-            // Check if any strong hit is a live production code symbol (un-reverted and not flag-OFF)
-            let has_live_symbol = for it in scored {
-                if it.kind_code == KIND_SYMBOL && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
-                    let (ls, _) = resolve_item_live_status(it, sigs, true)
-                    if ls == "shipped & ON" {
-                        break true
-                    }
-                }
-            } else {
-                false
-            }
-
-            // Cross-link non-reverted commit hits against live indexed code symbols in the commit's changed code files
-            let cross_linked_sym: Option<ScoredItem> = .None
-            if !has_live_symbol {
-                let commit_code_paths: Vec<str> = []
-                let best_commit_score: f64 = 0.0
-                for it in scored {
-                    if it.kind_code == KIND_COMMIT && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
-                        let (cls, _) = resolve_item_live_status(it, sigs, false)
-                        if cls != "reverted" && cls != "flag OFF" && cls != "superseded" && cls != "reverted (later re-landed)" {
-                            if it.score > best_commit_score {
-                                best_commit_score = it.score
-                            }
-                            let cfiles = extract_commit_files_list(it.path, it.summary)
-                            for cf in move cfiles {
-                                commit_code_paths.push(move cf)
-                            }
-                        }
-                    }
-                }
-                if !commit_code_paths.is_empty() {
-                    cross_linked_sym = cross_link_commit_live_symbol(
-                        mut db,
-                        repo_scope,
-                        commit_code_paths,
-                        cl.tokens,
-                        sigs,
-                        best_commit_score,
-                    )?
-                    if cross_linked_sym is .Some(_) {
-                        has_live_symbol = true
-                    }
-                }
-            }
-
+            let (sigs, has_live_symbol, cross_linked_sym) = clause_live_evidence(
+                mut db, has_v4, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks,
+            )?
             let has_live_built = false
+            let removed_sha = ""
             let has_reverted = false
             let has_superseded = false
             let has_flag_off = false
@@ -2183,6 +2276,11 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 }
 
                 let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
+                if item.kind_code == KIND_COMMIT && !has_live_symbol && ls == "merged on main / adoption unknown"
+                    && commit_code_removed(mut db, item)? {
+                    ls = "deleted from HEAD"
+                    le = "formerly in ${item.ref_id}, deleted from HEAD"
+                }
                 if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !best_sym_path.is_empty() && best_sym_line > 0 {
                     le = "backed by live symbol at ${best_sym_path}:${best_sym_line}"
                 }
@@ -2207,6 +2305,8 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL {
                     if ls == "reverted" {
                         has_reverted = true
+                    } else if ls == "deleted from HEAD" {
+                        if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
                     } else if is_hist_relanded_rev {
                         // Historical revert that was later re-landed does not block live status
                         ()
@@ -2232,8 +2332,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             // never let a secondary commit message mentioning it override the clause into flat ALREADY_BUILT;
             // conversely, if a feature was reverted and LATER RE-LANDED with a live symbol, report ALREADY_BUILT!)
             if !has_live_symbol && (top_live_status == "reverted" || (!has_live_built && has_reverted)) {
-                n_reverted_clauses = n_reverted_clauses + 1u64
-                reverted_labels.push(cl.label.clone())
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
                     state: "reverted",
@@ -2247,8 +2345,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     commit_sha: best_commit_sha,
                 })
             } else if top_live_status == "flag OFF" || (!has_live_built && has_flag_off) {
-                n_flag_off_clauses = n_flag_off_clauses + 1u64
-                flag_off_labels.push(cl.label.clone())
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
                     state: "flag_off",
@@ -2262,8 +2358,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     commit_sha: best_commit_sha,
                 })
             } else if top_live_status == "superseded" || (!has_live_built && has_superseded) {
-                n_superseded_clauses = n_superseded_clauses + 1u64
-                superseded_labels.push(cl.label.clone())
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
                     state: "superseded",
@@ -2276,9 +2370,20 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     line: cl_line,
                     commit_sha: best_commit_sha,
                 })
+            } else if !has_live_symbol && (top_live_status == "deleted from HEAD" || (!has_live_built && !removed_sha.is_empty())) {
+                clause_results.push(ClauseResult {
+                    clause: cl.label.clone(),
+                    state: "removed",
+                    live_status: "deleted from HEAD",
+                    live_evidence: "formerly in $removed_sha, deleted from HEAD",
+                    top_score: round_score_f64(top_score),
+                    matched_ref,
+                    repo: cl_repo,
+                    path: cl_path,
+                    line: cl_line,
+                    commit_sha: removed_sha,
+                })
             } else if has_live_built {
-                n_built_clauses = n_built_clauses + 1u64
-                built_labels.push(cl.label.clone())
                 let cl_ls = if has_live_symbol { "shipped & ON" } else { "merged on main / adoption unknown" }
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
@@ -2293,8 +2398,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     commit_sha: best_commit_sha,
                 })
             } else if has_flight {
-                n_flight_clauses = n_flight_clauses + 1u64
-                flight_labels.push(cl.label.clone())
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
                     state: "in_flight",
@@ -2308,8 +2411,6 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     commit_sha: best_commit_sha,
                 })
             } else {
-                n_gap_clauses = n_gap_clauses + 1u64
-                gap_labels.push(cl.label.clone())
                 clause_results.push(ClauseResult {
                     clause: cl.label.clone(),
                     state: "gap",
@@ -2366,55 +2467,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let related = drain_sorted_hits(related_map, max_n)
     let decisions = drain_sorted_hits(dec_map, max_n)
 
-    let n_non_live = n_reverted_clauses + n_flag_off_clauses + n_superseded_clauses
-    let total_clauses = n_built_clauses + n_non_live + n_flight_clauses + n_gap_clauses
-    let status = if n_built_clauses > 0u64 && n_built_clauses == total_clauses {
-        "ALREADY_BUILT"
-    } else if n_reverted_clauses > 0u64 && n_reverted_clauses == total_clauses {
-        "REVERTED"
-    } else if n_flag_off_clauses > 0u64 && n_flag_off_clauses == total_clauses {
-        "FLAG_OFF"
-    } else if n_superseded_clauses > 0u64 && n_superseded_clauses == total_clauses {
-        "SUPERSEDED"
-    } else if n_flight_clauses > 0u64 && n_flight_clauses == total_clauses {
-        "IN_FLIGHT"
-    } else if n_gap_clauses == total_clauses {
-        "GAP"
-    } else {
-        "PARTIAL"
-    }
-
-    let summary_parts: Vec<str> = []
-    if !built_labels.is_empty() {
-        let bj = std.text.join(built_labels, ", ")
-        summary_parts.push("foundation \"$bj\" exists (see live_status)")
-    }
-    if !reverted_labels.is_empty() {
-        let rj = std.text.join(reverted_labels, ", ")
-        summary_parts.push("\"$rj\" REVERTED (not live)")
-    }
-    if !flag_off_labels.is_empty() {
-        let fj = std.text.join(flag_off_labels, ", ")
-        summary_parts.push("\"$fj\" parked behind flag OFF")
-    }
-    if !superseded_labels.is_empty() {
-        let sj = std.text.join(superseded_labels, ", ")
-        summary_parts.push("\"$sj\" superseded")
-    }
-    if !flight_labels.is_empty() {
-        let ij = std.text.join(flight_labels, ", ")
-        summary_parts.push("\"$ij\" in flight")
-    }
-    if !gap_labels.is_empty() {
-        let gj = std.text.join(gap_labels, ", ")
-        summary_parts.push("\"$gj\" not found")
-    }
-    let summary = if summary_parts.is_empty() {
-        "no indexed evidence matched"
-    } else {
-        std.text.join(summary_parts, "; ")
-    }
-
+    let (status, summary) = summarize_clauses(clause_results)
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
     QueryReport {
@@ -2476,7 +2529,7 @@ fn format_hit_line(h: QueryHit) -> str {
     } else {
         ""
     }
-    let ev_part = if !h.live_evidence.is_empty() && (h.live_status == "reverted" || h.live_status == "flag OFF" || h.live_status == "superseded") {
+    let ev_part = if !h.live_evidence.is_empty() && (h.live_status == "reverted" || h.live_status == "deleted from HEAD" || h.live_status == "flag OFF" || h.live_status == "superseded") {
         let ev_s = truncate_utf8(h.live_evidence, 72u64)
         " [${ev_s}]"
     } else {
@@ -2505,6 +2558,7 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
                 let state_tag = match cl.state {
                     "already_built" => "BUILT / LIVE",
                     "reverted" => "REVERTED",
+                    "removed" => "REMOVED",
                     "flag_off" => "FLAG_OFF",
                     "superseded" => "SUPERSEDED",
                     "in_flight" => "IN_FLIGHT",

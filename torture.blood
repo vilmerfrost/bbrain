@@ -389,6 +389,31 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
         "matches=${dup_near.matches.len()}, as_of_sha=${dup_near.as_of_sha}",
     )
 
+    check_watch_and_history(root, mut cases)?
+    check_compound_and_ingest(root, mut cases)?
+    check_deleted_commit(root, mut cases)?
+
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for c in cases {
+        if c.passed {
+            passed_count = passed_count + 1u64
+        } else {
+            failed_count = failed_count + 1u64
+        }
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    TortureReport {
+        ok: failed_count == 0u64,
+        passed_count,
+        failed_count,
+        cases,
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    }
+}
+
+fn check_watch_and_history(root: str, mut cases: Vec<TortureCaseResult>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
     // =========================================================================
     // TORTURE #9: watch_delete_rename_no_ghosts
     // =========================================================================
@@ -787,6 +812,14 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
         )
     }
 
+}
+
+fn check_compound_and_ingest(root: str, mut cases: Vec<TortureCaseResult>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "repo")
+    let src_dir = std.path.join(repo, "src")
+    let todos_dir = std.path.join(root, "todos")
+    let db_path = std.path.join(root, "torture.db")
+
     // =========================================================================
     // TORTURE #13: compound_built_plus_gap_split
     // =========================================================================
@@ -875,8 +908,8 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
     // TORTURE #15: jsonl_standalone_stdin_upsert_and_query
     // =========================================================================
     {
-        let j_db = std.path.join(tmp.path(), "jsonl_torture.db")
-        let j_file = std.path.join(tmp.path(), "records.jsonl")
+        let j_db = std.path.join(root, "jsonl_torture.db")
+        let j_file = std.path.join(root, "records.jsonl")
         let payload1 = "{\"kind\":\"todo\",\"id\":\"T-901\",\"title\":\"Sandbox tmpdir fallback\",\"status\":\"open\",\"body\":\"Handle read-only tmpdir cleanly without stderr noise\",\"tags\":[\"sandbox\",\"tmpdir\"],\"path\":\"src/filter.blood\",\"updated_at\":\"2026-12-28\"}\n\n{not valid json at all\n{\"kind\":\"spec\",\"id\":\"SPEC-42\",\"title\":\"Quota incremental cache design\",\"status\":\"active\",\"body\":\"Cache mtime size byte offset per log file\",\"tags\":\"quota,cache\",\"path\":\"docs/quota.md\"}\n{\"kind\":\"decision\",\"id\":\"DEC-7\",\"title\":\"Never bypass access control checks\",\"status\":\"accepted\",\"body\":\"Always fail closed on policy violation\",\"tags\":[\"security\"]}\n{\"kind\":\"trap\",\"id\":\"TRAP-3\",\"title\":\"Watch out for SIGPIPE on bounded pipe read\",\"status\":\"active\",\"body\":\"Always drain child stdout to EOF when capture cap triggers\",\"tags\":[\"pipes\",\"sigpipe\"]}\n"
         write_fixture_file(j_file, payload1)?
 
@@ -959,24 +992,49 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
         )
     }
 
-    let passed_count: u64 = 0u64
-    let failed_count: u64 = 0u64
-    for c in cases {
-        if c.passed {
-            passed_count = passed_count + 1u64
-        } else {
-            failed_count = failed_count + 1u64
-        }
-    }
+}
 
-    let elapsed_ns = std.perf.now_ns() - t0
-    TortureReport {
-        ok: failed_count == 0u64,
-        passed_count,
-        failed_count,
-        cases,
-        elapsed_ms: round_ms_f64(elapsed_ns),
+fn check_deleted_commit(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "removed")
+    make_fixture_dir(repo)?
+    run_git_cmd(repo, ["init", "-q"])?
+    run_git_cmd(repo, ["config", "user.email", "test@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Test Fixture"])?
+    write_fixture_file(std.path.join(repo, "alpha.py"), "def alpha_widget():\n    return 1\n")?
+    run_git_cmd(repo, ["add", "alpha.py"])?
+    run_git_cmd(repo, ["commit", "-qm", "add alpha_widget"])?
+    let opts = IndexOptions {
+        db_path: std.path.join(root, "removed.db"), repos: [repo.clone()],
+        todos_dirs: [], decisions_paths: [], max_commits: 0,
     }
+    let request = QueryOptions {
+        db_path: opts.db_path.clone(), query: "alpha_widget",
+        have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0,
+    }
+    let _ = run_index(opts)?
+    let live = run_query(request)?
+    run_git_cmd(repo, ["rm", "-q", "alpha.py"])?
+    run_git_cmd(repo, ["commit", "-qm", "remove alpha"])?
+    let stats = run_index(opts)?
+    let gone = run_query(request)?
+    let fresh = std.path.join(root, "fresh.db")
+    opts.db_path = fresh.clone()
+    request.db_path = fresh
+    let _ = run_index(opts)?
+    let cold = run_query(request)?
+    // The path can return without a matching symbol. History is still valid.
+    write_fixture_file(std.path.join(repo, "alpha.py"), "# placeholder")?
+    run_git_cmd(repo, ["add", "alpha.py"])?
+    run_git_cmd(repo, ["commit", "-qm", "restore file"])?
+    let _ = run_index(opts)?
+    let restored = run_query(request)?
+    let ok = restored.status == "ALREADY_BUILT" && cold.status == "REMOVED" && live.status == "ALREADY_BUILT" && stats.symbols_count == 0 && gone.status == "REMOVED"
+        && gone.clauses.len() == 1 && gone.clauses[0].state == "removed"
+        && gone.clauses[0].live_status == "deleted from HEAD"
+        && gone.clauses[0].live_evidence.starts_with("formerly in ")
+        && contains_live_status(gone.already_built, "deleted from HEAD")
+    check_case(mut cases, "deleted_commit_without_revert", ok,
+        "live=${live.status}, after git rm=${gone.status}, symbols=${stats.symbols_count}")
 }
 
 pub fn format_torture_report(rep: TortureReport) -> str {

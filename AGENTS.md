@@ -24,6 +24,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bbrain`)
-- Run `./bbrain torture-check --all --json` (`15/15` torture checks) after indexing, WAL, semantic, or MCP edits.
+- Run `./bbrain torture-check --all --json` (`16/16` torture checks) after indexing, WAL, semantic, or MCP edits.
 - Preserve offline `< 5 ms` query latency, `Done != Live` status tracking (reverts/re-lands/flags), leading `~/` expansion via `$HOME` + automatic parent-dir creation, DB/usage exit code `2`, `bbrain mcp --db PATH`, `BBRAIN_OFF=1` (MCP only), and zero lock errors under concurrent WAL readers.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

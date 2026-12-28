@@ -48,7 +48,9 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 | **600-process WAL storm** | `450` `query` + `150` `dupes` during `40` live `watch` writes | — | **`0.95 ms`** / `9.08 ms` (**`0`** `SQLITE_BUSY` errors) | — | — |
 | **500-call MCP hammer** | `400` valid + `100` malformed/missing-DB + `BBRAIN_OFF=1` | — | **`0.35 ms`** / `0.43 ms` (**`0`** crashes) | — | — |
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`15/15` pass), `./bbrain torture-check --all` (`14/14` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+A historical commit with no matching live symbol and no remaining touched code files returns `REMOVED`. The clause records `deleted from HEAD` and the former commit. Explicit reverts retain `REVERTED`.
+
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`19/19` pass), `./bbrain torture-check --all` (`16/16` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
 
 ## Build
 
