@@ -44,7 +44,7 @@ JSON accepts the same fields, for example `{"repos":[{"path":"packages/api","nam
 
 A clean, attached Git checkout records its source SHA separately from the commit cursor in the database. A repeat index skips the walk at the same SHA. A fast-forward refresh reads the changed paths and new commits and retires deleted symbols. Dirty, detached and rewritten trees fall back to a walk. Use `--full` to reparse all sources and rebuild history for the selected repos. With a nonzero `--max-commits`, a changed history window is rebuilt. Index JSON reports `incremental` and `files_reindexed` for source files. JSONL inputs are upserted separately.
 
-Query JSON always has a top-level `warnings` array. Matching trap, veto, hold and regression entries include `kind`, `ref_id`, `title`, `status`, `snippet` and `path`. The array survives `--max`, `GAP` and `ALREADY_BUILT`. Supply records with `--jsonl`, `--vetoes` or `--decisions`. A warning alone does not establish that a feature shipped.
+Query JSON always has a top-level `warnings` array. Matching trap, veto, hold and regression entries include `kind`, `ref_id`, `title`, `status`, `snippet` and `path`. An entry must match every query word or pass the same relevance bar as decisions. The best matches come first, capped at `--max` but never below 10; `warnings_omitted` counts the rest. The array survives `GAP` and `ALREADY_BUILT`. Supply records with `--jsonl`, `--vetoes` or `--decisions`. A warning alone does not establish that a feature shipped.
 
 ## Search benchmarks
 
@@ -71,9 +71,9 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 | **600-process WAL storm** | `450` `query` + `150` `dupes` during `40` live `watch` writes | — | **`0.95 ms`** / `9.08 ms` (**`0`** `SQLITE_BUSY` errors) | — | — |
 | **500-call MCP hammer** | `400` valid + `100` malformed/missing-DB + `BBRAIN_OFF=1` | — | **`0.35 ms`** / `0.43 ms` (**`0`** crashes) | — | — |
 
-A historical commit with no matching live symbol and no remaining touched code files returns `REMOVED`. The clause records `deleted from HEAD` and the former commit. Explicit reverts retain `REVERTED`.
+A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, or when some are gone and none of the others defines the queried name. The clause records `deleted from HEAD` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. A feature deleted from inside a file that still exists is not detected. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`20/20` pass), `./bbrain torture-check --all` (`17/17` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`23/23` pass), `./bbrain torture-check --all` (`19/19` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
 
 ## Build
 

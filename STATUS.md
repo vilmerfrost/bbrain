@@ -16,7 +16,7 @@
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-Self-contained, offline, public-repo-safe suite verifying **17/17 cases**:
+Self-contained, offline, public-repo-safe suite verifying **19/19 cases**:
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -39,6 +39,8 @@ Self-contained, offline, public-repo-safe suite verifying **17/17 cases**:
    - `#15 jsonl_standalone_stdin_upsert_and_query` verifies updates without duplicate entries.
    - `#16 deleted_commit_without_revert` verifies that full and incremental indexes report `REMOVED` after a normal file deletion.
    - `#17 workspace_watermark_and_warnings` checks both config formats, filtered hits, warnings, changed paths and zero-work refresh.
+   - `#18 multi_file_commit_feature_removed` deletes a feature whose commit also touched a surviving file and expects `REMOVED` or `PARTIAL_REMOVED`, also after `--full`; moved and unrelated features stay `ALREADY_BUILT`.
+   - `#19 warning_relevance_and_cap` mixes 400 traps that share one generic word with one real match and expects only the match.
 
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
 
@@ -54,7 +56,7 @@ Benchmarked strictly read-only into an isolated temp DB against **9 local multi-
 | **Query Peak RSS** (`89,970`-item multi-repo DB) | **`11.09 MB`** global / **`17.94 MB`** scoped | `<30 MB` |
 | **Cold 9-Repo Full Index** (`3,128` files + `12,706` commits, `1.31M` postings) | `12,509 ms` | One-time cold build |
 | **Live `bbrain watch` Incremental Update** (WAL + `pkg/watch`, from Slice 2 baseline) | `12.19 ms` per save (`11.05 MB` idle RSS) | `<20 ms`, `<20 MB` |
-| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **20/20 PASS** · `./bbrain torture-check --all` **17/17 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
+| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **23/23 PASS** · `./bbrain torture-check --all` **19/19 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
 | **Network Requirement** | `0` calls (no `.Net` cap anywhere; 100% offline / sandbox-safe) | 100% offline |
 
 ## Public OSS Mega-Repo Stress Benchmarks (`torvalds/linux` & `microsoft/vscode`)

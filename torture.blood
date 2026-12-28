@@ -393,6 +393,8 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
     check_compound_and_ingest(root, mut cases)?
     check_deleted_commit(root, mut cases)?
     check_workspace_refresh(root, mut cases)?
+    check_multi_file_removal(root, mut cases)?
+    check_noisy_warnings(root, mut cases)?
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64
@@ -1036,6 +1038,73 @@ fn check_deleted_commit(root: str, mut cases: Vec<TortureCaseResult>) needs { st
         && contains_live_status(gone.already_built, "deleted from HEAD")
     check_case(mut cases, "deleted_commit_without_revert", ok,
         "live=${live.status}, after git rm=${gone.status}, symbols=${stats.symbols_count}")
+}
+
+/// Writes `files` (path, text), deletes `gone` and commits it all.
+fn commit_fixture(repo: str, files: [(str, str)], gone: [str], subject: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    for f in files {
+        write_fixture_file(std.path.join(repo, f.0), f.1)?
+    }
+    for path in gone { run_git_cmd(repo, ["rm", "-q", path.clone()])? }
+    run_git_cmd(repo, ["add", "-A"])?
+    run_git_cmd(repo, ["commit", "-qm", subject.clone()])?
+}
+
+fn check_multi_file_removal(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "removed_multi")
+    make_fixture_dir(repo)?
+    run_git_cmd(repo, ["init", "-q"])?
+    run_git_cmd(repo, ["config", "user.email", "test@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Test Fixture"])?
+    commit_fixture(repo, [("alpha.py", "def alpha_widget():\n    return 1\n"), ("util.py", "def base_widget():\n    return 2\n")], [], "add alpha_widget")?
+    commit_fixture(repo, [("ledger.py", "def post_ledger():\n    pass\n"), ("legacy.py", "def old_shim():\n    pass\n")], [], "add ledger posting")?
+    commit_fixture(repo, [("moved_old.py", "def moved_gear():\n    pass\n"), ("side.py", "def side_part():\n    pass\n")], [], "add moved_gear")?
+    commit_fixture(repo, [("feature.py", "def run_it():\n    pass\n"), ("other.py", "def helper():\n    pass\n")], [], "add quantum flux capacitor")?
+    let opts = IndexOptions {
+        db_path: std.path.join(root, "removed_multi.db"), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], max_commits: 0,
+    }
+    let _ = run_index(opts)?
+    let q = QueryOptions { db_path: opts.db_path.clone(), query: "alpha_widget", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 }
+    let before = run_query(q)?.status
+    commit_fixture(repo, [("util.py", "def base_widget():\n    return 3\n"), ("moved_new.py", "def moved_gear():\n    pass\n")],
+        ["alpha.py", "legacy.py", "moved_old.py", "feature.py"], "drop dead modules")?
+    // Names the feature but touches only a file that never held it.
+    commit_fixture(repo, [("util.py", "def base_widget():\n    return 4\n")], [], "alpha_widget cleanup in util")?
+    let ok = before == "ALREADY_BUILT"
+    let detail = "before=$before"
+    for full in [false, true] {
+        opts.full = full
+        let _ = run_index(opts)?
+        for want in [
+            ("alpha_widget", "REMOVED"), ("alpha widget", "PARTIAL_REMOVED"), ("quantum flux capacitor", "PARTIAL_REMOVED"),
+            ("ledger posting", "ALREADY_BUILT"), ("moved_gear", "ALREADY_BUILT"), ("base_widget", "ALREADY_BUILT"),
+        ] {
+            q.query = want.0.clone()
+            let got = run_query(q)?
+            ok = ok && got.status == want.1
+            detail.push(", full=$full '${want.0}'=${got.status}")
+        }
+    }
+    check_case(mut cases, "multi_file_commit_feature_removed", ok, detail)
+}
+
+fn check_noisy_warnings(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let rows = ""
+    for i in 0u64..400u64 {
+        rows.push("{\"kind\":\"trap\",\"id\":\"N$i\",\"title\":\"unrelated pitfall $i about the service\",\"body\":\"a long text that only adds bytes to the answer\"}\n")
+    }
+    rows.push("{\"kind\":\"trap\",\"id\":\"HIT\",\"title\":\"billing webhook service retries twice\"}\n")
+    let db_path = std.path.join(root, "noisy.db")
+    let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [], todos_dirs: [], decisions_paths: [],
+        jsonl_paths: ["-"], jsonl_stdin_text: .Some(move rows) })?
+    let q = QueryOptions { db_path, query: "billing webhook service", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 }
+    let one = run_query(q)?
+    q.query = "pitfall"
+    let many = run_query(q)?
+    let ok = one.warnings.len() == 1 && one.warnings[0].ref_id == "HIT" && one.warnings_omitted == 0
+        && many.warnings.len() <= 10 && std.json.encode(many).len() < 8000
+    check_case(mut cases, "warning_relevance_and_cap", ok,
+        "400 noisy traps + 1 match: ${one.warnings.len()} shown; generic word: ${many.warnings.len()} shown, ${many.warnings_omitted} counted")
 }
 
 fn check_workspace_refresh(root: str, mut cases: Vec<TortureCaseResult>)

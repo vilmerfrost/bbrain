@@ -81,7 +81,10 @@ pub struct QueryReport {
     pub related: Vec<QueryHit> = [],
     pub gaps: Vec<GapItem>,
     pub decisions: Vec<QueryHit>,
+    /// Relevant traps, vetoes, holds and regressions, best match first.
     pub warnings: Vec<Warning> = [],
+    /// Relevant warnings beyond the cap; raise `--max` to see them.
+    pub warnings_omitted: u64 = 0,
     pub latency_ms: f64,
     pub elapsed_ms: f64 = 0.0,
 }
@@ -1892,10 +1895,55 @@ fn drain_sorted_hits(bucket: Map<i64, QueryHit>, max_n: u64) -> Vec<QueryHit> {
     trimmed
 }
 
+/// `--max` below this never hides a warning.
+const MIN_WARNING_CAP: u64 = 10
+
+struct RankedWarning {
+    score: f64,
+    warning: Warning,
+}
+
+fn is_relevant_decision(item: ScoredItem, strong: bool) -> bool {
+    strong || (item.matched_terms >= 1u64 && item.score >= 3.2)
+}
+
+fn note_warning(mut bucket: Map<i64, RankedWarning>, item: ScoredItem) {
+    let kind = if item.kind == "decision" && is_warning_kind(item.status) { item.status.clone() } else { item.kind.clone() }
+    if !is_warning_kind(kind) { return }
+    if bucket.get_view(item.id) is .Some(prev) {
+        if prev.score >= item.score { return }
+    }
+    bucket.insert(item.id, RankedWarning {
+        score: item.score,
+        warning: Warning {
+            kind, ref_id: item.ref_id.clone(), title: item.title.clone(),
+            status: item.status.clone(), snippet: item.summary.clone(), path: item.path.clone(),
+        },
+    })
+}
+
+/// Best matches first, at most `cap`, and how many more there were.
+fn drain_warnings(bucket: Map<i64, RankedWarning>, cap: u64) -> (Vec<Warning>, u64) {
+    let order: Vec<(f64, i64)> = Vec.with_capacity(bucket.len())
+    for id in bucket.keys_view() {
+        if bucket.get_view(id) is .Some(w) { order.push((w.score, id)) }
+    }
+    order.sort_by(|a, b| {
+        let by_score = cmp_f64_desc(a.0, b.0)
+        if by_score != .Equal { by_score } else if a.1 < b.1 { .Less } else { .Greater }
+    })
+    let out: Vec<Warning> = []
+    for o in order {
+        if out.len() >= cap { break }
+        if bucket.get_view(o.1) is .Some(w) { out.push(w.warning.clone()) }
+    }
+    (out, bucket.len() - out.len())
+}
+
 fn clause_live_evidence(
     mut db: bsqlite.Database, has_v4: bool, repo_scope: RepoScope, cl: ClauseInput,
     scored: Vec<ScoredItem>, missing_toks: u64, mapped_toks: u64, content_toks: u64,
-) -> (Vec<SignalRow>, bool, Option<ScoredItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (Vec<SignalRow>, bool, Option<ScoredItem>, Map<i64, CommitFate>) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Gather refs & paths ONLY from top-12 strong/partial candidates for fast (<0.3ms) Done != Live signal resolution
     let q_len = cl.tokens.len()
     let cand_refs: Vec<str> = []
@@ -1944,7 +1992,9 @@ fn clause_live_evidence(
 
     // Cross-link non-reverted commit hits against live indexed code symbols in the commit's changed code files
     let cross_linked_sym: Option<ScoredItem> = .None
+    let fates: Map<i64, CommitFate> = Map.new()
     if !has_live_symbol {
+        let commits: Vec<ScoredItem> = []
         let commit_code_paths: Vec<str> = []
         let best_commit_score: f64 = 0.0
         for it in scored {
@@ -1954,11 +2004,19 @@ fn clause_live_evidence(
                     if it.score > best_commit_score {
                         best_commit_score = it.score
                     }
-                    let cfiles = extract_commit_files_list(it.path, it.summary)
-                    for cf in move cfiles {
-                        commit_code_paths.push(move cf)
-                    }
+                    commits.push(it.clone())
                 }
+            }
+        }
+        fates = commit_fates(mut db, commits, cl)?
+        // Once a commit lost its feature, any symbol of a neighbouring file proves nothing: the
+        // name itself is not live, and plain words need a file that still answers to them.
+        let lost = has_lost_commit(fates)
+        for it in commits {
+            if lost && (!cl.exact_symbols.is_empty() || fates.lookup(it.id) != .Some(.Kept)) { continue }
+            let cfiles = extract_commit_files_list(it.path, it.summary)
+            for cf in move cfiles {
+                commit_code_paths.push(move cf)
             }
         }
         if !commit_code_paths.is_empty() {
@@ -1976,7 +2034,7 @@ fn clause_live_evidence(
         }
     }
 
-    (sigs, has_live_symbol, cross_linked_sym)
+    (sigs, has_live_symbol, cross_linked_sym, fates)
 }
 
 fn query_inputs(opts: QueryOptions) -> (Vec<ClauseInput>, str) {
@@ -2042,6 +2100,7 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     let built_labels: Vec<str> = []
     let reverted_labels: Vec<str> = []
     let removed_labels: Vec<str> = []
+    let partial_labels: Vec<str> = []
     let superseded_labels: Vec<str> = []
     let flag_off_labels: Vec<str> = []
     let flight_labels: Vec<str> = []
@@ -2051,6 +2110,7 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
             "already_built" => built_labels.push(cl.clause.clone()),
             "reverted" => reverted_labels.push(cl.clause.clone()),
             "removed" => removed_labels.push(cl.clause.clone()),
+            "partial_removed" => partial_labels.push(cl.clause.clone()),
             "superseded" => superseded_labels.push(cl.clause.clone()),
             "flag_off" => flag_off_labels.push(cl.clause.clone()),
             "in_flight" => flight_labels.push(cl.clause.clone()),
@@ -2062,6 +2122,7 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
         else if built_labels.len() == n { "ALREADY_BUILT" }
         else if reverted_labels.len() == n { "REVERTED" }
         else if removed_labels.len() == n { "REMOVED" }
+        else if partial_labels.len() == n { "PARTIAL_REMOVED" }
         else if flag_off_labels.len() == n { "FLAG_OFF" }
         else if superseded_labels.len() == n { "SUPERSEDED" }
         else if flight_labels.len() == n { "IN_FLIGHT" }
@@ -2078,6 +2139,10 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     if !removed_labels.is_empty() {
         let names = std.text.join(removed_labels, ", ")
         summary_parts.push("\"$names\" REMOVED (deleted from HEAD)")
+    }
+    if !partial_labels.is_empty() {
+        let names = std.text.join(partial_labels, ", ")
+        summary_parts.push("\"$names\" PARTIAL_REMOVED (code files deleted from HEAD, no live symbol left)")
     }
     if !flag_off_labels.is_empty() {
         let fj = std.text.join(flag_off_labels, ", ")
@@ -2104,27 +2169,175 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     (status, summary)
 }
 
+// What HEAD still holds of the feature a commit hit stands for.
+@derive(Copy, Eq)
+enum CommitFate {
+    /// Nothing speaks against it.
+    Kept,
+    /// Its files exist, but none has the queried name. Only counts next to a sibling that lost files.
+    NoTrace,
+    /// Code files are deleted and no remaining file has the name; which file held it is unproven.
+    PartlyRemoved,
+    Removed,
+}
+
+/// Code files of one commit, split by whether HEAD still has them.
+struct CommitFiles {
+    repo_dir: str,
+    alive: Vec<str>,
+    deleted: Vec<str>,
+}
+
 // Resolve the exact source root by item id, even when repo basenames collide.
 // An empty file is still live. The sources table includes files with no symbols.
-fn commit_code_removed(mut db: bsqlite.Database, item: ScoredItem) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    // If the list is incomplete, a later path may still exist.
-    if item.summary.ends_with("...") { return false }
-    let paths = extract_commit_files_list(item.path, item.summary)
+fn commit_code_files(mut db: bsqlite.Database, item: ScoredItem) -> CommitFiles needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = CommitFiles { repo_dir: "", alive: [], deleted: [] }
     let roots = db.query_params("SELECT source_path FROM items WHERE id = ?", [bsqlite.OwnedVal.Int(item.id)])?
     let source = if roots.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
-    if !source.starts_with("git:") { return false }
-    let repo = source[4..source.len()].clone()
-    let found_code = false
-    for path in paths {
+    if !source.starts_with("git:") { return out }
+    out.repo_dir = source[4..source.len()].clone()
+    // An unmounted or moved checkout says nothing about its files.
+    if !(std.sys.Fs.exists(out.repo_dir) ?? false) { return out }
+    for path in extract_commit_files_list(item.path, item.summary) {
         if path_code_priority(path) < 3 { continue }
-        found_code = true
-        let full = std.path.join(repo, path)
-        let rows = db.query_params("SELECT 1 FROM sources WHERE path = ?", [bsqlite.OwnedVal.text(full)])?
-        if !rows.is_empty() { return false }
+        let full = std.path.join(out.repo_dir, path)
         // Git-only, oversized and otherwise unparsed files can still exist.
-        if std.sys.Fs.exists(full) ?? true { return false }
+        if is_indexed_source(mut db, full)? || (std.sys.Fs.exists(full) ?? true) {
+            out.alive.push(path.clone())
+        } else {
+            out.deleted.push(path.clone())
+        }
     }
-    found_code && (std.sys.Fs.exists(repo) ?? false)
+    out
+}
+
+fn is_indexed_source(mut db: bsqlite.Database, full: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT 1 FROM sources WHERE path = ?", [bsqlite.OwnedVal.text(full)])?
+    !rows.is_empty()
+}
+
+/// Whether one identifier inside `ref_id` (`Class.method`, `ns::name`) is `name`.
+fn ref_has_name(ref_id: str, name: str) -> bool {
+    let low = to_lower_ascii(ref_id)
+    let start = 0u64
+    for i in 0u64..(low.len() + 1u64) {
+        if i == low.len() || !is_ident_byte(low.byte(i)) {
+            if low[start..i] == name { return true }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+fn count_contained(words: Vec<str>, set: Set<str>) -> u64 {
+    let n = 0u64
+    for w in words {
+        if set.contains(w) { n = n + 1u64 }
+    }
+    n
+}
+
+fn add_tokens(mut set: Set<str>, text: str) {
+    let toks = tokenize_index(text)
+    for t in move toks { set.insert(move t) }
+}
+
+/// Decides from the symbols of the remaining files, never from the file count alone.
+/// Call only when no live symbol answers the clause.
+fn commit_fate(mut db: bsqlite.Database, item: ScoredItem, files: CommitFiles, cl: ClauseInput) -> CommitFate needs { std.sys.Fs } fails { bsqlite.Error } {
+    let by_name = !cl.exact_symbols.is_empty()
+    // The stored file list can be cut off: then only an exact name proves anything.
+    if files.repo_dir.is_empty() || (item.summary.ends_with("...") && !by_name) { return .Kept }
+    if files.alive.is_empty() {
+        return if files.deleted.is_empty() { .Kept } else { .Removed }
+    }
+    let live_words: Set<str> = Set.new()
+    let mentioned = false
+    for path in files.alive {
+        let full = std.path.join(files.repo_dir, path)
+        let rows = db.query_params("SELECT ref_id, title, summary FROM items WHERE path = ? AND kind_code = 6 AND repo = ?",
+            [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(item.repo)])?
+        add_tokens(mut live_words, path)
+        for r in 0u64..rows.len() {
+            let ref_id = if rows.cell(r, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+            for name in cl.exact_symbols {
+                if ref_has_name(ref_id, name) { return .Kept }
+            }
+            let title = if rows.cell(r, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let summary = if rows.cell(r, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+            add_tokens(mut live_words, "$ref_id $title $summary")
+        }
+        let parsed = is_indexed_source(mut db, full)?
+        if parsed && !by_name { continue }
+        // A file without symbols in the index, or a name that is no function or type: read the text.
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let .Some(body) = text else { return .Kept }
+        if by_name {
+            let low = to_lower_ascii(body)
+            for name in cl.exact_symbols {
+                if low.contains(name) {
+                    if !parsed { return .Kept }
+                    mentioned = true
+                }
+            }
+        } else {
+            add_tokens(mut live_words, body)
+        }
+    }
+    if by_name {
+        return if files.deleted.is_empty() { .NoTrace } else if mentioned { .PartlyRemoved } else { .Removed }
+    }
+
+    // A plain-language query: the words it shares with the commit stand for the feature.
+    let said: Set<str> = Set.new()
+    add_tokens(mut said, item.title)
+    let words: Vec<str> = []
+    for t in cl.tokens {
+        if said.contains(t) { words.push(t.clone()) }
+    }
+    let by_meaning = words.is_empty()
+    if by_meaning { words = dedup_strings(tokenize_query(item.title)) }
+    let hits = count_contained(words, live_words)
+    let need = if words.len() <= 2u64 { words.len() } else { (words.len() * 3u64 + 4u64) / 5u64 }
+    if hits >= need { return .Kept }
+    if files.deleted.is_empty() { return .NoTrace }
+    if hits == 0u64 && by_meaning { return .PartlyRemoved }
+    if by_meaning { return .Kept }
+    let gone_words: Set<str> = Set.new()
+    for path in files.deleted { add_tokens(mut gone_words, path) }
+    let gone = count_contained(words, gone_words)
+    if gone > hits { .Removed } else if hits == 0u64 || gone == hits { .PartlyRemoved } else { .Kept }
+}
+
+/// Fates of the given commit hits; empty while every file they touched still exists.
+fn commit_fates(mut db: bsqlite.Database, commits: Vec<ScoredItem>, cl: ClauseInput) -> Map<i64, CommitFate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, CommitFate> = Map.new()
+    let files: Vec<CommitFiles> = []
+    let lost = false
+    for item in commits {
+        let f = commit_code_files(mut db, item)?
+        lost = lost || !f.deleted.is_empty()
+        files.push(move f)
+    }
+    if !lost { return out }
+    for i in 0u64..commits.len() {
+        out.insert(commits[i].id, commit_fate(mut db, commits[i], files[i], cl)?)
+    }
+    out
+}
+
+fn partly_removed_evidence(sha: str) -> str {
+    "code files of $sha are deleted from HEAD and no remaining one defines this"
+}
+
+fn has_lost_commit(fates: Map<i64, CommitFate>) -> bool {
+    for k in fates.keys_view() {
+        let f = fates.lookup(k) ?? CommitFate.Kept
+        if f == .Removed || f == .PartlyRemoved { return true }
+    }
+    false
 }
 
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails { BrainError } {
@@ -2214,8 +2427,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let flight_map: Map<i64, QueryHit> = Map.new()
     let related_map: Map<i64, QueryHit> = Map.new()
     let dec_map: Map<i64, QueryHit> = Map.new()
-    let warnings: Vec<Warning> = []
-    let warned: Set<i64> = Set.new()
+    let warn_map: Map<i64, RankedWarning> = Map.new()
     let clause_results: Vec<ClauseResult> = []
     let gaps: Vec<GapItem> = []
 
@@ -2243,11 +2455,13 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             )?
 
             let q_len = cl.tokens.len()
-            let (sigs, has_live_symbol, cross_linked_sym) = clause_live_evidence(
+            let (sigs, has_live_symbol, cross_linked_sym, fates) = clause_live_evidence(
                 mut db, has_v4, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks,
             )?
             let has_live_built = false
             let removed_sha = ""
+            let partial_sha = ""
+            let has_untraced = false
             let has_reverted = false
             let has_superseded = false
             let has_flag_off = false
@@ -2274,16 +2488,12 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             }
 
             for item in move scored {
-                let kind = if item.kind == "decision" && is_warning_kind(item.status) { item.status.clone() } else { item.kind.clone() }
-                if is_warning_kind(kind) && warned.insert(item.id) {
-                    warnings.push(Warning {
-                        kind, ref_id: item.ref_id.clone(), title: item.title.clone(),
-                        status: item.status.clone(), snippet: item.summary.clone(), path: item.path.clone(),
-                    })
-                }
                 let strong = is_strong_clause_hit(item, q_len, missing_toks, mapped_toks, content_toks)
+                let relevant = is_relevant_decision(item, strong)
+                // Scores depend on the corpus: in a small one, a full match can stay below the bar.
+                if relevant || (q_len > 0u64 && item.matched_terms >= q_len) { note_warning(mut warn_map, item) }
                 if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
-                    if strong || (item.matched_terms >= 1u64 && item.score >= 3.2) {
+                    if relevant {
                         let (ls, le) = resolve_item_live_status(item, sigs, false)
                         upsert_hit_bucket(mut dec_map, move make_query_hit(item, cl.label, ls, le))
                     }
@@ -2305,10 +2515,17 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 }
 
                 let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
-                if item.kind_code == KIND_COMMIT && !has_live_symbol && ls == "merged on main / adoption unknown"
-                    && commit_code_removed(mut db, item)? {
+                let fate = if item.kind_code == KIND_COMMIT && !has_live_symbol && ls == "merged on main / adoption unknown" {
+                    fates.lookup(item.id) ?? CommitFate.Kept
+                } else {
+                    CommitFate.Kept
+                }
+                if fate == .Removed {
                     ls = "deleted from HEAD"
                     le = "formerly in ${item.ref_id}, deleted from HEAD"
+                } else if fate == .PartlyRemoved {
+                    ls = "partly deleted from HEAD"
+                    le = partly_removed_evidence(item.ref_id)
                 }
                 if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !best_sym_path.is_empty() && best_sym_line > 0 {
                     le = "backed by live symbol at ${best_sym_path}:${best_sym_line}"
@@ -2336,6 +2553,10 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                         has_reverted = true
                     } else if ls == "deleted from HEAD" {
                         if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
+                    } else if ls == "partly deleted from HEAD" {
+                        if partial_sha.is_empty() { partial_sha = item.ref_id.clone() }
+                    } else if fate == .NoTrace {
+                        has_untraced = true
                     } else if is_hist_relanded_rev {
                         // Historical revert that was later re-landed does not block live status
                         ()
@@ -2353,6 +2574,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 }
             }
 
+            has_live_built = has_live_built || (has_untraced && removed_sha.is_empty() && partial_sha.is_empty())
             let cl_path = if !best_sym_path.is_empty() { best_sym_path } else { top_path }
             let cl_line = if best_sym_line > 0 { best_sym_line } else { top_line }
             let cl_repo = if !best_sym_repo.is_empty() { best_sym_repo } else { top_repo }
@@ -2411,6 +2633,19 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     path: cl_path,
                     line: cl_line,
                     commit_sha: removed_sha,
+                })
+            } else if !has_live_symbol && (top_live_status == "partly deleted from HEAD" || (!has_live_built && !partial_sha.is_empty())) {
+                clause_results.push(ClauseResult {
+                    clause: cl.label.clone(),
+                    state: "partial_removed",
+                    live_status: "partly deleted from HEAD",
+                    live_evidence: partly_removed_evidence(partial_sha),
+                    top_score: round_score_f64(top_score),
+                    matched_ref,
+                    repo: cl_repo,
+                    path: cl_path,
+                    line: cl_line,
+                    commit_sha: partial_sha,
                 })
             } else if has_live_built {
                 let cl_ls = if has_live_symbol { "shipped & ON" } else { "merged on main / adoption unknown" }
@@ -2495,6 +2730,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let in_flight = drain_sorted_hits(flight_map, max_n)
     let related = drain_sorted_hits(related_map, max_n)
     let decisions = drain_sorted_hits(dec_map, max_n)
+    let (warnings, warnings_omitted) = drain_warnings(warn_map, std.num.max(max_n, MIN_WARNING_CAP))
 
     let (status, summary) = summarize_clauses(clause_results)
     let elapsed_ns = std.perf.now_ns() - t0
@@ -2512,6 +2748,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         gaps,
         decisions,
         warnings,
+        warnings_omitted,
         latency_ms: ms,
         elapsed_ms: ms,
     }
@@ -2559,7 +2796,7 @@ fn format_hit_line(h: QueryHit) -> str {
     } else {
         ""
     }
-    let ev_part = if !h.live_evidence.is_empty() && (h.live_status == "reverted" || h.live_status == "deleted from HEAD" || h.live_status == "flag OFF" || h.live_status == "superseded") {
+    let ev_part = if !h.live_evidence.is_empty() && (h.live_status == "reverted" || h.live_status.ends_with("deleted from HEAD") || h.live_status == "flag OFF" || h.live_status == "superseded") {
         let ev_s = truncate_utf8(h.live_evidence, 72u64)
         " [${ev_s}]"
     } else {
@@ -2589,6 +2826,7 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
                     "already_built" => "BUILT / LIVE",
                     "reverted" => "REVERTED",
                     "removed" => "REMOVED",
+                    "partial_removed" => "PARTIAL_REMOVED",
                     "flag_off" => "FLAG_OFF",
                     "superseded" => "SUPERSEDED",
                     "in_flight" => "IN_FLIGHT",
