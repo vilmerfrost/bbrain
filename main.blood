@@ -5,7 +5,7 @@ pub fn version() -> str {
 }
 
 fn usage_text() -> str {
-    "bbrain 0.1.0 — offline <5 ms local agent memory & already-built radar\n\nUsage:\n  bbrain index --db PATH [--repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--vetoes PATH]... [--max-commits N] [--git-only] [--json]\n  bbrain query --db PATH \"<text>\" [--have X]... [--want Y]... [--repo-filter NAME] [--max N] [--budget-lines N] [--json]\n  bbrain dupes --db PATH --title \"<text>\" [--exclude T<n>]... [--repo-filter NAME] [--max N] [--json]\n  bbrain watch --db PATH [--repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--vetoes PATH]... [--debounce-ms N] [--once] [--max-cycles N] [--json]\n  bbrain mcp --db PATH\n  bbrain torture-check [--all] [--json]\n  bbrain stress-test [--bin PATH] [--queries N] [--readers N] [--writes N] [--mcp-calls N] [--scale-repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--json]\n  bbrain --version | --help\n"
+    "bbrain 0.1.0 — offline <5 ms local agent memory & already-built radar\n\nUsage:\n  bbrain index --db PATH [--repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--vetoes PATH]... [--jsonl PATH|-]... [--max-commits N] [--git-only] [--json]\n  bbrain query --db PATH \"<text>\" [--have X]... [--want Y]... [--repo-filter NAME] [--max N] [--budget-lines N] [--json]\n  bbrain dupes --db PATH --title \"<text>\" [--exclude T<n>]... [--repo-filter NAME] [--max N] [--json]\n  bbrain watch --db PATH [--repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--vetoes PATH]... [--debounce-ms N] [--once] [--max-cycles N] [--json]\n  bbrain mcp --db PATH\n  bbrain torture-check [--all] [--json]\n  bbrain stress-test [--bin PATH] [--queries N] [--readers N] [--writes N] [--mcp-calls N] [--scale-repo PATH]... [--todos-dir PATH]... [--decisions PATH]... [--json]\n  bbrain --version | --help\n"
 }
 
 fn split_flag_eq(arg: str) -> Option<(str, str)> {
@@ -30,12 +30,13 @@ fn parse_u64_flag(flag: str, val: str) -> u64 fails { BrainError } {
     }
 }
 
-fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BrainError } {
     let db_path = ""
     let repos: Vec<str> = []
     let todos_dirs: Vec<str> = []
     let decisions_paths: Vec<str> = []
     let vetoes_paths: Vec<str> = []
+    let jsonl_paths: Vec<str> = []
     let max_commits: u64 = 0u64
     let git_only = false
     let as_json = false
@@ -106,6 +107,20 @@ fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
                 }
                 vetoes_paths.push(move v)
             }
+            "--jsonl" => {
+                let v = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        i = i + 1u64
+                        if i >= n { fail BrainError.Usage("--jsonl requires a path or '-'") }
+                        args[i].clone()
+                    }
+                }
+                if v.trim().is_empty() {
+                    fail BrainError.Usage("--jsonl requires a non-empty path or '-'")
+                }
+                jsonl_paths.push(move v)
+            }
             "--max-commits" => {
                 let v = match inline_val {
                     .Some(s) => s,
@@ -140,6 +155,27 @@ fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     for idx in 0u64..vetoes_paths.len() {
         vetoes_paths[idx] = expand_tilde_path(vetoes_paths[idx])
     }
+    let need_stdin = false
+    for idx in 0u64..jsonl_paths.len() {
+        if jsonl_paths[idx] == "-" {
+            need_stdin = true
+        } else {
+            jsonl_paths[idx] = expand_tilde_path(jsonl_paths[idx])
+        }
+    }
+    let jsonl_stdin_text: Option<str> = if need_stdin {
+        let raw_b = match try std.sys.Stdio.read_all_bytes(std.u64.MAX) {
+            .Ok(b) => b,
+            .Err(e) => fail BrainError.Io(e),
+        }
+        let s = match try raw_b.to_str() {
+            .Ok(t) => t,
+            .Err(e) => fail BrainError.Malformed(e),
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
 
     let stats = run_index(IndexOptions {
         db_path,
@@ -147,6 +183,8 @@ fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         todos_dirs,
         decisions_paths,
         vetoes_paths,
+        jsonl_paths,
+        jsonl_stdin_text,
         max_commits,
         git_only,
     })?
@@ -155,7 +193,12 @@ fn cmd_index(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         let j = std.json.encode<IndexStats>(stats)
         return "$j\n"
     }
-    "INDEXED ${stats.db_path} in ${stats.elapsed_ms} ms\n  files: scanned=${stats.files_scanned} indexed=${stats.files_indexed} skipped=${stats.files_skipped} removed=${stats.files_removed}\n  git:   refreshed=${stats.git_repos_refreshed} incremental=${stats.git_repos_incremental} skipped=${stats.git_repos_skipped}\n  items: total=${stats.total_items} (todos=${stats.todos_count} specs=${stats.specs_count} commits=${stats.commits_count} symbols=${stats.symbols_count} decisions=${stats.decisions_count}) terms=${stats.total_terms} postings=${stats.total_postings}\n"
+    let jsonl_line = if stats.jsonl_records_ingested > 0u64 || stats.jsonl_lines_malformed > 0u64 {
+        "  jsonl: ingested=${stats.jsonl_records_ingested} malformed=${stats.jsonl_lines_malformed}\n"
+    } else {
+        ""
+    }
+    "INDEXED ${stats.db_path} in ${stats.elapsed_ms} ms\n  files: scanned=${stats.files_scanned} indexed=${stats.files_indexed} skipped=${stats.files_skipped} removed=${stats.files_removed}\n  git:   refreshed=${stats.git_repos_refreshed} incremental=${stats.git_repos_incremental} skipped=${stats.git_repos_skipped}\n  items: total=${stats.total_items} (todos=${stats.todos_count} specs=${stats.specs_count} commits=${stats.commits_count} symbols=${stats.symbols_count} decisions=${stats.decisions_count}) terms=${stats.total_terms} postings=${stats.total_postings}\n$jsonl_line"
 }
 
 fn cmd_query(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { BrainError } {

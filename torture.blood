@@ -871,6 +871,94 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
         )
     }
 
+    // =========================================================================
+    // TORTURE #15: jsonl_standalone_stdin_upsert_and_query
+    // =========================================================================
+    {
+        let j_db = std.path.join(tmp.path(), "jsonl_torture.db")
+        let j_file = std.path.join(tmp.path(), "records.jsonl")
+        let payload1 = "{\"kind\":\"todo\",\"id\":\"T-901\",\"title\":\"Sandbox tmpdir fallback\",\"status\":\"open\",\"body\":\"Handle read-only tmpdir cleanly without stderr noise\",\"tags\":[\"sandbox\",\"tmpdir\"],\"path\":\"src/filter.blood\",\"updated_at\":\"2026-12-28\"}\n\n{not valid json at all\n{\"kind\":\"spec\",\"id\":\"SPEC-42\",\"title\":\"Quota incremental cache design\",\"status\":\"active\",\"body\":\"Cache mtime size byte offset per log file\",\"tags\":\"quota,cache\",\"path\":\"docs/quota.md\"}\n{\"kind\":\"decision\",\"id\":\"DEC-7\",\"title\":\"Never bypass access control checks\",\"status\":\"accepted\",\"body\":\"Always fail closed on policy violation\",\"tags\":[\"security\"]}\n{\"kind\":\"trap\",\"id\":\"TRAP-3\",\"title\":\"Watch out for SIGPIPE on bounded pipe read\",\"status\":\"active\",\"body\":\"Always drain child stdout to EOF when capture cap triggers\",\"tags\":[\"pipes\",\"sigpipe\"]}\n"
+        write_fixture_file(j_file, payload1)?
+
+        let st1 = run_index(IndexOptions {
+            db_path: j_db.clone(),
+            repos: [],
+            todos_dirs: [],
+            decisions_paths: [],
+            jsonl_paths: [j_file.clone()],
+        })?
+
+        // Re-ingest via stdin text updating T-901 from open -> done (must upsert with 0 duplicates!)
+        let stdin_delta = "{\"kind\":\"todo\",\"id\":\"T-901\",\"title\":\"Sandbox tmpdir fallback\",\"status\":\"done\",\"body\":\"Shipped read-only tmpdir silent fallback\",\"tags\":[\"sandbox\",\"tmpdir\"],\"path\":\"src/filter.blood\",\"updated_at\":\"2026-12-28\"}\n"
+        let st2 = run_index(IndexOptions {
+            db_path: j_db.clone(),
+            repos: [],
+            todos_dirs: [],
+            decisions_paths: [],
+            jsonl_paths: ["-"],
+            jsonl_stdin_text: .Some(stdin_delta),
+        })?
+
+        let q_todo = run_query(QueryOptions {
+            db_path: j_db.clone(),
+            query: "Sandbox tmpdir fallback",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_trap = run_query(QueryOptions {
+            db_path: j_db.clone(),
+            query: "SIGPIPE bounded pipe read",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let q_spec = run_query(QueryOptions {
+            db_path: j_db.clone(),
+            query: "Quota incremental cache design",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        let mcp_resp = handle_mcp_request(
+            "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"SIGPIPE bounded pipe read\"}}}",
+            j_db,
+            false,
+        ) ?? ""
+
+        let todo_updated = q_todo.already_built.len() == 1u64
+            && q_todo.in_flight.is_empty()
+            && q_todo.already_built[0u64].ref_id == "T-901"
+            && q_todo.already_built[0u64].status == "done"
+            && q_todo.already_built[0u64].snippet.contains("Shipped read-only tmpdir")
+        let trap_found = !q_trap.decisions.is_empty()
+            && q_trap.decisions[0u64].kind == "trap"
+            && q_trap.decisions[0u64].ref_id == "TRAP-3"
+            && q_trap.decisions[0u64].snippet.contains("drain child stdout")
+        let spec_found = !q_spec.in_flight.is_empty()
+            && q_spec.in_flight[0u64].kind == "spec"
+            && q_spec.in_flight[0u64].ref_id == "SPEC-42"
+        let jsonl_ok = st1.jsonl_records_ingested == 4u64
+            && st1.jsonl_lines_malformed == 1u64
+            && st1.total_items == 4u64
+            && st2.jsonl_records_ingested == 1u64
+            && st2.total_items == 4u64
+            && todo_updated
+            && trap_found
+            && spec_found
+            && mcp_resp.contains("TRAP-3")
+            && mcp_resp.contains("drain child stdout")
+        check_case(
+            mut cases,
+            "jsonl_standalone_stdin_upsert_and_query",
+            jsonl_ok,
+            "ingest1=${st1.jsonl_records_ingested}(bad=${st1.jsonl_lines_malformed}), upsert_total=${st2.total_items}, todo_done=${todo_updated}, trap=${trap_found}, spec=${spec_found}",
+        )
+    }
+
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64
     for c in cases {

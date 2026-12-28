@@ -510,14 +510,14 @@ test "adversarial_torture_done_ne_live_and_near_collision" {
         let rep = run_torture_check()?
         assert rep.ok
         assert rep.failed_count == 0u64
-        assert rep.passed_count == 14u64
+        assert rep.passed_count == 15u64
 
         // Verify CLI `torture-check --all --json` round-trips cleanly
         let json_out = dispatch_cli(["torture-check", "--all", "--json"])?
         let decoded = std.json.decode<TortureReport>(json_out.trim())?
         assert decoded.ok
         assert decoded.failed_count == 0u64
-        assert decoded.cases.len() == 14u64
+        assert decoded.cases.len() == 15u64
     }
 }
 
@@ -814,5 +814,70 @@ test "commit_prefers_code_over_metadata_json_crosslinks_live_symbols_and_emits_e
         assert gap_json.contains("\"elapsed_ms\"")
         let gap_rep = std.json.decode<QueryReport>(gap_json.trim())?
         assert gap_rep.status == "GAP"
+    }
+}
+
+test "jsonl_standalone_ingest_upsert_malformed_and_query" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain_jsonl_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let db = std.path.join(tmp.path(), "jsonl.db")
+        let jpath = std.path.join(tmp.path(), "mem.jsonl")
+        let lines = "{\"kind\":\"todo\",\"id\":\"T-101\",\"title\":\"Implement JSONL ingest\",\"status\":\"open\",\"body\":\"Support standalone and stdin NDJSON ingestion\",\"tags\":[\"ingest\",\"jsonl\"],\"path\":\"index.blood\",\"updated_at\":\"2026-12-28\"}\n\nnot-json-line\n{\"kind\":\"spec\",\"id\":\"SPEC-1\",\"title\":\"Incremental quota cache spec\",\"status\":\"draft\",\"body\":\"Track mtime size and byte offset per file\",\"tags\":\"quota,perf\",\"path\":\"docs/spec.md\"}\n{\"kind\":\"decision\",\"id\":\"DEC-1\",\"title\":\"Use deterministic external key\",\"status\":\"accepted\",\"body\":\"Key records by kind and id for zero duplicate upserts\"}\n{\"kind\":\"trap\",\"id\":\"TRAP-1\",\"title\":\"Read-only TMPDIR crash pitfall\",\"status\":\"active\",\"body\":\"Degrade silently when temp dir is chmod 0555\",\"tags\":[\"sandbox\"]}\n"
+        std.sys.write_text(jpath, lines)?
+
+        // 1. Standalone CLI ingest (no --repo required!)
+        let idx1_json = dispatch_cli(["index", "--db", db.clone(), "--jsonl", jpath.clone(), "--json"])?
+        let st1 = std.json.decode<IndexStats>(idx1_json.trim())?
+        assert st1.jsonl_records_ingested == 4u64
+        assert st1.jsonl_lines_malformed == 1u64
+        assert st1.total_items == 4u64
+        assert st1.todos_count == 1u64
+        assert st1.specs_count == 1u64
+        assert st1.decisions_count == 2u64
+
+        // 2. Re-ingest with updated status for T-101 via stdin text (idempotent upsert, zero duplicates)
+        let st2 = run_index(IndexOptions {
+            db_path: db.clone(),
+            repos: [],
+            todos_dirs: [],
+            decisions_paths: [],
+            jsonl_paths: ["-"],
+            jsonl_stdin_text: .Some("{\"kind\":\"todo\",\"id\":\"T-101\",\"title\":\"Implement JSONL ingest\",\"status\":\"done\",\"body\":\"Shipped standalone and stdin NDJSON ingestion\",\"tags\":[\"ingest\",\"jsonl\"]}\n"),
+        })?
+        assert st2.jsonl_records_ingested == 1u64
+        assert st2.total_items == 4u64
+        assert st2.todos_count == 1u64
+
+        // 3. Query surfaces todo (updated to done), spec, decision, and trap cleanly with snippet!
+        let q1_json = dispatch_cli(["query", "--db", db.clone(), "Implement JSONL ingest", "--json"])?
+        let q1 = std.json.decode<QueryReport>(q1_json.trim())?
+        assert q1.status == "ALREADY_BUILT"
+        assert q1.already_built.len() == 1u64
+        assert q1.already_built[0u64].ref_id == "T-101"
+        assert q1.already_built[0u64].status == "done"
+        assert q1.already_built[0u64].snippet.contains("Shipped standalone")
+
+        let q_trap = run_query(QueryOptions {
+            db_path: db.clone(),
+            query: "Read-only TMPDIR crash pitfall",
+            have_clauses: [],
+            want_clauses: [],
+            max_results: 5u64,
+            budget_lines: 0u64,
+        })?
+        assert !q_trap.decisions.is_empty()
+        assert q_trap.decisions[0u64].kind == "trap"
+        assert q_trap.decisions[0u64].ref_id == "TRAP-1"
+        assert q_trap.decisions[0u64].snippet.contains("chmod 0555")
+        let trap_card = format_query_card(q_trap, 0u64)
+        assert trap_card.contains("[TRAP")
+        assert trap_card.contains("TRAP-1")
+
+        // 4. Missing --jsonl file fails cleanly with BrainError.Io (non-zero CLI exit)
+        let missing = std.path.join(tmp.path(), "does_not_exist.jsonl")
+        let err_res = try dispatch_cli(["index", "--db", db.clone(), "--jsonl", missing])
+        assert err_res is .Err(_)
     }
 }

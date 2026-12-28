@@ -19,7 +19,9 @@ pub struct IndexOptions {
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
     pub vetoes_paths: Vec<str> = [],
-    pub max_commits: u64,
+    pub jsonl_paths: Vec<str> = [],
+    pub jsonl_stdin_text: Option<str> = .None,
+    pub max_commits: u64 = 0u64,
     pub git_only: bool = false,
 }
 
@@ -42,6 +44,8 @@ pub struct IndexStats {
     pub commits_count: u64,
     pub symbols_count: u64,
     pub decisions_count: u64,
+    pub jsonl_records_ingested: u64 = 0u64,
+    pub jsonl_lines_malformed: u64 = 0u64,
     pub elapsed_ms: f64,
 }
 
@@ -3101,6 +3105,185 @@ struct VetoJsonlEntry {
     thread_id: str = "",
 }
 
+pub struct JsonlParsedRecord {
+    pub source_key: str,
+    pub item: PendingItem,
+}
+
+pub struct JsonlIngestParseResult {
+    pub records: Vec<JsonlParsedRecord>,
+    pub malformed_lines: u64,
+}
+
+fn parse_jsonl_tags_field(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try cur.opt_field("tags")) is .Ok(.Some(tc)) {
+        if (try tc.decode<Vec<str>>()) is .Ok(arr) {
+            for t in arr {
+                let s = t.trim()
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+            return out
+        }
+        if (try tc.as_str()) is .Ok(csv) {
+            let parts = csv.split(",")
+            for p in parts {
+                let s = p.trim()
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn map_jsonl_kind_and_status(raw_kind: str, raw_status: str) -> (str, str, i64, str) {
+    let norm_kind = to_lower_ascii(raw_kind.trim())
+    let key_kind = if norm_kind.is_empty() { "note" } else { norm_kind.clone() }
+    let low_st = to_lower_ascii(raw_status.trim())
+
+    if key_kind == "todo" || key_kind == "todo_open" || key_kind == "todo_doing" || key_kind == "todo_done" || key_kind == "todo_dropped" {
+        if low_st == "done" || low_st == "closed" || low_st == "complete" || low_st == "completed" || low_st == "shipped" || low_st == "resolved" || key_kind == "todo_done" {
+            let st = if raw_status.trim().is_empty() { "done" } else { raw_status.trim() }
+            return ("todo", "todo_done", KIND_TODO_DONE, st)
+        }
+        if low_st == "doing" || low_st == "in_progress" || low_st == "in-progress" || low_st == "active" || low_st == "wip" || key_kind == "todo_doing" {
+            let st = if raw_status.trim().is_empty() { "doing" } else { raw_status.trim() }
+            return ("todo", "todo_doing", KIND_TODO_DOING, st)
+        }
+        if low_st == "dropped" || low_st == "cancelled" || low_st == "canceled" || low_st == "wontfix" || low_st == "rejected" || key_kind == "todo_dropped" {
+            let st = if raw_status.trim().is_empty() { "dropped" } else { raw_status.trim() }
+            return ("todo", "todo_dropped", KIND_TODO_DROPPED, st)
+        }
+        let st = if raw_status.trim().is_empty() { "open" } else { raw_status.trim() }
+        return ("todo", "todo_open", KIND_TODO_OPEN, st)
+    }
+    if key_kind == "spec" {
+        let st = if raw_status.trim().is_empty() { "spec" } else { raw_status.trim() }
+        return ("spec", "spec", KIND_SPEC, st)
+    }
+    if key_kind == "decision" {
+        let st = if raw_status.trim().is_empty() { "decision" } else { raw_status.trim() }
+        return ("decision", "decision", KIND_DECISION, st)
+    }
+    if key_kind == "trap" {
+        let st = if raw_status.trim().is_empty() { "trap" } else { raw_status.trim() }
+        return ("trap", "trap", KIND_DECISION, st)
+    }
+    let st = if raw_status.trim().is_empty() { key_kind.clone() } else { raw_status.trim() }
+    if low_st == "done" || low_st == "closed" || low_st == "completed" || low_st == "shipped" {
+        return (key_kind.clone(), key_kind, KIND_TODO_DONE, st)
+    }
+    (key_kind.clone(), key_kind, KIND_SPEC, st)
+}
+
+/// Parse structured memory NDJSON/JSONL records (`todo`, `spec`, `decision`, `trap`, or generic kind).
+/// Skips blank lines; counts malformed JSON lines or lines missing required `id`/`title` cleanly.
+/// Produces deterministic `jsonl:<kind>:<id>` keys for idempotent upserts.
+pub fn parse_memory_jsonl(text: str, default_path_label: str) -> JsonlIngestParseResult {
+    let records: Vec<JsonlParsedRecord> = []
+    let malformed: u64 = 0u64
+    let lines = text.lines()
+
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let valid_obj = try {
+            let check_c = std.json.Cursor.new(trimmed)
+            let is_obj = check_c.kind()? is .Object
+            check_c.skip_value()?
+            is_obj && check_c.at_end()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !valid_obj {
+            malformed = malformed + 1u64
+            continue
+        }
+
+        let cur = std.json.Cursor.new(trimmed)
+        let raw_kind = cur.str_or("kind", "") ?? ""
+        let raw_id = (cur.str_or("id", "") ?? "").trim()
+        let raw_title = (cur.str_or("title", "") ?? "").trim()
+        if raw_id.is_empty() || raw_title.is_empty() {
+            malformed = malformed + 1u64
+            continue
+        }
+        let raw_status = (cur.str_or("status", "") ?? "").trim()
+        let raw_body = (cur.str_or("body", "") ?? "").trim()
+        let raw_path = (cur.str_or("path", "") ?? "").trim()
+        let raw_updated = (cur.str_or("updated_at", "") ?? "").trim()
+        let raw_repo = (cur.str_or("repo", "") ?? "").trim()
+        let tags = parse_jsonl_tags_field(cur)
+
+        let (key_kind, item_kind, kind_code, item_status) = map_jsonl_kind_and_status(raw_kind, raw_status)
+        let norm_id = to_lower_ascii(raw_id)
+        let source_key = "jsonl:$key_kind:$norm_id"
+
+        let item_path = if !raw_path.is_empty() { raw_path.clone() } else { default_path_label.clone() }
+        let title_clean = clean_one_line(raw_title, 200u64)
+        let summary_src = if !raw_body.is_empty() { raw_body.clone() } else { raw_title.clone() }
+        let summary_clean = clean_one_line(summary_src, 400u64)
+
+        let date_str = if !raw_updated.is_empty() {
+            let d = extract_inline_date(raw_updated)
+            if !d.is_empty() { d } else { raw_updated.clone() }
+        } else {
+            ""
+        }
+        let tags_csv = std.text.join(tags, ",")
+        let tags_space = std.text.join(tags, " ")
+        let extra = if !date_str.is_empty() && !tags_csv.is_empty() {
+            "$date_str|tags:$tags_csv"
+        } else if !date_str.is_empty() {
+            date_str
+        } else if !tags_csv.is_empty() {
+            "tags:$tags_csv"
+        } else {
+            ""
+        }
+
+        let ref_text = "$raw_id $key_kind $tags_space"
+        let body_text = if raw_body.is_empty() {
+            "$tags_space $item_path $item_status"
+        } else {
+            "$raw_body $tags_space $item_path $item_status"
+        }
+        let line_no = (idx + 1u64).to_i64()
+
+        records.push(JsonlParsedRecord {
+            source_key: source_key.clone(),
+            item: PendingItem {
+                kind: item_kind,
+                kind_code,
+                ref_id: raw_id.clone(),
+                ref_key: norm_id,
+                repo: raw_repo,
+                title: title_clean,
+                summary: summary_clean,
+                path: item_path,
+                line: line_no,
+                status: item_status,
+                source_path: source_key,
+                extra,
+                title_text: raw_title,
+                ref_text,
+                body_text,
+            },
+        })
+    }
+
+    JsonlIngestParseResult {
+        records,
+        malformed_lines: malformed,
+    }
+}
+
 /// Read-only JSONL veto/decision extractor: captures explicit decisions & vetoes with date + source ref,
 /// strictly dropping any entry containing secret material.
 pub fn parse_vetoes_jsonl(src: SourceFile, text: str) -> Vec<PendingItem> {
@@ -3501,6 +3684,84 @@ fn close_db_opt(move opt: Option<bsqlite.Database>) needs { std.sys.Fs } {
     }
 }
 
+priv fn collect_jsonl_updates(
+    jsonl_paths: Vec<str>,
+    jsonl_stdin_text: Option<str>,
+    mut files_scanned: u64,
+    mut files_indexed: u64,
+    mut jsonl_records_ingested: u64,
+    mut jsonl_lines_malformed: u64,
+    mut updates: Vec<FileUpdate>,
+) needs { std.sys.Fs } fails { BrainError } {
+    if jsonl_paths.is_empty() && jsonl_stdin_text.is_none() {
+        return
+    }
+    let dedup_keys: Vec<str> = []
+    let dedup_map: Map<str, PendingItem> = Map.new()
+    let stdin_used = false
+
+    for jp in jsonl_paths {
+        files_scanned = files_scanned + 1u64
+        let raw_txt = if jp == "-" {
+            stdin_used = true
+            match jsonl_stdin_text {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+        } else {
+            let raw = match try std.sys.Fs.read(jp) {
+                .Ok(b) => b,
+                .Err(e) => fail BrainError.Io(e),
+            }
+            match try std.text.from_utf8(raw) {
+                .Ok(t) => t,
+                .Err(m) => fail BrainError.Malformed(m),
+            }
+        }
+        let parsed = parse_memory_jsonl(raw_txt, "")
+        jsonl_lines_malformed = jsonl_lines_malformed + parsed.malformed_lines
+        for rec in move parsed.records {
+            if !dedup_map.contains(rec.source_key) {
+                dedup_keys.push(rec.source_key.clone())
+            }
+            dedup_map.insert(move rec.source_key, move rec.item)
+        }
+        files_indexed = files_indexed + 1u64
+    }
+
+    if !stdin_used {
+        if jsonl_stdin_text is .Some(stxt) {
+            files_scanned = files_scanned + 1u64
+            let parsed = parse_memory_jsonl(stxt, "")
+            jsonl_lines_malformed = jsonl_lines_malformed + parsed.malformed_lines
+            for rec in move parsed.records {
+                if !dedup_map.contains(rec.source_key) {
+                    dedup_keys.push(rec.source_key.clone())
+                }
+                dedup_map.insert(move rec.source_key, move rec.item)
+            }
+            files_indexed = files_indexed + 1u64
+        }
+    }
+
+    for sk in move dedup_keys {
+        if dedup_map.remove(sk) is .Some(item) {
+            let single: Vec<PendingItem> = [move item]
+            jsonl_records_ingested = jsonl_records_ingested + 1u64
+            updates.push(FileUpdate {
+                source_path: sk,
+                root: "jsonl",
+                kind: "jsonl",
+                mtime_ns: 0,
+                size: 1,
+                append_only: false,
+                items: move single,
+                signals: [],
+            })
+        }
+    }
+}
+
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
@@ -3520,7 +3781,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 }
                 meta_map = move m
                 // Skip loading all `sources` rows if `--git-only` and every repo HEAD is unchanged!
-                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && !opts.repos.is_empty() {
+                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none() && !opts.repos.is_empty() {
                     let max_str_fast: str = ""
                     std.text.push_u64(mut max_str_fast, opts.max_commits)
                     for raw_repo in opts.repos {
@@ -3595,6 +3856,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let git_incremental: u64 = 0u64
     let git_skipped: u64 = 0u64
     let items_added: u64 = 0u64
+    let jsonl_records_ingested: u64 = 0u64
+    let jsonl_lines_malformed: u64 = 0u64
 
     // Track roots we are refreshing so we can prune deleted files within those roots
     let active_roots: Set<str> = Set.new()
@@ -4068,6 +4331,20 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         }
     }
 
+    // 1E. Structured JSONL memory ingest (`--jsonl PATH` or `--jsonl -` stdin)
+    if (try collect_jsonl_updates(
+        opts.jsonl_paths,
+        opts.jsonl_stdin_text,
+        mut files_scanned,
+        mut files_indexed,
+        mut jsonl_records_ingested,
+        mut jsonl_lines_malformed,
+        mut updates,
+    )) is .Err(e) {
+        close_db_opt(move db_opt)
+        fail e
+    }
+
     // Identify removed files within active roots (skip code-file pruning during `--git-only`)
     let to_remove: Vec<str> = []
     if !opts.git_only {
@@ -4226,6 +4503,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         commits_count,
         symbols_count,
         decisions_count,
+        jsonl_records_ingested,
+        jsonl_lines_malformed,
         elapsed_ms: round_ms_f64(elapsed_ns),
     }
 }
