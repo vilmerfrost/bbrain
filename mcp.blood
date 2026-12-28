@@ -46,12 +46,14 @@ fn mcp_tools_list_payload() -> str {
     "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
 }
 
-/// Handle one JSON-RPC 2.0 MCP message. Returns `.None` for notifications (requests without `"id"`).
+/// Handle one JSON-RPC 2.0 MCP message with an optional `home_dir` for `~/` expansion.
+/// Returns `.None` for notifications (requests without `"id"`).
 /// Strictly offline (`needs { std.sys.Fs }`, zero network capability).
-pub fn handle_mcp_request(
+pub fn handle_mcp_request_with_home(
     req_json: str,
     default_db: str,
     disabled: bool,
+    home_dir: str,
 ) -> Option<str> needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -128,7 +130,8 @@ pub fn handle_mcp_request(
             let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
             let budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64
             let db_override = args_c.str_or("db", "") ?? ""
-            let db_path = if db_override.is_empty() { default_db.clone() } else { db_override }
+            let raw_db = if db_override.is_empty() { default_db.clone() } else { db_override }
+            let db_path = expand_tilde_with_home(raw_db, home_dir)
 
             if db_path.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
@@ -163,7 +166,8 @@ pub fn handle_mcp_request(
             let repo_filter = args_c.str_or("repo_filter", "") ?? ""
             let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
             let db_override = args_c.str_or("db", "") ?? ""
-            let db_path = if db_override.is_empty() { default_db.clone() } else { db_override }
+            let raw_db = if db_override.is_empty() { default_db.clone() } else { db_override }
+            let db_path = expand_tilde_with_home(raw_db, home_dir)
 
             if db_path.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
@@ -194,6 +198,16 @@ pub fn handle_mcp_request(
     }
 
     .Some(mcp_error_json(id_raw, -32601, "method not found: $method"))
+}
+
+/// Handle one JSON-RPC 2.0 MCP message. Returns `.None` for notifications (requests without `"id"`).
+/// Strictly offline (`needs { std.sys.Fs }`, zero network capability).
+pub fn handle_mcp_request(
+    req_json: str,
+    default_db: str,
+    disabled: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    handle_mcp_request_with_home(req_json, default_db, disabled, "")
 }
 
 fn find_bytes_subseq(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
@@ -342,7 +356,9 @@ fn compact_buffer_from(mut buf: std.bytes.Bytes, consumed: u64) {
 pub fn serve_mcp_stdio_with_flag(
     default_db: str,
     disabled: bool,
+    home_dir: str,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+    let resolved_default = expand_tilde_with_home(default_db, home_dir)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
@@ -364,7 +380,7 @@ pub fn serve_mcp_stdio_with_flag(
                 .Some((body, cl_mode, next_pos)) => {
                     pos = next_pos
                     if !body.trim().is_empty() {
-                        if handle_mcp_request(body, default_db, disabled) is .Some(resp) {
+                        if handle_mcp_request_with_home(body, resolved_default, disabled, home_dir) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             if (try std.sys.Stdio.write_out(wire)) is .Err(e) {
                                 fail BrainError.Io(e)
@@ -386,5 +402,6 @@ pub fn serve_mcp_stdio_with_flag(
 /// Supports both NDJSON and `Content-Length` framing, zero network, honors `BBRAIN_OFF=1`.
 pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
     let disabled = is_bbrain_disabled()
-    serve_mcp_stdio_with_flag(default_db, disabled)?
+    let home = std.sys.Env.var("HOME") ?? ""
+    serve_mcp_stdio_with_flag(default_db, disabled, home)?
 }

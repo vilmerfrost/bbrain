@@ -691,3 +691,50 @@ test "unlimited_git_history_and_incremental_sha_range" {
         assert q_new.as_of_sha != "no-git"
     }
 }
+
+test "tilde_expansion_for_db_repo_and_cli_paths" {
+    assert expand_tilde_with_home("~", "/home/alice") == "/home/alice"
+    assert expand_tilde_with_home("~/cache/brain.db", "/home/alice") == "/home/alice/cache/brain.db"
+    assert expand_tilde_with_home("~/cache/brain.db", "/home/alice/") == "/home/alice/cache/brain.db"
+    assert expand_tilde_with_home("~/../../tmp/test.db", "/home/alice") == "/home/alice/../../tmp/test.db"
+    assert expand_tilde_with_home("~bob/file.db", "/home/alice") == "~bob/file.db"
+    assert expand_tilde_with_home("/abs/path.db", "/home/alice") == "/abs/path.db"
+    assert expand_tilde_with_home("rel/path.db", "/home/alice") == "rel/path.db"
+    assert expand_tilde_with_home("~/no-home.db", "") == "~/no-home.db"
+
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-tilde-unit-")?
+        defer { let _ = try tmp.close() }
+
+        let fake_home = tmp.path()
+        let repo_dir = std.path.join(fake_home, "myrepo")
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src"))?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/tilde_mod.py"),
+            "def tilde_expanded_symbol_ok():\n    return True\n",
+        )?
+
+        let patch = std.sys.EnvPatch.new().set("HOME", fake_home)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let idx_json = dispatch_cli([
+                "index",
+                "--db", "~/.cache/tilde-test.db",
+                "--repo", "~/myrepo",
+                "--json",
+            ])?
+            let stats = std.json.decode<IndexStats>(idx_json.trim())?
+            assert stats.symbols_count >= 1u64
+            assert stats.db_path == std.path.join(fake_home, ".cache/tilde-test.db")
+
+            let q_json = dispatch_cli([
+                "query",
+                "--db", "~/.cache/tilde-test.db",
+                "tilde_expanded_symbol_ok",
+                "--json",
+            ])?
+            let qrep = std.json.decode<QueryReport>(q_json.trim())?
+            assert qrep.status == "ALREADY_BUILT"
+            assert !qrep.already_built.is_empty()
+        }
+    }
+}
