@@ -253,7 +253,7 @@ fn ensure_signals_seq_column(mut db: bsqlite.Database) needs { std.sys.Fs } fail
 }
 
 fn create_secondary_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_items_path ON items(path, kind_code);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
     let _ = db.exec(idx_sql)?
 }
 
@@ -1492,6 +1492,105 @@ fn parse_git_log_output(
     (items, signals, cur_seq)
 }
 
+/// Priority ranking for commit-touched file paths:
+/// 4 = production source code (.blood, .py, .ts, .tsx, .js, .rs, .go, .c, .h, .sh, .vue, .bicep, etc.)
+/// 3 = test source code
+/// 2 = other non-metadata files
+/// 1 = docs / config (.md, .toml, .yaml, .txt, etc.)
+/// 0 = metadata / lock / CI json files (.json, .lock, ci/*.json, *.d/*.json)
+pub fn path_code_priority(path: str) -> i64 {
+    let low = to_lower_ascii(path.trim())
+    if low.is_empty() {
+        return -1
+    }
+    let is_code = low.ends_with(".blood")
+        || low.ends_with(".py")
+        || low.ends_with(".ts")
+        || low.ends_with(".tsx")
+        || low.ends_with(".js")
+        || low.ends_with(".jsx")
+        || low.ends_with(".mjs")
+        || low.ends_with(".cjs")
+        || low.ends_with(".rs")
+        || low.ends_with(".go")
+        || low.ends_with(".c")
+        || low.ends_with(".h")
+        || low.ends_with(".cc")
+        || low.ends_with(".cpp")
+        || low.ends_with(".hpp")
+        || low.ends_with(".sh")
+        || low.ends_with(".bash")
+        || low.ends_with(".zsh")
+        || low.ends_with(".vue")
+        || low.ends_with(".bicep")
+        || low.ends_with(".java")
+        || low.ends_with(".kt")
+        || low.ends_with(".swift")
+        || low.ends_with(".rb")
+        || low.ends_with(".sql")
+    if is_code {
+        let is_test = low.starts_with("tests/")
+            || low.starts_with("test/")
+            || low.contains("/tests/")
+            || low.contains("/test/")
+            || low.contains("/test_")
+            || low.starts_with("test_")
+            || low.ends_with("_test.py")
+            || low.ends_with("_tests.py")
+            || low.ends_with("_test.blood")
+            || low.ends_with("_tests.blood")
+            || low.ends_with("_test.rs")
+            || low.ends_with("_test.go")
+            || low.ends_with(".test.ts")
+            || low.ends_with(".spec.ts")
+            || low.ends_with(".test.js")
+            || low.ends_with(".spec.js")
+        return if is_test { 3 } else { 4 }
+    }
+    if low.ends_with(".json")
+        || low.ends_with(".jsonl")
+        || low.ends_with(".lock")
+        || low.ends_with(".snap")
+    {
+        return 0
+    }
+    if low.ends_with(".yaml")
+        || low.ends_with(".yml")
+        || low.ends_with(".toml")
+        || low.ends_with(".md")
+        || low.ends_with(".markdown")
+        || low.ends_with(".txt")
+        || low.ends_with(".rst")
+        || low.ends_with(".csv")
+        || low.ends_with(".ini")
+        || low.ends_with(".cfg")
+        || low.ends_with(".xml")
+        || low.ends_with(".svg")
+    {
+        if low.starts_with("ci/") || low.contains(".d/") || low.contains("fixtures/") {
+            return 0
+        }
+        return 1
+    }
+    2
+}
+
+pub fn sort_commit_paths_code_first(files: Vec<str>) -> Vec<str> {
+    let out = files.clone()
+    out.sort_by(|a: str, b: str| -> std.Ordering {
+        let pa = path_code_priority(a)
+        let pb = path_code_priority(b)
+        if pa > pb {
+            std.Ordering.Less
+        } else if pa < pb {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    })
+    out
+}
+
 fn process_git_commit_entry(
     repo_name: str,
     source_key: str,
@@ -1504,7 +1603,7 @@ fn process_git_commit_entry(
     let short_sha = c.short_sha.clone()
     let date = c.date.clone()
     let subject = c.subject.clone()
-    let files = c.files.clone()
+    let files = sort_commit_paths_code_first(c.files)
 
     let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
     let tids = extract_todo_ids(subject)

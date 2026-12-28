@@ -67,6 +67,7 @@ pub struct QueryReport {
     pub gaps: Vec<GapItem>,
     pub decisions: Vec<QueryHit>,
     pub latency_ms: f64,
+    pub elapsed_ms: f64 = 0.0,
 }
 
 pub struct DupeOptions {
@@ -757,6 +758,198 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
 /// Resolve explicit Done != Live status for an item with chronological revert->reland accuracy:
 ///   "reverted" | "reverted (later re-landed)" | "superseded" | "flag OFF" | "shipped & ON"
 ///   | "merged on main / adoption unknown" | "in flight" | "veto / decision"
+fn extract_commit_files_list(item_path: str, summary: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let ip = item_path.trim()
+    if !ip.is_empty() && seen.insert(ip.clone()) {
+        out.push(move ip)
+    }
+    let marker = "| files: "
+    let pos = try { summary.find(marker)? } catch { std.NotFound => std.u64.MAX }
+    if pos != std.u64.MAX {
+        let rest = summary[pos + marker.len()..summary.len()].clone()
+        for raw_seg in rest.split(",") {
+            let p = raw_seg.trim()
+            if p.is_empty() || p.ends_with("...") || p.contains(" ") {
+                continue
+            }
+            if seen.insert(p.clone()) {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+fn score_path_for_query(path: str, q_tokens: Vec<str>) -> i64 {
+    let prio = path_code_priority(path)
+    if prio < 0 {
+        return -1000
+    }
+    let path_toks: Set<str> = Set.new()
+    let raw_ptoks = tokenize_index(path)
+    for t in move raw_ptoks {
+        path_toks.insert(move t)
+    }
+    let low_path = to_lower_ascii(path)
+    let tok_hits: i64 = 0
+    for qt in q_tokens {
+        if qt.len() < 2u64 { continue }
+        if path_toks.contains(qt) {
+            tok_hits = tok_hits + 2
+        } else if qt.len() >= 4u64 && low_path.contains(qt) {
+            tok_hits = tok_hits + 1
+        }
+    }
+    prio * 100 + tok_hits * 35
+}
+
+fn pick_best_commit_path(item_path: str, summary: str, q_tokens: Vec<str>) -> str {
+    let files = extract_commit_files_list(item_path, summary)
+    if files.is_empty() {
+        return item_path.clone()
+    }
+    let best = files[0u64].clone()
+    let best_sc = score_path_for_query(best, q_tokens)
+    for i in 1u64..files.len() {
+        let cand = files[i]
+        let sc = score_path_for_query(cand, q_tokens)
+        if sc > best_sc {
+            best_sc = sc
+            best = cand.clone()
+        }
+    }
+    best
+}
+
+fn cross_link_commit_live_symbol(
+    mut db: bsqlite.Database,
+    repo_scope: RepoScope,
+    commit_paths: Vec<str>,
+    q_tokens: Vec<str>,
+    signals: Vec<SignalRow>,
+    base_score: f64,
+) -> Option<ScoredItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if commit_paths.is_empty() {
+        return .None
+    }
+    // Rank candidate source-code paths by code priority + query-token relevance (top 8 unique code files)
+    let code_paths: Vec<str> = []
+    let seen_p: Set<str> = Set.new()
+    for p in commit_paths {
+        if path_code_priority(p) >= 3 && seen_p.insert(p.clone()) {
+            code_paths.push(p.clone())
+        }
+    }
+    if code_paths.is_empty() {
+        return .None
+    }
+    code_paths.sort_by(|a: str, b: str| -> std.Ordering {
+        let sa = score_path_for_query(a, q_tokens)
+        let sb = score_path_for_query(b, q_tokens)
+        if sa > sb {
+            std.Ordering.Less
+        } else if sa < sb {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    })
+
+    let st_sym = if !repo_scope.active {
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 LIMIT 48")?
+    } else if repo_scope.exact_single {
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND repo = ? LIMIT 48")?
+    } else {
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND lower(repo) = ? LIMIT 48")?
+    }
+
+    let best_opt: Option<ScoredItem> = .None
+    let best_rank: i64 = -1000000
+    let lim = if code_paths.len() < 8u64 { code_paths.len() } else { 8u64 }
+
+    let rv_bound = if repo_scope.active {
+        if repo_scope.exact_single { repo_scope.canonical_repo.clone() } else { repo_scope.filter_low.clone() }
+    } else {
+        ""
+    }
+    let q_res = try {
+        for pi in 0u64..lim {
+            let p = code_paths[pi]
+            let p_sc = score_path_for_query(p, q_tokens)
+            st_sym.bind(1u32, bsqlite.OwnedVal.text(p))?
+            if repo_scope.active {
+                st_sym.bind(2u32, bsqlite.OwnedVal.text(rv_bound))?
+            }
+            while st_sym.step(mut db)? is .Row {
+                let id = st_sym.column(0u32)?.as_i64() ?? 0
+                let kind = st_sym.column(1u32)?.as_str() ?? ""
+                let kind_code = st_sym.column(2u32)?.as_i64() ?? KIND_SYMBOL
+                let ref_id = st_sym.column(3u32)?.as_str() ?? ""
+                let ref_key = st_sym.column(4u32)?.as_str() ?? ""
+                let repo = st_sym.column(5u32)?.as_str() ?? ""
+                let title = st_sym.column(6u32)?.as_str() ?? ""
+                let summary = st_sym.column(7u32)?.as_str() ?? ""
+                let path = st_sym.column(8u32)?.as_str() ?? ""
+                let line = st_sym.column(9u32)?.as_i64() ?? 0
+                let status = st_sym.column(10u32)?.as_str() ?? ""
+                let extra = st_sym.column(11u32)?.as_str() ?? ""
+
+                let cand = ScoredItem {
+                    id,
+                    kind,
+                    kind_code,
+                    ref_id: ref_id.clone(),
+                    ref_key,
+                    repo,
+                    title: title.clone(),
+                    summary: summary.clone(),
+                    path: path.clone(),
+                    line,
+                    status,
+                    extra: extra.clone(),
+                    score: if base_score > 0.0 { base_score * 0.98 } else { 5.0 },
+                    semantic_score: 0.0,
+                    shared_concepts: 0u64,
+                    concept_cov: 0.0,
+                    match_mode: "cross_link",
+                    matched_terms: 1u64,
+                    title_or_ref_hits: 1u64,
+                    exact_hit: false,
+                }
+                let (ls, _) = resolve_item_live_status(cand, signals, true)
+                if ls != "shipped & ON" {
+                    continue
+                }
+                let sym_toks: Set<str> = Set.new()
+                let raw_stoks = tokenize_index("${ref_id} ${title} ${summary}")
+                for t in move raw_stoks {
+                    sym_toks.insert(move t)
+                }
+                let sym_hits: i64 = 0
+                for qt in q_tokens {
+                    if qt.len() >= 2u64 && sym_toks.contains(qt) {
+                        sym_hits = sym_hits + 1
+                    }
+                }
+                let prod_bonus: i64 = if extra.starts_with("test|") { 0 } else { 40 }
+                let rank = p_sc + sym_hits * 60 + prod_bonus
+                if rank > best_rank {
+                    best_rank = rank
+                    best_opt = .Some(move cand)
+                }
+            }
+            st_sym.reset(mut db)?
+        }
+    }
+    close_stmt(move st_sym, mut db)
+    if q_res is .Err(e) {
+        fail e
+    }
+    best_opt
+}
+
 fn resolve_item_live_status(
     item: ScoredItem,
     signals: Vec<SignalRow>,
@@ -1738,6 +1931,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             })
         }
         let elapsed_ns = std.perf.now_ns() - t0
+        let ms = round_ms_f64(elapsed_ns)
         return QueryReport {
             status: "GAP",
             summary: "no indexed items matched repo '${opts.repo_filter}'",
@@ -1750,7 +1944,8 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             related: [],
             gaps: empty_gaps,
             decisions: [],
-            latency_ms: round_ms_f64(elapsed_ns),
+            latency_ms: ms,
+            elapsed_ms: ms,
         }
     }
 
@@ -1897,6 +2092,40 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 false
             }
 
+            // Cross-link non-reverted commit hits against live indexed code symbols in the commit's changed code files
+            let cross_linked_sym: Option<ScoredItem> = .None
+            if !has_live_symbol {
+                let commit_code_paths: Vec<str> = []
+                let best_commit_score: f64 = 0.0
+                for it in scored {
+                    if it.kind_code == KIND_COMMIT && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
+                        let (cls, _) = resolve_item_live_status(it, sigs, false)
+                        if cls != "reverted" && cls != "flag OFF" && cls != "superseded" && cls != "reverted (later re-landed)" {
+                            if it.score > best_commit_score {
+                                best_commit_score = it.score
+                            }
+                            let cfiles = extract_commit_files_list(it.path, it.summary)
+                            for cf in move cfiles {
+                                commit_code_paths.push(move cf)
+                            }
+                        }
+                    }
+                }
+                if !commit_code_paths.is_empty() {
+                    cross_linked_sym = cross_link_commit_live_symbol(
+                        mut db,
+                        repo_scope,
+                        commit_code_paths,
+                        cl.tokens,
+                        sigs,
+                        best_commit_score,
+                    )?
+                    if cross_linked_sym is .Some(_) {
+                        has_live_symbol = true
+                    }
+                }
+            }
+
             let has_live_built = false
             let has_reverted = false
             let has_superseded = false
@@ -1915,6 +2144,14 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             let best_commit_sha = ""
             let partial_hits: Vec<ScoredItem> = []
 
+            if cross_linked_sym is .Some(csym) {
+                best_sym_path = csym.path.clone()
+                best_sym_line = csym.line
+                best_sym_repo = csym.repo.clone()
+                let cl_ev = "live symbol ${csym.ref_id} at ${csym.path}:${csym.line}"
+                upsert_hit_bucket(mut built_map, move make_query_hit(csym, cl.label, "shipped & ON", cl_ev))
+            }
+
             for item in move scored {
                 let strong = is_strong_clause_hit(item, q_len, missing_toks, mapped_toks, content_toks)
                 if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
@@ -1931,7 +2168,18 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                     continue
                 }
 
+                // Prefer code files matching query tokens over metadata .json on commit hits
+                if item.kind_code == KIND_COMMIT {
+                    let better_path = pick_best_commit_path(item.path, item.summary, cl.tokens)
+                    if !better_path.is_empty() {
+                        item.path = move better_path
+                    }
+                }
+
                 let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
+                if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !best_sym_path.is_empty() && best_sym_line > 0 {
+                    le = "backed by live symbol at ${best_sym_path}:${best_sym_line}"
+                }
                 let is_hist_relanded_rev = ls == "reverted (later re-landed)"
                 if item.kind_code == KIND_SYMBOL && ls == "shipped & ON" && best_sym_path.is_empty() {
                     best_sym_path = item.path.clone()
@@ -2162,6 +2410,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     }
 
     let elapsed_ns = std.perf.now_ns() - t0
+    let ms = round_ms_f64(elapsed_ns)
     QueryReport {
         status,
         summary,
@@ -2174,7 +2423,8 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         related,
         gaps,
         decisions,
-        latency_ms: round_ms_f64(elapsed_ns),
+        latency_ms: ms,
+        elapsed_ms: ms,
     }
 }
 

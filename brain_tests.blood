@@ -738,3 +738,81 @@ test "tilde_expansion_for_db_repo_and_cli_paths" {
         }
     }
 }
+
+test "commit_prefers_code_over_metadata_json_crosslinks_live_symbols_and_emits_elapsed_ms" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-crosslink-unit-")?
+        defer { let _ = try tmp.close() }
+
+        let repo = std.path.join(tmp.path(), "demo_repo")
+        let db = std.path.join(tmp.path(), "brain.db")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "ci"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "lib"))?
+
+        // Create both an alphabetically-earlier metadata .json file and a live Python code file
+        std.sys.write_text(
+            std.path.join(repo, "ci/meta.json"),
+            "{\"boundary\": \"train_conductor\"}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "lib/train_conductor.py"),
+            "def adaptive_boarding_window(capacity: int) -> int:\n    return capacity\n\ndef dispatch_train_conductor() -> bool:\n    return True\n",
+        )?
+
+        run_git_fixture(repo, ["init", "-q"])?
+        run_git_fixture(repo, ["config", "user.name", "Tester"])?
+        run_git_fixture(repo, ["config", "user.email", "tester@example.com"])?
+        run_git_fixture(repo, ["add", "."])?
+        run_git_fixture(repo, ["commit", "-q", "-m", "feat(T9876): train_conductor adaptive boarding schedule"])?
+
+        let _ = run_index(IndexOptions {
+            db_path: db.clone(),
+            repos: [repo.clone()],
+            todos_dirs: [],
+            decisions_paths: [],
+            vetoes_paths: [],
+            max_commits: 0u64,
+            git_only: false,
+        })?
+
+        // Query combines ticket ID (only in commit subject) + code terms -> MUST prefer lib/train_conductor.py
+        // over ci/meta.json, cross-link the live symbol, report "shipped & ON", and emit top-level elapsed_ms!
+        let q_json = dispatch_cli([
+            "query",
+            "--db", db.clone(),
+            "train_conductor adaptive boarding T9876",
+            "--json",
+        ])?
+        assert q_json.contains("\"elapsed_ms\"")
+        let qrep = std.json.decode<QueryReport>(q_json.trim())?
+        assert qrep.status == "ALREADY_BUILT"
+        assert qrep.elapsed_ms >= 0.0
+        assert !qrep.clauses.is_empty()
+        assert qrep.clauses[0u64].path == "lib/train_conductor.py"
+        assert qrep.clauses[0u64].line > 0
+        assert qrep.clauses[0u64].live_status == "shipped & ON"
+
+        let saw_code_sym = for h in qrep.already_built {
+            if h.path == "lib/train_conductor.py" && h.kind == "symbol" && h.line > 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_code_sym
+        for h in qrep.already_built {
+            assert h.path != "ci/meta.json"
+        }
+
+        // Unrelated nonsense query still returns GAP cleanly
+        let gap_json = dispatch_cli([
+            "query",
+            "--db", db.clone(),
+            "quantum teleportation toaster",
+            "--json",
+        ])?
+        assert gap_json.contains("\"elapsed_ms\"")
+        let gap_rep = std.json.decode<QueryReport>(gap_json.trim())?
+        assert gap_rep.status == "GAP"
+    }
+}
