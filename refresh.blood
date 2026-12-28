@@ -1,0 +1,68 @@
+namespace bbrain
+
+pub struct Refresh {
+    pub head: str = "",
+    pub incremental: bool = false,
+    pub paths: Vec<str> = [],
+    pub renamed: bool = false,
+}
+
+fn git_text(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout)
+    } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None, }
+}
+
+// A missing or replaced path stays eligible for pruning, never for reading.
+pub fn safe_changed_file(repo: str, rel: str) -> bool needs { std.sys.Fs } {
+    let parts = rel.split("/")
+    if parts.len() > 64u64 { return false }
+    let path = repo.clone()
+    for part in parts {
+        if part == ".." || part.is_empty() || is_skipped_dir(part) { return false }
+        path = std.path.join(path, part)
+        let st = match try std.sys.Fs.lstat(path) { .Ok(s) => s, .Err(_) => return false }
+        if st.kind is .Symlink { return false }
+    }
+    !is_secret_fenced_path(path)
+}
+
+// Only a clean, attached tree can certify the contents of the next watermark.
+pub fn plan_refresh(repo: str, db: str, name: str, meta: Map<str, str>, full: bool) -> Refresh needs { std.sys.Process } {
+    let prior = meta.get_view("last_indexed_sha:$repo") ?? ""
+    let previous_name = meta.get_view("repo_name:$repo") ?? ""
+    let plan = Refresh { renamed: previous_name != "" && previous_name != name }
+    let status = git_text(["git", "-C", repo.clone(), "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"]) ?? ""
+    for line in status.split("\x00") {
+        if line.starts_with("# branch.oid ") {
+            let oid = line[13u64..line.len()].trim()
+            if oid.len() == 40u64 || oid.len() == 64u64 { plan.head = oid }
+        } else if line.starts_with("? ") {
+            let fp = std.path.join(repo, line[2u64..line.len()].clone())
+            if fp == db || fp == "$db-wal" || fp == "$db-shm" || fp == "$db-journal" { continue }
+            plan.head = ""
+            break
+        } else if line == "# branch.head (detached)" || (!line.is_empty() && !line.starts_with("# ")) {
+            plan.head = ""
+            break
+        }
+    }
+    if full || plan.renamed || prior.is_empty() || plan.head.is_empty() { return plan }
+    if prior != plan.head {
+        if !is_git_ancestor(repo, prior) { return plan }
+        let diff = match git_text(["git", "-C", repo.clone(), "diff", "--name-only", "--no-renames", "-z", "$prior..${plan.head}", "--"]) {
+            .Some(s) => s,
+            .None => return plan,
+        }
+        for rel in diff.split("\x00") {
+            if rel.is_empty() { continue }
+            let base = path_basename(rel)
+            if is_code_file(base) || is_config_file(base) { plan.paths.push(std.path.join(repo, rel)) }
+        }
+    }
+    plan.incremental = true
+    plan
+}

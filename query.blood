@@ -54,6 +54,20 @@ pub struct GapItem {
     pub missing_terms: Vec<str> = [],
 }
 
+pub fn is_warning_kind(kind: str) -> bool {
+    kind == "trap" || kind == "veto" || kind == "hold" || kind == "regression"
+}
+
+@derive(std.Json, std.Show)
+pub struct Warning {
+    pub kind: str,
+    pub ref_id: str,
+    pub title: str,
+    pub status: str,
+    pub snippet: str,
+    pub path: str,
+}
+
 @derive(std.Json, std.Show)
 pub struct QueryReport {
     pub status: str,
@@ -67,6 +81,7 @@ pub struct QueryReport {
     pub related: Vec<QueryHit> = [],
     pub gaps: Vec<GapItem>,
     pub decisions: Vec<QueryHit>,
+    pub warnings: Vec<Warning> = [],
     pub latency_ms: f64,
     pub elapsed_ms: f64 = 0.0,
 }
@@ -1415,7 +1430,7 @@ priv fn score_tokens_against_db(
         let t3 = if max_kind_code >= KIND_DECISION {
             scan_postings_range(
                 mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-                td.tok, KIND_DECISION, KIND_DECISION, has_v5, 150u64, td.idf, avg_dl, repo_scope,
+                td.tok, KIND_DECISION, KIND_DECISION, has_v5, std.u64.MAX, td.idf, avg_dl, repo_scope,
             )?
         } else { false }
 
@@ -1553,7 +1568,12 @@ priv fn score_tokens_against_db(
     let hydrated: Vec<ScoredItem> = Vec.with_capacity(limit + 12u64)
     // Score top-8 lexical candidates with semantic cosine bonus (keeping BM25 + exact symbol/ID boosts dominant!)
     let sem_rerank_cap: u64 = 8u64
-    for i in 0u64..limit {
+    // Warning candidates must survive both lexical top-K and display limits.
+    for i in 0u64..ranked_ids.len() {
+        if i >= limit {
+            let acc = cands.get(ranked_ids[i].id) ?? continue
+            if acc.kind_code != KIND_DECISION { continue }
+        }
         let entry = ranked_ids[i]
         if fetch_item_by_id(mut db, mut st_item, entry.id)? is .Some(row) {
             let adj_score = entry.score
@@ -2194,6 +2214,8 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let flight_map: Map<i64, QueryHit> = Map.new()
     let related_map: Map<i64, QueryHit> = Map.new()
     let dec_map: Map<i64, QueryHit> = Map.new()
+    let warnings: Vec<Warning> = []
+    let warned: Set<i64> = Set.new()
     let clause_results: Vec<ClauseResult> = []
     let gaps: Vec<GapItem> = []
 
@@ -2252,6 +2274,13 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             }
 
             for item in move scored {
+                let kind = if item.kind == "decision" && is_warning_kind(item.status) { item.status.clone() } else { item.kind.clone() }
+                if is_warning_kind(kind) && warned.insert(item.id) {
+                    warnings.push(Warning {
+                        kind, ref_id: item.ref_id.clone(), title: item.title.clone(),
+                        status: item.status.clone(), snippet: item.summary.clone(), path: item.path.clone(),
+                    })
+                }
                 let strong = is_strong_clause_hit(item, q_len, missing_toks, mapped_toks, content_toks)
                 if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
                     if strong || (item.matched_terms >= 1u64 && item.score >= 3.2) {
@@ -2482,6 +2511,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         related,
         gaps,
         decisions,
+        warnings,
         latency_ms: ms,
         elapsed_ms: ms,
     }

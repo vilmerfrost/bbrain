@@ -23,6 +23,29 @@ GAP (not found in todos, commits, or code):
 
 Each part of the question gets its own answer, and every hit names a todo, a commit or a file and line.
 
+## Refresh and query a workspace
+
+```sh
+bbrain index --db brain.db --workspace-config workspace.toml --json
+bbrain query --db brain.db "retry queue" --json
+bbrain query --db brain.db "retry queue" --repo-filter service --json
+```
+
+```toml
+jsonl = ["notes.jsonl"]
+[[repos]]
+path = "packages/api"
+name = "service"
+[[repos]]
+path = "packages/worker"
+```
+
+JSON accepts the same fields, for example `{"repos":[{"path":"packages/api","name":"service"},{"path":"packages/worker"}],"jsonl":["notes.jsonl"]}`. Relative paths start at the config directory. Leading `~/` uses the current home directory. The TOML reader accepts one assignment per line, double-quoted paths and a single-line JSONL array. A repo name defaults to its directory name.
+
+A clean, attached Git checkout records its source SHA separately from the commit cursor in the database. A repeat index skips the walk at the same SHA. A fast-forward refresh reads the changed paths and new commits and retires deleted symbols. Dirty, detached and rewritten trees fall back to a walk. Use `--full` to reparse all sources and rebuild history for the selected repos. With a nonzero `--max-commits`, a changed history window is rebuilt. Index JSON reports `incremental` and `files_reindexed` for source files. JSONL inputs are upserted separately.
+
+Query JSON always has a top-level `warnings` array. Matching trap, veto, hold and regression entries include `kind`, `ref_id`, `title`, `status`, `snippet` and `path`. The array survives `--max`, `GAP` and `ALREADY_BUILT`. Supply records with `--jsonl`, `--vetoes` or `--decisions`. A warning alone does not establish that a feature shipped.
+
 ## Search benchmarks
 
 Median of 250 runs on an Apple M5, process start included. Shorter bars are better. Each panel uses its own scale.
@@ -50,7 +73,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol and no remaining touched code files returns `REMOVED`. The clause records `deleted from HEAD` and the former commit. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`19/19` pass), `./bbrain torture-check --all` (`16/16` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`20/20` pass), `./bbrain torture-check --all` (`17/17` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
 
 ## Build
 

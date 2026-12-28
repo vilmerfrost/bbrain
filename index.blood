@@ -16,6 +16,8 @@ pub const FIELD_REF: i64 = 4
 pub struct IndexOptions {
     pub db_path: str,
     pub repos: Vec<str>,
+    pub full: bool = false,
+    pub repo_names: Map<str, str> = Map.new(),
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
     pub vetoes_paths: Vec<str> = [],
@@ -28,6 +30,8 @@ pub struct IndexOptions {
 @derive(std.Json, std.Show)
 pub struct IndexStats {
     pub db_path: str,
+    pub incremental: bool = false,
+    pub files_reindexed: u64 = 0u64,
     pub files_scanned: u64,
     pub files_skipped: u64,
     pub files_indexed: u64,
@@ -313,9 +317,11 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     init_schema_opts(mut db, false)?
 }
 
-fn load_sources_map(mut db: bsqlite.Database) -> Map<str, SourceMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let out: Map<str, SourceMeta> = Map.new()
-    let rows = db.query("SELECT path, root, kind, mtime_ns, size, doc_count FROM sources")?
+fn read_sources(mut db: bsqlite.Database, key: str, mut out: Map<str, SourceMeta>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT path, root, kind, mtime_ns, size, doc_count FROM sources"
+    let rows = if key.is_empty() { db.query(sql)? } else {
+        db.query_params("$sql WHERE path = ?", [bsqlite.OwnedVal.text(key)])?
+    }
     for i in 0u64..rows.len() {
         let p = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
         let root = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -327,7 +333,6 @@ fn load_sources_map(mut db: bsqlite.Database) -> Map<str, SourceMeta> needs { st
             out.insert(move p, SourceMeta { root, kind, mtime_ns, size, doc_count })
         }
     }
-    out
 }
 
 fn load_meta_map(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -2668,6 +2673,19 @@ pub fn parse_todo_json(src: SourceFile, text: str) -> Vec<PendingItem> {
 }
 
 pub fn parse_decisions_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
+    if src.rel_path.ends_with(".jsonl") {
+        let records = parse_memory_jsonl(text, src.rel_path)
+        let items: Vec<PendingItem> = []
+        for record in move records.records {
+            let item = record.item
+            if !contains_secret_material("${item.title} ${item.summary}") {
+                item.source_path = src.source_path.clone()
+                if item.repo.is_empty() { item.repo = src.repo_name.clone() }
+                items.push(move item)
+            }
+        }
+        return items
+    }
     let repo_name = src.repo_name
     let rel_path = src.rel_path
     let source_path = src.source_path
@@ -2786,6 +2804,16 @@ pub fn parse_decisions_markdown(src: SourceFile, text: str) -> Vec<PendingItem> 
             ref_text: std.text.join(tids, " "),
             body_text: ptxt,
         })
+    }
+    for i in 0u64..out.len() {
+        let title = to_lower_ascii(out[i].title)
+        for tag in ["trap", "veto", "hold", "regression"] {
+            if title.starts_with("[$tag]") || title.starts_with("$tag:") || title.contains("[$tag] ") {
+                out[i].kind = tag.clone()
+                out[i].status = tag.clone()
+                break
+            }
+        }
     }
     out
 }
@@ -2958,7 +2986,7 @@ fn discover_decision_files_bounded(root: str, depth: u64, mut out: Vec<str>) nee
         if is_secret_fenced_path(full) { continue }
         match e.kind {
             .File => {
-                if e.name.ends_with(".md") {
+                if e.name.ends_with(".md") || e.name.ends_with(".jsonl") {
                     out.push(move full)
                 }
             }
@@ -3169,9 +3197,9 @@ fn map_jsonl_kind_and_status(raw_kind: str, raw_status: str) -> (str, str, i64, 
         let st = if raw_status.trim().is_empty() { "decision" } else { raw_status.trim() }
         return ("decision", "decision", KIND_DECISION, st)
     }
-    if key_kind == "trap" {
-        let st = if raw_status.trim().is_empty() { "trap" } else { raw_status.trim() }
-        return ("trap", "trap", KIND_DECISION, st)
+    if is_warning_kind(key_kind) {
+        let st = if raw_status.trim().is_empty() { key_kind.clone() } else { raw_status.trim() }
+        return (key_kind.clone(), key_kind, KIND_DECISION, st)
     }
     let st = if raw_status.trim().is_empty() { key_kind.clone() } else { raw_status.trim() }
     if low_st == "done" || low_st == "closed" || low_st == "completed" || low_st == "shipped" {
@@ -3208,7 +3236,7 @@ pub fn parse_memory_jsonl(text: str, default_path_label: str) -> JsonlIngestPars
 
         let cur = std.json.Cursor.new(trimmed)
         let raw_kind = cur.str_or("kind", "") ?? ""
-        let raw_id = (cur.str_or("id", "") ?? "").trim()
+        let raw_id = (cur.str_or("id", cur.str_or("ref_id", "") ?? "") ?? "").trim()
         let raw_title = (cur.str_or("title", "") ?? "").trim()
         if raw_id.is_empty() || raw_title.is_empty() {
             malformed = malformed + 1u64
@@ -3368,7 +3396,7 @@ pub fn parse_vetoes_jsonl(src: SourceFile, text: str) -> Vec<PendingItem> {
         let tids_str = std.text.join(tids, " ")
         let ref_text = "$ref_id $sref $tids_str"
         out.push(PendingItem {
-            kind: "decision",
+            kind: if is_warning_kind(entry.kind) { entry.kind.clone() } else { "decision" },
             kind_code: KIND_DECISION,
             ref_id: ref_id.clone(),
             ref_key: to_lower_ascii(ref_id),
@@ -3762,15 +3790,302 @@ priv fn collect_jsonl_updates(
     }
 }
 
-pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
+    mut active_roots: Set<str>, mut seen_paths: Set<str>, mut files_scanned: u64,
+    mut files_skipped: u64, mut files_indexed: u64, mut updates: Vec<FileUpdate>) needs { std.sys.Fs } {
+    // 1B. Todos & specs
+    for raw_tdir in opts.todos_dirs {
+        let tdir = strip_trailing_slash(raw_tdir)
+        let root_key = "todos:$tdir"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(tdir)
+        let discovered: Vec<DiscoveredTodoFile> = []
+        discover_todo_files(tdir, mut discovered)
+        for df in move discovered {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(df.full_path.clone())
+            let st = match try std.sys.Fs.stat(df.full_path) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(df.full_path) is .Some(prev) {
+                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            // Allow up to 16 MB for large todo.md files
+            if read_text_bounded(df.full_path, 16_777_216u64) is .Some(txt) {
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
+                let parsed = match df.mode {
+                    "todo_md" => parse_todo_markdown(sf, txt, df.default_status),
+                    "tsv" => parse_todo_tsv(sf, txt),
+                    "json" => parse_todo_json(sf, txt),
+                    _ => parse_spec_markdown(sf, txt, df.default_status),
+                }
+                let todo_sigs: Vec<PendingSignal> = []
+                for it in parsed {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        todo_sigs.push(move sg)
+                    }
+                }
+                updates.push(FileUpdate {
+                    source_path: df.full_path,
+                    root: root_key.clone(),
+                    kind: df.mode,
+                    mtime_ns,
+                    size,
+                    append_only: false,
+                    items: parsed,
+                    signals: todo_sigs,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
 
-    // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
-    let existing_sources: Map<str, SourceMeta> = Map.new()
-    let meta_map: Map<str, str> = Map.new()
-    let prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>> = Map.new()
-    let need_schema_init = true
+    // 1C. Decisions / lessons
+    for raw_dpath in opts.decisions_paths {
+        let dpath = strip_trailing_slash(raw_dpath)
+        let root_key = "decisions:$dpath"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(dpath)
+        let dfiles: Vec<str> = []
+        discover_decision_files(dpath, mut dfiles)
+        for fp in move dfiles {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(fp.clone())
+            let st = match try std.sys.Fs.stat(fp) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(fp) is .Some(prev) {
+                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            if read_text_bounded(fp, 2_097_152u64) is .Some(txt) {
+                let rel = if fp == dpath { path_basename(fp) } else { rel_path_of(dpath, fp) }
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                let decs = parse_decisions_markdown(sf, txt)
+                let dec_sigs: Vec<PendingSignal> = []
+                for it in decs {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        dec_sigs.push(move sg)
+                    }
+                }
+                updates.push(FileUpdate {
+                    source_path: fp,
+                    root: root_key.clone(),
+                    kind: "decision",
+                    mtime_ns,
+                    size,
+                    append_only: false,
+                    items: decs,
+                    signals: dec_sigs,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
 
+    // 1D. Transcript / structured vetoes (`--vetoes PATH`: markdown or JSONL, read-only, secret-filtered)
+    for raw_vpath in opts.vetoes_paths {
+        let vpath = strip_trailing_slash(raw_vpath)
+        let root_key = "vetoes:$vpath"
+        active_roots.insert(root_key.clone())
+        let repo_name = path_basename(vpath)
+        let vfiles: Vec<str> = []
+        discover_veto_files(vpath, mut vfiles)
+        for fp in move vfiles {
+            files_scanned = files_scanned + 1u64
+            seen_paths.insert(fp.clone())
+            let st = match try std.sys.Fs.stat(fp) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            let mtime_ns = st.modified.ns
+            let size = st.len.to_i64()
+            if existing_sources.get_view(fp) is .Some(prev) {
+                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                    files_skipped = files_skipped + 1u64
+                    continue
+                }
+            }
+            if read_text_bounded(fp, 4_194_304u64) is .Some(txt) {
+                let rel = if fp == vpath { path_basename(fp) } else { rel_path_of(vpath, fp) }
+                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                let is_jsonl = fp.ends_with(".jsonl") || fp.ends_with(".ndjson")
+                let vitems = if is_jsonl {
+                    parse_vetoes_jsonl(sf, txt)
+                } else {
+                    parse_vetoes_markdown(sf, txt)
+                }
+                let v_sigs: Vec<PendingSignal> = []
+                for it in vitems {
+                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    for sg in move sgs {
+                        v_sigs.push(move sg)
+                    }
+                }
+                updates.push(FileUpdate {
+                    source_path: fp,
+                    root: root_key.clone(),
+                    kind: "veto",
+                    mtime_ns,
+                    size,
+                    append_only: false,
+                    items: vitems,
+                    signals: v_sigs,
+                })
+                files_indexed = files_indexed + 1u64
+            } else {
+                files_skipped = files_skipped + 1u64
+            }
+        }
+    }
+}
+
+priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: bool, chunks_flushed: u64,
+    move deferred_indexes: bool, move db_opt: Option<bsqlite.Database>, move updates: Vec<FileUpdate>,
+    existing_sources: Map<str, SourceMeta>, move meta_map: Map<str, str>, move meta_updates: Vec<(str, str)>,
+    to_remove: Vec<str>, move delta: CorpusDelta, mut items_added: u64) -> Map<str, str> needs { std.sys.Fs } fails { BrainError } {
+    // Stage 2: Flush any remaining buffered updates, apply removals/terms/meta, and build deferred cold indexes!
+    let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
+    let base_docs = meta_u64(meta_map, "total_docs")
+    let base_sum_dl = meta_u64(meta_map, "sum_dl")
+    let base_postings = meta_u64(meta_map, "count_postings")
+    let base_terms = meta_u64(meta_map, "count_terms")
+    let base_todos = meta_u64(meta_map, "count_todos")
+    let base_specs = meta_u64(meta_map, "count_specs")
+    let base_commits = meta_u64(meta_map, "count_commits")
+    let base_symbols = meta_u64(meta_map, "count_symbols")
+    let base_decisions = meta_u64(meta_map, "count_decisions")
+
+    let fresh_meta = move meta_map
+    if did_mutate {
+        let db = match move db_opt {
+            .Some(d) => d,
+            .None => {
+                let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
+                deferred_indexes = di
+                d
+            }
+        }
+        defer db.close()
+
+        if !updates.is_empty() {
+            let tail_batch = move updates
+
+            let flushed = match try write_updates_chunk(mut db, move tail_batch, existing_sources, mut delta) {
+                .Ok(n) => n,
+                .Err(e) => fail BrainError.Db(e),
+            }
+            items_added = items_added + flushed
+        }
+
+        if deferred_indexes {
+            if (try create_secondary_indexes(mut db)) is .Err(e) {
+                fail BrainError.Db(e)
+            }
+            if (try db.exec("PRAGMA synchronous=NORMAL;")) is .Err(_) {
+                ()
+            }
+        }
+
+        let fin_res = try {
+            db.transaction_immediate(|mut d| {
+                for rm_path in to_remove {
+                    delete_source_tree(mut d, rm_path, mut delta)?
+                }
+
+                for mu in move meta_updates {
+                    let (mk, mv) = move mu
+                    set_meta(mut d, mk, mv)?
+                }
+
+                // Incrementally update `terms` DF table & cached corpus stats (0 full table scans!)
+                let terms_delta = apply_term_deltas(mut d, delta, is_cold_db)?
+
+                let total_docs = clamp_add_u64(if is_cold_db { 0u64 } else { base_docs }, delta.docs)
+                let sum_dl = clamp_add_u64(if is_cold_db { 0u64 } else { base_sum_dl }, delta.dl)
+                let avg_dl_x100 = if total_docs > 0u64 { (sum_dl * 100u64) / total_docs } else { 1000u64 }
+                let post_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_postings }, delta.postings)
+                let term_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_terms }, terms_delta)
+                let todos_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_todos }, delta.todos)
+                let specs_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_specs }, delta.specs)
+                let commits_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_commits }, delta.commits)
+                let symbols_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_symbols }, delta.symbols)
+                let decisions_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_decisions }, delta.decisions)
+
+                let td_s: str = ""
+                std.text.push_u64(mut td_s, total_docs)
+                let sdl_s: str = ""
+                std.text.push_u64(mut sdl_s, sum_dl)
+                let avg_s: str = ""
+                std.text.push_u64(mut avg_s, avg_dl_x100)
+                let ps: str = ""
+                std.text.push_u64(mut ps, post_cnt)
+                let ts: str = ""
+                std.text.push_u64(mut ts, term_cnt)
+                let tds: str = ""
+                std.text.push_u64(mut tds, todos_cnt)
+                let sps: str = ""
+                std.text.push_u64(mut sps, specs_cnt)
+                let cms: str = ""
+                std.text.push_u64(mut cms, commits_cnt)
+                let sys: str = ""
+                std.text.push_u64(mut sys, symbols_cnt)
+                let dcs: str = ""
+                std.text.push_u64(mut dcs, decisions_cnt)
+
+                set_meta(mut d, "total_docs", td_s)?
+                set_meta(mut d, "sum_dl", sdl_s)?
+                set_meta(mut d, "avg_dl_x100", avg_s)?
+                set_meta(mut d, "count_postings", ps)?
+                set_meta(mut d, "count_terms", ts)?
+                set_meta(mut d, "count_todos", tds)?
+                set_meta(mut d, "count_specs", sps)?
+                set_meta(mut d, "count_commits", cms)?
+                set_meta(mut d, "count_symbols", sys)?
+                set_meta(mut d, "count_decisions", dcs)?
+                set_meta(mut d, "schema_version", "5")?
+                refresh_repo_bounds_meta(mut d)?
+                0u64
+            })?
+        }
+        if fin_res is .Err(e) {
+            fail BrainError.Db(e)
+        }
+
+        let _ckp = passive_wal_checkpoint(mut db)
+        fresh_meta = match try load_meta_map(mut db) {
+            .Ok(m) => m,
+            .Err(e) => fail BrainError.Db(e),
+        }
+    } else {
+        close_db_opt(move db_opt)
+    }
+    fresh_meta
+}
+
+fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, SourceMeta>, mut meta_map: Map<str, str>,
+    mut prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>>, mut need_schema_init: bool, mut plans: Map<str, Refresh>)
+    -> Option<IndexStats> needs { std.sys.Fs, std.sys.Process } {
     if std.sys.Fs.exists(opts.db_path) ?? false {
         if (try open_db_ro(opts.db_path)) is .Ok(ro_db) {
             let probe_res = try {
@@ -3781,7 +4096,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 }
                 meta_map = move m
                 // Skip loading all `sources` rows if `--git-only` and every repo HEAD is unchanged!
-                let skip_sources = if opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none() && !opts.repos.is_empty() {
+                let skip_sources = if !opts.full && opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none() && !opts.repos.is_empty() {
                     let max_str_fast: str = ""
                     std.text.push_u64(mut max_str_fast, opts.max_commits)
                     for raw_repo in opts.repos {
@@ -3804,10 +4119,29 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                     false
                 }
                 if !skip_sources && !need_schema_init {
-                    existing_sources = load_sources_map(mut ro_db)?
+                    let scoped = !opts.git_only && !opts.repos.is_empty() && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none()
+                    let keys: Vec<str> = []
+                    if !opts.git_only {
+                        let resolved_db = std.sys.Fs.resolve(opts.db_path) ?? opts.db_path.clone()
+                        for raw in opts.repos {
+                            let repo = strip_trailing_slash(raw)
+                            let name = opts.repo_names.get(repo) ?? path_basename(repo)
+                            let plan = plan_refresh(repo, resolved_db, name, meta_map, opts.full)
+                            if !plan.incremental { scoped = false }
+                            keys.push("git:$repo")
+                            for fp in plan.paths { keys.push(fp.clone()) }
+                            plans.insert(repo.clone(), move plan)
+                        }
+                    }
+                    if scoped {
+                        for k in keys { read_sources(mut ro_db, k, mut existing_sources)? }
+                    } else { read_sources(mut ro_db, "", mut existing_sources)? }
                     for raw_repo in opts.repos {
                         let repo = strip_trailing_slash(raw_repo)
                         let gkey = "git:$repo"
+                        if plans.get_view(repo) is .Some(plan) {
+                            if !plan.head.is_empty() && plan.head == (meta_map.get_view("git_head:$repo") ?? "") { continue }
+                        }
                         if existing_sources.contains(gkey) {
                             if (try load_prior_reverts_for_source(mut ro_db, gkey)) is .Ok(revs) {
                                 if !revs.is_empty() {
@@ -3823,7 +4157,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             if probe_res is .Ok(fast_git_done) {
                 if fast_git_done && !need_schema_init {
                     let elapsed_ns = std.perf.now_ns() - t0
-                    return IndexStats {
+                    return .Some(IndexStats {
+                        incremental: true,
                         db_path: opts.db_path.clone(),
                         files_scanned: 0u64,
                         files_skipped: 0u64,
@@ -3842,11 +4177,27 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         symbols_count: meta_u64(meta_map, "count_symbols"),
                         decisions_count: meta_u64(meta_map, "count_decisions"),
                         elapsed_ms: round_ms_f64(elapsed_ns),
-                    }
+                    })
                 }
             }
         }
     }
+    .None
+}
+
+pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+
+    // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
+    let existing_sources: Map<str, SourceMeta> = Map.new()
+    let meta_map: Map<str, str> = Map.new()
+    let prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>> = Map.new()
+    let need_schema_init = true
+
+    let plans: Map<str, Refresh> = Map.new()
+    if probe_index(opts, t0, mut existing_sources, mut meta_map, mut prior_reverts_by_src, mut need_schema_init, mut plans) is .Some(stats) { return stats }
+    let incremental = !opts.repos.is_empty() && !opts.full
+    let changed: Set<str> = Set.new()
 
     let files_scanned: u64 = 0u64
     let files_skipped: u64 = 0u64
@@ -3864,7 +4215,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let seen_paths: Set<str> = Set.new()
 
     // Streaming chunked state: keeps peak indexer RSS flat even on 98k-file / 1.5M-symbol mega-repos!
-    let is_cold_db = existing_sources.is_empty()
+    let is_cold_db = need_schema_init || (meta_u64(meta_map, "total_docs") == 0u64 && existing_sources.is_empty())
     let db_opt: Option<bsqlite.Database> = .None
     let deferred_indexes = false
     let delta = new_corpus_delta()
@@ -3878,16 +4229,29 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     for raw_repo in opts.repos {
         let repo = strip_trailing_slash(raw_repo)
         let root_key = "repo:$repo"
-        active_roots.insert(root_key.clone())
-        let repo_name = path_basename(repo)
-
-        // Code files (skipped when `--git-only` is set)
+        let repo_name = opts.repo_names.get(repo) ?? path_basename(repo)
+        let plan = if opts.git_only { Refresh {} } else { plans.remove(repo) ?? plan_refresh(repo, opts.db_path, repo_name, meta_map, opts.full) }
+        let force = opts.full || plan.renamed
         if !opts.git_only {
             let code_files: Vec<str> = []
-            scan_code_files(repo, repo, mut code_files)
+            if plan.incremental {
+                for fp in plan.paths {
+                    changed.insert(fp.clone())
+                    if safe_changed_file(repo, rel_path_of(repo, fp)) { code_files.push(fp.clone()) }
+                }
+            } else {
+                incremental = false
+                active_roots.insert(root_key.clone())
+                scan_code_files(repo, repo, mut code_files)
+            }
+            if (meta_map.get_view("last_indexed_sha:$repo") ?? "") != plan.head {
+                meta_updates.push(("last_indexed_sha:$repo", plan.head.clone()))
+            }
+            if (meta_map.get_view("repo_name:$repo") ?? "") != repo_name {
+                meta_updates.push(("repo_name:$repo", repo_name.clone()))
+            }
             for fp in move code_files {
                 files_scanned = files_scanned + 1u64
-                seen_paths.insert(fp.clone())
                 let st = match try std.sys.Fs.stat(fp) {
                     .Ok(s) => s,
                     .Err(_) => continue,
@@ -3895,12 +4259,14 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 let mtime_ns = st.modified.ns
                 let size = st.len.to_i64()
                 if existing_sources.get_view(fp) is .Some(prev) {
-                    if prev.mtime_ns == mtime_ns && prev.size == size {
+                    if !force && !plan.incremental && prev.mtime_ns == mtime_ns && prev.size == size {
+                        seen_paths.insert(fp.clone())
                         files_skipped = files_skipped + 1u64
                         continue
                     }
                 }
                 if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
+                    seen_paths.insert(fp.clone())
                     let rel = rel_path_of(repo, fp)
                     let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
                     let syms = if is_code_file(path_basename(fp)) {
@@ -3959,7 +4325,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         // Git commits (max_commits == 0 => unlimited full history + fast incremental <last_sha>..HEAD!)
         let git_source_key = "git:$repo"
         seen_paths.insert(git_source_key.clone())
-        let head_opt = read_git_head_fast(repo)
+        let head_opt: Option<str> = if !plan.head.is_empty() { .Some(plan.head.clone()) } else { read_git_head_fast(repo) }
         let meta_head_key = "git_head:$repo"
         let meta_max_key = "git_max:$repo"
         let max_str: str = ""
@@ -3971,7 +4337,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         let skip_git = false
         let try_incremental = false
         let prev_head_sha = ""
-        if prev_head_opt is .Some(prev_h) {
+        if !force && prev_head_opt is .Some(prev_h) {
             if prev_max_opt is .Some(prev_m) {
                 if head_opt is .Some(head_sha) {
                     if prev_h == head_sha && prev_m == max_str {
@@ -3998,7 +4364,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 }
             }
         } else {
-            let do_incremental = try_incremental && is_git_ancestor(repo, prev_head_sha)
+            let do_incremental = try_incremental && ((plan.incremental && (meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha))
+            if !do_incremental { incremental = false }
             let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
             if do_incremental {
                 argv.push("$prev_head_sha..HEAD")
@@ -4165,171 +4532,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         }
     }
 
-    // 1B. Todos & specs
-    for raw_tdir in opts.todos_dirs {
-        let tdir = strip_trailing_slash(raw_tdir)
-        let root_key = "todos:$tdir"
-        active_roots.insert(root_key.clone())
-        let repo_name = path_basename(tdir)
-        let discovered: Vec<DiscoveredTodoFile> = []
-        discover_todo_files(tdir, mut discovered)
-        for df in move discovered {
-            files_scanned = files_scanned + 1u64
-            seen_paths.insert(df.full_path.clone())
-            let st = match try std.sys.Fs.stat(df.full_path) {
-                .Ok(s) => s,
-                .Err(_) => continue,
-            }
-            let mtime_ns = st.modified.ns
-            let size = st.len.to_i64()
-            if existing_sources.get_view(df.full_path) is .Some(prev) {
-                if prev.mtime_ns == mtime_ns && prev.size == size {
-                    files_skipped = files_skipped + 1u64
-                    continue
-                }
-            }
-            // Allow up to 16 MB for large todo.md files
-            if read_text_bounded(df.full_path, 16_777_216u64) is .Some(txt) {
-                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
-                let parsed = match df.mode {
-                    "todo_md" => parse_todo_markdown(sf, txt, df.default_status),
-                    "tsv" => parse_todo_tsv(sf, txt),
-                    "json" => parse_todo_json(sf, txt),
-                    _ => parse_spec_markdown(sf, txt, df.default_status),
-                }
-                let todo_sigs: Vec<PendingSignal> = []
-                for it in parsed {
-                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
-                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
-                    for sg in move sgs {
-                        todo_sigs.push(move sg)
-                    }
-                }
-                updates.push(FileUpdate {
-                    source_path: df.full_path,
-                    root: root_key.clone(),
-                    kind: df.mode,
-                    mtime_ns,
-                    size,
-                    append_only: false,
-                    items: parsed,
-                    signals: todo_sigs,
-                })
-                files_indexed = files_indexed + 1u64
-            } else {
-                files_skipped = files_skipped + 1u64
-            }
-        }
-    }
-
-    // 1C. Decisions / lessons
-    for raw_dpath in opts.decisions_paths {
-        let dpath = strip_trailing_slash(raw_dpath)
-        let root_key = "decisions:$dpath"
-        active_roots.insert(root_key.clone())
-        let repo_name = path_basename(dpath)
-        let dfiles: Vec<str> = []
-        discover_decision_files(dpath, mut dfiles)
-        for fp in move dfiles {
-            files_scanned = files_scanned + 1u64
-            seen_paths.insert(fp.clone())
-            let st = match try std.sys.Fs.stat(fp) {
-                .Ok(s) => s,
-                .Err(_) => continue,
-            }
-            let mtime_ns = st.modified.ns
-            let size = st.len.to_i64()
-            if existing_sources.get_view(fp) is .Some(prev) {
-                if prev.mtime_ns == mtime_ns && prev.size == size {
-                    files_skipped = files_skipped + 1u64
-                    continue
-                }
-            }
-            if read_text_bounded(fp, 2_097_152u64) is .Some(txt) {
-                let rel = if fp == dpath { path_basename(fp) } else { rel_path_of(dpath, fp) }
-                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                let decs = parse_decisions_markdown(sf, txt)
-                let dec_sigs: Vec<PendingSignal> = []
-                for it in decs {
-                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
-                    for sg in move sgs {
-                        dec_sigs.push(move sg)
-                    }
-                }
-                updates.push(FileUpdate {
-                    source_path: fp,
-                    root: root_key.clone(),
-                    kind: "decision",
-                    mtime_ns,
-                    size,
-                    append_only: false,
-                    items: decs,
-                    signals: dec_sigs,
-                })
-                files_indexed = files_indexed + 1u64
-            } else {
-                files_skipped = files_skipped + 1u64
-            }
-        }
-    }
-
-    // 1D. Transcript / structured vetoes (`--vetoes PATH`: markdown or JSONL, read-only, secret-filtered)
-    for raw_vpath in opts.vetoes_paths {
-        let vpath = strip_trailing_slash(raw_vpath)
-        let root_key = "vetoes:$vpath"
-        active_roots.insert(root_key.clone())
-        let repo_name = path_basename(vpath)
-        let vfiles: Vec<str> = []
-        discover_veto_files(vpath, mut vfiles)
-        for fp in move vfiles {
-            files_scanned = files_scanned + 1u64
-            seen_paths.insert(fp.clone())
-            let st = match try std.sys.Fs.stat(fp) {
-                .Ok(s) => s,
-                .Err(_) => continue,
-            }
-            let mtime_ns = st.modified.ns
-            let size = st.len.to_i64()
-            if existing_sources.get_view(fp) is .Some(prev) {
-                if prev.mtime_ns == mtime_ns && prev.size == size {
-                    files_skipped = files_skipped + 1u64
-                    continue
-                }
-            }
-            if read_text_bounded(fp, 4_194_304u64) is .Some(txt) {
-                let rel = if fp == vpath { path_basename(fp) } else { rel_path_of(vpath, fp) }
-                let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                let is_jsonl = fp.ends_with(".jsonl") || fp.ends_with(".ndjson")
-                let vitems = if is_jsonl {
-                    parse_vetoes_jsonl(sf, txt)
-                } else {
-                    parse_vetoes_markdown(sf, txt)
-                }
-                let v_sigs: Vec<PendingSignal> = []
-                for it in vitems {
-                    let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
-                    for sg in move sgs {
-                        v_sigs.push(move sg)
-                    }
-                }
-                updates.push(FileUpdate {
-                    source_path: fp,
-                    root: root_key.clone(),
-                    kind: "veto",
-                    mtime_ns,
-                    size,
-                    append_only: false,
-                    items: vitems,
-                    signals: v_sigs,
-                })
-                files_indexed = files_indexed + 1u64
-            } else {
-                files_skipped = files_skipped + 1u64
-            }
-        }
-    }
+    let files_reindexed = files_indexed
+    collect_documents(opts, existing_sources, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
 
     // 1E. Structured JSONL memory ingest (`--jsonl PATH` or `--jsonl -` stdin)
     if (try collect_jsonl_updates(
@@ -4351,7 +4555,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         let existing_keys = existing_sources.keys_view()
         for ek in existing_keys {
             if existing_sources.get_view(ek) is .Some(meta) {
-                if active_roots.contains(meta.root) && !seen_paths.contains(ek) {
+                if (active_roots.contains(meta.root) || changed.contains(ek)) && !seen_paths.contains(ek) {
                     to_remove.push(ek.clone())
                 }
             }
@@ -4359,122 +4563,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     }
     files_removed = to_remove.len()
 
-    // Stage 2: Flush any remaining buffered updates, apply removals/terms/meta, and build deferred cold indexes!
-    let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
-    let base_docs = meta_u64(meta_map, "total_docs")
-    let base_sum_dl = meta_u64(meta_map, "sum_dl")
-    let base_postings = meta_u64(meta_map, "count_postings")
-    let base_terms = meta_u64(meta_map, "count_terms")
-    let base_todos = meta_u64(meta_map, "count_todos")
-    let base_specs = meta_u64(meta_map, "count_specs")
-    let base_commits = meta_u64(meta_map, "count_commits")
-    let base_symbols = meta_u64(meta_map, "count_symbols")
-    let base_decisions = meta_u64(meta_map, "count_decisions")
-
-    let fresh_meta = meta_map
-    if did_mutate {
-        let db = match move db_opt {
-            .Some(d) => d,
-            .None => {
-                let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
-                deferred_indexes = di
-                d
-            }
-        }
-        defer db.close()
-
-        if !updates.is_empty() {
-            let tail_batch = move updates
-            updates = []
-            let flushed = match try write_updates_chunk(mut db, move tail_batch, existing_sources, mut delta) {
-                .Ok(n) => n,
-                .Err(e) => fail BrainError.Db(e),
-            }
-            items_added = items_added + flushed
-        }
-
-        if deferred_indexes {
-            if (try create_secondary_indexes(mut db)) is .Err(e) {
-                fail BrainError.Db(e)
-            }
-            if (try db.exec("PRAGMA synchronous=NORMAL;")) is .Err(_) {
-                ()
-            }
-        }
-
-        let fin_res = try {
-            db.transaction_immediate(|mut d| {
-                for rm_path in to_remove {
-                    delete_source_tree(mut d, rm_path, mut delta)?
-                }
-
-                for mu in move meta_updates {
-                    let (mk, mv) = move mu
-                    set_meta(mut d, mk, mv)?
-                }
-
-                // Incrementally update `terms` DF table & cached corpus stats (0 full table scans!)
-                let terms_delta = apply_term_deltas(mut d, delta, is_cold_db)?
-
-                let total_docs = clamp_add_u64(if is_cold_db { 0u64 } else { base_docs }, delta.docs)
-                let sum_dl = clamp_add_u64(if is_cold_db { 0u64 } else { base_sum_dl }, delta.dl)
-                let avg_dl_x100 = if total_docs > 0u64 { (sum_dl * 100u64) / total_docs } else { 1000u64 }
-                let post_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_postings }, delta.postings)
-                let term_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_terms }, terms_delta)
-                let todos_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_todos }, delta.todos)
-                let specs_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_specs }, delta.specs)
-                let commits_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_commits }, delta.commits)
-                let symbols_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_symbols }, delta.symbols)
-                let decisions_cnt = clamp_add_u64(if is_cold_db { 0u64 } else { base_decisions }, delta.decisions)
-
-                let td_s: str = ""
-                std.text.push_u64(mut td_s, total_docs)
-                let sdl_s: str = ""
-                std.text.push_u64(mut sdl_s, sum_dl)
-                let avg_s: str = ""
-                std.text.push_u64(mut avg_s, avg_dl_x100)
-                let ps: str = ""
-                std.text.push_u64(mut ps, post_cnt)
-                let ts: str = ""
-                std.text.push_u64(mut ts, term_cnt)
-                let tds: str = ""
-                std.text.push_u64(mut tds, todos_cnt)
-                let sps: str = ""
-                std.text.push_u64(mut sps, specs_cnt)
-                let cms: str = ""
-                std.text.push_u64(mut cms, commits_cnt)
-                let sys: str = ""
-                std.text.push_u64(mut sys, symbols_cnt)
-                let dcs: str = ""
-                std.text.push_u64(mut dcs, decisions_cnt)
-
-                set_meta(mut d, "total_docs", td_s)?
-                set_meta(mut d, "sum_dl", sdl_s)?
-                set_meta(mut d, "avg_dl_x100", avg_s)?
-                set_meta(mut d, "count_postings", ps)?
-                set_meta(mut d, "count_terms", ts)?
-                set_meta(mut d, "count_todos", tds)?
-                set_meta(mut d, "count_specs", sps)?
-                set_meta(mut d, "count_commits", cms)?
-                set_meta(mut d, "count_symbols", sys)?
-                set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "5")?
-                refresh_repo_bounds_meta(mut d)?
-                0u64
-            })?
-        }
-        if fin_res is .Err(e) {
-            fail BrainError.Db(e)
-        }
-
-        let _ckp = passive_wal_checkpoint(mut db)
-        fresh_meta = match try load_meta_map(mut db) {
-            .Ok(m) => m,
-            .Err(e) => fail BrainError.Db(e),
-        }
-    } else {
-        close_db_opt(move db_opt)
-    }
+    let fresh_meta = finish_index(opts, need_schema_init, is_cold_db, chunks_flushed, deferred_indexes, move db_opt,
+        move updates, existing_sources, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
     let total_terms = meta_u64(fresh_meta, "count_terms")
@@ -4487,6 +4577,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     let elapsed_ns = std.perf.now_ns() - t0
     IndexStats {
         db_path: opts.db_path.clone(),
+        incremental,
+        files_reindexed,
         files_scanned,
         files_skipped,
         files_indexed,

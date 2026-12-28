@@ -1,0 +1,81 @@
+namespace bbrain
+
+@derive(std.Json)
+struct WorkspaceRepo {
+    path: str,
+    name: str = "",
+}
+
+@derive(std.Json)
+struct Workspace {
+    repos: Vec<WorkspaceRepo> = [],
+    jsonl: Vec<str> = [],
+}
+
+// The supported TOML subset uses [[repos]], one quoted value per line,
+// and a single-line array of quoted JSONL paths.
+fn workspace_toml(text: str) -> Workspace fails { BrainError } {
+    let conf = Workspace {}
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line == "[[repos]]" {
+            conf.repos.push(WorkspaceRepo { path: "" })
+            continue
+        }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { fail BrainError.Usage("expected a workspace assignment") }
+        let key = line[0u64..eq].trim()
+        let value = line[eq + 1u64..line.len()].trim()
+        if key == "jsonl" {
+            conf.jsonl = match try std.json.decode<Vec<str>>(value) {
+                .Ok(paths) => paths,
+                .Err(_) => fail BrainError.Usage("expected jsonl array"),
+            }
+            continue
+        }
+        if conf.repos.is_empty() { fail BrainError.Usage("expected [[repos]]") }
+        let v = match try std.json.decode<str>(value) {
+            .Ok(s) => s,
+            .Err(_) => fail BrainError.Usage("expected quoted workspace string"),
+        }
+        let i = conf.repos.len() - 1u64
+        match key {
+            "name" => conf.repos[i].name = move v,
+            "path" => conf.repos[i].path = move v,
+            _ => fail BrainError.Usage("unknown workspace key $key"),
+        }
+    }
+    conf
+}
+
+fn workspace_path(dir: str, raw: str) -> str needs { std.sys.Env } fails { BrainError } {
+    if raw.trim().is_empty() { fail BrainError.Usage("empty workspace path") }
+    let p = expand_tilde_path(raw)
+    if p.starts_with("/") || p == "-" { p } else { std.path.join(dir, p) }
+}
+
+pub fn load_workspace(raw: str, mut repos: Vec<str>, mut names: Map<str, str>, mut jsonl: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs } fails { BrainError } {
+    let path = expand_tilde_path(raw)
+    let dir = std.path.parent(path) ?? "."
+    let text = match read_text_opt(path) {
+        .Some(s) => s,
+        .None => fail BrainError.Usage("cannot read workspace config"),
+    }
+    let conf = if text.trim().starts_with("{") {
+        match try std.json.decode<Workspace>(text) {
+            .Ok(c) => c,
+            .Err(_) => fail BrainError.Usage("invalid workspace JSON"),
+        }
+    } else { workspace_toml(text)? }
+    if conf.repos.is_empty() { fail BrainError.Usage("workspace requires repos") }
+    for entry in conf.repos {
+        let repo = workspace_path(dir, entry.path)?
+        let root = std.sys.Fs.resolve(repo) ?? ""
+        if root.is_empty() { fail BrainError.Usage("workspace repo unavailable: $repo") }
+        if !entry.name.trim().is_empty() { names.insert(root.clone(), entry.name.trim()) }
+        if !repos.contains(root) { repos.push(move root) }
+    }
+    for jp in conf.jsonl { jsonl.push(workspace_path(dir, jp)?) }
+}

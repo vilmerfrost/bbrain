@@ -392,6 +392,7 @@ pub fn run_torture_check() -> TortureReport needs { std.os.Libc, std.sys.Env, st
     check_watch_and_history(root, mut cases)?
     check_compound_and_ingest(root, mut cases)?
     check_deleted_commit(root, mut cases)?
+    check_workspace_refresh(root, mut cases)?
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64
@@ -1035,6 +1036,74 @@ fn check_deleted_commit(root: str, mut cases: Vec<TortureCaseResult>) needs { st
         && contains_live_status(gone.already_built, "deleted from HEAD")
     check_case(mut cases, "deleted_commit_without_revert", ok,
         "live=${live.status}, after git rm=${gone.status}, symbols=${stats.symbols_count}")
+}
+
+fn check_workspace_refresh(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { BrainError } {
+    let a = std.path.join(root, "first")
+    let b = std.path.join(root, "second")
+    for repo in [a.clone(), b.clone()] {
+        make_fixture_dir(repo)?
+        run_git_cmd(repo, ["init", "-q"])?
+        run_git_cmd(repo, ["config", "user.email", "test@example.invalid"])?
+        run_git_cmd(repo, ["config", "user.name", "Test Fixture"])?
+        write_fixture_file(std.path.join(repo, "feature.py"), "def quartz_widget():\n    pass\n")?
+        if repo == a {
+            for i in 0u64..600u64 {
+                write_fixture_file(std.path.join(repo, "file$i.py"), "def unchanged_$i():\n    pass\n")?
+            }
+            write_fixture_file(std.path.join(repo, "old.py"), "def vanished_signal():\n    pass\n")?
+        }
+        run_git_cmd(repo, ["add", "."])?
+        run_git_cmd(repo, ["commit", "-qm", "initial"])?
+    }
+    let toml = std.path.join(root, "workspace.toml")
+    let json = std.path.join(root, "workspace.json")
+    write_fixture_file(toml, "jsonl = [\"memory.jsonl\"]\n[[repos]]\npath = \"first\"\nname = \"alpha\"\n[[repos]]\npath = \"second\"\nname = \"beta\"\n")?
+    write_fixture_file(json, r#"{"repos":[{"path":"first","name":"alpha"},{"path":"second","name":"beta"}],"jsonl":["memory.jsonl"]}"#)?
+    write_fixture_file(std.path.join(root, "memory.jsonl"),
+        "{\"id\":\"W1\",\"kind\":\"trap\",\"title\":\"quartz_widget auroragap\"}\n{\"id\":\"W2\",\"kind\":\"veto\",\"title\":\"quartz_widget auroragap\"}\n")?
+    let ok = true
+    let detail = ""
+    for config in [toml.clone(), json.clone()] {
+        let opts = IndexOptions { db_path: "$config.db", repos: [], todos_dirs: [], decisions_paths: [] }
+        load_workspace(config, mut opts.repos, mut opts.repo_names, mut opts.jsonl_paths)?
+        let cold = run_index(opts)?
+        let q = QueryOptions { db_path: opts.db_path.clone(), query: "quartz_widget", have_clauses: [], want_clauses: [], max_results: 8, budget_lines: 0 }
+        let live = run_query(q)?
+        q.repo_filter = "beta"
+        let scoped = run_query(q)?
+        q.repo_filter = ""
+        q.max_results = 1
+        q.query = "auroragap"
+        let gap = run_query(q)?
+        ok = ok && live.status == "ALREADY_BUILT" && live.already_built.len() == 2 && live.warnings.len() == 2
+            && scoped.already_built.len() == 1 && scoped.already_built[0].repo == "beta"
+            && gap.status == "GAP" && gap.warnings.len() == 2 && gap.warnings[0].kind != gap.warnings[1].kind
+        detail.push("live=${live.status}/${live.already_built.len()}, scoped=${scoped.already_built.len()}, warnings=${live.warnings.len()}/${gap.warnings.len()}(${gap.status}) ")
+        if config == toml {
+            opts.jsonl_paths = []
+            opts.repos = [opts.repos[0].clone()]
+            for i in 0u64..5u64 {
+                write_fixture_file(std.path.join(a, "file$i.py"), "def refreshed_$i():\n    pass\n")?
+            }
+            run_git_cmd(a, ["commit", "-qam", "update five"])?
+            let inc = run_index(opts)?
+            let warm = run_index(opts)?
+            run_git_cmd(a, ["rm", "-q", "old.py"])?
+            run_git_cmd(a, ["commit", "-qm", "delete one"])?
+            let gone = run_index(opts)?
+            opts.full = true
+            let full = run_index(opts)?
+            ok = ok && !cold.incremental && inc.incremental && inc.files_reindexed == 5 && inc.files_scanned == 5
+                && inc.git_repos_incremental == 1 && inc.commits_count == cold.commits_count + 1
+                && inc.elapsed_ms < 5000.0 && warm.incremental && warm.files_scanned == 0
+                && gone.files_removed == 1 && gone.symbols_count + 1 == cold.symbols_count
+                && !full.incremental && full.files_reindexed == 601 && full.total_items == gone.total_items
+            detail.push("incremental=${inc.incremental} files=${inc.files_reindexed} ms=${inc.elapsed_ms} warm_ms=${warm.elapsed_ms} full_ms=${full.elapsed_ms} removed=${gone.files_removed} ")
+        }
+    }
+    check_case(mut cases, "workspace_watermark_and_warnings", ok, detail)
 }
 
 pub fn format_torture_report(rep: TortureReport) -> str {
