@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/vilmerfrost/bbrain.svg)](https://bloodpkg.org/pkg/vilmerfrost/bbrain/)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
   <img src="logo/wordmark-light.svg" alt="bbrain" height="56">
