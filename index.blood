@@ -4190,8 +4190,42 @@ fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.F
     .None
 }
 
-fn is_git_ancestor(repo: str, old_sha: str) -> bool needs { std.sys.Process } {
-    let argv: Vec<str> = ["git", "-C", repo.clone(), "merge-base", "--is-ancestor", old_sha.clone(), "HEAD"]
+// Only pass a full object ID from the ref files as a revision. Let Git resolve
+// other ref layouts and return no cursor for an unborn branch.
+fn history_head(repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if read_git_head_fast(repo) is .Some(sha) {
+        if sha.len() == 40 || sha.len() == 64 {
+            let valid = for i in 0u64..sha.len() {
+                let c = lower_byte(sha.byte(i))
+                if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { break false }
+            } else { true }
+            if valid { return .Some(sha) }
+        }
+    }
+    if git_text(["git", "-C", repo.clone(), "rev-parse", "--verify", "HEAD^{commit}"]) is .Some(raw) {
+        return .Some(raw.trim())
+    }
+    .None
+}
+
+// Index and watch publish this exact upper bound. A concurrent commit belongs to the next pass.
+fn history_log(repo: str, base: str, head: str, limit: u64) -> Option<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
+    if limit > 0 {
+        argv.push("-n")
+        argv.push("$limit")
+    }
+    argv.push("--reverse")
+    argv.push("--no-renames")
+    argv.push("--name-status")
+    argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s%n===BBRAIN_BODY===%n%b%n===BBRAIN_FILES===")
+    argv.push(if base.is_empty() { head.clone() } else { "$base..$head" })
+    argv.push("--")
+    git_text(argv)
+}
+
+fn is_git_ancestor(repo: str, old_sha: str, head: str) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = ["git", "-C", repo.clone(), "merge-base", "--is-ancestor", old_sha.clone(), head.clone()]
     let cmd = std.sys.argv_command(argv)
     try {
         let _ = std.sys.Process.run(cmd)?
@@ -5287,10 +5321,12 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
             }
         }
 
-        // Git commits (max_commits == 0 => unlimited full history + fast incremental <last_sha>..HEAD!)
+        // Resolve once, even for full or capped history.
         let git_source_key = "git:$repo"
         seen_paths.insert(git_source_key.clone())
-        let head_opt: Option<str> = if !plan.head.is_empty() { .Some(plan.head.clone()) } else { read_git_head_fast(repo) }
+        let head_sha = if !plan.head.is_empty() { plan.head.clone() } else {
+            match history_head(repo) { .Some(h) => h, .None => continue }
+        }
         let meta_head_key = "git_head:$repo"
         let meta_max_key = "git_max:$repo"
         let max_str: str = ""
@@ -5304,13 +5340,11 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         let prev_head_sha = ""
         if !force && prev_head_opt is .Some(prev_h) {
             if prev_max_opt is .Some(prev_m) {
-                if head_opt is .Some(head_sha) {
-                    if prev_h == head_sha && prev_m == max_str {
-                        skip_git = true
-                    } else if opts.max_commits == 0u64 && prev_m == "0" && prev_h.len() >= 12u64 && existing_sources.contains(git_source_key) {
-                        try_incremental = true
-                        prev_head_sha = prev_h.to_owned()
-                    }
+                if prev_h == head_sha && prev_m == max_str {
+                    skip_git = true
+                } else if opts.max_commits == 0u64 && prev_m == "0" && prev_h.len() >= 12u64 && existing_sources.contains(git_source_key) {
+                    try_incremental = true
+                    prev_head_sha = prev_h.to_owned()
                 }
             }
         }
@@ -5318,28 +5352,10 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         if skip_git {
             git_skipped = git_skipped + 1u64
         } else {
-            let do_incremental = try_incremental && ((plan.incremental && (meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha))
+            let do_incremental = try_incremental && ((plan.incremental && (meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha, head_sha))
             if !do_incremental { incremental = false }
-            let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
-            if do_incremental {
-                argv.push("$prev_head_sha..HEAD")
-            } else if opts.max_commits > 0u64 {
-                argv.push("-n")
-                argv.push(max_str.clone())
-            }
-            argv.push("--reverse")
-            argv.push("--no-renames")
-            argv.push("--name-status")
-            argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s%n===BBRAIN_BODY===%n%b%n===BBRAIN_FILES===")
-
-            let cmd = std.sys.argv_command(argv)
-            cmd.stdout = std.sys.Stream.Capture
-            let run_opt: Option<std.sys.Output> = try {
-                .Some(std.sys.Process.run(cmd)?)
-            } catch {
-                std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
-            }
-            if run_opt is .Some(out) {
+            let base = if do_incremental { prev_head_sha } else { "" }
+            if history_log(repo, base, head_sha, opts.max_commits) is .Some(log_text) {
                 let meta_seq_key = "git_seq:$repo"
                 let base_seq: i64 = if do_incremental {
                     meta_u64(meta_map, meta_seq_key).to_i64()
@@ -5370,16 +5386,14 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                 // Zero-copy streaming over `--reverse` git log stdout in 8,000-commit chunks (slashes RAM by ~500 MB on 174k commits!)
                 let cur_seq = base_seq
                 let parsed_count: u64 = 0u64
-                let newest_sha = "none"
                 let first_git_chunk = true
                 let chunk_items: Vec<PendingItem> = []
                 let chunk_sigs: Vec<PendingSignal> = []
                 let pos: u64 = 0u64
-                while next_git_commit_from_stdout(out.stdout, pos) is .Some((commit, next_pos)) {
+                while next_git_commit_from_stdout(log_text, pos) is .Some((commit, next_pos)) {
                     pos = next_pos
                     cur_seq = cur_seq + 1
                     parsed_count = parsed_count + 1u64
-                    newest_sha = commit.short_sha.clone()
                     process_git_commit_entry(
                         repo_name,
                         git_source_key,
@@ -5432,13 +5446,9 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                     })
                 }
 
-                let new_head = match head_opt {
-                    .Some(h) => h,
-                    .None => newest_sha,
-                }
                 let seq_str: str = ""
                 std.text.push_i64(mut seq_str, cur_seq)
-                meta_updates.push((meta_head_key, new_head))
+                meta_updates.push((meta_head_key, head_sha))
                 meta_updates.push((meta_max_key, max_str))
                 meta_updates.push((meta_seq_key, seq_str))
                 git_refreshed = git_refreshed + 1u64
@@ -5764,10 +5774,10 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
         }
     }
 
-    // Check dirty git repos for new commits via fast `<last_sha>..HEAD` incremental git log
+    // Pin each dirty repository independently for the whole batch.
     for raw_repo in dirty_git_repos {
         let repo = strip_trailing_slash(raw_repo)
-        let head_opt = read_git_head_fast(repo)
+        let head_opt = history_head(repo)
         let meta_head_key = "git_head:$repo"
         let meta_seq_key = "git_seq:$repo"
         let prev_head = meta_map.get_view(meta_head_key) ?? ""
@@ -5775,23 +5785,9 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
             if head_sha != prev_head {
                 let repo_name = meta_map.get("repo_name:$repo") ?? path_basename(repo)
                 let git_source_key = "git:$repo"
-                let do_inc = prev_head.len() >= 12u64 && is_git_ancestor(repo, prev_head)
-                let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
-                if do_inc {
-                    argv.push("$prev_head..HEAD")
-                }
-                argv.push("--reverse")
-                argv.push("--no-renames")
-                argv.push("--name-status")
-                argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s%n===BBRAIN_BODY===%n%b%n===BBRAIN_FILES===")
-                let cmd = std.sys.argv_command(argv)
-                cmd.stdout = std.sys.Stream.Capture
-                let run_opt: Option<std.sys.Output> = try {
-                    .Some(std.sys.Process.run(cmd)?)
-                } catch {
-                    std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
-                }
-                if run_opt is .Some(out) {
+                let do_inc = prev_head.len() >= 12u64 && is_git_ancestor(repo, prev_head, head_sha)
+                let base = if do_inc { prev_head.to_owned() } else { "" }
+                if history_log(repo, base, head_sha, 0) is .Some(log_text) {
                     let base_seq: i64 = if do_inc { meta_u64(meta_map, meta_seq_key).to_i64() } else { 0 }
                     let prior_revs: Vec<PriorRevertInfo> = if do_inc {
                         match try load_prior_reverts_for_source(mut db, git_source_key) {
@@ -5804,7 +5800,7 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
                     let (c_items, c_sigs, next_seq) = parse_git_log_output(
                         repo_name,
                         git_source_key,
-                        out.stdout,
+                        log_text,
                         base_seq,
                         move prior_revs,
                     )

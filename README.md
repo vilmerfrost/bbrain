@@ -85,6 +85,8 @@ JSON accepts the same fields, for example `{"repos":[{"path":"packages/api","nam
 
 A clean, attached Git checkout records its source SHA separately from the commit cursor in the database. A repeat index skips the walk at the same SHA. A fast-forward refresh reads the changed paths and new commits and retires deleted symbols. Dirty, detached and rewritten trees fall back to a walk. Use `--full` to reparse all sources and rebuild history for the selected repos. With a nonzero `--max-commits`, a changed history window is rebuilt. Index JSON reports `incremental` and `files_reindexed` for source files. JSONL inputs are upserted separately.
 
+Each index pass and watch batch reads history through the exact commit it records. Commits that arrive later are picked up on the next pass. An unborn branch has no commit cursor. If an older index already contains duplicate commits, run `bbrain index --full` with the same sources to rebuild it.
+
 Query JSON always has a top-level `warnings` array. A `verify_fix` warning takes one slot when needed. Matching trap, veto, hold and regression entries follow in score order. Each indexed warning must match every query word or pass the same relevance bar as decisions. The cap is `--max` with a minimum of 10. `warnings_omitted` counts the rest. The array survives `GAP` and `ALREADY_BUILT`. Supply records with `--jsonl`, `--vetoes` or `--decisions`. A warning alone does not establish that a feature shipped.
 
 ## Search benchmarks

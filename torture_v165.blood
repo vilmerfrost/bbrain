@@ -181,9 +181,68 @@ priv fn check_checkout_switch(root: str, mut cases: Vec<TortureCaseResult>)
         "switched=$switched packed=$packed stale=$stale restored=${restored.total_items} explicit=${both.commits_count} ghost=${ghost.status} auto=${refreshed.contains("ALREADY_BUILT")}")
 }
 
+// In the CLI suite, advance the fixture immediately before every log. The
+// startup commit wakes the live watcher, whose own log races another commit.
+priv fn check_history_cursor(root: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "cursor")?
+    let db = "$root/cursor.db"
+    let bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail BrainError.Io(e) }
+    let shim = "$root/git"
+    write_fixture_file(shim, r#"#!/bin/sh
+set -eu
+export PATH="$ORIGINAL_PATH"
+if [ "${3-}" = log ] && [ "$2" = "$FIXTURE" ]; then
+    git -C "$2" commit --allow-empty -qm concurrent
+fi
+exec git "$@"
+"#)?
+    if git_text(["chmod", "+x", shim]).is_none() { return false }
+    run_git_cmd(repo, ["commit", "--allow-empty", "-qm", "Initial"])?
+    // Full, incremental, two live watch runs (startup + one event each), catch-up and no-op.
+    for expected in [1u64, 2u64, 4u64, 6u64, 7u64, 7u64] {
+        let args: Vec<str> = []
+        if expected < 7 {
+            args = ["sh", "-c", r#"export ORIGINAL_PATH="$PATH" FIXTURE="$1"
+export PATH="$2:$PATH"
+shift 2
+exec "$@""#, "race", repo.clone(), root.clone()]
+        }
+        args.push(bin.clone())
+        if expected == 4 || expected == 6 {
+            args.push("watch")
+            args.push("--debounce-ms")
+            args.push("30")
+            args.push("--max-cycles")
+            args.push("1")
+        } else { args.push("index") }
+        args.push("--repo")
+        args.push(repo.clone())
+        args.push("--db")
+        args.push(db.clone())
+        let cmd = std.sys.argv_command(args)
+        cmd.timeout_ns = 10_000_000_000
+        let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if output.is_none() { return false }
+        let target = if expected < 7 { "HEAD^" } else { "HEAD" }
+        let sha = git_text(["git", "-C", repo.clone(), "rev-parse", target.clone()]) ?? ""
+        let n = git_text(["git", "-C", repo.clone(), "rev-list", "--count", target]) ?? ""
+        let reader = match try open_db_ro(db) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+        defer reader.close()
+        let meta = match try load_meta_map(mut reader) { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }
+        if n.trim() != "$expected" || (meta.get_view("git_head:$repo") ?? "") != sha.trim() ||
+            meta_u64(meta, "count_commits") != expected || (source_count(mut reader, "git:$repo") ?? 0) != expected.to_i64() ||
+            (count_query_u64(mut reader, "SELECT COUNT(*) FROM items WHERE kind='commit'") ?? 0) != expected ||
+            (count_query_u64(mut reader, "SELECT COUNT(DISTINCT ref_id) FROM items WHERE kind='commit'") ?? 0) != expected ||
+            (count_query_u64(mut reader, "SELECT COUNT(*) FROM items") ?? 0) != meta_u64(meta, "total_docs") { return false }
+    }
+    true
+}
+
 // #42 and #43. Drive actual watch classification, then reuse the writer across commits.
 priv fn check_watch_workspace(root: str, mut cases: Vec<TortureCaseResult>)
-    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let pinned = !std.os.args().contains("torture-check") || check_history_cursor(root)?
     let a = fixture_repo(root, "cobalt")?
     let b = fixture_repo(root, "silver")?
     let db = "$root/workspaces.db"
@@ -212,9 +271,9 @@ priv fn check_watch_workspace(root: str, mut cases: Vec<TortureCaseResult>)
     let updated = run_query(fixture_query(db, "giraffe bootstrapper"))?
     let status = run_status(db, "", 0)?
     check_case(mut cases, "v165_watch_markdown_and_workspace_counts",
-        first.files_updated == 2 && count == 3 && status.commits_count == 4 && !status.stale &&
+        pinned && first.files_updated == 2 && count == 3 && status.commits_count == 4 && !status.stale &&
         changed.stale && !untouched.stale && cards && updated.status == "ALREADY_BUILT" && status.as_of_sha.contains("silver@"),
-        "files=${first.files_updated} count=$count sha=${status.as_of_sha} cards=$cards stale=${status.stale} docs=${updated.status}")
+        "pinned=$pinned files=${first.files_updated} count=$count sha=${status.as_of_sha} cards=$cards stale=${status.stale} docs=${updated.status}")
 
     let errors = true
     for tool in ["bbrain_query", "bbrain_dupes"] {

@@ -76,7 +76,7 @@ The offline suite covers 44 cases.
 6. **Index lifecycle and agent output**
    - #40 interrupts a cold build and races queries and refreshes.
    - #41 checks linked worktrees, packed refs, stale MCP refresh and deleted branches.
-   - #42 checks watched Markdown, scripts, running commit totals, filtered freshness and stale cards.
+   - #42 checks watched Markdown, scripts, running commit totals, filtered freshness and stale cards. The CLI suite advances Git just before full, incremental and live watch history reads. It compares unique commit rows and stored counts with Git at each recorded SHA, then checks catch-up and no-op passes.
    - #43 checks MCP filter errors, compact cards and matching repository SHAs.
    - #44 checks ignored files, redaction, searchable words and block comments.
 
