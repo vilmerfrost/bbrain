@@ -172,7 +172,10 @@ pub fn is_gap_exempt_word(tok: str) -> bool {
         | "purely" | "another" | "speak" | "exact" | "perform" | "avoid" | "detect"
         | "require" | "main" | "always" | "silently" | "explicit" | "boundary"
         | "caller" | "leave" | "execution"
-        | "recursion" | "find" | "affect" => true,
+        | "recursion" | "find" | "affect" | "located" | "approach" | "organized"
+        | "explicitly" | "prohibited" | "defined" | "mapped" | "condition" | "scoping"
+        | "inspection" | "restricted" | "address" | "containment" | "shelling"
+        | "in_process" | "rejection" | "bounded" | "eviction" | "evict" | "extracted" => true,
         _ => false,
     }
 }
@@ -207,6 +210,7 @@ fn is_atomic_tech_token(low: str) -> bool {
 fn normalize_morph(tok: str) -> str {
     match tok {
         "hidden" | "hiding" | "hides" => "hide",
+        "archived" | "archiving" => "archive",
         "written" | "writing" | "writes" | "wrote" => "write",
         "ran" | "running" | "runs" => "run",
         "found" | "finding" | "finds" => "find",
@@ -441,6 +445,24 @@ fn is_token_boundary_before(text: str, pos: u64) -> bool {
     !is_ident_byte(prev) && prev != 47u8 && prev != 46u8
 }
 
+// Commas require thousands groups. Underscores alone allow arbitrary groups.
+fn grouped_integer_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && is_ascii_digit(text.byte(i)) { i = i + 1 }
+    let grouped = false
+    let comma = false
+    let triples = true
+    while i + 1 < text.len() && (text.byte(i) == 44 || text.byte(i) == 95) && is_ascii_digit(text.byte(i + 1)) {
+        comma = comma || text.byte(i) == 44
+        let next = i + 1
+        i = next
+        while i < text.len() && is_ascii_digit(text.byte(i)) { i = i + 1 }
+        triples = triples && i - next == 3
+        grouped = true
+    }
+    if grouped && (!comma || triples) && (i == text.len() || !is_ident_byte(text.byte(i))) { i } else { start }
+}
+
 fn match_ipv4_at(text: str, pos: u64) -> Option<u64> {
     let n = text.len()
     if !is_ascii_digit(text.byte(pos)) { return .None }
@@ -565,6 +587,19 @@ priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool
 
         // 4. Dotted-quad IPv4 literal (`0.0.0.0`, `127.0.0.1`)
         if is_ascii_digit(b) && is_token_boundary_before(text, i) {
+            let end = grouped_integer_end(text, i)
+            if end > i {
+                let raw = text[i..end].clone()
+                out.push(raw.replace(",", "").replace("_", ""))
+                // Parts assist ranking but never veto the equivalent plain integer.
+                if raw.contains("_") && !split_compounds { out.push(raw.clone()) }
+                for part in raw.replace(",", "_").split("_") {
+                    if split_compounds { push_norm_token(mut boosts, part, filter_scaffold) }
+                    else { push_norm_token(mut out, part, filter_scaffold) }
+                }
+                i = end
+                continue
+            }
             if match_ipv4_at(text, i) is .Some(end_ip) {
                 let ip: view str = text[i..end_ip]
                 out.push(ip.to_owned())
@@ -1088,10 +1123,23 @@ fn match_sep_at_ex(lower: str, pos: u64) -> (str, u64, bool) {
 
 /// Find the end of the immediate RHS segment (stopping at the NEXT separator!) so
 /// `is_noun_list_context_ex` never misjudges `"inspections and MCP calls while keeping..."` as a 7-word RHS!
+fn after_parentheses(s: str, start: u64) -> u64 {
+    let depth = 1u64
+    for i in (start + 1)..s.len() {
+        if s.byte(i) == 40 { depth = depth + 1 }
+        if s.byte(i) == 41 {
+            depth = depth - 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    s.len()
+}
+
 fn next_sep_pos_in(lower: str, from: u64) -> u64 {
     let n = lower.len()
     let k = from
     while k < n {
+        if lower.byte(k) == 40 { k = after_parentheses(lower, k); continue }
         let (_, slen, _) = match_sep_at_ex(lower, k)
         if slen > 0u64 { return k }
         k = k + 1u64
@@ -1171,6 +1219,7 @@ pub fn split_clauses(query: str) -> Vec<ClauseInput> {
     let i: u64 = 0u64
     let had_prior_comma = false
     while i < n {
+        if lower.byte(i) == 40 { i = after_parentheses(lower, i); continue }
         let (sep, sep_len, is_hard) = match_sep_at_ex(lower, i)
         if sep_len > 0u64 {
             let lhs_v: view str = trimmed[start..i]

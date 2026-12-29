@@ -642,6 +642,13 @@ fn fetch_item_by_id(
         let line = st_item.column(9u32)?.as_i64() ?? 0
         let status = st_item.column(10u32)?.as_str() ?? ""
         let extra = st_item.column(11u32)?.as_str() ?? ""
+        if kind_code == KIND_SYMBOL {
+            let source = st_item.column(12u32)?.as_str() ?? ""
+            if source.starts_with("/") && !(std.sys.Fs.exists(source) ?? true) {
+                st_item.reset(mut db)?
+                return .None
+            }
+        }
         res = .Some(RawItemRow {
             id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra,
         })
@@ -1060,6 +1067,14 @@ fn pick_best_commit_path(item_path: str, summary: str, q_tokens: Vec<str>) -> st
     best
 }
 
+fn asks_about_tests(tokens: Vec<str>) -> bool {
+    tokens.contains("test") || tokens.contains("torture") || tokens.contains("bench")
+}
+
+fn can_back_query(path: str, extra: str, tokens: Vec<str>) -> bool {
+    asks_about_tests(tokens) || (!extra.starts_with("test|") && !is_test_path(path))
+}
+
 fn cross_link_commit_live_symbol(
     mut db: bsqlite.Database,
     repo_scope: RepoScope,
@@ -1075,7 +1090,7 @@ fn cross_link_commit_live_symbol(
     let code_paths: Vec<str> = []
     let seen_p: Set<str> = Set.new()
     for p in commit_paths {
-        if path_code_priority(p) >= 3 && seen_p.insert(p.clone()) {
+        if path_code_priority(p) >= 3 && can_back_query(p, "", q_tokens) && seen_p.insert(p.clone()) {
             code_paths.push(p.clone())
         }
     }
@@ -1132,6 +1147,7 @@ fn cross_link_commit_live_symbol(
                 let line = st_sym.column(9u32)?.as_i64() ?? 0
                 let status = st_sym.column(10u32)?.as_str() ?? ""
                 let extra = st_sym.column(11u32)?.as_str() ?? ""
+                if !can_back_query(path, extra, q_tokens) { continue }
 
                 let cand = ScoredItem {
                     id,
@@ -1317,7 +1333,9 @@ fn resolve_item_live_status(
     if item.kind_code == KIND_SYMBOL {
         return ("shipped & ON", "live symbol at ${item.path}:${item.line}")
     }
-    if has_live_symbol {
+    // Clause-wide evidence cannot establish that a particular commit's
+    // files survived. Commit callers verify the selected path separately.
+    if has_live_symbol && item.kind_code != KIND_COMMIT {
         return ("shipped & ON", "backed by live code symbol")
     }
     ("merged on main / adoption unknown", "no live code symbol verified in current tree")
@@ -1644,7 +1662,7 @@ priv fn add_boost_postings(
 
 fn doc_authority_multiplier(path: str, title: str, extra: str, tokens: Vec<str>, intent: str, is_stack: bool) -> f64 {
     if extra == "doc|repo_profile" {
-        return if is_stack { 2.8 } else { 1.22 }
+        return if is_stack { 2.8 } else { 1.0 }
     }
     if extra == "doc|module_doc" {
         return if intent == "how" || intent == "what" { 1.24 } else { 1.15 }
@@ -1687,7 +1705,7 @@ fn apply_item_ranking_priors(
     let overview = tokens.contains("layout") || tokens.contains("subcommand") || tokens.contains("entrypoint")
         || (tokens.contains("main") && (tokens.contains("cli") || tokens.contains("command")))
     let sc = base_score
-    let asks_test = tokens.contains("test") || tokens.contains("torture") || tokens.contains("bench")
+    let asks_test = asks_about_tests(tokens)
     if row.extra.starts_with("test|") {
         return sc * (if asks_test { 0.85 } else { 0.18 })
     }
@@ -2144,7 +2162,7 @@ priv fn score_tokens_against_db(
             // crowd them out. Exact identifiers keep their original priority.
             if acc.kind_code == KIND_SPEC && (tokens.contains("layout") || tokens.contains("subcommand")
                 || tokens.contains("entrypoint") || is_stack_query
-                || (intent == "check" && !disjunctive_pairs.is_empty() && acc.matched_terms >= 2u64)) {
+                || (intent == "check" && (!disjunctive_pairs.is_empty() || clause_text.contains(",")) && acc.matched_terms >= 2u64)) {
                 final_s = final_s * 1.8
             }
             ranked_ids.push(IdScore {
@@ -2299,6 +2317,10 @@ priv fn score_tokens_against_db(
     }
 
     hydrated.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+    if !is_stack_query && !tokens.contains("overview") && !tokens.contains("layout")
+        && !tokens.contains("language") && !tokens.contains("stack") {
+        hydrated.retain(|it| it.extra != "doc|repo_profile")
+    }
     (hydrated, missing_tokens, mapped_toks, content_toks, feature_terms)
 }
 
@@ -2372,6 +2394,66 @@ fn covers_core(item: ScoredItem, cl: ClauseInput) -> bool {
     covered > 0u64
 }
 
+// Match identifiers before splitting camel case or treating flag components
+// as independent words. Keep the spelling used by the index.
+fn required_literals(cl: ClauseInput) -> Vec<str> {
+    let keys: Vec<str> = []
+    let s = cl.label
+    let i = 0u64
+    while i < s.len() {
+        if !is_ident_byte(s.byte(i)) && s.byte(i) != 45 { i = i + 1; continue }
+        let start = i
+        let upper = false
+        while i < s.len() && (is_ident_byte(s.byte(i)) || s.byte(i) == 45) {
+            upper = upper || is_ascii_upper(s.byte(i))
+            i = i + 1
+        }
+        let word = to_lower_ascii_span(s, start, i)
+        if word.len() < 2 || is_ascii_digit(word.byte(0)) { continue }
+        let flag = word.starts_with("-")
+        let compound = word.contains("-") && !flag
+        if !upper && !compound && !flag { continue }
+        let key = if compound { word.replace("-", "_") } else { normalize_token(word) }
+        if is_gap_exempt_word(key) || is_query_scaffold_word(key) || is_stopword(key) { continue }
+        keys.push(key.clone())
+    }
+    keys
+}
+
+// Only the first ranked production hit may clear a vocabulary gap. Absent
+// terms have no posting, so count them in the denominator separately.
+fn rescue_top_hit(item: ScoredItem, cl: ClauseInput, missing: u64) -> bool {
+    if item.score < 24.0 || item.matched_terms == 0 || cl.has_negation || cl.ask_lifecycle
+        || cl.is_universal || item.extra.starts_with("test|") || item.extra == "doc|repo_profile"
+        || (item.kind_code != KIND_SPEC && item.kind_code != KIND_SYMBOL) { return false }
+    let (excluded, _) = is_exclusion_evidence_for_clause(item, cl)
+    if excluded { return false }
+    let words: Set<str> = Set.new()
+    add_tokens(mut words, "${item.title} ${item.summary} ${item.ref_id} ${item.path}")
+    for key in required_literals(cl) {
+        if !words.contains(key) { return false }
+    }
+    // A numeric limit can be documented under a limitations heading.
+    // Require every requested value, even if it is common in the corpus.
+    let numeric = false
+    for term in cl.tokens {
+        if is_ascii_digit(term.byte(0)) {
+            if !words.contains(term) { return false }
+            numeric = true
+        }
+    }
+    if (item.status == "limitation" || item.extra.contains("negative_constraint"))
+        && !(numeric && (cl.tokens.contains("limit") || cl.tokens.contains("cap"))) { return false }
+    let hits = 0u64
+    let total = missing
+    for term in cl.feature_terms {
+        if is_gap_exempt_word(term) || is_query_scaffold_word(term) { continue }
+        total = total + 1
+        if item_covers_query_token(words, term) { hits = hits + 1 }
+    }
+    hits > 0 && hits * 5 >= total * 3
+}
+
 fn is_strong_clause_hit_ex(
     item: ScoredItem,
     cl: ClauseInput,
@@ -2392,6 +2474,12 @@ fn is_strong_clause_hit_ex(
         return true
     }
     if !item.extra.starts_with("test|") && (item.kind_code == KIND_SPEC || item.kind_code == KIND_SYMBOL) {
+        // An explicit absence can directly answer "avoid X" in module docs.
+        if cl.has_negation && cl.tokens.contains("avoid") && item.kind_code == KIND_SPEC && item.score >= 12.0 {
+            for sentence in split_text_sentences(item.summary) {
+                if explicit_refusal(sentence, core_clause_tokens(cl), cl) { return true }
+            }
+        }
         if explanatory_intent(cl) && item.score >= 12.0 {
             for tok in cl.tokens {
                 if tok.contains("_") && cl.exact_symbols.contains(tok) && cl.boost_tokens.contains(tok)
@@ -3009,14 +3097,13 @@ fn strip_repo_self_tokens(mut cl: ClauseInput, repo_names: Vec<str>, repo_filter
     }
 }
 
-/// Fast verification that a commit's code files exist in the indexed working tree (`sources` table),
-/// preventing false `"no live code symbol verified in current tree"` stamps on HEAD commits.
+/// Only claim the displayed path as live when it exists in the checkout.
 fn commit_has_live_source_file(mut db: bsqlite.Database, item: ScoredItem) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if item.kind_code != KIND_COMMIT {
         return false
     }
     let files = commit_code_files(mut db, item)?
-    !files.alive.is_empty()
+    files.alive.contains(item.path)
 }
 
 /// Check whether a live symbol directly overlaps the queried identifier/path (NOT merely a partial
@@ -3078,8 +3165,29 @@ fn symbol_directly_matches_target(item: ScoredItem, cl: ClauseInput) -> bool {
     hits >= 1u64
 }
 
-/// Bucket 3: Direct lookup against `retire` / `revert` signals whenever a lifecycle query (`"still active or removed?"`)
-/// or an explicit compound identifier (`glob-quote`, `unquoted_globs`) has 0 direct live matches at HEAD!
+// A lifecycle verb in a subject is insufficient for a named target. Match
+// whole tokens in its scope or changed files, including hyphenated names.
+fn retirement_in_scope(cl: ClauseInput, evidence: str) -> bool {
+    let names = cl.exact_symbols.clone()
+    for key in cl.boost_tokens {
+        if key.contains("_") && !is_gap_exempt_word(key) { names.push(key.clone()) }
+    }
+    if names.is_empty() && cl.ask_lifecycle { names = required_literals(cl) }
+    if names.is_empty() { return true }
+    let words: Set<str> = Set.new()
+    let low = to_lower_ascii(evidence)
+    // A name in a list of consumers is not the object being retired.
+    // Keep the subject scope and changed paths for such commits.
+    let subject = low.split(" | files: ")[0].clone()
+    add_tokens(mut words, subject.split(" from ")[0])
+    if low.contains(" | files: ") { add_tokens(mut words, low.split(" | files: ")[1]) }
+    for name in names {
+        if words.contains(name) { return true }
+    }
+    false
+}
+
+// Consult retirement signals when a lifecycle or identifier query has no direct live match.
 priv fn rescue_lifecycle_retire_commits(
     mut db: bsqlite.Database,
     mut ss: SignalStmts,
@@ -3140,7 +3248,8 @@ priv fn rescue_lifecycle_retire_commits(
             false
         }
         let need = if core.len() <= 1u64 { 1u64 } else { 2u64 }
-        if !exact_compound_hit && matched_core < need {
+        let named = !cl.exact_symbols.is_empty() && retirement_in_scope(cl, low_d)
+        if !named && !exact_compound_hit && matched_core < need {
             continue
         }
         if sig.actor_ref.is_empty() { continue }
@@ -3165,8 +3274,9 @@ priv fn rescue_lifecycle_retire_commits(
         st_ref.reset(mut db)?
         if commit_id > 0 && !existing_ids.contains(commit_id) {
             if fetch_item_by_id(mut db, mut st_item, commit_id)? is .Some(row) {
+                if !retirement_in_scope(cl, "${row.title} ${row.summary} ${row.path} ${sig.path}") { continue }
                 existing_ids.insert(commit_id)
-                let boost_sc: f64 = if exact_compound_hit { 65.0 } else { 48.0 }
+                let boost_sc: f64 = if exact_compound_hit || named { 65.0 } else { 48.0 }
                 scored.push(ScoredItem {
                     id: row.id,
                     kind: row.kind,
@@ -3234,12 +3344,13 @@ fn clause_live_evidence(
         }
     }
     let sigs = collect_relevant_signals_cached(mut db, mut ss, cl.tokens, cand_refs, cand_paths)?
+    sigs.retain(|sig| sig.sig_kind != "retire" || retirement_in_scope(cl, "${sig.detail} ${sig.path}"))
 
     // Check if any strong hit is a live production code symbol with direct target overlap!
     // Never let an unrelated docstring sub-token hit (`_words`) disable `retire` / `CommitFate.Removed` checks!
     let has_live_symbol = for it in scored {
         let is_st = union_ids.contains(it.id) || is_strong_clause_hit_ex(it, cl, missing_toks, mapped_toks, content_toks)
-        if it.kind_code == KIND_SYMBOL && !it.extra.starts_with("test|") && is_st {
+        if it.kind_code == KIND_SYMBOL && is_st && can_back_query(it.path, it.extra, cl.tokens) {
             if (cl.ask_lifecycle || !cl.exact_symbols.is_empty()) && !symbol_directly_matches_target(it, cl) {
                 continue
             }
@@ -3276,7 +3387,7 @@ fn clause_live_evidence(
         let lost = has_lost_commit(fates)
         for it in commits {
             if lost && (!cl.exact_symbols.is_empty() || fates.lookup(it.id) != .Some(.Kept)) { continue }
-            let cfiles = extract_commit_files_list(it.path, it.summary)
+            let cfiles = commit_code_files(mut db, it)?.alive
             // Skip giant initial/mega-commits touching > 15 files when picking a single backing symbol!
             if cfiles.len() > 15u64 { continue }
             for cf in move cfiles {
@@ -3498,7 +3609,7 @@ fn commit_code_files(mut db: bsqlite.Database, item: ScoredItem) -> CommitFiles 
         if path_code_priority(path) < 3 { continue }
         let full = std.path.join(out.repo_dir, path)
         // Git-only, oversized and otherwise unparsed files can still exist.
-        if is_indexed_source(mut db, full)? || (std.sys.Fs.exists(full) ?? true) {
+        if std.sys.Fs.exists(full) ?? true {
             out.alive.push(path.clone())
         } else {
             out.deleted.push(path.clone())
@@ -3823,8 +3934,8 @@ priv fn finalize_clause_verdict(
                 ref_id: st.removed_sha.clone(),
                 title: "Conflicting add and retirement commits for '${cl.label}'",
                 status: "retired",
-                snippet: st.top_live_evidence.clone(),
-                path: st.top_path.clone(),
+                snippet: st.retire_ev.clone(),
+                path: st.retire_path.clone(),
             },
         })
     }
@@ -3862,7 +3973,8 @@ priv fn finalize_clause_verdict(
         || (is_check_q && st.excl_count >= 3u64 && st.excl_has_spec_or_pub && st.top_is_data_or_priv && st.excl_score * 2.2 >= st.top_score)
     )
     let is_removed = (!st.has_live_symbol && (st.top_live_status == "deleted from HEAD" || (!has_live_built && !st.removed_sha.is_empty())))
-        || (!st.has_direct_live_symbol && (st.top_live_status == "retired / removed" || st.has_retired))
+        || (!st.has_direct_live_symbol && (st.top_live_status == "retired / removed"
+            || (st.has_retired && (cl.ask_lifecycle || !has_live_built || st.top_kind_code != KIND_SPEC))))
         || (cl.ask_lifecycle && st.excl_is_retired_guard
             && (!st.has_direct_live_symbol || authoritative_doc(st.excl_path) || st.excl_score * 1.15 >= st.top_score))
 
@@ -4011,6 +4123,8 @@ priv fn finalize_clause_verdict(
         }
         let cl_ev = if st.top_is_profile && cl.is_binary_choice {
             format_binary_choice_profile_evidence(cl, st.top_profile_summary)
+        } else if cl_ls == "shipped & ON" && st.top_kind_code == KIND_COMMIT && !cl_backed_path.is_empty() {
+            "live symbol at ${cl_backed_path}:${cl_backed_line}"
         } else if cl_ls == "shipped & ON" && st.top_live_status == "documented (doc)" && !cl_backed_path.is_empty() && cl_backed_line > 0 {
             "${st.top_live_evidence}; backed by ${cl_backed_path}:${cl_backed_line}"
         } else {
@@ -4068,6 +4182,8 @@ priv fn evaluate_query_clause(
     mut b: QueryBuckets,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     rescue_lifecycle_retire_commits(mut db, mut ss, mut st_ref, mut st_item, repo_scope, cl, mut scored)?
+    scored.retain(|it| it.kind_code != KIND_COMMIT || it.status != "retired"
+        || retirement_in_scope(cl, "${it.title} ${it.summary} ${it.path}"))
 
     let q_len = cl.tokens.len()
     let has_strong_lex_cand = for it in scored {
@@ -4090,6 +4206,9 @@ priv fn evaluate_query_clause(
         false
     }
     let union_ids = if any_single_prod_strong { Set.new() } else { find_union_coverage_ids(cl, scored, missing_toks) }
+    if !any_single_prod_strong && !scored.is_empty() && rescue_top_hit(scored[0], cl, missing_toks) {
+        union_ids.insert(scored[0].id)
+    }
 
     let (sigs, has_live_symbol, cross_linked_sym, fates) = clause_live_evidence(
         mut db, mut ss, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks, union_ids,
@@ -4254,7 +4373,7 @@ priv fn evaluate_query_clause(
             continue
         }
 
-        let asks_test = cl.tokens.contains("test") || cl.tokens.contains("torture") || cl.tokens.contains("bench")
+        let asks_test = asks_about_tests(cl.tokens)
         if item.extra.starts_with("test|") && any_single_prod_strong && !asks_test {
             let (ls_t, le_t) = resolve_item_live_status(item, sigs, has_live_symbol)
             upsert_hit_bucket(mut b.related_map, move make_query_hit_ex(item, cl.label, ls_t, le_t, cl.tokens))
@@ -4348,7 +4467,8 @@ priv fn evaluate_query_clause(
         }
         let is_hist_relanded_rev = ls == "reverted (later re-landed)"
         let item_is_prod = !item.extra.starts_with("test|")
-        if item.kind_code == KIND_SYMBOL && ls == "shipped & ON" && item_is_prod && st.best_sym_path.is_empty() {
+        if item.kind_code == KIND_SYMBOL && ls == "shipped & ON" && st.best_sym_path.is_empty()
+            && can_back_query(item.path, item.extra, cl.tokens) {
             st.best_sym_path = item.path.clone()
             st.best_sym_line = item.line
         }
@@ -4469,7 +4589,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
             fail BrainError.Db(e)
         }
     }
-    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra, source_path FROM items WHERE id = ?") {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
@@ -4864,7 +4984,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             fail BrainError.Db(e)
         }
     }
-    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE id = ?") {
+    let st_item = match try db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra, source_path FROM items WHERE id = ?") {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_ref, mut db)
