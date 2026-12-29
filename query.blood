@@ -8,6 +8,8 @@ pub struct QueryOptions {
     pub repo_filter: str = "",
     pub max_results: u64,
     pub budget_lines: u64,
+    /// CLI fallback for databases without a Git source.
+    pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
 }
@@ -131,6 +133,8 @@ pub struct DupeOptions {
     pub excludes: Vec<str>,
     pub repo_filter: str = "",
     pub max_results: u64,
+    /// CLI fallback for databases without a Git source.
+    pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
 }
@@ -357,6 +361,26 @@ pub fn is_index_stale_for_repo(repo_dir: str, as_of_sha: str) -> bool needs { st
 }
 
 /// Fast read-only `bbrain status` inspection of an existing index DB.
+// Use the sources primary key range, including for databases created before 1.6.2.
+// A filtered workspace query must not compare the SHA of a different checkout.
+fn indexed_stale(mut db: bsqlite.Database, fallback: str, sha: str) -> bool needs { std.sys.Fs } {
+    if sha.is_empty() || sha == "no-git" { return false }
+    if (try db.query("SELECT path FROM sources WHERE path >= 'git:' AND path < 'git;' AND kind = 'git'")) is .Ok(rows) {
+        let found = false
+        for i in 0u64..rows.len() {
+            if rows.cell(i, 0u64) is .Some(v) {
+                let key = v.as_str() ?? ""
+                if key.starts_with("git:") && key.len() > 4u64 {
+                    found = true
+                    if is_index_stale_for_repo(key[4u64..key.len()].clone(), sha) { return true }
+                }
+            }
+        }
+        if found { return false }
+    }
+    is_index_stale_for_repo(fallback, sha)
+}
+
 pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(db_path) {
@@ -381,17 +405,7 @@ pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs
             }
         }
     }
-    let check_repo = repo_dir.clone()
-    if (try db.query("SELECT path FROM sources WHERE kind = 'git' AND path LIKE 'git:%' LIMIT 1")) is .Ok(rrows) {
-        if rrows.cell(0u64, 0u64) is .Some(rv) {
-            let sp = rv.as_str() ?? ""
-            if sp.starts_with("git:") && sp.len() > 4u64 {
-                let p_slice: view str = sp[4u64..sp.len()]
-                check_repo = p_slice.to_owned()
-            }
-        }
-    }
-    let stale = is_index_stale_for_repo(check_repo, as_of_sha)
+    let stale = indexed_stale(mut db, repo_dir, as_of_sha)
     StatusReport {
         db_path: db_path.clone(),
         as_of_sha: as_of_sha.clone(),
@@ -863,6 +877,9 @@ fn reland_matches_revert(rev: SignalRow, rel: SignalRow) -> bool {
     if !rev.target_ref.is_empty() && rev.target_ref == rel.target_ref {
         return true
     }
+    // A restore touching a shared file, or reusing boilerplate from a
+    // different change, does not cancel a retirement.
+    if rev.sig_kind == "retire" && (rev.path.is_empty() || rev.path != rel.path) { return false }
     if !rev.path.is_empty() && rev.path == rel.path {
         return true
     }
@@ -910,6 +927,22 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
     if sig.sig_kind == "retire" && item.kind_code == KIND_SYMBOL {
         return false
     }
+    // Flag predicates describe the symbol that owns the check, not every
+    // configuration or commit sharing a couple of words with the flag.
+    if sig.sig_kind == "flag_off" {
+        if item.kind_code == KIND_COMMIT || item.kind_code == KIND_TODO_DONE {
+            let title = to_lower_ascii(item.title)
+            if !title.contains("off switch") && !title.contains("off by default") && !title.contains("default-off") { return false }
+            let terms = 0u64
+            for t in tokenize_index(sig.actor_ref) {
+                if t.contains("_") || is_flag_meta_word(t) { continue }
+                if !item_toks.contains(t) { return false }
+                terms = terms + 1u64
+            }
+            return terms >= 2u64
+        }
+        if item.kind_code != KIND_SYMBOL || sig.path != item.path { return false }
+    }
     // 1. Exact ref_key match (e.g. T501)
     if !sig.target_ref.is_empty() && sig.target_ref == item.ref_key {
         return true
@@ -933,9 +966,6 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
     // 3B. Flag locality (Bucket 6): never poison a whole file's `module_doc` or unrelated helpers
     // with an env var checked inside one helper (e.g. `GIT_CONFIG_NOSYSTEM` in `cli/main.blood`).
     if sig.sig_kind == "flag_off" {
-        if item.kind_code == KIND_SPEC && (item.extra == "doc|module_doc" || item.extra == "doc|repo_profile") {
-            return false
-        }
         let shared_flag_toks: u64 = 0u64
         for st in sig.sig_toks {
             if st == "flag" || st == "off" || st == "default" || st == "enable" || st == "disable" { continue }
@@ -943,17 +973,8 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
                 shared_flag_toks = shared_flag_toks + 1u64
             }
         }
-        if !sig.path.is_empty() && sig.path == item.path {
-            let near_lines = item.kind_code == KIND_SYMBOL && sig.line > 0 && item.line > 0 && {
-                let diff = if item.line >= sig.line { item.line - sig.line } else { sig.line - item.line }
-                diff <= 12
-            }
-            if shared_flag_toks >= 2u64 || (shared_flag_toks >= 1u64 && near_lines) {
-                return true
-            }
-            return false
-        }
-        return shared_flag_toks >= 2u64
+        let diff = if item.line >= sig.line { item.line - sig.line } else { sig.line - item.line }
+        return shared_flag_toks >= 1u64 && sig.line > 0 && item.line > 0 && diff <= 12
     }
     // 4. For `supersede` with an explicit target_ref (e.g. "t503"), only match items targeting that exact ref!
     if sig.sig_kind == "supersede" && !sig.target_ref.is_empty() {
@@ -1200,7 +1221,7 @@ fn resolve_item_live_status(
 
     if item.kind_code == KIND_COMMIT && item.status == "retired" {
         for sig in signals {
-            if sig.sig_kind == "retire" && (to_lower_ascii(sig.actor_ref) == item.ref_key || item_matches_signal(item, item_toks, sig)) {
+            if sig.sig_kind == "retire" && to_lower_ascii(sig.actor_ref) == item.ref_key {
                 if find_cancelling_reland(sig, signals) is .Some(rel_detail) {
                     return ("retired (later re-landed)", rel_detail)
                 }
@@ -1663,6 +1684,8 @@ fn apply_item_ranking_priors(
     intent: str,
     is_stack: bool,
 ) -> f64 {
+    let overview = tokens.contains("layout") || tokens.contains("subcommand") || tokens.contains("entrypoint")
+        || (tokens.contains("main") && (tokens.contains("cli") || tokens.contains("command")))
     let sc = base_score
     let asks_test = tokens.contains("test") || tokens.contains("torture") || tokens.contains("bench")
     if row.extra.starts_with("test|") {
@@ -1670,6 +1693,7 @@ fn apply_item_ranking_priors(
     }
     if row.kind_code == KIND_SPEC {
         sc = sc * doc_authority_multiplier(row.path, row.title, row.extra, tokens, intent, is_stack)
+        if overview && authoritative_doc(row.path) { sc = sc * 1.8 }
         // Verbatim heading title boost (`## MCP`, `## Schema`, `## Limits`, `## Local telemetry`)
         let low_title = to_lower_ascii(row.title)
         let title_toks: Set<str> = Set.new()
@@ -1693,6 +1717,13 @@ fn apply_item_ranking_priors(
         }
         let low_ref = to_lower_ascii(row.ref_id)
         let short_low = to_lower_ascii(short_symbol_name(row.ref_id))
+        if overview {
+            if short_low == "main" || short_low.starts_with("cmd_") || row.extra.starts_with("pub|cli") || row.path.starts_with("bin/") {
+                sc = sc * 1.6
+            } else if short_low.starts_with("_") || row.extra.starts_with("priv|") || tokenize_index(row.ref_id).len() <= 2u64 {
+                sc = sc * 0.30
+            }
+        }
         // Error/exception structs should not outrank repo_profile or core code unless query asks about errors
         if is_exception_or_error_symbol(row.ref_id) {
             let asks_err = tokens.contains("error") || tokens.contains("exception") || tokens.contains("fail") || tokens.contains("errno")
@@ -1762,82 +1793,12 @@ fn apply_item_ranking_priors(
     sc
 }
 
-priv fn score_tokens_against_db(
-    mut db: bsqlite.Database,
-    mut st_df: bsqlite.Statement,
-    mut st_post: bsqlite.Statement,
-    mut st_probe: bsqlite.Statement,
-    mut st_ref: bsqlite.Statement,
-    mut st_item: bsqlite.Statement,
-    mut st_vec: bsqlite.Statement,
-    has_v3: bool,
-    has_v5: bool,
-    repo_scope: RepoScope,
-    clause_text: str,
-    tokens: Vec<str>,
-    exact_ids: Vec<str>,
-    exact_symbols: Vec<str>,
-    total_docs: f64,
-    avg_dl: f64,
-    max_kind_code: i64,
-    top_k: u64,
-    boost_tokens: Vec<str> = [],
-    context_tokens: Vec<str> = [],
-    disjunctive_pairs: Vec<(str, str)> = [],
-    intent: str = "statement",
-    is_stack_query: bool = false,
-) -> (Vec<ScoredItem>, u64, u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cands: Map<i64, CandAcc> = Map.new()
+priv fn query_term_plan(
+    mut db: bsqlite.Database, mut st_df: bsqlite.Statement,
+    clause_text: str, tokens: Vec<str>, disjunctive_pairs: Vec<(str, str)>,
+    total_docs: f64, check_names: bool,
+) -> (Vec<TokenDf>, Vec<str>, Vec<str>, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let missing_tokens: u64 = 0u64
-
-    // 1. Exact ref_key hits (todo IDs like T1842 and explicit symbol names)
-    let exact_keys: Vec<(str, f64)> = []
-    for eid in exact_ids {
-        exact_keys.push((to_lower_ascii(eid), 32.0))
-    }
-    for esym in exact_symbols {
-        exact_keys.push((to_lower_ascii(esym), 20.0))
-    }
-    if tokens.len() == 1u64 {
-        exact_keys.push((tokens[0u64].clone(), 16.0))
-    }
-
-    for ek in exact_keys {
-        let (key, boost) = ek
-        st_ref.bind(1u32, bsqlite.OwnedVal.text(key))?
-        if repo_scope.active {
-            if repo_scope.exact_single {
-                st_ref.bind(2u32, bsqlite.OwnedVal.text(repo_scope.canonical_repo))?
-            } else {
-                st_ref.bind(2u32, bsqlite.OwnedVal.text(repo_scope.filter_low))?
-            }
-        }
-        while st_ref.step(mut db)? is .Row {
-            let item_id = st_ref.column(0u32)?.as_i64() ?? 0
-            let kcode = st_ref.column(1u32)?.as_i64() ?? 0
-            if kcode <= max_kind_code {
-                if cands.get_view(item_id) is .Some(prev) {
-                    cands.insert(item_id, CandAcc {
-                        score: prev.score + boost,
-                        matched_terms: prev.matched_terms + 1u64,
-                        title_or_ref_hits: prev.title_or_ref_hits + 1u64,
-                        exact_hit: true,
-                        kind_code: kcode,
-                    })
-                } else {
-                    cands.insert(item_id, CandAcc {
-                        score: boost,
-                        matched_terms: 1u64,
-                        title_or_ref_hits: 1u64,
-                        exact_hit: true,
-                        kind_code: kcode,
-                    })
-                }
-            }
-        }
-        st_ref.reset(mut db)?
-    }
-
     // 2A. Look up DFs (with synonym fallback and disjunctive pair awareness) and sort RAREST-FIRST!
     let tok_dfs: Vec<TokenDf> = []
     let present_toks: Set<str> = Set.new()
@@ -1890,20 +1851,141 @@ priv fn score_tokens_against_db(
         if a.df < b.df { .Less } else if a.df > b.df { .Greater } else { .Equal }
     })
 
-    // 2B. Phase A: Covering-index BM25 scan (`prio = 0` title/ref first on v5!)
+    // Look up complete technology names. A subword like "rpc" is not
+    // sufficient evidence for a specific mixed-case protocol.
+    let named: Vec<str> = []
+    let named_hit = false
+    if check_names {
+        for word in clause_text.replace("`", "").replace(",", " ").replace(".", " ").split(" ") {
+            if word.len() < 3u64 || is_ascii_digit(word.byte(0)) { continue }
+            let upper = false
+            let ident = for b in 0u64..word.len() {
+                if !is_ident_byte(word.byte(b)) { break false }
+                if is_ascii_upper(word.byte(b)) { upper = true }
+            } else { true }
+            if !upper || !ident { continue }
+            let key = normalize_token(to_lower_ascii(word))
+            if is_gap_exempt_word(key) || is_query_scaffold_word(key) || is_stopword(key) { continue }
+            if !tokens.contains(key) && extract_symbol_hints(word).is_empty() { continue }
+            named.push(key.clone())
+            if present_toks.contains(key) || lookup_df(mut db, mut st_df, key)? > 0u64 { named_hit = true }
+        }
+    }
+
+    // Rank feature vocabulary relative to the rarest non-framing term.
+    // Context, fuzzy bridges and scaffolding are not lexical refusal evidence.
+    let feature_terms: Vec<str> = []
+    let peak: f64 = 0.0
+    for td in tok_dfs {
+        if is_gap_exempt_word(td.tok) || is_query_scaffold_word(td.tok) { continue }
+        if peak == 0.0 { peak = td.idf }
+        let alternative = for pair in disjunctive_pairs {
+            if td.tok == pair.0 || td.tok == pair.1 { break true }
+        } else { false }
+        if td.idf >= peak * 0.60 || named.contains(td.tok) || (alternative && td.idf >= 1.0) {
+            feature_terms.push(td.tok.clone())
+        }
+    }
+    if feature_terms.is_empty() { feature_terms = missing_list.clone() }
+    (tok_dfs, syn_terms_to_scan, feature_terms, missing_tokens, !named.is_empty() && !named_hit)
+}
+
+priv fn score_tokens_against_db(
+    mut db: bsqlite.Database,
+    mut st_df: bsqlite.Statement,
+    mut st_post: bsqlite.Statement,
+    mut st_probe: bsqlite.Statement,
+    mut st_ref: bsqlite.Statement,
+    mut st_item: bsqlite.Statement,
+    mut st_vec: bsqlite.Statement,
+    has_v3: bool,
+    has_v5: bool,
+    repo_scope: RepoScope,
+    clause_text: str,
+    tokens: Vec<str>,
+    exact_ids: Vec<str>,
+    exact_symbols: Vec<str>,
+    total_docs: f64,
+    avg_dl: f64,
+    max_kind_code: i64,
+    top_k: u64,
+    boost_tokens: Vec<str> = [],
+    context_tokens: Vec<str> = [],
+    disjunctive_pairs: Vec<(str, str)> = [],
+    intent: str = "statement",
+    is_stack_query: bool = false,
+) -> (Vec<ScoredItem>, u64, u64, u64, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cands: Map<i64, CandAcc> = Map.new()
+
+    // 1. Exact ref_key hits (todo IDs like T1842 and explicit symbol names)
+    let exact_keys: Vec<(str, f64)> = []
+    for eid in exact_ids {
+        exact_keys.push((to_lower_ascii(eid), 32.0))
+    }
+    for esym in exact_symbols {
+        exact_keys.push((to_lower_ascii(esym), 20.0))
+    }
+    if tokens.len() == 1u64 {
+        exact_keys.push((tokens[0u64].clone(), 16.0))
+    }
+
+    for ek in exact_keys {
+        let (key, boost) = ek
+        st_ref.bind(1u32, bsqlite.OwnedVal.text(key))?
+        if repo_scope.active {
+            if repo_scope.exact_single {
+                st_ref.bind(2u32, bsqlite.OwnedVal.text(repo_scope.canonical_repo))?
+            } else {
+                st_ref.bind(2u32, bsqlite.OwnedVal.text(repo_scope.filter_low))?
+            }
+        }
+        while st_ref.step(mut db)? is .Row {
+            let item_id = st_ref.column(0u32)?.as_i64() ?? 0
+            let kcode = st_ref.column(1u32)?.as_i64() ?? 0
+            if kcode <= max_kind_code {
+                if cands.get_view(item_id) is .Some(prev) {
+                    cands.insert(item_id, CandAcc {
+                        score: prev.score + boost,
+                        matched_terms: prev.matched_terms + 1u64,
+                        title_or_ref_hits: prev.title_or_ref_hits + 1u64,
+                        exact_hit: true,
+                        kind_code: kcode,
+                    })
+                } else {
+                    cands.insert(item_id, CandAcc {
+                        score: boost,
+                        matched_terms: 1u64,
+                        title_or_ref_hits: 1u64,
+                        exact_hit: true,
+                        kind_code: kcode,
+                    })
+                }
+            }
+        }
+        st_ref.reset(mut db)?
+    }
+
+    let (tok_dfs, syn_terms_to_scan, feature_terms, missing_tokens, named_absent) = query_term_plan(
+        mut db, mut st_df, clause_text, tokens, disjunctive_pairs, total_docs, !is_stack_query,
+    )?
+    if intent == "check" && named_absent && cands.is_empty() { return ([], missing_tokens, 0u64, 0u64, feature_terms) }
     let can_probe = has_v5 && tok_dfs.len() >= 2u64 && (!repo_scope.active || repo_scope.disjoint)
     let truncated_toks: Vec<TruncatedToken> = []
     for ti in 0u64..tok_dfs.len() {
         let td = tok_dfs[ti]
-        let record_seen = can_probe && td.df > 250u64
+        // In a large corpus use rare terms to seed candidates, then recover
+        // common words via the item index. Keep decision coverage exhaustive.
+        let broad = can_probe && total_docs > 20000.0 && td.df > 500u64
+        let record_seen = can_probe && (broad || td.df > 250u64)
         let seen_tok: Set<i64> = Set.new()
-        let sym_cap: u64 = if ti < 2u64 { 450u64 } else { 250u64 }
-        let com_cap: u64 = if ti < 2u64 { 380u64 } else { 240u64 }
+        let sym_cap: u64 = if broad { 128u64 } else if ti < 2u64 { 450u64 } else { 250u64 }
+        let com_cap: u64 = if broad { 96u64 } else if ti < 2u64 { 380u64 } else { 240u64 }
+        let doc_cap: u64 = if broad && disjunctive_pairs.is_empty() { 160u64 } else { 450u64 }
 
         let hi_todos = if max_kind_code < KIND_SPEC { max_kind_code } else { KIND_SPEC }
         let t0 = scan_postings_range(
             mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-            td.tok, 0, hi_todos, has_v5, 450u64, td.idf, avg_dl, repo_scope,
+            td.tok, 0, hi_todos, has_v5, doc_cap, td.idf, avg_dl, repo_scope,
         )?
         let t1 = if max_kind_code >= KIND_COMMIT {
             scan_postings_range(
@@ -1962,7 +2044,8 @@ priv fn score_tokens_against_db(
                 cmp_f64_desc(sa, sb)
             }
         })
-        let p_lim = if probe_pool.len() < 48u64 { probe_pool.len() } else { 48u64 }
+        let probe_cap: u64 = if total_docs > 20000.0 { 24u64 } else { 48u64 }
+        let p_lim = std.num.min(probe_pool.len(), probe_cap)
         for pi in 0u64..p_lim {
             let (cid, _, _, _) = probe_pool[pi]
             probe_cand_terms_batch(mut db, mut st_probe, mut cands, cid, trunc_idfs, trunc_seen, avg_dl)?
@@ -2045,7 +2128,7 @@ priv fn score_tokens_against_db(
     }
 
     if cands.is_empty() && sem_only_ids.is_empty() {
-        return ([], missing_tokens, mapped_toks, content_toks)
+        return ([], missing_tokens, mapped_toks, content_toks, feature_terms)
     }
 
     // 4. Rank lexical candidates, hydrate top-K + top-12 semantic-only candidates, and apply L2 vector cosine via `pkg/blas`
@@ -2057,6 +2140,13 @@ priv fn score_tokens_against_db(
             let cov = acc.matched_terms.to_f64() / q_len_f
             let cov_clamped = if cov > 1.0 { 1.0 } else { cov }
             let final_s = acc.score * (1.0 + 0.65 * cov_clamped)
+            // Keep topical docs in the shortlist before generic name matches
+            // crowd them out. Exact identifiers keep their original priority.
+            if acc.kind_code == KIND_SPEC && (tokens.contains("layout") || tokens.contains("subcommand")
+                || tokens.contains("entrypoint") || is_stack_query
+                || (intent == "check" && !disjunctive_pairs.is_empty() && acc.matched_terms >= 2u64)) {
+                final_s = final_s * 1.8
+            }
             ranked_ids.push(IdScore {
                 id: cid,
                 score: final_s,
@@ -2112,6 +2202,15 @@ priv fn score_tokens_against_db(
                 }
             }
             adj_score = apply_item_ranking_priors(row, adj_score, tokens, intent, is_stack_query)
+            if row.kind_code == KIND_SPEC || row.kind_code == KIND_SYMBOL {
+                let body = "${row.title} ${row.summary} ${row.ref_id}"
+                for literal in tokens {
+                    if (literal.starts_with("-") || (literal.contains("_") && boost_tokens.contains(literal)))
+                        && has_feature_word(body, [literal.clone()]) {
+                        adj_score = adj_score + 12.0
+                    }
+                }
+            }
             hydrated.push(ScoredItem {
                 id: row.id,
                 kind: row.kind,
@@ -2200,7 +2299,7 @@ priv fn score_tokens_against_db(
     }
 
     hydrated.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
-    (hydrated, missing_tokens, mapped_toks, content_toks)
+    (hydrated, missing_tokens, mapped_toks, content_toks, feature_terms)
 }
 
 fn is_strong_semantic_paraphrase(item: ScoredItem, mapped_toks: u64, content_toks: u64) -> bool {
@@ -2257,6 +2356,22 @@ fn is_bare_scalar_const(item: ScoredItem) -> bool {
     !item.summary.contains("—")
 }
 
+// A high score is not enough on its own. Check the actual core words,
+// including flags and intact environment keys, against production evidence.
+fn covers_core(item: ScoredItem, cl: ClauseInput) -> bool {
+    if item.score < 20.0 || item.extra.starts_with("test|")
+        || (item.kind_code != KIND_SPEC && item.kind_code != KIND_SYMBOL) { return false }
+    let words: Set<str> = Set.new()
+    add_tokens(mut words, "${item.title} ${item.summary} ${item.ref_id}")
+    let covered = 0u64
+    for t in cl.tokens {
+        if is_gap_exempt_word(t) { continue }
+        if !item_covers_query_token(words, t) { return false }
+        covered = covered + 1u64
+    }
+    covered > 0u64
+}
+
 fn is_strong_clause_hit_ex(
     item: ScoredItem,
     cl: ClauseInput,
@@ -2265,8 +2380,8 @@ fn is_strong_clause_hit_ex(
     content_toks: u64,
     has_strong_lex_cand: bool = false,
 ) -> bool {
-    // Limitation docs and negative constraints NEVER promote to ALREADY_BUILT!
-    if item.status == "limitation" || item.extra.contains("negative_constraint") {
+    // An explicit restriction can be the answer to an invariant question.
+    if (item.status == "limitation" || item.extra.contains("negative_constraint")) && !cl.has_negation {
         return false
     }
     if item.exact_hit {
@@ -2275,6 +2390,17 @@ fn is_strong_clause_hit_ex(
     // Stack/language question directly answered by `repo_profile`!
     if cl.is_stack_query && item.extra == "doc|repo_profile" && item.score >= 10.0 {
         return true
+    }
+    if !item.extra.starts_with("test|") && (item.kind_code == KIND_SPEC || item.kind_code == KIND_SYMBOL) {
+        if explanatory_intent(cl) && item.score >= 12.0 {
+            for tok in cl.tokens {
+                if tok.contains("_") && cl.exact_symbols.contains(tok) && cl.boost_tokens.contains(tok)
+                    && has_feature_word("${item.title} ${item.summary} ${item.ref_id}", [tok.clone()]) {
+                    return true
+                }
+            }
+        }
+        if item.matched_terms < cl.tokens.len() && covers_core(item, cl) { return true }
     }
     let single_sym = is_single_symbol_query(cl)
     if !single_sym && !has_strong_lex_cand && is_strong_semantic_paraphrase(item, mapped_toks, content_toks) {
@@ -2998,7 +3124,7 @@ priv fn rescue_lifecycle_retire_commits(
 
     for sig in sigs {
         if sig.sig_kind != "retire" && sig.sig_kind != "revert" { continue }
-        if find_cancelling_reland(sig, sigs).is_some() { continue }
+        if sig.sig_kind == "revert" && find_cancelling_reland(sig, sigs).is_some() { continue }
         let low_d = to_lower_ascii("${sig.detail} ${sig.path}")
         let matched_core: u64 = 0u64
         for ct in core {
@@ -3425,8 +3551,10 @@ fn commit_fate(mut db: bsqlite.Database, item: ScoredItem, files: CommitFiles, c
     let mentioned = false
     for path in files.alive {
         let full = std.path.join(files.repo_dir, path)
-        let rows = db.query_params("SELECT ref_id, title, summary FROM items WHERE path = ? AND kind_code = 6 AND repo = ?",
+        let rows = db.query_params("SELECT ref_id, title, summary FROM items WHERE path = ? AND kind_code = 6 AND repo = ? LIMIT 513",
             [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(item.repo)])?
+        // Never infer deletion from a truncated symbol set.
+        if rows.len() > 512u64 { return .Kept }
         add_tokens(mut live_words, path)
         for r in 0u64..rows.len() {
             let ref_id = if rows.cell(r, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -3440,10 +3568,7 @@ fn commit_fate(mut db: bsqlite.Database, item: ScoredItem, files: CommitFiles, c
         let parsed = is_indexed_source(mut db, full)?
         if parsed && !by_name { continue }
         // A file without symbols in the index, or a name that is no function or type: read the text.
-        let text: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => .None,
-        }
-        let .Some(body) = text else { return .Kept }
+        let .Some(body) = read_text_bounded(full, 524_288u64) else { return .Kept }
         if by_name {
             let low = to_lower_ascii(body)
             for name in cl.exact_symbols {
@@ -3630,6 +3755,7 @@ struct ClauseVerdictState {
     has_excluded: bool,
     excl_count: u64,
     excl_is_spec: bool,
+    excl_primary: bool,
     excl_has_spec_or_pub: bool,
     excl_is_retired_guard: bool,
     excl_score: f64,
@@ -3726,6 +3852,7 @@ priv fn finalize_clause_verdict(
     let is_check_q = cl.intent == "check" || cl.ask_permission || cl.ask_exit_nonzero
     let excl_wins = st.has_excluded && (
         (!st.has_live_symbol && !has_live_built)
+        || st.excl_primary
         || st.excl_score >= st.top_score
         || (st.top_kind_code == KIND_SPEC && st.excl_score * 1.15 >= st.top_score)
         || (cl.ask_permission && st.excl_score * 1.25 >= st.top_score)
@@ -3736,7 +3863,8 @@ priv fn finalize_clause_verdict(
     )
     let is_removed = (!st.has_live_symbol && (st.top_live_status == "deleted from HEAD" || (!has_live_built && !st.removed_sha.is_empty())))
         || (!st.has_direct_live_symbol && (st.top_live_status == "retired / removed" || st.has_retired))
-        || (cl.ask_lifecycle && st.excl_is_retired_guard && st.excl_score * 1.15 >= st.top_score)
+        || (cl.ask_lifecycle && st.excl_is_retired_guard
+            && (!st.has_direct_live_symbol || authoritative_doc(st.excl_path) || st.excl_score * 1.15 >= st.top_score))
 
     if is_removed && cl.ask_lifecycle && (st.has_retired || st.excl_is_retired_guard) {
         demote_excluded_clause_built_items(st.clause_only_built_ids, mut b)
@@ -3984,6 +4112,7 @@ priv fn evaluate_query_clause(
         has_excluded: false,
         excl_count: 0u64,
         excl_is_spec: false,
+        excl_primary: false,
         excl_has_spec_or_pub: false,
         excl_is_retired_guard: false,
         excl_score: 0.0,
@@ -4034,6 +4163,7 @@ priv fn evaluate_query_clause(
                 if boost_ex_sc > st.excl_score {
                     st.has_excluded = true
                     st.excl_is_spec = true
+                    st.excl_primary = authoritative_doc(c0doc.path) || ex0_why.starts_with("coordinated refusal")
                     st.excl_score = boost_ex_sc
                     st.excl_ref = c0doc.ref_id.clone()
                     st.excl_repo = c0doc.repo.clone()
@@ -4074,6 +4204,13 @@ priv fn evaluate_query_clause(
         }
 
         let (is_excl, excl_why) = is_exclusion_evidence_for_clause(item, cl)
+        if !is_excl && !excl_why.is_empty() && (strong || item.score >= 4.0) {
+            b.warn_map.insert(item.id, RankedWarning {
+                score: item.score,
+                warning: Warning { kind: "trap", status: "partial", title: item.title.clone(),
+                    path: item.path.clone(), ref_id: item.ref_id.clone(), snippet: excl_why.clone() },
+            })
+        }
         if is_excl && (strong || is_partial_overlap_hit(item, q_len) || item.score >= 4.0) {
             let loc = format_hit_loc(item.path, item.line)
             let is_ret_guard = excl_why.starts_with("retirement guard") || excl_why.starts_with("retired feature")
@@ -4088,7 +4225,10 @@ priv fn evaluate_query_clause(
             if item.kind_code == KIND_SPEC || item.extra.starts_with("pub|") {
                 st.excl_has_spec_or_pub = true
             }
-            if item.score > st.excl_score {
+            let primary = item.kind_code == KIND_SPEC
+                && (authoritative_doc(item.path) || excl_why.starts_with("coordinated refusal"))
+            if (primary && !st.excl_primary) || (primary == st.excl_primary && item.score > st.excl_score) {
+                st.excl_primary = primary
                 st.has_excluded = true
                 st.excl_is_spec = item.kind_code == KIND_SPEC
                 st.excl_is_retired_guard = is_ret_guard
@@ -4153,6 +4293,13 @@ priv fn evaluate_query_clause(
         }
 
         let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
+        if ls == "retired (later re-landed)" {
+            let files = commit_code_files(mut db, item)?
+            if !files.deleted.is_empty() && (files.alive.is_empty() || commit_fate(mut db, item, files, cl)? == .Removed) {
+                ls = "retired / removed"
+                le = "retirement commit ${item.ref_id}: ${item.title}"
+            }
+        }
         let fate = if item.kind_code == KIND_COMMIT && !has_live_symbol && (ls == "merged on main / adoption unknown" || ls == "retired / removed") {
             fates.lookup(item.id) ?? CommitFate.Kept
         } else {
@@ -4377,7 +4524,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         let cidx: u64 = 0u64
         for cl in move clauses {
             strip_repo_self_tokens(mut cl, repo_names, opts.repo_filter)
-            let (scored, missing_toks, mapped_toks, content_toks) = score_tokens_against_db(
+            let (scored, missing_toks, mapped_toks, content_toks, feature_terms) = score_tokens_against_db(
                 mut db,
                 mut st_df,
                 mut st_post,
@@ -4402,6 +4549,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 cl.intent,
                 cl.is_stack_query,
             )?
+            cl.feature_terms = move feature_terms
             evaluate_query_clause(
                 mut db,
                 mut st_sig,
@@ -4450,6 +4598,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         summary,
         query: query_display,
         repo_filter: opts.repo_filter.trim(),
+        stale: indexed_stale(mut db, opts.fallback_repo, as_of_sha),
         as_of_sha,
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         clauses: buckets.clause_results,
@@ -4767,7 +4916,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     close_stmt(move st_post, mut db)
     close_stmt(move st_df, mut db)
 
-    let (scored, _missing, mapped_toks, content_toks) = match scored_res {
+    let (scored, _missing, mapped_toks, content_toks, _) = match scored_res {
         .Ok(quad) => quad,
         .Err(e) => fail BrainError.Db(e),
     }
@@ -4917,6 +5066,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     DupeReport {
         title: opts.title.clone(),
         repo_filter: opts.repo_filter.trim(),
+        stale: indexed_stale(mut db, opts.fallback_repo, as_of_sha),
         as_of_sha,
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         exclude: opts.excludes.clone(),

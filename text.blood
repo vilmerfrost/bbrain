@@ -6,6 +6,8 @@ pub struct ClauseInput {
     pub tokens: Vec<str>,
     pub boost_tokens: Vec<str> = [],
     pub context_tokens: Vec<str> = [],
+    /// High-IDF lexical targets from this query's posting lists, never context or synonyms.
+    pub feature_terms: Vec<str> = [],
     pub exact_ids: Vec<str>,
     pub exact_symbols: Vec<str>,
     pub disjunctive_pairs: Vec<(str, str)> = [],
@@ -145,7 +147,7 @@ pub fn is_query_scaffold_word(tok: str) -> bool {
         | "matching" | "feature" | "before" | "after" | "between" | "against"
         | "across" | "through" | "never" | "including" | "holding" | "respecting"
         | "cover" | "covers" | "100" | "100%"
-        | "subcommand" | "programming" | "integrate" | "integrates"
+        | "programming" | "integrate" | "integrates"
         | "problem" | "purpose" => true,
         _ => false,
     }
@@ -164,6 +166,12 @@ pub fn is_gap_exempt_word(tok: str) -> bool {
         | "codebase" | "tool" | "repo" | "repository" | "mode" | "still"
         | "active" | "head" | "removed" | "deleted" | "retired" | "live"
         | "default" | "opt" | "kill" | "switch" | "opt_out" | "infinite"
+        | "around" | "output" | "handling" | "rely" | "variable" | "var" | "disable"
+        | "limit" | "restriction" | "privacy" | "solve" | "domain" | "infrastructure"
+        | "deterministically" | "offline" | "govern" | "guarantee" | "including"
+        | "purely" | "another" | "speak" | "exact" | "perform" | "avoid" | "detect"
+        | "require" | "main" | "always" | "silently" | "explicit" | "boundary"
+        | "caller" | "leave" | "execution"
         | "recursion" | "find" | "affect" => true,
         _ => false,
     }
@@ -263,6 +271,10 @@ fn normalize_morph(tok: str) -> str {
         "mutating" | "mutated" | "mutation" | "mutates" => "mutate",
         "restarting" | "restarted" | "restarts" => "restart",
         "claiming" | "claimed" | "claims" => "claim",
+        "ignoring" | "ignored" | "ignores" => "ignore",
+        "corrupting" | "corrupted" | "corruption" => "corrupt",
+        "sandboxing" => "sandbox",
+        "mutations" => "mutate",
         "reading" | "reads" => "read",
         "leaking" | "leaked" | "leaks" => "leak",
         "spawning" | "spawned" | "spawns" => "spawn",
@@ -444,7 +456,7 @@ fn match_ipv4_at(text: str, pos: u64) -> Option<u64> {
             i = i + 1u64
         }
     }
-    if i < n && (is_ident_byte(text.byte(i)) || text.byte(i) == 46u8) {
+    if i < n && (is_ident_byte(text.byte(i)) || (text.byte(i) == 46u8 && i + 1u64 < n && is_ident_byte(text.byte(i + 1u64)))) {
         return .None
     }
     .Some(i)
@@ -487,13 +499,16 @@ priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool
         let b = text.byte(i)
 
         // 1. Short CLI flag (`-k`, `-x`, `-A`, `-B`, `-C`, `-i`, `-L`)
-        if b == 45u8 && is_token_boundary_before(text, i) && i + 1u64 < n {
+        let adjacent_flag = i >= 3u64 && text.byte(i - 1u64) == 47u8
+            && text.byte(i - 3u64) == 45u8 && is_ascii_alpha(text.byte(i - 2u64))
+        if b == 45u8 && (is_token_boundary_before(text, i) || adjacent_flag) && i + 1u64 < n {
             let b1 = text.byte(i + 1u64)
             if is_ascii_alpha(b1) {
                 let end_ok = (i + 2u64 == n) || (!is_ident_byte(text.byte(i + 2u64)) && text.byte(i + 2u64) != 45u8)
                 if end_ok {
                     let fl: view str = text[i..(i + 2u64)]
                     out.push(fl.to_owned())
+                    if split_compounds { boosts.push(fl.to_owned()) }
                     i = i + 2u64
                     continue
                 }
@@ -639,8 +654,8 @@ priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool
                 }
             }
 
-            // 6B. Atomic `UPPER_SNAKE` env vars & constants (`BCLOUD_OFF`, `BCOMP_OFF`, `BGIT_LOCK_FENCE`, `DATABASE_URL`):
-            // Preserve atomically in `out` in query mode so `strip_repo_self_tokens` NEVER eats `BCLOUD_OFF` into bare `off`!
+            // Preserve uppercase environment keys as a whole in the query.
+            // Removing the repo name must never turn APP_OFF into bare "off".
             let is_upper_env = has_underscore && ident_len >= 4u64 && ident_len <= 48u64
                 && !whole_low.starts_with("_") && !whole_low.ends_with("_")
                 && is_upper_snake_const(raw_ident.to_owned())
@@ -650,7 +665,7 @@ priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool
                     boosts.push(whole_low.clone())
                     continue
                 }
-                // At index time, also emit sub-parts below so plain-language queries ("lock fence") still match `BGIT_LOCK_FENCE`!
+                // Also index the parts so "lock fence" still finds APP_LOCK_FENCE.
             }
 
             // Preserve known atomic tech words (`SQLite` -> `sqlite`, `macOS` -> `macos`, `GitHub` -> `github`, `PreToolUse` -> `pretooluse`)
@@ -693,12 +708,28 @@ priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool
                 }
                 j = j + 1u64
             }
+            if !split_compounds && !has_underscore && sub_start > start && ident_len <= 48u64 {
+                out.push(whole_low.clone())
+            }
             if i > sub_start {
                 let sub_w = to_lower_ascii_span(text, sub_start, i)
                 push_norm_token(mut out, sub_w, filter_scaffold)
             }
         } else {
             i = i + 1u64
+        }
+    }
+    // Preserve the restriction in multi-word spellings. Plain reads do not
+    // imply read-only operation.
+    if out.contains("read") {
+        let low = " ${to_lower_ascii(text)} "
+        if low.contains("read only") || low.contains("only reads") || low.contains("only read ") {
+            if split_compounds {
+                let filtered: Vec<str> = []
+                for t in move out { if t != "read" { filtered.push(move t) } }
+                out = move filtered
+            }
+            out.push("read_only")
         }
     }
     (out, boosts)
@@ -1085,6 +1116,11 @@ pub fn make_clause(raw: str) -> ClauseInput {
     let disjs = extract_disjunctive_pairs(label)
     let (raw_toks, raw_boosts) = tokenize_query_split(label)
     let toks = dedup_strings(move raw_toks)
+    // Keep a single named lifecycle target whole. Matching just one
+    // component of a mixed-case name finds unrelated live helpers.
+    if ask_life && exact_symbols.len() == 1u64 && to_lower_ascii(label) == exact_symbols[0] {
+        toks = [exact_symbols[0].clone()]
+    }
     let boosts = dedup_strings(move raw_boosts)
     if is_stack && !boosts.contains("language") && !toks.contains("language") {
         boosts.push("language")
@@ -1120,11 +1156,11 @@ pub fn make_clause(raw: str) -> ClauseInput {
 
 /// Split a compound query into independent, context-preserving concept clauses:
 /// - Lookahead-bounded `is_noun_list_context_ex` keeps coordinated noun phrases intact
-/// - Splits disjunctive `" or "` predicates and Oxford-comma 3-item feature lists (`A, B, and C`)
+/// - Keeps shared predicates and objects together across "or".
 /// - Never drops short flag fragments (`-B`, `-C`)
 /// - Propagates Clause 0 subject anchor tokens into anaphoric `"it"` / `"they"` / `"this"` follow-up clauses
 pub fn split_clauses(query: str) -> Vec<ClauseInput> {
-    let trimmed = query.trim()
+    let trimmed = strip_query_frame(query.trim())
     if trimmed.is_empty() {
         return []
     }
@@ -1144,6 +1180,13 @@ pub fn split_clauses(query: str) -> Vec<ClauseInput> {
             let lhs = lhs_v.trim()
             let rhs_full = rhs_full_v.trim()
             let rhs_seg = rhs_seg_v.trim()
+            // A trailing refusal alternative asks for the polarity of the
+            // preceding capability, not a second feature named "refuse".
+            if sep.contains("or") && is_refusal_alternative(rhs_full) {
+                parts.push(lhs.clone())
+                start = n
+                break
+            }
             let should_split = if is_hard {
                 !lhs.is_empty() && !rhs_full.is_empty()
             } else {
@@ -1172,6 +1215,13 @@ pub fn split_clauses(query: str) -> Vec<ClauseInput> {
     let clauses: Vec<ClauseInput> = []
     for p in move parts {
         let c = make_clause(p)
+        if !clauses.is_empty() && c.intent == "statement" && !is_clause_starter_prefix(p) {
+            let prev = clauses[clauses.len() - 1u64]
+            if explanatory_intent(prev) {
+                c.intent = prev.intent.clone()
+                c.has_negation = c.has_negation || prev.has_negation
+            }
+        }
         if !c.tokens.is_empty() || !c.exact_ids.is_empty() {
             clauses.push(move c)
         } else if !clauses.is_empty() {

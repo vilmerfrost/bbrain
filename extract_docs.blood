@@ -119,7 +119,7 @@ fn strip_html_tags_from_md_line(trimmed: str) -> str {
         || low == "<div"
         || low.starts_with("<div ")
         || low == "</div>"
-        || low.starts_with("<p ")
+        || (low.starts_with("<p ") && !low.contains("</p>"))
         || low == "</p>"
         || low == "<br>"
         || low == "<br/>"
@@ -261,6 +261,9 @@ pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
     let chunk_line: i64 = 1
     let cur_body = ""
     let cur_lines: u64 = 0u64
+    // Keep each README introduction paragraph addressable at its own line,
+    // even before a heading or after a long banner of badges and links.
+    let intro = to_lower_ascii(base) == "readme.md"
     let cur_force_lim = false
     let in_code_fence = false
 
@@ -275,6 +278,7 @@ pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
             let hlvl = heading_level(trimmed)
             if hlvl >= 1u64 && hlvl <= 4u64 {
                 flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
+                if hlvl >= 2u64 { intro = false }
                 let h_v: view str = trimmed[hlvl..trimmed.len()]
                 cur_title = clean_one_line(h_v.trim(), 140u64)
                 chunk_line = line_no
@@ -287,7 +291,7 @@ pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
         if trimmed.is_empty() {
             // Paragraph boundary: flush if current sub-chunk is substantial (>= 10 lines or >= 650 bytes)
             // or if it was an explicit inline negative-constraint paragraph!
-            if !cur_body.is_empty() && (cur_force_lim || cur_lines >= 10u64 || cur_body.len() >= 650u64) {
+            if !cur_body.is_empty() && (intro || cur_force_lim || cur_lines >= 10u64 || cur_body.len() >= 650u64) {
                 flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
                 cur_body = ""
                 cur_lines = 0u64
@@ -318,7 +322,7 @@ pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
             chunk_line = line_no
         }
 
-        if cur_body.is_empty() && chunk_line <= 0 {
+        if cur_body.is_empty() && (intro || chunk_line <= 0) {
             chunk_line = line_no
         } else if cur_body.is_empty() && cur_lines == 0u64 && line_no > chunk_line {
             // Preserve exact starting line number for sub-chunks after the first paragraph of a heading
@@ -543,10 +547,19 @@ fn extract_quoted_value_after(line: str, key: str) -> Option<str> {
     .None
 }
 
-fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
+fn manifest_for_language(primary: str, file: str) -> bool {
+    if primary.starts_with("Python") { return file == "pyproject.toml" }
+    if primary.starts_with("Blood") { return file == "package.blood" || file == "workspace.blood" }
+    if primary.starts_with("Rust") { return file == "Cargo.toml" }
+    if primary.starts_with("Go ") { return file == "go.mod" }
+    if primary.starts_with("JavaScript") || primary.starts_with("TypeScript") { return file == "package.json" }
+    primary.is_empty()
+}
+
+fn parse_single_dir_manifest(base_dir: str, rel_prefix: str, primary: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
     let pref = if rel_prefix.is_empty() { "" } else { "$rel_prefix/" }
     let pkg_blood = std.path.join(base_dir, "package.blood")
-    if read_text_bounded(pkg_blood, 65_536u64) is .Some(txt) {
+    if manifest_for_language(primary, "package.blood") && read_text_bounded(pkg_blood, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
         let deps: Vec<str> = []
@@ -573,12 +586,12 @@ fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, 
     }
 
     let ws_blood = std.path.join(base_dir, "workspace.blood")
-    if read_text_bounded(ws_blood, 65_536u64) is .Some(_) {
+    if manifest_for_language(primary, "workspace.blood") && read_text_bounded(ws_blood, 65_536u64) is .Some(_) {
         return ("${pref}workspace.blood", "", "", [])
     }
 
     let cargo = std.path.join(base_dir, "Cargo.toml")
-    if read_text_bounded(cargo, 65_536u64) is .Some(txt) {
+    if manifest_for_language(primary, "Cargo.toml") && read_text_bounded(cargo, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
         let deps: Vec<str> = []
@@ -603,7 +616,7 @@ fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, 
     }
 
     let pyproj = std.path.join(base_dir, "pyproject.toml")
-    if read_text_bounded(pyproj, 65_536u64) is .Some(txt) {
+    if manifest_for_language(primary, "pyproject.toml") && read_text_bounded(pyproj, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
         let deps: Vec<str> = []
@@ -619,7 +632,7 @@ fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, 
     }
 
     let pkg_json = std.path.join(base_dir, "package.json")
-    if read_text_bounded(pkg_json, 65_536u64) is .Some(txt) {
+    if manifest_for_language(primary, "package.json") && read_text_bounded(pkg_json, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
         let deps: Vec<str> = []
@@ -635,7 +648,7 @@ fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, 
     }
 
     let gomod = std.path.join(base_dir, "go.mod")
-    if read_text_bounded(gomod, 65_536u64) is .Some(txt) {
+    if manifest_for_language(primary, "go.mod") && read_text_bounded(gomod, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         for ln in txt.lines() {
             let t = ln.trim()
@@ -651,8 +664,8 @@ fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, 
     ("", "", "", [])
 }
 
-fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
-    let (m_rel, p_name, p_ver, deps) = parse_single_dir_manifest(repo_dir, "")
+fn parse_manifest_summary(repo_dir: str, primary: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
+    let (m_rel, p_name, p_ver, deps) = parse_single_dir_manifest(repo_dir, "", primary)
     if !m_rel.is_empty() {
         return (m_rel, p_name, p_ver, deps)
     }
@@ -668,7 +681,7 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
     for e in move entries {
         if !(e.kind is .Dir) || is_skipped_dir(e.name) { continue }
         let sub1 = std.path.join(repo_dir, e.name)
-        let (r1, n1, v1, d1) = parse_single_dir_manifest(sub1, e.name)
+        let (r1, n1, v1, d1) = parse_single_dir_manifest(sub1, e.name, primary)
         if !r1.is_empty() {
             if best_rel.is_empty() {
                 best_rel = move r1
@@ -686,7 +699,7 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
             for e2 in move sub_entries {
                 if !(e2.kind is .Dir) || is_skipped_dir(e2.name) { continue }
                 let sub2 = std.path.join(sub1, e2.name)
-                let (r2, n2, v2, d2) = parse_single_dir_manifest(sub2, "${e.name}/${e2.name}")
+                let (r2, n2, v2, d2) = parse_single_dir_manifest(sub2, "${e.name}/${e2.name}", primary)
                 if !r2.is_empty() {
                     if best_rel.is_empty() {
                         best_rel = move r2
@@ -732,7 +745,6 @@ pub fn build_repo_profile_item(
     repo_name: str,
     code_files: Vec<str>,
 ) -> Option<PendingItem> needs { std.sys.Fs } {
-    let (manifest_rel, pkg_name, pkg_ver, deps) = parse_manifest_summary(repo_dir)
     let counts: Map<str, u64> = Map.new()
     let total_code: u64 = 0u64
     for fp in code_files {
@@ -749,9 +761,6 @@ pub fn build_repo_profile_item(
             counts.insert(move lbl, prev + 1u64)
         }
     }
-    if manifest_rel.is_empty() && total_code == 0u64 {
-        return .None
-    }
 
     let pairs: Vec<(str, u64)> = []
     for k in counts.keys_view() {
@@ -761,6 +770,10 @@ pub fn build_repo_profile_item(
     pairs.sort_by(|a, b| {
         if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { std.text.cmp(a.0, b.0) }
     })
+
+    let dominant = if !pairs.is_empty() && pairs[0u64].1 * 2u64 > total_code { pairs[0u64].0.clone() } else { "" }
+    let (manifest_rel, pkg_name, pkg_ver, deps) = parse_manifest_summary(repo_dir, dominant)
+    if manifest_rel.is_empty() && total_code == 0u64 { return .None }
 
     let parts: Vec<str> = []
     let lang_words: Vec<str> = []
@@ -797,7 +810,9 @@ pub fn build_repo_profile_item(
     let deps_joined = std.text.join(deps, " ")
     let langs_joined = std.text.join(lang_words, " ")
     let ref_id = "repo_profile:$repo_name"
-    let path_use = if !manifest_rel.is_empty() { manifest_rel } else { "" }
+    let path_use = if !manifest_rel.is_empty() { manifest_rel }
+        else if std.sys.Fs.exists(std.path.join(repo_dir, "README.md")) ?? false { "README.md" }
+        else { "." }
     let line_use: i64 = if !path_use.is_empty() { 1 } else { 0 }
 
     .Some(PendingItem {

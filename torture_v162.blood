@@ -1,0 +1,121 @@
+namespace bbrain
+
+priv fn fixture_doc(body: str) -> ScoredItem {
+    ScoredItem {
+        id: 1, kind: "spec", kind_code: KIND_SPEC, ref_id: "README.md:1", ref_key: "readme.md:1",
+        repo: "sample", title: "Overview", summary: body.clone(), path: "README.md", line: 1,
+        status: "doc", extra: "doc|spec", score: 20.0, semantic_score: 0.0, shared_concepts: 0,
+        concept_cov: 0.0, match_mode: "lexical", matched_terms: 1, title_or_ref_hits: 0, exact_hit: false,
+    }
+}
+
+test "v162 refusal requires the requested object in the same statement" {
+    for pair in [
+        ("Chrome", "Confirm zero leaked Chrome processes."),
+        ("lint", "Require zero lint findings."),
+        ("reason_of", "reason_of: 501 => \"Not Implemented\""),
+        ("ESLint", "Use this instead of a full CI run. ESLint examples follow."),
+        ("Redis", "Does not isolate every IPC channel."),
+        ("filter", "With no filter, return all rows."),
+        ("atomic", "Commit without leaving a partial atomic file."),
+        ("absolute", "Paths have no .., no absolute path."),
+    ] {
+        let (excluded, _) = is_exclusion_evidence_for_clause(fixture_doc(pair.1), make_clause("does it support ${pair.0}?"))
+        assert !excluded
+    }
+    for pair in [
+        ("push", "There is no push."), ("filter", "No filter runs."),
+        ("Playwright", "Zero Playwright dependencies."), ("hooks", "It never runs repository hooks."),
+        ("0.0.0.0", "It refuses 0.0.0.0."), ("submodules", "Submodules are refused."),
+        ("--time-scale", "--chaos refuses --time-scale."),
+    ] {
+        let (excluded, _) = is_exclusion_evidence_for_clause(fixture_doc(pair.1), make_clause("does it support ${pair.0}?"))
+        assert excluded
+    }
+    let rules = fixture_doc("Zero lint findings.")
+    rules.path = "AGENTS.md"
+    let (ex, _) = is_exclusion_evidence_for_clause(rules, make_clause("lint"))
+    assert !ex
+}
+
+test "v162 frames coordination aliases and literal coverage" {
+    let c = split_clauses("In --engine vm, can we fork or patch the editor?")
+    assert c.len() == 1 && c[0].tokens.contains("fork") && c[0].tokens.contains("patch")
+    assert !c[0].label.contains("engine")
+    assert bans_shared_actions("We never fork or patch the editor.", c[0])
+    assert !bans_shared_actions("We never fork the editor.", c[0])
+    assert split_clauses("Does it require Alpha, Beta, or a Gamma runtime?").len() == 1
+    assert split_clauses("With --fast, does it drive or inspect web pages?").len() == 1
+    assert split_clauses("Does it use local storage or a remote database?").len() == 1
+    assert tokenize_query("ignoring").contains("ignore")
+    assert tokenize_query("only reads").contains("read_only") && tokenize_query("read only").contains("read_only")
+    let flags = make_clause("What environment variable controls DEMO_CPU_SLOTS and -k/-x handling?")
+    assert flags.tokens.contains("demo_cpu_slots") && flags.tokens.contains("-k") && flags.tokens.contains("-x")
+    let item = fixture_doc("pg env read-only")
+    let cl = make_clause("PostgreSQL environment variable read-only handling")
+    assert covers_core(item, cl)
+    assert is_strong_clause_hit_ex(item, cl, 2, 0, 0)
+    assert !covers_core(item, make_clause("PostgreSQL and redis"))
+    item.score = 19.99
+    assert !covers_core(item, cl)
+}
+
+test "v162 unrelated restores and switches do not alter active settings" {
+    let retired = SignalRow { id: 1, sig_kind: "retire", target_ref: "", actor_ref: "aaa",
+        path: "old.sh", line: 1, seq: 1, detail: "retire old", token_hits: 2, sig_toks: ["gate", "worker"] }
+    let restored = SignalRow { id: 2, sig_kind: "reland", target_ref: "", actor_ref: "bbb",
+        path: "new.sh", line: 1, seq: 2, detail: "restore probe", token_hits: 2, sig_toks: ["gate", "worker"] }
+    assert !reland_matches_revert(retired, restored)
+    let off = SignalRow { id: 3, sig_kind: "flag_off", target_ref: "gate_worker", actor_ref: "GATE_WORKER",
+        path: "config.toml", line: 4, seq: 3, detail: "off", token_hits: 2, sig_toks: ["gate", "worker"] }
+    let config = fixture_doc("gate worker")
+    config.path = "config.toml"
+    config.title = "Gate worker"
+    config.extra = "doc|config"
+    let (active, _) = resolve_item_live_status(config, [off.clone()], false)
+    assert active == "configured & ON"
+    config.kind_code = KIND_COMMIT
+    config.kind = "commit"
+    let (historical, _) = resolve_item_live_status(config, [off], false)
+    assert historical != "flag OFF"
+    assert !manifest_for_language("Python (.py)", "package.json")
+    assert manifest_for_language("Python (.py)", "pyproject.toml")
+}
+
+fn run_v162_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "precision")
+    let db = std.path.join(root, "precision.db")
+    make_fixture_dir(repo)?
+    write_fixture_file(std.path.join(repo, "README.md"),
+        "<picture>\n</picture>\n\nShips 20 executables.\n\n## Browser\nChrome uses CDP. Non-leak guarantees protect URLs.\n\n## Rules\nSuppress lint rules. CRITICAL findings cannot be suppressed.\n\n## Plan\nZero edits during plan. Validate paths with no .., no absolute path.\n\n## Network\nThere is no push. No filter runs.\n\n## Options\nDEMO_CPU_SLOTS controls concurrency. Supply -k and -x.\n")?
+    write_fixture_file(std.path.join(repo, "AGENTS.md"), "Confirm zero leaked Chrome processes. Require zero lint findings.\n")?
+    write_fixture_file(std.path.join(repo, "helpers.blood"),
+        "namespace example\nfn push() -> bool { true }\nfn filter() -> bool { true }\n")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+    let ok = true
+    let detail = ""
+    for q in ["does it use Chrome?", "what non-leak guarantees protect URLs?", "does it forbid suppressing CRITICAL findings?",
+        "does plan guarantee zero edits?", "validate paths with no .."] {
+        let rep = run_query(q_opts(db, q))?
+        if rep.status != "ALREADY_BUILT" { ok = false; detail.push("$q ${rep.status} ") }
+    }
+    for q in ["does it support ESLint?", "does it support Redis or gRPC?", "Windows AppContainer"] {
+        let rep = run_query(q_opts(db, q))?
+        if rep.status != "GAP" { ok = false; detail.push("$q ${rep.status} ") }
+    }
+    let how = run_query(q_opts(db, "how does it suppress lint rules?"))?
+    let warned = for w in how.warnings {
+        if w.snippet == "CRITICAL findings cannot be suppressed." { break true }
+    } else { false }
+    check_case(mut cases, "v162_local_evidence_and_caveat", ok && warned && how.status == "ALREADY_BUILT",
+        "$detail suppression=${how.status} warned=$warned")
+    let push = run_query(q_opts(db, "In this tool, does it support push?"))?
+    let filter = run_query(q_opts(db, "does it support filter?"))?
+    let intro = run_query(q_opts(db, "how many executables ship?"))?
+    let literal = run_query(q_opts(db, "what variable controls DEMO_CPU_SLOTS concurrency and -k/-x handling?"))?
+    let preamble = !intro.already_built.is_empty() && intro.already_built[0].snippet.contains("20 executables")
+    check_case(mut cases, "v162_preamble_literals_and_helper_precedence",
+        preamble && literal.status == "ALREADY_BUILT" && push.status == "EXCLUDED" && filter.status == "EXCLUDED",
+        "intro=$preamble literal=${literal.status} push=${push.status} filter=${filter.status}")
+}

@@ -122,11 +122,35 @@ fn first_raw_word_lower(s: str) -> str {
     to_lower_ascii(w.to_owned())
 }
 
+// A leading frame qualifies the question. It is not a second assertion.
+fn strip_query_frame(raw: str) -> str {
+    let low = to_lower_ascii(raw)
+    if low.starts_with("in ") || low.starts_with("with ") || low.starts_with("when ") {
+        if (try raw.find(", ")) is .Ok(pos) {
+            let rest = raw[(pos + 2u64)..raw.len()].trim()
+            if is_clause_starter_prefix(rest) { return rest }
+        }
+    }
+    raw.clone()
+}
+
+fn is_refusal_alternative(raw: str) -> bool {
+    let words = tokenize_query(raw)
+    words.len() == 1u64 && (words[0] == "refuse" || words[0] == "reject")
+}
+
+fn explanatory_intent(cl: ClauseInput) -> bool {
+    cl.intent == "how" || cl.intent == "what" || cl.intent == "where"
+}
+
 fn is_noun_list_context_ex(lhs: str, rhs: str, sep: str, had_prior_comma: bool) -> bool {
     let lw = count_raw_words(lhs)
     let rw = count_raw_words(rhs)
     let low_l = to_lower_ascii(lhs.trim())
     let low_r = to_lower_ascii(rhs.trim())
+    if sep == ", " && low_r.replace("`", "").starts_with("--") && rw >= 2u64 && lw >= 3u64 {
+        return false
+    }
     if is_short_flag_fragment(rhs) {
         return true
     }
@@ -153,31 +177,18 @@ fn is_noun_list_context_ex(lhs: str, rhs: str, sep: str, had_prior_comma: bool) 
     if had_prior_comma && (sep == ", and " || sep == ", or ") && rw >= 2u64 && lw >= 2u64 {
         return false
     }
-    // Disjunctive `" or "` between independent predicates or distinct multi-word capabilities
-    if sep == " or " || sep == ", or " {
-        if starts_with_predicate_verb(rhs) && lw >= 2u64 {
-            // Keep tight coordinated verb pairs like `"merge or modify ..."` or `"deploy or mutate ..."` intact!
-            if lw <= 2u64 {
-                return true
-            }
-            let lhs_clean = clean_clause_label(lhs)
-            if count_raw_words(lhs_clean) <= 2u64 {
-                return true
-            }
-            return false
-        }
-        // Single- or two-word alternative without a verb (`"red or uncertain"`, `"Playwright or Node"`,
-        // `"clone or pool"`, `"untracked files or .env files"`, `"glob-quote or unquoted_globs"`) stays whole!
-        if rw <= 2u64 {
-            return true
-        }
-        // Multi-word distinct feature after `" or "` (e.g., `"support git push or rename detection in diff and merge-tree"`)
-        if rw >= 3u64 && lw >= 3u64 && !ends_with_preposition_or_coord(lhs)
-            && !low_r.starts_with("an ") && !low_r.starts_with("a ") && !low_r.starts_with("the ")
-        {
-            return false
-        }
+    // A standalone auxiliary on the right was handled above. A bare "or"
+    // shares a subject, predicate or trailing object, even across a long noun phrase.
+    if sep == " or " {
+        // Separate complete gerund phrases but retain a shared object as
+        // in "fork or patch the editor".
+        if lw >= 4u64 && rw >= 3u64 && first_raw_word_lower(rhs).ends_with("ing")
+            && (low_l.contains("prevent ") || low_l.contains("avoid ")) { return false }
         return true
+    }
+    if sep == ", or " {
+        let list_tail = low_l.contains(", ") && (low_r.starts_with("a ") || low_r.starts_with("an ") || low_r.starts_with("the "))
+        return (list_tail || rw <= 2u64) && !starts_with_predicate_verb(rhs)
     }
     // Repeated tool/command prefix under `" and "` (`"how do cli schema and cli -i in-place TOML editing work?"`)
     if sep == " and " && rw >= 2u64 && lw >= 2u64 {
@@ -244,7 +255,7 @@ pub fn detect_query_intent(raw: str) -> str {
 /// Detect absolute/universal/no-fallback claims that must be verified against scoping/fallback caveats.
 pub fn is_universal_claim_text(raw: str) -> bool {
     let low = to_lower_ascii(raw)
-    low.contains("100%")
+    low.contains(" always ") || low.contains("100%")
         || low.contains("without any ")
         || low.contains("no python fallback")
         || low.contains("zero fallback")
@@ -256,24 +267,21 @@ pub fn is_universal_claim_text(raw: str) -> bool {
 
 /// Detect query-level predicate negation or safety-absence guarantees (`"without leaking passwords"`, `"never executes"`).
 pub fn has_query_negation_text(raw: str) -> bool {
-    let low = to_lower_ascii(raw)
-    low.contains(" never ")
-        || low.starts_with("never ")
-        || low.contains("does not ")
-        || low.contains("doesn't ")
-        || low.contains("without spawning")
-        || low.contains("without executing")
-        || low.contains("without leaking")
-        || low.contains("without running")
-        || low.contains("without mutating")
-        || low.contains("without buffering")
-        || low.contains("without modifying")
+    let low = " ${to_lower_ascii(raw)} "
+    for cue in [" never ", " does not ", " doesn't ", " without ", " unless ", " forbid",
+        " prevent", " block", " guard ", " non-leak", " no leak", " read-only", " read only",
+        " zero edit", " zero mutation", " validat", " stop with ", " stops with ", " refus",
+        " prohibit", " safety ", " avoid "] {
+        if low.contains(cue) { return true }
+    }
+    low.contains(" leave") && low.contains("caller")
 }
 
 /// Detect lifecycle/presence questions asking whether a feature is still active or was removed/retired.
 pub fn is_lifecycle_query_text(raw: str) -> bool {
     let low = to_lower_ascii(raw)
     low.contains("still active")
+        || low.contains("still supported")
         || low.contains("still enforced")
         || low.contains("was it removed")
         || low.contains("was it deleted")
@@ -302,9 +310,13 @@ pub fn strip_lifecycle_meta_text(raw: str) -> str {
         " active or retired",
         " in the codebase at head",
         " at head",
+        " still supported",
         " still active",
         " still enforced",
     ]
+    if (try to_lower_ascii(raw).find(" still supported as ")) is .Ok(pos) {
+        return raw[0u64..pos].trim()
+    }
     let changed = true
     while changed {
         changed = false
@@ -340,7 +352,8 @@ pub fn strip_lifecycle_meta_text(raw: str) -> str {
 /// Detect repository programming-language / stack questions (`"written in Blood or Python"`, `"what languages..."`).
 pub fn is_stack_query_text(raw: str) -> bool {
     let low = to_lower_ascii(raw)
-    low.contains("written in")
+    (low.contains(" wrapper ") && low.contains(" or ") && low.contains(" pure "))
+        || low.contains("written in")
         || low.contains("built in")
         || low.contains("implemented in")
         || low.contains("coded in")
@@ -571,357 +584,135 @@ fn core_clause_tokens(cl: ClauseInput) -> Vec<str> {
     out
 }
 
-fn count_sentence_token_hits(low_sent: str, toks: Vec<str>) -> (u64, Vec<str>) {
-    let sent_tok_set: Set<str> = Set.new()
-    for st in move tokenize_index(low_sent) {
-        sent_tok_set.insert(move st)
+// Keep cues local. A heading, a nearby sentence or a previous question cannot
+// supply the missing object of a refusal. Compare whole normalized words.
+fn has_feature_word(text: str, targets: Vec<str>) -> bool {
+    for word in tokenize_index(text) {
+        if targets.contains(word) && !is_undesirable_outcome_word(word) { return true }
     }
-    let hits: u64 = 0u64
-    let matched: Vec<str> = []
-    for qt in toks {
-        if qt.len() < 2u64 { continue }
-        let hit = sent_tok_set.contains(qt) || (qt.len() >= 3u64 && low_sent.contains(qt))
-        if hit {
-            hits = hits + 1u64
-            matched.push(qt.clone())
-        }
-    }
-    (hits, matched)
+    false
 }
 
-fn has_proximity_negation_before_token(low_sent: str, qt: str) -> Option<str> {
-    if is_undesirable_outcome_word(qt) {
-        return .None
-    }
-    let pos = match try low_sent.find(qt) {
-        .Ok(p) => p,
-        .Err(_) => return .None,
-    }
-    let win_start = if pos > 44u64 { low_sent.floor_char_boundary(pos - 44u64) } else { 0u64 }
-    let prefix_v: view str = low_sent[win_start..pos]
-    let pref = prefix_v.to_owned()
-    // Stop at any preceding clause boundary inside the window
-    let neg_ops: Vec<str> = [
-        "zero ",
-        "instead of ",
-        "replaces ",
-        "eliminates ",
-        "without ",
-        "never ",
-        "neither ",
-        "nor ",
-        "get no ",
-        "gets no ",
-        "runs no ",
-        "edits no ",
-        "no ",
-        "not indexed:",
-        "not supported",
-        "does not support",
-        "doesn't support",
-        "does not run",
-        "does not ",
-        "doesn't ",
-        "forbids ",
-        "prohibits ",
-        "disallows ",
-        "excludes ",
-        "refuse even with ",
-        "cannot ",
-        "can't ",
-        "must not ",
-        "except for ",
-    ]
-    for op in neg_ops {
-        if (try pref.find(op)) is .Ok(op_pos) {
-            // Ensure `op` starts on a word boundary inside `pref`
-            let boundary_ok = op_pos == 0u64 || !is_ascii_alnum(pref.byte(op_pos - 1u64))
-            if boundary_ok {
-                return .Some(op.trim())
-            }
+fn negated_object(low: str, cue: str, targets: Vec<str>, width: u64) -> bool {
+    let parts = low.split(cue)
+    for i in 1u64..parts.len() {
+        let n = 0u64
+        for word in parts[i].trim().split(" ") {
+            if word.is_empty() { continue }
+            if word == "and" || word == "but" || word == "or" || word == "when" || word == "if" { break }
+            if has_feature_word(word, targets) { return true }
+            n = n + 1u64
+            if n >= width || word.ends_with(",") || word.ends_with(":") { break }
         }
     }
-    .None
+    false
 }
 
-/// Sentence/bullet-level polarity & exclusion detector (Bucket 1):
-/// - Never runs on test symbols (`test|*`)
-/// - Never poisons exception/error classes, active security guards, or input validators
-/// - Detects token-proximity negations (`zero <T>`, `no <T>`, `instead of <T>`, `never <verb> <T>`,
-///   `neither A nor B`, `cannot be suppressed`, `always exits 0`, `only reads`, `refuse even with`)
-/// - Requires sufficient clause-token coverage so 1-of-5 token noise never flips a clause to EXCLUDED!
-priv fn is_exclusion_evidence_for_clause(
-    item: ScoredItem,
-    cl: ClauseInput,
-) -> (bool, str) {
-    // 0. Never run exclusion heuristics on test symbols, commit history, or negative/absence queries!
-    if item.extra.starts_with("test|") || item.kind == "commit" || cl.has_negation {
+fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
+    let low = " ${to_lower_ascii(sentence).replace("`", "").replace("*", "")} "
+    if low.contains("501") && low.contains("not implemented") { return false }
+    if is_input_validation_refusal_sentence(low) { return false }
+    if low.contains(" with no ") || (low.contains(" without ") && !low.contains("with or without")) { return false }
+    if low.contains(" neither ") && negated_object(low, " nor ", targets, 1u64) { return true }
+    if low.contains("zero lint findings") || low.contains("zero leaked ") || low.contains("zero personal ")
+        || low.contains("no ..") || low.contains("no absolute path") { return false }
+    if !has_feature_word(low, targets) { return false }
+    if cl.ask_exit_nonzero && (low.contains("always exits 0") || low.contains("still exits with 0")
+        || low.contains("exit 0 even")) { return true }
+
+    // Only the immediate object counts. Do not skip punctuation or qualifiers.
+    for cue in [" no ", " zero ", " neither ", " nor "] {
+        if negated_object(low, cue, targets, 1u64) {
+            let (hits, _) = partition_shared_missing_terms(core_clause_tokens(cl), low)
+            if hits.len() >= 2u64 || core_clause_tokens(cl).len() <= 2u64
+                || low.contains("there is no ") || low.contains(" runs") || low.contains(" zero ") { return true }
+        }
+    }
+    if cl.intent == "check" && to_lower_ascii(cl.raw).contains(" use ")
+        && negated_object(low, " instead of ", targets, 1u64) { return true }
+
+    // A qualified ban on one severity is a caveat for general suppression.
+    if low.contains("cannot be suppressed") || low.contains("cannot be downgraded") {
+        return cl.tokens.contains("critical") && low.contains("critical")
+    }
+    for cue in [" are refused", " is refused", " stay refused", " stays refused",
+        " is unsupported", " are unsupported", " is not supported", " are not supported",
+        " is not implemented", " are not implemented", " cannot run together",
+        " never enter the cache", " never enters the cache"] {
+        if (try low.find(cue)) is .Ok(pos) {
+            if has_feature_word(low[0u64..pos].clone(), targets) { return true }
+            if cue.contains("cache") && targets.contains("cache") { return true }
+        }
+    }
+    for cue in [" does not support ", " doesn't support ", " does not run ",
+        " never runs ", " never run ", " never executes ", " never starts ",
+        " refuses ", " refuse ", " forbids ", " disallows ", " excludes ",
+        " not indexed: ", " unsupported: ", " not supported: "] {
+        if negated_object(low, cue, targets, 3u64) { return true }
+    }
+    negated_object(low, " never ", targets, 1u64)
+}
+
+// A direct ban on both coordinated actions outweighs an incidental name
+// match for one action. Require both verbs in this exact order.
+fn bans_shared_actions(sentence: str, cl: ClauseInput) -> bool {
+    if cl.disjunctive_pairs.is_empty() { return false }
+    let low = to_lower_ascii(sentence)
+    for pair in cl.disjunctive_pairs {
+        if low.contains("never ${pair.0} or ${pair.1} ") { return true }
+    }
+    false
+}
+
+fn authoritative_doc(path: str) -> bool {
+    let base = to_lower_ascii(path_basename(path))
+    base == "readme.md" || base == "design.md"
+}
+
+priv fn is_exclusion_evidence_for_clause(item: ScoredItem, cl: ClauseInput) -> (bool, str) {
+    if item.extra.starts_with("test|") || item.kind == "commit" || item.extra == "doc|repo_profile" {
         return (false, "")
     }
-    // Never treat `repo_profile` as an exclusion
-    if item.extra == "doc|repo_profile" {
-        return (false, "")
-    }
-
-    let kind = item.kind
-    let ref_id = item.ref_id
-    let title = item.title
-    let summary = item.summary
-    let status = item.status
-    let extra = item.extra
-    let q_tokens = cl.tokens
-    let core_toks = core_clause_tokens(cl)
-    let low_ref = to_lower_ascii(ref_id)
-    let full_txt = "$title. $summary"
-    let low_txt = to_lower_ascii(full_txt)
-
-    // Skip exception/error classes unless the query explicitly asks about errors/exceptions
-    if kind == "symbol" && is_exception_or_error_symbol(ref_id) {
-        let asks_err = q_tokens.contains("error") || q_tokens.contains("exception") || q_tokens.contains("unavailable")
-        if !asks_err {
-            return (false, "")
+    let base = to_lower_ascii(path_basename(item.path))
+    if base == "agents.md" || base == "claude.md" { return (false, "") }
+    let targets = if cl.feature_terms.is_empty() { core_clause_tokens(cl) } else { cl.feature_terms.clone() }
+    if targets.is_empty() { return (false, "") }
+    if item.kind == "symbol" {
+        let name = to_lower_ascii(short_symbol_name(item.ref_id))
+        if is_exception_or_error_symbol(name) { return (false, "") }
+        if cl.ask_lifecycle && has_feature_word(name, targets)
+            && (name.ends_with("_retired") || name.contains("_retired_") || name.contains("upgrade_unsupported")) {
+            return (true, "retirement guard ${item.ref_id}")
+        }
+        if item.exact_hit && !cl.ask_permission && !cl.ask_lifecycle { return (false, "") }
+        if cl.ask_permission && !cl.has_negation && !explanatory_intent(cl) && has_feature_word(name, targets)
+            && (name.starts_with("refuse_") || name.starts_with("deny_") || name.starts_with("forbid_")
+                || name.starts_with("disallow_") || name.starts_with("reject_")) {
+            return (true, "prohibition symbol ${item.ref_id}")
         }
     }
-
-    // Coverage gate: require at least half of core content tokens (or >=2 for 3+ core tokens, or 1 if exact disjunctive/flag hit)
-    let (total_hits, matched_toks) = count_sentence_token_hits(low_txt, core_toks)
-    let need_hits: u64 = if core_toks.len() <= 2u64 {
-        1u64
-    } else {
-        // Check if an exact disjunctive alternative matched
-        let disj_hit = for dp in cl.disjunctive_pairs {
-            if matched_toks.contains(dp.0) || matched_toks.contains(dp.1) { break true }
-        } else {
-            false
+    let text = "${item.title}. ${item.summary}"
+    for sentence in split_text_sentences(text) {
+        let low = to_lower_ascii(sentence)
+        if cl.ask_lifecycle && (low.contains("is retired") || low.contains("retired ") || low.contains("deprecated "))
+            && has_feature_word(sentence, targets) {
+            return (true, "retired feature in ${item.ref_id}: $sentence")
         }
-        if disj_hit { 1u64 } else { 2u64 }
-    }
-
-    // 1. True limitation / negative-constraint documentation section (e.g. `## Limits`, `## What it cannot do`, `**Not indexed:**`)
-    if status == "limitation" || extra.contains("negative_constraint") {
-        if total_hits >= need_hits || core_toks.is_empty() {
-            return (true, "documented limitation in $title")
+        if low.contains("cannot be suppressed") || low.contains("cannot be downgraded") || low.contains("always remain") {
+            if (explanatory_intent(cl) || cl.has_negation || !cl.tokens.contains("critical"))
+                && has_feature_word(sentence, cl.tokens) { return (false, sentence.clone()) }
         }
-        return (false, "")
-    }
-
-    // 2. Explicit retirement guards (NOT `*_problem`, NOT `fn unsupported` IoKind helpers!)
-    if kind == "symbol" {
-        if low_ref.ends_with("_retired")
-            || low_ref.contains("_retired_")
-            || low_ref.contains("upgrade_unsupported")
-        {
-            if total_hits >= 1u64 {
-                return (true, "retirement guard $ref_id")
-            }
-        }
-        if (low_txt.contains("is retired") || low_txt.contains("retired (") || low_txt.contains("never starts")
-            || (cl.ask_lifecycle && (low_txt.contains("retired ") || low_txt.contains("deprecated "))))
-            && total_hits >= 1u64
-        {
-            return (true, "retired feature in $ref_id")
-        }
-        // Permission query (`"are mux sockets allowed?"`) matched directly by `refuse_*` / `deny_*` / `forbid_*` / `disallow_*`!
-        if cl.ask_permission {
-            let short_low = to_lower_ascii(short_symbol_name(ref_id))
-            if short_low.starts_with("refuse_")
-                || short_low.starts_with("deny_")
-                || short_low.starts_with("forbid_")
-                || short_low.starts_with("disallow_")
-                || short_low.starts_with("reject_")
-            {
-                if total_hits >= 1u64 {
-                    return (true, "prohibition symbol $ref_id")
-                }
+        if cl.has_negation || explanatory_intent(cl) { continue }
+        // Markdown bullets are flattened in the stored summary. Split them and
+        // contrastive boundaries before evaluating either side of the cue.
+        for part in sentence.replace(" - ", "\n").replace(" * ", "\n").replace(", but ", "\n").replace(", while ", "\n").lines() {
+            if explicit_refusal(part, targets, cl) {
+                if bans_shared_actions(part, cl) { return (true, "coordinated refusal: '$part'") }
+                return (true, "explicit refusal: '$part'")
             }
         }
     }
-
-    // 3. Do not treat a direct single-symbol name lookup as an exclusion just because its docstring
-    // mentions a refused sub-option (e.g., looking up `compute_tree_diff` directly).
-    if kind == "symbol" && item.exact_hit && q_tokens.len() <= 3u64 && !cl.ask_permission {
-        return (false, "")
-    }
-
-    // 4. Sentence-level polarity & negation checks (scans every sentence in `title + summary`)
-    let sentences = split_text_sentences(full_txt)
-    let all_check_toks: Vec<str> = []
-    for t in core_toks { all_check_toks.push(t.clone()) }
-    for ct in cl.context_tokens {
-        if !all_check_toks.contains(ct) { all_check_toks.push(ct.clone()) }
-    }
-
-    let query_asks_write = q_tokens.contains("modify") || q_tokens.contains("mutate")
-        || q_tokens.contains("write") || q_tokens.contains("edit") || q_tokens.contains("deploy")
-        || q_tokens.contains("merge") || q_tokens.contains("push")
-    let query_asks_network = q_tokens.contains("network") || q_tokens.contains("cloud")
-        || q_tokens.contains("upload") || q_tokens.contains("external") || q_tokens.contains("non_loopback")
-        || q_tokens.contains("remote")
-
-    for sent in sentences {
-        let low_s = to_lower_ascii(sent)
-        if is_input_validation_refusal_sentence(low_s) {
-            continue
-        }
-        let (s_hits, s_matched) = count_sentence_token_hits(low_s, core_toks)
-        let empty_v: Vec<str> = []
-        let (ctx_hits, _) = if cl.context_tokens.is_empty() { (0u64, empty_v) } else { count_sentence_token_hits(low_s, cl.context_tokens) }
-
-        // 4A. Exit-code polarity inversion (`"exit non-zero when..."` vs `"always exits 0"` / `"still exits with 0"` / `"never block"`)
-        if cl.ask_exit_nonzero && (s_hits >= 1u64 || low_s.contains("exit")) {
-            if low_s.contains("always exits 0")
-                || low_s.contains("still exits with 0")
-                || low_s.contains("exits with 0")
-                || low_s.contains("exit 0 even")
-                || low_s.contains("exits 0")
-                || low_s.contains("never block")
-            {
-                return (true, "contradicting invariant: '${truncate_utf8(sent, 110u64)}'")
-            }
-        }
-
-        // 4B. Read-only / local-only invariants contradicting write/network queries
-        if query_asks_write && (s_hits >= 1u64 || ctx_hits >= 1u64) {
-            if low_s.contains("only reads ") || low_s.contains("read-only") || low_s.contains("never mutates") || low_s.contains("read, not compiled") {
-                return (true, "read-only invariant: '${truncate_utf8(sent, 110u64)}'")
-            }
-        }
-        if query_asks_network && (s_hits >= 1u64 || total_hits >= 1u64) {
-            if low_s.contains("nothing leaves the machine")
-                || low_s.contains("sends nothing over the network")
-                || low_s.contains("zero network")
-                || low_s.contains("without contacting a provider")
-                || low_s.contains("only http to localhost")
-                || low_s.contains("100% offline")
-            {
-                return (true, "offline/local-only invariant: '${truncate_utf8(sent, 110u64)}'")
-            }
-        }
-
-        if s_hits == 0u64 && ctx_hits == 0u64 {
-            continue
-        }
-
-        // 4C. Explicit feature non-support & prohibition phrases in the matching sentence
-        let is_explanatory = (cl.intent == "how" || cl.intent == "what" || cl.intent == "where")
-            && !cl.ask_permission && !cl.ask_exit_nonzero && !cl.ask_lifecycle
-        let nonsupport_cues: Vec<str> = [
-            "not supported",
-            "are not supported",
-            "is not supported",
-            "does not support",
-            "doesn't support",
-            "not implemented",
-            ".unsupported(",
-            ".notimplemented(",
-            "stay refused",
-            "stays refused",
-        ]
-        for cue in nonsupport_cues {
-            if low_s.contains(cue) {
-                if s_hits >= 1u64 && (total_hits >= need_hits || s_hits >= need_hits || ctx_hits >= 1u64 || cue.len() >= 11u64) {
-                    return (true, "negation cue '$cue' in '${truncate_utf8(sent, 100u64)}'")
-                }
-            }
-        }
-        if !is_explanatory {
-            let invariant_excl_cues: Vec<str> = [
-                "cannot run together",
-                "refuse even with",
-                "always stays a separate",
-                "can't carry",
-                "cannot carry",
-                "cannot be suppressed",
-                "cannot be downgraded",
-                "always remain",
-                "never enters the cache",
-                "never enter the cache",
-                "never runs repository hooks",
-                "never runs",
-                "no hook has run",
-                "no hook runs",
-                "runs no hooks",
-                "hooks_run: false",
-                "\"hooks_run\":false",
-                "never affect",
-                "zero weight",
-                "never executes",
-                "never mutates",
-                "never pushes",
-                "never opened",
-                "are never opened",
-                "never admit",
-                "never admits",
-                "get no stdin",
-                "gets no stdin",
-                "edits no shell",
-                "without rename detection",
-                "--no-renames",
-                "no rename detection",
-                "not indexed:",
-                "except for credential exclusions",
-                "neither clone nor the pool uses",
-            ]
-            for cue in invariant_excl_cues {
-                if low_s.contains(cue) {
-                    if (cue.contains("hook") && !q_tokens.contains("hook"))
-                        || (cue.contains("cache") && !q_tokens.contains("cache"))
-                        || (cue.contains("stdin") && !q_tokens.contains("stdin"))
-                        || (cue.contains("rename") && !q_tokens.contains("rename"))
-                    {
-                        continue
-                    }
-                    if s_hits >= 1u64 && (total_hits >= need_hits || s_hits >= need_hits || ctx_hits >= 1u64 || cue.len() >= 14u64) {
-                        return (true, "negation cue '$cue' in '${truncate_utf8(sent, 100u64)}'")
-                    }
-                }
-            }
-        }
-
-        // 4D. Permission/suppression query contradicted by `"are refused"` / `"unconditionally refuse"` / `"except for "`
-        if cl.ask_permission && s_hits >= 1u64 {
-            if low_s.contains("are refused") || low_s.contains("is refused") || low_s.contains("refuses ")
-                || low_s.contains("except for ") || low_s.contains("still need an exact") || low_s.contains("mandatory")
-            {
-                return (true, "prohibition in '${truncate_utf8(sent, 100u64)}'")
-            }
-        }
-
-        // 4E. Generic token-proximity negation (`zero <T>`, `no <T>`, `instead of <T>`, `without <T>`, `never <... T>`, `neither <T>`)
-        // Skip soft proximity negation on pure explanatory `"how"` / `"what"` / `"where"` questions so
-        // positive implementation descriptions mentioning incidental exclusions (`"not full bodies"`, `"zero edits"`)
-        // are not misclassified as unsupported!
-        if is_explanatory {
-            continue
-        }
-        let neg_tok_hits: u64 = 0u64
-        let first_op = ""
-        for mt in s_matched {
-            if has_proximity_negation_before_token(low_s, mt) is .Some(op) {
-                neg_tok_hits = neg_tok_hits + 1u64
-                if first_op.is_empty() { first_op = op }
-            }
-        }
-        if neg_tok_hits > 0u64 && (s_hits >= need_hits || neg_tok_hits == s_hits) {
-            return (true, "negated ('$first_op') in '${truncate_utf8(sent, 100u64)}'")
-        }
-    }
-
     (false, "")
-}
-
-priv fn is_exclusion_evidence(
-    item: ScoredItem,
-    q_tokens: Vec<str>,
-) -> (bool, str) {
-    let cl = ClauseInput {
-        raw: "",
-        label: "",
-        tokens: q_tokens.clone(),
-        exact_ids: [],
-        exact_symbols: [],
-    }
-    is_exclusion_evidence_for_clause(item, cl)
 }
 
 /// Check whether matched evidence contradicts a universal / no-fallback claim (`100%`, `without any ... fallback`).
@@ -942,6 +733,8 @@ pub fn has_scoping_or_fallback_cue(title: str, summary: str) -> Option<str> {
         "partial",
         "only when",
         "except when",
+        "unless an explicit",
+        "only on explicit",
         "when not ",
     ]
     for c in cues {
