@@ -14,7 +14,7 @@
 | **Slice 2:** Live `pkg/watch` incremental refresher (`bbrain watch`) + offline stdio JSON-RPC 2.0 MCP server (`bbrain mcp` exposing `bbrain_query` & `bbrain_dupes`, NDJSON + `Content-Length`, `BBRAIN_OFF=1` kill switch) | Done | `blood check`, `blood lint` (0 findings), `blood test` (13/13 passing), `./bbrain torture-check` (8/8 PASS) |
 | **Round 2 Hardening:** Compound-intent clause breakdown + `<3 ms` `--repo-filter` + chronological revert-then-reland live status + WAL `busy_timeout`/`BEGIN IMMEDIATE`/passive checkpoints + centralized secret-fence redaction + `stress-test` + `14/14` adversarial torture suite | Done | `blood check`, `blood lint` (0 findings), `blood test` (**14/14 PASS**), `./bbrain torture-check --all` (**14/14 PASS**), `./bbrain stress-test` (**PASS**, `0` busy errors, `0` MCP crashes) |
 | **Mega-Repo Scale Pass:** C/C++/Header/Rust/Go symbol extraction + streaming chunked indexing + cold deferred index build + `--reverse --no-renames` zero-copy git log streaming + O(N) indexed revert matching + `prio` title/ref-first covering index + single-seek Phase B intersection | Done | Verified on `torvalds/linux` (**1,001,463** items / **11.49M** postings, **p50 `3.19 ms`** / **p95 `5.94 ms`**, **`12.16 MB`** query RSS) & `microsoft/vscode` (**174,335** commits + **136,136** symbols, **p50 `5.91 ms`** / **p95 `9.46 ms`**, **`1.12 ms`** warm `--git-only` refresh); `blood test` **15/15 PASS**, `torture-check --all` **14/14 PASS** |
-| **v1.5:** no flags needed inside a repository, index age in every answer, faster refresh, one help page per command | Done | `27/27` tests, `20/20` torture checks, `0` lint findings, `0` hazards in `bsynth scan` |
+| **v1.5:** no flags needed inside a repository, index age in every answer, faster refresh, one help page per command | Done | `28/28` tests, `20/20` torture checks, `0` lint findings, `0` hazards in `bsynth scan` |
 
 ## v1.5 Summary
 
@@ -75,7 +75,7 @@ Benchmarked strictly read-only into an isolated temp DB against **9 local multi-
 | **Query Peak RSS** (`89,970`-item multi-repo DB) | **`11.09 MB`** global / **`17.94 MB`** scoped | `<30 MB` |
 | **Cold 9-Repo Full Index** (`3,128` files + `12,706` commits, `1.31M` postings) | `12,509 ms` | One-time cold build |
 | **Live `bbrain watch` Incremental Update** (WAL + `pkg/watch`, from Slice 2 baseline) | `12.19 ms` per save (`11.05 MB` idle RSS) | `<20 ms`, `<20 MB` |
-| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **27/27 PASS** · `./bbrain torture-check --all` **20/20 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
+| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **28/28 PASS** · `./bbrain torture-check --all` **20/20 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
 | **Network Requirement** | `0` calls (no `.Net` cap anywhere; 100% offline / sandbox-safe) | 100% offline |
 
 ## Public OSS Mega-Repo Stress Benchmarks (`torvalds/linux` & `microsoft/vscode`)

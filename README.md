@@ -87,7 +87,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, or when some are gone and none of the others defines the queried name. The clause records `deleted from HEAD` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. A feature deleted from inside a file that still exists is not detected. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`27/27` pass), `./bbrain torture-check --all` (`20/20` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`28/28` pass), `./bbrain torture-check --all` (`20/20` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
 
 ## Build
 
@@ -112,6 +112,18 @@ Index one or more repos, keep the DB fresh automatically, query or expose via MC
 Exit `0` is an answer, also when the answer is `GAP`. Exit `1` means that the output could not be written. Exit `2` is a wrong flag or value, a missing path or index, or a database error; the message names the problem and the next command.
 
 [How it works](DESIGN.md) · [Plan](PLAN.md) · [What works](STATUS.md)
+
+## Local telemetry
+
+`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+name, project directory name, elapsed time, peak RSS, stdout bytes written
+by the CLI, estimated tokens and exit status. It records no arguments or
+output content and sends nothing over the network.
+
+The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
+`~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
+choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`
+to disable recording, including in sensitive project directories.
 
 ## License
 
