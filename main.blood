@@ -76,7 +76,7 @@ fn require_repo_filter(args: Args, db_path: str) needs { std.sys.Fs } fails { Br
 }
 
 /// A damaged file needs a new index, a busy one only needs a retry.
-fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError {
+fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError needs { std.sys.Fs } {
     match e {
         .Db(err) => {
             let why = bsqlite.error_text(err)
@@ -87,7 +87,26 @@ fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError {
     }
 }
 
-fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+fn auto_index_if_needed(args: Args, target: Target, home: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if std.sys.Fs.exists(target.db) ?? false {
+        return false
+    }
+    let explicit_repo = !flag_value(args, "--repo").is_empty()
+    if has_flag(args, "--no-auto-index") || (!explicit_repo && !is_repo_root_dir(target.repo)) {
+        require_index(target, home)?
+        return false
+    }
+    let _ = run_index(IndexOptions {
+        db_path: target.db.clone(),
+        repos: [target.repo.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s: unix_seconds(),
+    })?
+    true
+}
+
+fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let query = std.text.join(args.words, " ")
     let have_clauses = flag_values(args, "--have")
     let want_clauses = flag_values(args, "--want")
@@ -95,7 +114,7 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } f
         fail BrainError.Usage("query: say what to look for, for example: bbrain query \"http retry with backoff\"")
     }
     let target = command_target(args, home)?
-    require_index(target, home)?
+    let auto_indexed = auto_index_if_needed(args, target, home)?
     let budget_lines = flag_number(args, "--budget-lines", 0)
     let report = match try run_query(QueryOptions {
         db_path: target.db.clone(),
@@ -110,12 +129,13 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } f
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
+    report.auto_indexed = auto_indexed
     require_repo_filter(args, target.db)?
     if has_flag(args, "--json") { return "${std.json.encode<QueryReport>(report)}\n" }
     format_query_card(report, budget_lines)
 }
 
-fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let title = flag_value(args, "--title")
     if title.is_empty() {
         title = std.text.join(args.words, " ")
@@ -126,7 +146,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } f
         fail BrainError.Usage("dupes: give a title, for example: bbrain dupes \"Add HTTP retry with backoff\"")
     }
     let target = command_target(args, home)?
-    require_index(target, home)?
+    let auto_indexed = auto_index_if_needed(args, target, home)?
     let report = match try run_dupes(DupeOptions {
         db_path: target.db.clone(),
         title,
@@ -138,6 +158,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } f
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
+    report.auto_indexed = auto_indexed
     require_repo_filter(args, target.db)?
     if has_flag(args, "--json") { return "${std.json.encode<DupeReport>(report)}\n" }
     format_dupes_card(report)
@@ -230,7 +251,7 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         "dupes" => cmd_dupes(args, home)?,
         "watch" => cmd_watch(args, home)?,
         "mcp" => {
-            serve_mcp_stdio(command_target(args, home)?.db)?
+            serve_mcp_stdio(mcp_startup_db(args, home)?)?
             ""
         }
         "torture-check" => cmd_torture_check(args)?,
@@ -295,7 +316,7 @@ fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
         let out = try {
             if !args.is_empty() && args[0] == "mcp" && !wants_help(args) {
                 let home = std.sys.Env.var("HOME") ?? ""
-                let db = command_target(parse_args(args)?, home)?.db
+                let db = mcp_startup_db(parse_args(args)?, home)?
                 serve_recorded(db, is_bbrain_disabled(), home, { cmd, us, bytes, code =>
                     btelemetry.record_call("bbrain", cmd, us, bytes, code)
                 })?

@@ -4,8 +4,14 @@ pub struct ClauseInput {
     pub raw: str,
     pub label: str,
     pub tokens: Vec<str>,
+    pub boost_tokens: Vec<str> = [],
+    pub context_tokens: Vec<str> = [],
     pub exact_ids: Vec<str>,
     pub exact_symbols: Vec<str>,
+    pub disjunctive_pairs: Vec<(str, str)> = [],
+    pub intent: str = "statement",
+    pub is_universal: bool = false,
+    pub has_negation: bool = false,
 }
 
 pub fn is_ascii_alpha(b: u8) -> bool {
@@ -40,6 +46,14 @@ pub fn lower_byte(b: u8) -> u8 {
     }
 }
 
+fn to_lower_ascii_span(s: str, lo: u64, hi: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for k in lo..hi {
+        out.push_byte(lower_byte(s.byte(k)))
+    }
+    out.to_str() ?? ""
+}
+
 pub fn to_lower_ascii(s: str) -> str {
     let n = s.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -54,9 +68,15 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
         return s.clone()
     }
     let cut = s.floor_char_boundary(max_bytes)
-    let head: view str = s[0u64..cut]
-    let out = std.bytes.Bytes.with_capacity(cut + 3u64)
-    out.push_str(head)
+    // Prefer clipping at a word boundary when near the limit
+    let back = cut
+    while back > 0u64 && cut - back <= 20u64 && s.byte(back) != 32u8 {
+        back = back - 1u64
+    }
+    let use_cut = if back > 24u64 && s.byte(back) == 32u8 { back } else { cut }
+    let head: view str = s[0u64..use_cut]
+    let out = std.bytes.Bytes.with_capacity(use_cut + 3u64)
+    out.push_str(head.trim_end())
     out.push_str("...")
     out.to_str() ?? s.clone()
 }
@@ -94,7 +114,8 @@ pub fn is_stopword(tok: str) -> bool {
         | "over" | "under" | "all" | "any" | "some" | "each" | "every" | "both" | "few"
         | "more" | "most" | "other" | "such" | "only" | "own" | "same" | "here" | "there"
         | "when" | "where" | "why" | "how" | "what" | "which" | "who" | "whom" | "whose"
-        | "yet" | "already" | "still" | "vs" | "plus" | "via" | "etc" => true,
+        | "yet" | "already" | "still" | "vs" | "versus" | "plus" | "via" | "etc"
+        | "while" | "whereas" => true,
         _ => false,
     }
 }
@@ -102,36 +123,197 @@ pub fn is_stopword(tok: str) -> bool {
 pub fn is_query_scaffold_word(tok: str) -> bool {
     match tok {
         "built" | "exist" | "exists" | "existing" | "implemented" | "implement"
-        | "available" | "done" | "missing" | "want" | "need" | "got" | "whether" => true,
+        | "available" | "done" | "missing" | "want" | "need" | "got" | "whether"
+        | "support" | "supports" | "supported" | "prevent" | "prevents"
+        | "handle" | "handles" | "enforce" | "enforces" | "enforced"
+        | "achieve" | "written" | "work" | "works" | "together" | "using"
+        | "during" | "catch" | "configured" | "configure" | "migrated" | "migrate"
+        | "expose" | "exposes" | "include" | "includes" | "allow" | "allows"
+        | "let" | "make" | "run" | "runs" | "check" | "checks" | "mode" | "tool"
+        | "repo" | "repository" | "file" | "files" | "without" | "like"
+        | "provide" | "provides" | "keep" | "keeping" | "use" | "uses" | "used"
+        | "behave" | "returned" | "return" | "happens" | "multiple" | "coding"
+        | "inside" | "native" | "natively" | "change" | "live" | "two" | "larger"
+        | "matching" | "feature" | "before" | "after" | "between" | "against"
+        | "across" | "through" | "never" | "including" | "holding" | "respecting"
+        | "cover" | "covers" | "100" | "100%" => true,
         _ => false,
     }
 }
 
-/// Safe lightweight English plural normalizer so `commits`/`commit`, `workers`/`worker`,
-/// `retries`/`retry` match consistently at both index time and query time.
+fn is_protected_plural_stem(tok: str) -> bool {
+    match tok {
+        "windows" | "macos" | "https" | "tls" | "css" | "rss" | "dns" | "posix"
+        | "postgres" | "postgresql" | "sqlite" | "headless" | "status" | "alias"
+        | "bus" | "series" | "kubernetes" | "mib" | "kib" | "gib" | "redis" | "nginx"
+        | "ios" | "aws" | "gcs" | "k8s" | "vfs" | "nfs" | "zfs" | "apfs" | "ext4"
+        | "bloodtools" | "devtools" | "tools" | "less" | "plus" | "versus" | "this"
+        | "does" | "goes" | "uses" | "pass" | "mass" | "loss" | "boss" | "miss"
+        | "thus" | "bias" | "axis" | "unix" | "lens" | "args" | "stats" | "bytes"
+        | "class" | "process" | "access" | "address" | "harness" | "progress"
+        | "success" | "compress" | "suppress" | "bypass" | "yes" | "gas" => true,
+        _ => false,
+    }
+}
+
+fn is_atomic_tech_token(low: str) -> bool {
+    match low {
+        "sqlite" | "macos" | "github" | "postgresql" | "postgres" | "graphql"
+        | "oauth" | "iphone" | "webkit" | "jsonrpc" | "xmlrpc" | "openai"
+        | "pretooluse" | "posttooluse" | "subagent" | "worktree" | "worktrees"
+        | "btelemetry" | "bsapallow" | "bloodtools" | "landlock" | "seccomp"
+        | "seatbelt" | "sigwinch" | "sigkill" | "sigterm" | "pgvector" => true,
+        _ => false,
+    }
+}
+
+/// Deterministic morphological folding for high-frequency code & engineering terms.
+fn normalize_morph(tok: str) -> str {
+    match tok {
+        "escalation" | "escalating" | "escalated" | "escalates" => "escalate",
+        "compression" | "compressed" | "compressing" | "compresses" => "compress",
+        "filtering" | "filtered" | "filters" => "filter",
+        "editing" | "edited" | "edits" => "edit",
+        "verifying" | "verified" | "verification" | "verifies" => "verify",
+        "applying" | "applied" | "applies" => "apply",
+        "overlapping" | "overlapped" | "overlaps" => "overlap",
+        "resolving" | "resolved" | "resolves" => "resolve",
+        "parsing" | "parsed" | "parses" | "reparse" | "reparsing" => "parse",
+        "renaming" | "renamed" | "renames" => "rename",
+        "escaping" | "escaped" | "escapes" => "escape",
+        "mutating" | "mutated" | "mutation" | "mutates" => "mutate",
+        "restarting" | "restarted" | "restarts" => "restart",
+        "claiming" | "claimed" | "claims" => "claim",
+        "reading" | "reads" => "read",
+        "leaking" | "leaked" | "leaks" => "leak",
+        "spawning" | "spawned" | "spawns" => "spawn",
+        "suppressed" | "suppression" | "unsuppressed" | "suppressing" | "suppresses" => "suppress",
+        "scanning" | "scanned" | "scans" => "scan",
+        "reverted" | "reverting" | "reverts" => "revert",
+        "detection" | "detecting" | "detected" | "detects" => "detect",
+        "denial" | "denied" | "denying" | "denies" => "deny",
+        "replacement" | "replacing" | "replaced" | "replaces" => "replace",
+        "redaction" | "redacting" | "redacted" | "redacts" => "redact",
+        "blocking" | "blocked" | "blocks" => "block",
+        "enforced" | "enforcing" | "enforcement" | "enforces" => "enforce",
+        "configured" | "configuring" | "configuration" | "configures" => "configure",
+        "migrated" | "migrating" | "migration" | "migrates" => "migrate",
+        "losing" | "lost" | "loses" => "lose",
+        "deleted" | "deleting" | "deletion" | "deletes" => "delete",
+        "removed" | "removing" | "removal" | "removes" => "remove",
+        "retired" | "retiring" | "retirement" | "retires" => "retire",
+        "excluded" | "excluding" | "exclusion" | "excludes" => "exclude",
+        "refused" | "refusing" | "refusal" | "refuses" => "refuse",
+        "disabled" | "disabling" | "disables" => "disable",
+        "enabled" | "enabling" | "enables" => "enable",
+        "linked" | "linking" | "links" => "link",
+        "following" | "followed" | "follows" => "follow",
+        "running" => "run",
+        "checking" | "checked" => "check",
+        "testing" | "tested" => "test",
+        "watching" | "watched" | "watches" => "watch",
+        "locking" | "locked" | "locks" => "lock",
+        "pushing" | "pushed" | "pushes" => "push",
+        "writing" | "writes" => "write",
+        "creating" | "created" | "creates" => "create",
+        "binding" | "binds" => "bind",
+        "forwarding" | "forwarded" | "forwards" => "forward",
+        "reloading" | "reloaded" | "reloads" => "reload",
+        "recording" | "recorded" | "records" => "record",
+        "limiting" | "limited" | "limits" => "limit",
+        "throttling" | "throttled" | "throttles" => "throttle",
+        "truncating" | "truncated" | "truncation" | "truncates" => "truncate",
+        "shrinking" | "shrunk" | "shrinks" => "shrink",
+        "scrubbing" | "scrubbed" | "scrubs" => "scrub",
+        "masking" | "masked" | "masks" => "mask",
+        "isolating" | "isolated" | "isolation" | "isolates" => "isolate",
+        "validation" | "validating" | "validated" | "validates" => "validate",
+        "invalidation" | "invalidating" | "invalidated" | "invalidates" => "invalidate",
+        "eviction" | "evicting" | "evicted" | "evicts" => "evict",
+        "rotation" | "rotating" | "rotated" | "rotates" => "rotate",
+        "completion" | "completing" | "completed" | "completes" => "complete",
+        "worktrees" => "worktree",
+        "dupes" | "duplicates" | "duplication" => "duplicate",
+        "dupe" => "duplicate",
+        "languages" => "language",
+        "submodules" => "submodule",
+        "alternates" => "alternate",
+        "repositories" => "repository",
+        "binaries" => "binary",
+        "canaries" => "canary",
+        "proxies" => "proxy",
+        "queries" => "query",
+        "entries" => "entry",
+        "policies" => "policy",
+        "retries" => "retry",
+        "caches" => "cache",
+        "aliases" => "alias",
+        "processes" => "process",
+        "searches" => "search",
+        "branches" => "branch",
+        "switches" => "switch",
+        "matches" => "match",
+        "fixes" => "fix",
+        "boxes" => "box",
+        "crashes" => "crash",
+        "flushes" => "flush",
+        "patches" => "patch",
+        "batches" => "batch",
+        "indexes" => "index",
+        "prefixes" => "prefix",
+        "regexes" => "regex",
+        "classes" => "class",
+        "passes" => "pass",
+        "resizes" | "resizing" | "resized" => "resize",
+        _ => tok.clone(),
+    }
+}
+
+/// Safe lightweight English plural + morphological normalizer consistent at index time and query time.
 pub fn normalize_token(tok: str) -> str {
     let n = tok.len()
-    if n < 5u64 {
+    if n < 3u64 {
         return tok.clone()
     }
-    // Keep todo IDs like t1234 untouched
-    if tok.byte(0u64) == 116u8 && is_ascii_digit(tok.byte(1u64)) {
+    // Preserve dotfile, flag, protocol, IP, and todo-ID tokens untouched
+    let b0 = tok.byte(0u64)
+    if b0 == 46u8 || b0 == 45u8 || tok.contains("/") || tok.contains(".") {
         return tok.clone()
     }
-    // Keep tokens containing underscore or digits untouched
+    if b0 == 116u8 && is_ascii_digit(tok.byte(1u64)) {
+        return tok.clone()
+    }
     for i in 0u64..n {
         let b = tok.byte(i)
         if b == 95u8 || is_ascii_digit(b) {
             return tok.clone()
         }
     }
+    if is_protected_plural_stem(tok) {
+        return tok.clone()
+    }
+    let m = normalize_morph(tok)
+    if m != tok {
+        return m
+    }
+    if n < 4u64 {
+        return tok.clone()
+    }
     // *ies -> *y (e.g. retries -> retry, policies -> policy)
     if n >= 5u64 && tok.ends_with("ies") {
         let stem: view str = tok[0u64..(n - 3u64)]
         let out = std.bytes.Bytes.with_capacity(n - 2u64)
         out.push_str(stem)
-        out.push_byte(121u8) // 'y'
+        out.push_byte(121u8)
         return out.to_str() ?? tok.clone()
+    }
+    // *ches/*shes/*xes/*zes/*sses -> strip "es"
+    if n >= 5u64
+        && (tok.ends_with("ches") || tok.ends_with("shes") || tok.ends_with("xes")
+            || tok.ends_with("zes") || tok.ends_with("sses"))
+    {
+        let stem: view str = tok[0u64..(n - 2u64)]
+        return stem.to_owned()
     }
     // *s -> * (avoid *ss, *us, *is, *os)
     if tok.byte(n - 1u64) == 115u8 {
@@ -155,40 +337,226 @@ fn push_norm_token(mut out: Vec<str>, raw_lower: str, filter_scaffold: bool) {
         return
     }
     let norm = normalize_token(raw_lower)
-    if norm.len() >= 2u64 && !is_stopword(norm) {
+    if norm.len() >= 2u64 && !is_stopword(norm) && !(filter_scaffold && is_query_scaffold_word(norm)) {
         out.push(move norm)
     }
 }
 
-/// Split camelCase and snake_case words into normalized lowercase tokens.
-/// Also preserves compound snake_case identifiers (len <= 40) so exact symbol queries hit strongly.
-pub fn tokenize_text(text: str, filter_scaffold: bool) -> Vec<str> {
+fn is_token_boundary_before(text: str, pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = text.byte(pos - 1u64)
+    !is_ident_byte(prev) && prev != 47u8 && prev != 46u8
+}
+
+fn match_ipv4_at(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if !is_ascii_digit(text.byte(pos)) { return .None }
+    let i = pos
+    let octets: u64 = 0u64
+    while octets < 4u64 {
+        let d0 = i
+        while i < n && is_ascii_digit(text.byte(i)) { i = i + 1u64 }
+        if i == d0 || i - d0 > 3u64 { return .None }
+        octets = octets + 1u64
+        if octets < 4u64 {
+            if i >= n || text.byte(i) != 46u8 { return .None }
+            i = i + 1u64
+        }
+    }
+    if i < n && (is_ident_byte(text.byte(i)) || text.byte(i) == 46u8) {
+        return .None
+    }
+    .Some(i)
+}
+
+fn match_versioned_proto_at(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if !is_ascii_alpha(text.byte(pos)) { return .None }
+    let i = pos
+    while i < n && is_ascii_alpha(text.byte(i)) { i = i + 1u64 }
+    if i - pos < 2u64 || i - pos > 10u64 || i >= n || text.byte(i) != 47u8 {
+        return .None
+    }
+    let j = i + 1u64
+    if j >= n || !is_ascii_digit(text.byte(j)) {
+        return .None
+    }
+    while j < n && (is_ascii_digit(text.byte(j)) || text.byte(j) == 46u8) {
+        j = j + 1u64
+    }
+    if j < n && is_ascii_alpha(text.byte(j)) {
+        return .None
+    }
+    .Some(j)
+}
+
+/// Tokenize text into `(tokens, boost_compounds)`:
+/// - Preserves `HTTP/2`, `HTTP/1.1`, `0.0.0.0`, `.env`, `.ssh`, `.bsapallow`, `-k`/`-x`/`-A`/`-B`/`-C`
+/// - Preserves atomic tech tokens (`sqlite`, `macos`, `github`, `pretooluse`)
+/// - Normalizes `--trust-cache` -> `trust_cache` boost + parts, `read-only` -> `read_only`, `in-place` -> `in_place`
+/// - When `split_compounds == true` (query mode), puts joined `snake_case` & `--flag` compounds into
+///   `boost_compounds` ONLY so `q_len` and `missing_terms` are NEVER inflated!
+priv fn tokenize_text_ex(text: str, filter_scaffold: bool, split_compounds: bool) -> (Vec<str>, Vec<str>) {
     let out: Vec<str> = []
+    let boosts: Vec<str> = []
     let n = text.len()
     let i: u64 = 0u64
+
     while i < n {
         let b = text.byte(i)
+
+        // 1. Short CLI flag (`-k`, `-x`, `-A`, `-B`, `-C`, `-i`, `-L`)
+        if b == 45u8 && is_token_boundary_before(text, i) && i + 1u64 < n {
+            let b1 = text.byte(i + 1u64)
+            if is_ascii_alpha(b1) {
+                let end_ok = (i + 2u64 == n) || (!is_ident_byte(text.byte(i + 2u64)) && text.byte(i + 2u64) != 45u8)
+                if end_ok {
+                    let fl: view str = text[i..(i + 2u64)]
+                    out.push(fl.to_owned())
+                    i = i + 2u64
+                    continue
+                }
+            }
+            // 2. Long CLI flag (`--trust-cache`, `--off-when-unregistered`, `--time-scale`, `--no-renames`)
+            if b1 == 45u8 && i + 2u64 < n && is_ascii_alnum(text.byte(i + 2u64)) {
+                let j = i + 2u64
+                while j < n && (is_ascii_alnum(text.byte(j)) || text.byte(j) == 45u8 || text.byte(j) == 95u8) {
+                    j = j + 1u64
+                }
+                let raw_f: view str = text[i..j]
+                let low_f = to_lower_ascii(raw_f.to_owned())
+                let inner = low_f[2u64..low_f.len()].clone()
+                let snake = inner.replace("-", "_")
+                if split_compounds {
+                    boosts.push(low_f.clone())
+                    if snake.len() >= 3u64 { boosts.push(snake.clone()) }
+                } else {
+                    out.push(low_f.clone())
+                    if snake.len() >= 3u64 { out.push(snake.clone()) }
+                }
+                // Emit meaningful sub-words of the flag into `out`
+                let sub_added: u64 = 0u64
+                for part in snake.split("_") {
+                    let before_len = out.len()
+                    push_norm_token(mut out, part, filter_scaffold)
+                    if out.len() > before_len { sub_added = sub_added + 1u64 }
+                }
+                if sub_added == 0u64 && snake.len() >= 2u64 {
+                    out.push(snake)
+                }
+                i = j
+                continue
+            }
+        }
+
+        // 3. Leading-dot filename (`.env`, `.ssh`, `.bsapallow`, `.aws`, `.gnupg`)
+        if b == 46u8 && is_token_boundary_before(text, i) && i + 1u64 < n && is_ascii_alpha(text.byte(i + 1u64)) {
+            let j = i + 1u64
+            while j < n && (is_ascii_alnum(text.byte(j)) || text.byte(j) == 95u8 || text.byte(j) == 45u8 || text.byte(j) == 46u8) {
+                j = j + 1u64
+            }
+            while j > i + 1u64 && text.byte(j - 1u64) == 46u8 {
+                j = j - 1u64
+            }
+            if j > i + 1u64 && (j - i) <= 32u64 {
+                let df: view str = text[i..j]
+                let low_df = to_lower_ascii(df.to_owned())
+                out.push(low_df)
+                i = j
+                continue
+            }
+        }
+
+        // 4. Dotted-quad IPv4 literal (`0.0.0.0`, `127.0.0.1`)
+        if is_ascii_digit(b) && is_token_boundary_before(text, i) {
+            if match_ipv4_at(text, i) is .Some(end_ip) {
+                let ip: view str = text[i..end_ip]
+                out.push(ip.to_owned())
+                i = end_ip
+                continue
+            }
+        }
+
+        // 5. Versioned protocol (`HTTP/2`, `HTTP/1.1`, `TLS/1.3`) — atomic!
+        if is_ascii_alpha(b) && is_token_boundary_before(text, i) {
+            if match_versioned_proto_at(text, i) is .Some(end_p) {
+                let pr: view str = text[i..end_p]
+                out.push(to_lower_ascii(pr.to_owned()))
+                i = end_p
+                continue
+            }
+        }
+
+        // 6. Standard identifier (with optional hyphenated compound lookahead)
         if is_ident_byte(b) {
             let start = i
             let has_underscore = false
             while i < n && is_ident_byte(text.byte(i)) {
-                if text.byte(i) == 95u8 {
-                    has_underscore = true
-                }
+                if text.byte(i) == 95u8 { has_underscore = true }
                 i = i + 1u64
             }
-            let ident_len = i - start
-            // If snake_case compound identifier of reasonable length, also index the joined lowercase form
-            if has_underscore && ident_len >= 3u64 && ident_len <= 40u64 {
-                let joined = std.bytes.Bytes.with_capacity(ident_len)
-                for k in start..i {
-                    joined.push_byte(lower_byte(text.byte(k)))
+            // Check hyphenated compound (`read-only`, `in-place`, `auto-refresh`, `parent-setup`, `bsynth-ok`, `re-parsing`)
+            if !has_underscore && i < n && text.byte(i) == 45u8 && i + 1u64 < n && is_ascii_alnum(text.byte(i + 1u64)) {
+                let h_end = i
+                let parts: Vec<str> = []
+                let p0: view str = text[start..i]
+                parts.push(to_lower_ascii(p0.to_owned()))
+                while h_end < n && text.byte(h_end) == 45u8 && h_end + 1u64 < n && is_ident_byte(text.byte(h_end + 1u64)) {
+                    let ps = h_end + 1u64
+                    let pe = ps
+                    while pe < n && is_ident_byte(text.byte(pe)) { pe = pe + 1u64 }
+                    let pv: view str = text[ps..pe]
+                    parts.push(to_lower_ascii(pv.to_owned()))
+                    h_end = pe
+                    if parts.len() >= 4u64 { break }
                 }
-                let js = joined.to_str() ?? ""
-                if js.len() >= 3u64 && !js.starts_with("_") && !js.ends_with("_") {
-                    out.push(move js)
+                if parts.len() >= 2u64 {
+                    // Handle `re-parsing` -> `parse` without bogus `re`
+                    if parts.len() == 2u64 && parts[0u64] == "re" && parts[1u64].len() >= 4u64 {
+                        push_norm_token(mut out, parts[1u64], filter_scaffold)
+                        i = h_end
+                        continue
+                    }
+                    let joined_snake = std.text.join(parts, "_")
+                    if split_compounds {
+                        if joined_snake.len() <= 40u64 { boosts.push(joined_snake.clone()) }
+                    } else {
+                        if joined_snake.len() <= 40u64 { out.push(joined_snake.clone()) }
+                    }
+                    // Keep `read_only`, `in_place`, `bsynth_ok`, `auto_refresh` intact when one part is a stopword/short modifier
+                    if parts.len() == 2u64 && (parts[0u64] == "in" || parts[1u64] == "only" || parts[1u64] == "ok" || parts[0u64] == "opt") {
+                        out.push(joined_snake)
+                        i = h_end
+                        continue
+                    }
+                    for hp in parts {
+                        push_norm_token(mut out, hp, filter_scaffold)
+                    }
+                    i = h_end
+                    continue
                 }
             }
+
+            let ident_len = i - start
+            let whole_low = to_lower_ascii_span(text, start, i)
+
+            // Preserve known atomic tech words (`SQLite` -> `sqlite`, `macOS` -> `macos`, `GitHub` -> `github`, `PreToolUse` -> `pretooluse`)
+            if !has_underscore && is_atomic_tech_token(whole_low) {
+                push_norm_token(mut out, whole_low, filter_scaffold)
+                continue
+            }
+
+            // Snake-case compound identifier: boost-only in query mode (zero `q_len` inflation!)
+            if has_underscore && ident_len >= 3u64 && ident_len <= 40u64 {
+                if !whole_low.starts_with("_") && !whole_low.ends_with("_") {
+                    if split_compounds {
+                        boosts.push(whole_low.clone())
+                    } else {
+                        out.push(whole_low.clone())
+                    }
+                }
+            }
+
             // Split identifier on '_' and camelCase transitions
             let sub_start = start
             let j = start
@@ -196,11 +564,8 @@ pub fn tokenize_text(text: str, filter_scaffold: bool) -> Vec<str> {
                 let cur = text.byte(j)
                 if cur == 95u8 {
                     if j > sub_start {
-                        let buf = std.bytes.Bytes.with_capacity(j - sub_start)
-                        for k in sub_start..j {
-                            buf.push_byte(lower_byte(text.byte(k)))
-                        }
-                        push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+                        let sub_w = to_lower_ascii_span(text, sub_start, j)
+                        push_norm_token(mut out, sub_w, filter_scaffold)
                     }
                     sub_start = j + 1u64
                 } else if j > sub_start && is_ascii_upper(cur) {
@@ -208,28 +573,27 @@ pub fn tokenize_text(text: str, filter_scaffold: bool) -> Vec<str> {
                     let next_lower = (j + 1u64 < i) && is_ascii_lower(text.byte(j + 1u64))
                     let span = j - sub_start
                     if is_ascii_lower(prev) || is_ascii_digit(prev) || (span >= 2u64 && is_ascii_upper(prev) && next_lower) {
-                        let buf = std.bytes.Bytes.with_capacity(j - sub_start)
-                        for k in sub_start..j {
-                            buf.push_byte(lower_byte(text.byte(k)))
-                        }
-                        push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+                        let sub_w = to_lower_ascii_span(text, sub_start, j)
+                        push_norm_token(mut out, sub_w, filter_scaffold)
                         sub_start = j
                     }
                 }
                 j = j + 1u64
             }
             if i > sub_start {
-                let buf = std.bytes.Bytes.with_capacity(i - sub_start)
-                for k in sub_start..i {
-                    buf.push_byte(lower_byte(text.byte(k)))
-                }
-                push_norm_token(mut out, buf.to_str() ?? "", filter_scaffold)
+                let sub_w = to_lower_ascii_span(text, sub_start, i)
+                push_norm_token(mut out, sub_w, filter_scaffold)
             }
         } else {
             i = i + 1u64
         }
     }
-    out
+    (out, boosts)
+}
+
+pub fn tokenize_text(text: str, filter_scaffold: bool) -> Vec<str> {
+    let (toks, _) = tokenize_text_ex(text, filter_scaffold, false)
+    toks
 }
 
 pub fn tokenize_index(text: str) -> Vec<str> {
@@ -237,12 +601,20 @@ pub fn tokenize_index(text: str) -> Vec<str> {
 }
 
 pub fn tokenize_query(text: str) -> Vec<str> {
-    let toks = tokenize_text(text, true)
+    let (toks, _) = tokenize_text_ex(text, true, true)
     if toks.is_empty() {
-        // Fallback: keep scaffold words if the user literally searched for "implemented" etc.
-        return tokenize_text(text, false)
+        let (fb, _) = tokenize_text_ex(text, false, true)
+        return fb
     }
     toks
+}
+
+pub fn tokenize_query_split(text: str) -> (Vec<str>, Vec<str>) {
+    let (toks, boosts) = tokenize_text_ex(text, true, true)
+    if toks.is_empty() {
+        return tokenize_text_ex(text, false, true)
+    }
+    (toks, boosts)
 }
 
 pub fn dedup_strings(move items: Vec<str>) -> Vec<str> {
@@ -265,7 +637,7 @@ pub fn extract_todo_ids(text: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < n {
         let b = text.byte(i)
-        if b == 84u8 || b == 116u8 { // 'T' or 't'
+        if b == 84u8 || b == 116u8 {
             let prev_ok = i == 0u64 || !is_ascii_alnum(text.byte(i - 1u64))
             if prev_ok && i + 1u64 < n && is_ascii_digit(text.byte(i + 1u64)) {
                 let j = i + 1u64
@@ -275,7 +647,7 @@ pub fn extract_todo_ids(text: str) -> Vec<str> {
                 let next_ok = j == n || !is_ascii_alnum(text.byte(j))
                 if next_ok && (j - i) <= 8u64 {
                     let buf = std.bytes.Bytes.with_capacity(j - i)
-                    buf.push_byte(84u8) // 'T'
+                    buf.push_byte(84u8)
                     for k in (i + 1u64)..j {
                         buf.push_byte(text.byte(k))
                     }
@@ -317,12 +689,8 @@ pub fn extract_symbol_hints(text: str) -> Vec<str> {
             let has_parens = (i + 1u64 < n) && text.byte(i) == 40u8 && text.byte(i + 1u64) == 41u8
             let len = i - start
             if len >= 2u64 && len <= 64u64 && (has_us || has_inner_upper || has_parens) {
-                let buf = std.bytes.Bytes.with_capacity(len)
-                for k in start..i {
-                    buf.push_byte(lower_byte(text.byte(k)))
-                }
-                let low = buf.to_str() ?? ""
-                if !low.is_empty() && !seen.contains(low) {
+                let low = to_lower_ascii_span(text, start, i)
+                if !is_atomic_tech_token(low) && !low.is_empty() && !seen.contains(low) {
                     seen.insert(low.clone())
                     out.push(move low)
                 }
@@ -354,7 +722,6 @@ fn strip_suffix_ci(s: str, suffix: str) -> Option<str> {
 
 pub fn clean_clause_label(raw: str) -> str {
     let s = raw.trim()
-    // Strip trailing punctuation (?, !, ., :)
     let changed = true
     while changed && !s.is_empty() {
         changed = false
@@ -365,7 +732,6 @@ pub fn clean_clause_label(raw: str) -> str {
             changed = true
         }
     }
-    // Strip leading conversational question & assertion phrases (iteratively)
     let prefixes: Vec<str> = [
         "check whether we already have ",
         "check whether we have ",
@@ -375,12 +741,16 @@ pub fn clean_clause_label(raw: str) -> str {
         "do we already support ",
         "do we have ",
         "do we support ",
+        "do we ",
         "does it already have ",
         "does it have ",
         "does it support ",
+        "does it ",
+        "do they ",
         "did we already build ",
         "did we build ",
         "did we ship ",
+        "did we ",
         "have we already built ",
         "have we built ",
         "have we implemented ",
@@ -400,20 +770,41 @@ pub fn clean_clause_label(raw: str) -> str {
         "is there ",
         "are there ",
         "already built ",
+        "what happens when ",
         "what about ",
         "how about ",
+        "how does it ",
+        "how does ",
+        "how do ",
+        "how is ",
+        "where is ",
+        "where are ",
+        "what does it ",
+        "what does ",
+        "what do ",
+        "what is ",
+        "what are ",
+        "what ",
+        "which ",
         "can we ",
+        "can it ",
+        "can ",
+        "could ",
         "we need ",
         "we want ",
         "check if ",
         "check whether ",
+        "including ",
         "and ",
+        "or ",
         "but ",
         "also ",
         "is ",
         "are ",
         "does ",
         "do ",
+        "it ",
+        "they ",
     ]
     let p_changed = true
     while p_changed {
@@ -428,7 +819,6 @@ pub fn clean_clause_label(raw: str) -> str {
             }
         }
     }
-    // Strip trailing status predicates
     let suffixes: Vec<str> = [
         " already built",
         " already exist",
@@ -469,7 +859,6 @@ pub fn clean_clause_label(raw: str) -> str {
             }
         }
     }
-    // Strip wrapping quotes if any
     if s.len() >= 2u64 {
         let first = s.byte(0u64)
         let last = s.byte(s.len() - 1u64)
@@ -481,34 +870,21 @@ pub fn clean_clause_label(raw: str) -> str {
     if s.is_empty() { raw.trim() } else { s }
 }
 
-fn match_sep_at(lower: str, pos: u64) -> u64 {
+/// Returns `(sep_len, is_strong_boundary)` where `is_strong_boundary` always splits
+/// (e.g. `? `, `; `, `, and does`), while `false` only splits when not inside a noun/flag list!
+fn match_sep_at_ex(lower: str, pos: u64) -> (u64, bool) {
     let n = lower.len()
     let rem = n - pos
-    let seps: Vec<str> = [
-        ", as well as ",
-        " as well as ",
-        ", and also ",
-        ", and ",
-        ", but ",
-        ", plus ",
-        ", also ",
+    let hard_seps: Vec<str> = [
+        "? ",
         "; and ",
         "; but ",
-        " plus ",
-        " also ",
-        " and ",
-        " but ",
-        " vs. ",
-        " vs ",
+        "; ",
         " -- ",
         " + ",
-        " & ",
-        " / ",
-        "; ",
-        ", ",
-        "? ",
+        " whereas ",
     ]
-    for sep in seps {
+    for sep in hard_seps {
         let slen = sep.len()
         if rem >= slen {
             let matched = for k in 0u64..slen {
@@ -516,24 +892,55 @@ fn match_sep_at(lower: str, pos: u64) -> u64 {
             } else {
                 true
             }
-            if matched {
-                return slen
-            }
+            if matched { return (slen, true) }
         }
     }
-    // Also split on bare '?' if there is non-whitespace after it
     if lower.byte(pos) == 63u8 && pos + 1u64 < n {
-        return 1u64
+        return (1u64, true)
     }
-    0u64
+
+    let soft_seps: Vec<str> = [
+        ", as well as ",
+        " as well as ",
+        ", and also ",
+        ", and ",
+        ", but ",
+        ", plus ",
+        ", also ",
+        " while ",
+        " plus ",
+        " also ",
+        " and ",
+        " but ",
+        " & ",
+        ", ",
+    ]
+    for sep in soft_seps {
+        let slen = sep.len()
+        if rem >= slen {
+            let matched = for k in 0u64..slen {
+                if lower.byte(pos + k) != sep.byte(k) { break false }
+            } else {
+                true
+            }
+            if matched { return (slen, false) }
+        }
+    }
+    (0u64, false)
 }
 
 pub fn make_clause(raw: str) -> ClauseInput {
-    let label = clean_clause_label(raw)
-    let exact_ids = extract_todo_ids(raw)
-    let exact_symbols = extract_symbol_hints(raw)
-    let toks = dedup_strings(tokenize_query(label))
-    // Make sure todo IDs are also present as lowercase tokens for posting lookup
+    let trimmed = raw.trim()
+    let intent = detect_query_intent(trimmed)
+    let is_univ = is_universal_claim_text(trimmed)
+    let has_neg = has_query_negation_text(trimmed)
+    let label = clean_clause_label(trimmed)
+    let exact_ids = extract_todo_ids(trimmed)
+    let exact_symbols = extract_symbol_hints(trimmed)
+    let disjs = extract_disjunctive_pairs(label)
+    let (raw_toks, raw_boosts) = tokenize_query_split(label)
+    let toks = dedup_strings(move raw_toks)
+    let boosts = dedup_strings(move raw_boosts)
     for tid in exact_ids {
         let lt = to_lower_ascii(tid)
         if !toks.contains(lt) {
@@ -541,16 +948,24 @@ pub fn make_clause(raw: str) -> ClauseInput {
         }
     }
     ClauseInput {
-        raw: raw.trim(),
+        raw: trimmed,
         label,
         tokens: toks,
+        boost_tokens: boosts,
+        context_tokens: [],
         exact_ids,
         exact_symbols,
+        disjunctive_pairs: disjs,
+        intent,
+        is_universal: is_univ,
+        has_negation: has_neg,
     }
 }
 
-/// Split a compound query into independent concept clauses.
-/// E.g. "is X built and do we have Y?" -> [Clause("X"), Clause("Y")].
+/// Split a compound query into independent, context-preserving concept clauses:
+/// - Never splits noun/flag enumerations (`macOS and Linux`, `TOML and YAML`, `-A, -B, and -C`)
+/// - Never drops short flag fragments (`-B`, `-C`)
+/// - Propagates Clause 0 subject anchor tokens into anaphoric `"it"` / `"they"` follow-up clauses
 pub fn split_clauses(query: str) -> Vec<ClauseInput> {
     let trimmed = query.trim()
     if trimmed.is_empty() {
@@ -562,15 +977,24 @@ pub fn split_clauses(query: str) -> Vec<ClauseInput> {
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let sep_len = match_sep_at(lower, i)
+        let (sep_len, is_hard) = match_sep_at_ex(lower, i)
         if sep_len > 0u64 {
-            let chunk: view str = trimmed[start..i]
-            let ct = chunk.trim()
-            if !ct.is_empty() {
-                parts.push(move ct)
+            let lhs_v: view str = trimmed[start..i]
+            let rhs_v: view str = trimmed[(i + sep_len)..n]
+            let lhs = lhs_v.trim()
+            let rhs = rhs_v.trim()
+            let should_split = if is_hard {
+                !lhs.is_empty() && !rhs.is_empty()
+            } else {
+                !lhs.is_empty() && !rhs.is_empty() && !is_noun_list_context(lhs, rhs)
+            }
+            if should_split {
+                parts.push(lhs.clone())
+                i = i + sep_len
+                start = i
+                continue
             }
             i = i + sep_len
-            start = i
         } else {
             i = i + 1u64
         }
@@ -588,17 +1012,56 @@ pub fn split_clauses(query: str) -> Vec<ClauseInput> {
         let c = make_clause(p)
         if !c.tokens.is_empty() || !c.exact_ids.is_empty() {
             clauses.push(move c)
+        } else if !clauses.is_empty() {
+            // Never silently drop short fragments (like `-B` / `-C`)
+            let last_idx = clauses.len() - 1u64
+            clauses[last_idx].raw = "${clauses[last_idx].raw} ${p}"
+            clauses[last_idx].label = "${clauses[last_idx].label} ${p}"
         }
     }
     if clauses.is_empty() {
         clauses.push(make_clause(trimmed))
+    }
+
+    // Pronominal coreference propagation: if Clause k > 0 refers to "it" / "they" / "this",
+    // inherit Clause 0's anchor subject tokens into `context_tokens` (boosting same-module hits!)
+    if clauses.len() >= 2u64 {
+        let anchor: Vec<str> = []
+        let a_lim = if clauses[0u64].tokens.len() < 3u64 { clauses[0u64].tokens.len() } else { 3u64 }
+        for ai in 0u64..a_lim {
+            anchor.push(clauses[0u64].tokens[ai].clone())
+        }
+        for bt in clauses[0u64].boost_tokens {
+            if anchor.len() < 5u64 && !anchor.contains(bt) {
+                anchor.push(bt.clone())
+            }
+        }
+        for ci in 1u64..clauses.len() {
+            let low_r = to_lower_ascii(clauses[ci].raw)
+            let has_pronoun = low_r.starts_with("it ")
+                || low_r.starts_with("does it ")
+                || low_r.starts_with("can it ")
+                || low_r.starts_with("how does it ")
+                || low_r.starts_with("what does it ")
+                || low_r.contains(" it ")
+                || low_r.ends_with(" it")
+                || low_r.ends_with(" it?")
+                || low_r.contains(" they ")
+            if has_pronoun {
+                for at in anchor {
+                    if !clauses[ci].tokens.contains(at) && !clauses[ci].context_tokens.contains(at) {
+                        clauses[ci].context_tokens.push(at.clone())
+                    }
+                }
+            }
+        }
     }
     clauses
 }
 
 /// Format elapsed nanoseconds as compact milliseconds (e.g. "0.84", "3.2", "145.1").
 pub fn format_ms(elapsed_ns: u64) -> str {
-    let hundredths = elapsed_ns / 10_000u64 // 10us = 0.01ms
+    let hundredths = elapsed_ns / 10_000u64
     let whole = hundredths / 100u64
     let frac = hundredths % 100u64
     let s: str = ""

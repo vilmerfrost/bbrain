@@ -3,7 +3,7 @@ namespace bbrain
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BBRAIN_VERSION: str = "1.5.0"
+pub const BBRAIN_VERSION: str = "1.6.0"
 
 const COMMANDS: str = "index query dupes watch mcp torture-check stress-test"
 
@@ -36,6 +36,7 @@ $REPO_LINE
 --repo-filter NAME | only this repository, for an index with more than one
 --max N | hits per section (default 5)
 --budget-lines N | cut the text answer after N lines (default 0: no limit)
+--no-auto-index | fail instead of building a missing index automatically
 --json | JSON report
 """
         "dupes" => """
@@ -45,6 +46,7 @@ $REPO_LINE
 --exclude ID* | todo ID to leave out, for example the todo itself
 --repo-filter NAME | only this repository, for an index with more than one
 --max N | matches to show (default 3)
+--no-auto-index | fail instead of building a missing index automatically
 --json | JSON report
 """
         "watch" => """
@@ -80,7 +82,7 @@ fn command_intro(sub: str) -> (str, str, str) {
         "query" => ("Use this instead of `grep` and `git log --grep` to ask what is already built. Says ALREADY_BUILT, PARTIAL, GAP, REVERTED, FLAG_OFF and more, with file and line.", "bbrain query \"http retry with backoff\"", "\"TEXT\""),
         "dupes" => ("Use this instead of reading the todo list before you add a todo.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
         "watch" => ("Use this instead of running `bbrain index` after each save.", "bbrain watch --once", ""),
-        "mcp" => ("MCP server on stdio with the tools bbrain_query and bbrain_dupes.", "bbrain mcp", ""),
+        "mcp" => ("MCP server on stdio with the tools bbrain_query and bbrain_dupes. Without --db, resolves per-call repo or cwd via git-common-dir and auto-indexes on first query.", "bbrain mcp", ""),
         "torture-check" => ("Runs bbrain's own adversarial checks in temporary repositories.", "bbrain torture-check --all", ""),
         "stress-test" => ("Measures concurrent readers and writers.", "bbrain stress-test --queries 100", ""),
         _ => ("", "", ""),
@@ -89,13 +91,15 @@ fn command_intro(sub: str) -> (str, str, str) {
 
 const HELP_INDEXED: str = """
 What is indexed:
-  - names and signatures of functions, methods, classes and types in Python, Blood, TypeScript, JavaScript,
-    C, C++, Rust and Go, with file and line
-  - every Git commit: subject, date and changed files, with reverts and re-lands
-  - feature flags that are off by default in code and config files
-  - todos, specs, decisions, vetoes and memory records, only from --todos-dir, --decisions, --vetoes, --jsonl
-Not indexed: function bodies, comments, documentation, other languages, files over 1 MiB, secret files
-  (.env, *.pem, keys), hidden directories, node_modules, vendor, target, dist and build. Use `grep` for those.
+  - functions, methods, classes, types, top-level constants, doc comments, CLI flags and env vars in
+    Python, Blood, TypeScript, JavaScript, C, C++, Rust, Go, Shell and shebang scripts, with file and line
+  - project Markdown docs (README, AGENTS, DESIGN, PLAN, STATUS, docs/**/*.md), config stanzas (.toml/.yaml)
+    and package manifests (package.blood, Cargo.toml, pyproject.toml, package.json, go.mod)
+  - every Git commit: subject, body, date and changed/deleted files, with reverts, retirements and re-lands
+  - opt-in feature flags that are off by default (without mislabeling opt-out *_OFF kill switches)
+  - todos, specs, decisions, vetoes and memory records from --todos-dir, --decisions, --vetoes, --jsonl
+Not indexed: files over 1 MiB, secret files (.env, *.pem, keys), hidden directories, node_modules,
+  vendor, target, dist and build.
 """
 
 const HELP_EXIT: str = """
@@ -338,21 +342,140 @@ fn git_root(dir: str) -> str needs { std.sys.Fs } {
     start
 }
 
-/// One index file per repository: directory name for people, hash of the path against collisions.
-fn default_db_path(repo: str, home: str) -> str {
-    let safe = std.bytes.Bytes.with_capacity(repo.len())
-    for b in std.bytes.of_str(path_basename(repo)).view_of() {
+/// Read a tiny single-line Git metadata file (`.git`, `commondir`, `gitdir`) safely.
+fn read_git_meta_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    if is_secret_fenced_path(path) { return .None }
+    let txt = read_text_bounded(path, 4096u64) ?? ""
+    for line in txt.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+fn resolve_rel_or_abs(base: str, target: str) -> str needs { std.sys.Fs } {
+    let joined = if target.starts_with("/") { target.clone() } else { std.path.join(base, target) }
+    std.sys.Fs.resolve(joined) ?? joined
+}
+
+fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Resolve a linked Git worktree's `.git` file -> `gitdir` -> `commondir` (with backlink check).
+/// Returns `.Some((main_repo_name, canonical_git_common_dir))` for genuine linked worktrees,
+/// or `.None` for submodules / invalid / tampered pointers.
+fn resolve_linked_worktree_common_dir(root: str, dot_git: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let first = match read_git_meta_line(dot_git) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let low = to_lower_ascii(first)
+    if !low.starts_with("gitdir:") { return .None }
+    let raw_gitdir: view str = first[7u64..first.len()]
+    let gd_trim = raw_gitdir.trim()
+    if gd_trim.is_empty() { return .None }
+    let gitdir = resolve_rel_or_abs(root, gd_trim)
+    if is_secret_fenced_path(gitdir) || !is_dir_path(gitdir) { return .None }
+
+    // Safe backlink verification: if `<gitdir>/gitdir` exists, it must point back to this worktree.
+    let backlink_file = std.path.join(gitdir, "gitdir")
+    if std.sys.Fs.exists(backlink_file) ?? false {
+        let back_raw = match read_git_meta_line(backlink_file) {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        let back_resolved = resolve_rel_or_abs(gitdir, back_raw)
+        let dot_git_resolved = std.sys.Fs.resolve(dot_git) ?? dot_git.clone()
+        let back_parent = std.path.parent(back_resolved) ?? ""
+        if back_resolved != dot_git_resolved && back_parent != root {
+            return .None
+        }
+    }
+
+    // Only linked worktrees have `<gitdir>/commondir` (submodules do not, keeping them isolated).
+    let common_raw = match read_git_meta_line(std.path.join(gitdir, "commondir")) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let common_dir = resolve_rel_or_abs(gitdir, common_raw)
+    if is_secret_fenced_path(common_dir) || !is_dir_path(common_dir) { return .None }
+    let looks_git = (std.sys.Fs.exists(std.path.join(common_dir, "HEAD")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(common_dir, "objects")) ?? false)
+    if !looks_git { return .None }
+
+    let base = path_basename(common_dir)
+    let main_name = if base == ".git" {
+        path_basename(std.path.parent(common_dir) ?? root)
+    } else if base.ends_with(".git") && base.len() > 4u64 {
+        base[0u64..(base.len() - 4u64)].clone()
+    } else {
+        base
+    }
+    .Some((main_name, common_dir))
+}
+
+/// Resolve `(human_repo_name, canonical_hash_key)` for `repo`.
+/// Main Git checkouts and all of their linked Git worktrees share the exact same
+/// `(main_repo_basename, canonical_git_common_dir)` pair.
+fn resolve_repo_identity(repo: str) -> (str, str) needs { std.sys.Fs } {
+    let root = git_root(repo)
+    let dot_git = std.path.join(root, ".git")
+    match try std.sys.Fs.stat(dot_git) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                let common_dir = std.sys.Fs.resolve(dot_git) ?? dot_git
+                let main_root = std.path.parent(common_dir) ?? root
+                return (path_basename(main_root), common_dir)
+            }
+            if st.kind is .File {
+                if resolve_linked_worktree_common_dir(root, dot_git) is .Some(pair) {
+                    return pair
+                }
+            }
+            (path_basename(root), root)
+        }
+        .Err(_) => (path_basename(root), root),
+    }
+}
+
+/// One index file per repository (shared across linked Git worktrees via canonical `git-common-dir`):
+/// main repository name for people, 12-hex hash of the canonical key against collisions.
+fn default_db_path(repo: str, home: str) -> str needs { std.sys.Fs } {
+    let (raw_name, key) = resolve_repo_identity(repo)
+    let safe = std.bytes.Bytes.with_capacity(raw_name.len())
+    for b in std.bytes.of_str(raw_name).view_of() {
         safe.push_byte(if is_ident_byte(b) || b == '-' || b == '.' { b } else { '-' })
     }
     let name = safe.to_str() ?? ""
     if name.is_empty() || name.starts_with(".") { name = "repo$name" }
-    let hash = std.hash.fnv1a(std.bytes.of_str(repo).view_of())
+    let hash = std.hash.fnv1a(std.bytes.of_str(key).view_of())
     let hex = ""
     for i in 0u64..12 {
         let digit = (hash >> (60 - i * 4)) & 15
         hex.push("0123456789abcdef"[digit..(digit + 1)])
     }
     "$home/.cache/bbrain/$name-$hex.db"
+}
+
+/// Resolve the startup default DB for `bbrain mcp`.
+/// Explicit `--db` is honored verbatim; `--repo` uses worktree-aware `default_db_path`;
+/// omitting both enables global MCP mode (per-call `repo` or cwd resolution + auto-index).
+fn mcp_startup_db(args: Args, home: str) -> str needs { std.sys.Fs } fails { BrainError } {
+    let db = flag_value(args, "--db")
+    if !db.is_empty() { return expand_tilde_with_home(db, home) }
+    let given = flag_value(args, "--repo")
+    if !given.is_empty() {
+        let repo = existing_repo(args, given, home)?
+        if home.is_empty() {
+            fail BrainError.Usage("mcp: HOME is not set, so there is no default index file. Add --db PATH.")
+        }
+        return default_db_path(repo, home)
+    }
+    ""
 }
 
 /// The repository and index file that a command works on.
@@ -390,9 +513,20 @@ fn existing_repo(args: Args, raw: str, home: str) -> str needs { std.sys.Fs } fa
 }
 
 /// The exact command that builds the index at `db` for `repo`.
-fn index_command(repo: str, db: str, home: str) -> str {
+fn index_command(repo: str, db: str, home: str) -> str needs { std.sys.Fs } {
     if !home.is_empty() && db == default_db_path(repo, home) { return "bbrain index --repo ${shell_word(repo)}" }
     "bbrain index --db ${shell_word(db)} --repo ${shell_word(repo)}"
+}
+
+/// True when `dir` looks like a Git, Blood, Rust, Python, Node, or Go repository root.
+fn is_repo_root_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let markers: Vec<str> = [".git", "package.blood", "Cargo.toml", "pyproject.toml", "package.json", "go.mod"]
+    for m in markers {
+        if std.sys.Fs.exists(std.path.join(dir, m)) ?? false {
+            return true
+        }
+    }
+    false
 }
 
 fn require_index(target: Target, home: str) needs { std.sys.Fs } fails { BrainError } {
@@ -465,17 +599,57 @@ test "unknown, repeated and incomplete flags are named" {
 }
 
 test "default index file is stable, readable and per repository" {
-    let a = default_db_path("/work/one/api", "/home/me")
-    assert a == default_db_path("/work/one/api", "/home/me")
-    assert a.starts_with("/home/me/.cache/bbrain/api-")
-    assert a.ends_with(".db")
-    assert a != default_db_path("/work/two/api", "/home/me")
-    assert default_db_path("/work/My App", "/h").starts_with("/h/.cache/bbrain/My-App-")
-    assert index_command("/work/My App", default_db_path("/work/My App", "/h"), "/h") == "bbrain index --repo '/work/My App'"
-    assert index_command("/r", "/x.db", "/h") == "bbrain index --db /x.db --repo /r"
-    assert format_index_age(.None) == "index age unknown"
-    assert format_index_age(.Some(12)) == "indexed <1m ago"
-    assert format_index_age(.Some(300)) == "indexed 5m ago"
-    assert format_index_age(.Some(7300)) == "indexed 2h ago"
-    assert format_index_age(.Some(200000)) == "indexed 2d ago"
+    provide { std.sys.Host } {
+        let a = default_db_path("/work/one/api", "/home/me")
+        assert a == default_db_path("/work/one/api", "/home/me")
+        assert a.starts_with("/home/me/.cache/bbrain/api-")
+        assert a.ends_with(".db")
+        assert a != default_db_path("/work/two/api", "/home/me")
+        assert default_db_path("/work/My App", "/h").starts_with("/h/.cache/bbrain/My-App-")
+        assert index_command("/work/My App", default_db_path("/work/My App", "/h"), "/h") == "bbrain index --repo '/work/My App'"
+        assert index_command("/r", "/x.db", "/h") == "bbrain index --db /x.db --repo /r"
+        assert format_index_age(.None) == "index age unknown"
+        assert format_index_age(.Some(12)) == "indexed <1m ago"
+        assert format_index_age(.Some(300)) == "indexed 5m ago"
+        assert format_index_age(.Some(7300)) == "indexed 2h ago"
+        assert format_index_age(.Some(200000)) == "indexed 2d ago"
+    }
+}
+
+test "linked git worktree shares default db path with main repo" {
+    provide { std.sys.Host } {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = std.path.join(tmp, "bbrain_wt_unit_${std.perf.now_ns()}")
+        let main_repo = std.path.join(root, "alpha_main")
+        let wt_parent = std.path.join(root, "worktrees")
+        let wt_repo = std.path.join(wt_parent, "_integration")
+        let home = std.path.join(root, "home")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(main_repo, "src"))
+        let _ = try std.sys.Fs.make_dir_all(wt_parent)
+        let _ = try std.sys.Fs.make_dir_all(home)
+        let _ = try run_git_cmd(main_repo, ["init", "-q"])
+        let _ = try run_git_cmd(main_repo, ["config", "user.email", "u@example.invalid"])
+        let _ = try run_git_cmd(main_repo, ["config", "user.name", "Unit"])
+        let _ = try write_fixture_file(std.path.join(main_repo, "src/a.py"), "def ping():\n    return 1\n")
+        let _ = try run_git_cmd(main_repo, ["add", "."])
+        let _ = try run_git_cmd(main_repo, ["commit", "-q", "-m", "init"])
+        let _ = try run_git_cmd(main_repo, ["worktree", "add", "-q", "-b", "wt-int", wt_repo.clone()])
+
+        let db_main = default_db_path(main_repo, home)
+        let db_main_sub = default_db_path(std.path.join(main_repo, "src"), home)
+        let db_wt = default_db_path(wt_repo, home)
+        let db_wt_sub = default_db_path(std.path.join(wt_repo, "src"), home)
+
+        assert db_main.starts_with("$home/.cache/bbrain/alpha_main-")
+        assert db_main == db_main_sub
+        assert db_main == db_wt
+        assert db_main == db_wt_sub
+
+        // Explicit --db must always be honored verbatim
+        let explicit_args = parse_args(["query", "--repo", wt_repo.clone(), "--db", "/tmp/explicit.db", "ping"]) ?? Args { sub: "query", flags: [], words: [] }
+        let tgt = command_target(explicit_args, home) ?? Target { repo: "", db: "" }
+        assert tgt.db == "/tmp/explicit.db"
+    }
 }

@@ -1,0 +1,433 @@
+namespace bbrain
+
+// Buckets 3, 6 & 7 NLP/presentation helpers:
+// - Context-preserving clause splitting (preserves noun/flag lists, short flags -A/-B/-C, "A or B" disjunctions,
+//   " while " clauses, and pronominal "it" subject context propagation)
+// - Query intent, universal/absolute claim detection, and refusal/exclusion cue detection
+// - Word-boundary, query-centered snippet windowing (>= 200 chars) and clean summary formatting.
+
+pub fn is_clause_starter_prefix(s: str) -> bool {
+    let low = to_lower_ascii(s.trim())
+    low.starts_with("does ")
+        || low.starts_with("do ")
+        || low.starts_with("did ")
+        || low.starts_with("is ")
+        || low.starts_with("are ")
+        || low.starts_with("can ")
+        || low.starts_with("could ")
+        || low.starts_with("have ")
+        || low.starts_with("has ")
+        || low.starts_with("will ")
+        || low.starts_with("would ")
+        || low.starts_with("should ")
+        || low.starts_with("how ")
+        || low.starts_with("what ")
+        || low.starts_with("where ")
+        || low.starts_with("when ")
+        || low.starts_with("which ")
+        || low.starts_with("why ")
+        || low.starts_with("whether ")
+        || low.starts_with("we ")
+        || low.starts_with("it ")
+        || low.starts_with("they ")
+}
+
+fn starts_with_predicate_verb(s: str) -> bool {
+    let low = to_lower_ascii(s.trim())
+    let verbs: Vec<str> = [
+        "run ", "runs ", "handle ", "handles ", "expose ", "exposes ", "provide ", "provides ",
+        "include ", "includes ", "support ", "supports ", "detect ", "detects ", "prevent ", "prevents ",
+        "enforce ", "enforces ", "protect ", "protects ", "block ", "blocks ", "skip ", "skips ",
+        "forward ", "forwards ", "allow ", "allows ", "validate ", "validates ", "preserve ", "preserves ",
+        "rollback ", "strip ", "strips ", "terminate ", "terminates ", "restrict ", "restricts ",
+        "rank ", "ranks ", "search ", "searches ", "escalate ", "escalates ", "write ", "writes ",
+        "bind ", "binds ", "edit ", "edits ", "create ", "creates ", "delete ", "deletes ",
+        "follow ", "follows ", "call ", "calls ", "filter ", "filters ", "cap ", "caps ",
+        "start ", "starts ", "stop ", "stops ", "track ", "tracks ", "check ", "checks ",
+        "send ", "sends ", "fork ", "forks ", "auto-", "keeping ", "blocking ", "respecting ",
+        "verify ", "verifying ", "apply ", "applying ", "reload ", "reloads ", "never ", "not ",
+    ]
+    for v in verbs {
+        if low.starts_with(v) {
+            return true
+        }
+    }
+    false
+}
+
+fn count_raw_words(s: str) -> u64 {
+    let cnt: u64 = 0u64
+    let in_w = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 59u8
+        if !ws {
+            if !in_w {
+                cnt = cnt + 1u64
+                in_w = true
+            }
+        } else {
+            in_w = false
+        }
+    }
+    cnt
+}
+
+fn ends_with_preposition_or_coord(lhs: str) -> bool {
+    let low = to_lower_ascii(lhs.trim())
+    let tail_words: Vec<str> = [
+        " in", " on", " for", " of", " with", " using", " like", " between", " from",
+        " by", " as", " to", " both", " either", " neither", " such as", " including",
+    ]
+    for tw in tail_words {
+        if low.ends_with(tw) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_short_flag_fragment(s: str) -> bool {
+    let t = s.trim()
+    let low = to_lower_ascii(t)
+    if low.starts_with("and ") {
+        let r: view str = t[4u64..t.len()]
+        t = r.trim()
+    } else if low.starts_with("or ") {
+        let r: view str = t[3u64..t.len()]
+        t = r.trim()
+    }
+    if t.len() == 2u64 && t.byte(0u64) == 45u8 && is_ascii_alpha(t.byte(1u64)) {
+        return true
+    }
+    false
+}
+
+fn is_noun_list_context(lhs: str, rhs: str) -> bool {
+    let lw = count_raw_words(lhs)
+    let rw = count_raw_words(rhs)
+    if is_short_flag_fragment(rhs) {
+        return true
+    }
+    if is_clause_starter_prefix(rhs) {
+        return false
+    }
+    // Single-word RHS (e.g. "macOS and Linux", "python and bash", "droid and opencode", "TOML and YAML")
+    if rw <= 1u64 {
+        return true
+    }
+    // Two-word RHS without a verb (e.g. "worktree commits", "recent commits", "secret files", "e2b test")
+    if rw <= 2u64 && !starts_with_predicate_verb(rhs) {
+        return true
+    }
+    // LHS is tiny (e.g. "do run and pytest...", "BDIFF_OFF and BDIFF_LIVE_OFF...", "boat and e2b...", "have we migrated todo and posttool...")
+    let lhs_clean_words = count_raw_words(clean_clause_label(lhs))
+    if (lw <= 2u64 || lhs_clean_words <= 2u64) && !starts_with_predicate_verb(rhs) {
+        return true
+    }
+    // Preposition-governed noun list: "in alternates, objects, refs, and worktree commits" or "using BM25 and recent commits"
+    if !starts_with_predicate_verb(rhs) && ends_with_preposition_or_coord(lhs) {
+        return true
+    }
+    // Check if LHS ends with a noun phrase following a preposition ("on macOS and Linux", "of TOML and YAML", "for git, pytest, rg, and jq")
+    if !starts_with_predicate_verb(rhs) {
+        let low_l = to_lower_ascii(lhs)
+        if (low_l.contains(" in ") || low_l.contains(" on ") || low_l.contains(" using ") || low_l.contains(" like ") || low_l.contains(" between ") || low_l.contains(" edited "))
+            && rw <= 4u64
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect query intent: `"how"` | `"where"` | `"what"` | `"check"` | `"statement"`.
+pub fn detect_query_intent(raw: str) -> str {
+    let low = to_lower_ascii(raw.trim())
+    if low.starts_with("how ") { return "how" }
+    if low.starts_with("where ") { return "where" }
+    if low.starts_with("what ") || low.starts_with("which ") { return "what" }
+    if low.starts_with("is ") || low.starts_with("are ") || low.starts_with("does ")
+        || low.starts_with("do ") || low.starts_with("did ") || low.starts_with("can ")
+        || low.starts_with("could ") || low.starts_with("have ") || low.starts_with("has ")
+        || low.starts_with("check ")
+    {
+        return "check"
+    }
+    "statement"
+}
+
+/// Detect absolute/universal/no-fallback claims that must be verified against scoping/fallback caveats.
+pub fn is_universal_claim_text(raw: str) -> bool {
+    let low = to_lower_ascii(raw)
+    low.contains("100%")
+        || low.contains("without any ")
+        || low.contains("no python fallback")
+        || low.contains("zero fallback")
+        || low.contains("without fallback")
+        || low.contains("cover all ")
+        || low.contains("covers all ")
+        || low.contains("every single ")
+        || low.contains("still enforced")
+}
+
+/// Detect query-level predicate negation (`"does it never execute..."`).
+pub fn has_query_negation_text(raw: str) -> bool {
+    let low = to_lower_ascii(raw)
+    low.contains(" never ")
+        || low.starts_with("never ")
+        || low.contains("does not ")
+        || low.contains("doesn't ")
+        || low.contains("without spawning")
+        || low.contains("without executing")
+}
+
+/// Detect explicit disjunctive pairs (`X or Y`) inside a clause so matching one valid alternative
+/// satisfies the disjunction without penalizing the absent alternative, while 0-of-2 still fails as GAP.
+pub fn extract_disjunctive_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let words: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8 || raw.byte(i) == 44u8 || raw.byte(i) == 63u8 || raw.byte(i) == 46u8) {
+            i = i + 1u64
+        }
+        let s0 = i
+        while i < n && raw.byte(i) != 32u8 && raw.byte(i) != 9u8 && raw.byte(i) != 44u8 && raw.byte(i) != 63u8 && raw.byte(i) != 46u8 {
+            i = i + 1u64
+        }
+        if i > s0 {
+            let w: view str = raw[s0..i]
+            words.push(w.to_owned())
+        }
+    }
+    if words.len() < 3u64 {
+        return out
+    }
+    for idx in 1u64..(words.len() - 1u64) {
+        if to_lower_ascii(words[idx]) == "or" {
+            let left_toks = tokenize_query(words[idx - 1u64])
+            let right_toks = tokenize_query(words[idx + 1u64])
+            if !left_toks.is_empty() && !right_toks.is_empty() {
+                let lt = left_toks[0u64].clone()
+                let rt = right_toks[0u64].clone()
+                if lt != rt && lt.len() >= 2u64 && rt.len() >= 2u64 {
+                    out.push((lt, rt))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns true if a snippet/doc/symbol expresses an explicit refusal, exclusion, or retirement
+/// directly covering one or more of the queried terms.
+priv fn is_exclusion_evidence(
+    item: ScoredItem,
+    q_tokens: Vec<str>,
+) -> (bool, str) {
+    let kind = item.kind
+    let ref_id = item.ref_id
+    let title = item.title
+    let summary = item.summary
+    let status = item.status
+    let extra = item.extra
+    // 1. Limitation / negative-constraint documentation section (README `### Limits`, `### Different from ...`)
+    if status == "limitation" || extra.contains("negative_constraint") {
+        return (true, "documented limitation in $title")
+    }
+    let low_ref = to_lower_ascii(ref_id)
+    let low_txt = to_lower_ascii("$title $summary")
+
+    // 2. Explicit refusal/retirement helper symbols
+    if kind == "symbol" {
+        if low_ref.ends_with("_retired")
+            || low_ref.ends_with("_problem")
+            || low_ref.contains("upgrade_unsupported")
+            || low_ref.ends_with("_refused")
+            || low_ref.ends_with("_unsupported")
+        {
+            return (true, "refusal/retirement guard $ref_id")
+        }
+        if low_txt.contains("is retired") || low_txt.contains("retired (") || low_txt.contains("never starts") {
+            return (true, "retired feature in $ref_id")
+        }
+    }
+
+    // 3. Do not treat a direct single-symbol name lookup as an exclusion just because its docstring
+    // mentions a refused sub-option (e.g., looking up `compute_tree_diff` directly).
+    if kind == "symbol" && item.exact_hit && q_tokens.len() <= 3u64 {
+        return (false, "")
+    }
+
+    // 4. Feature-scoped refusal cues (only apply when the query actually asks about that feature!)
+    if (low_txt.contains("--no-renames") || low_txt.contains("without rename detection"))
+        && (q_tokens.contains("rename") || q_tokens.contains("renames"))
+    {
+        return (true, "refusal cue '--no-renames'")
+    }
+    if (low_txt.contains("runs no hooks") || low_txt.contains("hooks_run: false"))
+        && (q_tokens.contains("hook") || q_tokens.contains("hooks"))
+    {
+        return (true, "refusal cue 'runs no hooks'")
+    }
+    if low_txt.contains("never pushes") && (q_tokens.contains("push") || q_tokens.contains("force")) {
+        return (true, "refusal cue 'never pushes'")
+    }
+    if low_txt.contains("get no stdin") && q_tokens.contains("stdin") {
+        return (true, "refusal cue 'get no stdin'")
+    }
+    if low_txt.contains("edits no shell")
+        && (q_tokens.contains("shell") || q_tokens.contains("profile") || q_tokens.contains("rc"))
+    {
+        return (true, "refusal cue 'edits no shell'")
+    }
+
+    // 5. General refusal/unsupported cues around matched query tokens in doc comments or signatures
+    let refusal_cues: Vec<str> = [
+        "stay refused",
+        "stays refused",
+        "not supported",
+        "unsupported",
+        "does not support",
+        "doesn't support",
+        "never mutates",
+        "never executes",
+        "excludes bpython",
+        "zero weight",
+        "is refused",
+        "refused with",
+        "vmerr.unsupported",
+        "cannot run together",
+        "conflict with",
+    ]
+    for cue in refusal_cues {
+        if low_txt.contains(cue) {
+            // Confirm at least one query token appears in the text (so an unrelated cue doesn't trigger)
+            let hit = for qt in q_tokens {
+                if qt.len() >= 2u64 && low_txt.contains(qt) { break true }
+            } else {
+                q_tokens.is_empty()
+            }
+            if hit {
+                return (true, "refusal cue '$cue'")
+            }
+        }
+    }
+    (false, "")
+}
+
+/// Check whether matched evidence contradicts a universal / no-fallback claim (`100%`, `without any ... fallback`).
+pub fn has_scoping_or_fallback_cue(title: str, summary: str) -> Option<str> {
+    let low = to_lower_ascii("$title $summary")
+    let cues: Vec<str> = [
+        "before the python",
+        "before the ",
+        "fallback",
+        "falls back",
+        "hand-over",
+        "hand over",
+        "ordinary ",
+        "every doubt",
+        "partial",
+        "except ",
+        "when not ",
+    ]
+    for c in cues {
+        if low.contains(c) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Extract a word-boundary, query-centered snippet of at least `min_bytes` (default 220 B)
+/// so decisive tokens like `--no-renames` or `stay refused` are never chopped mid-word.
+pub fn make_query_snippet(raw: str, q_tokens: Vec<str>, max_bytes: u64) -> str {
+    let clean = clean_one_line_unclipped(raw)
+    if clean.len() <= max_bytes {
+        return clean
+    }
+    let low = to_lower_ascii(clean)
+    let best_pos: u64 = 0u64
+    let found = false
+    for qt in q_tokens {
+        if qt.len() < 2u64 { continue }
+        if (try low.find(qt)) is .Ok(p) {
+            if !found || p < best_pos {
+                best_pos = p
+                found = true
+            }
+        }
+    }
+    let start: u64 = if found && best_pos > max_bytes / 3u64 {
+        let s = best_pos - (max_bytes / 3u64)
+        let b_s = clean.floor_char_boundary(s)
+        // Advance to next word boundary
+        let k = b_s
+        while k < clean.len() && k < b_s + 24u64 && clean.byte(k) != 32u8 {
+            k = k + 1u64
+        }
+        if k < clean.len() && clean.byte(k) == 32u8 { k + 1u64 } else { b_s }
+    } else {
+        0u64
+    }
+
+    let raw_end = start + max_bytes
+    let end = if raw_end >= clean.len() {
+        clean.len()
+    } else {
+        let ce = clean.floor_char_boundary(raw_end)
+        // Back up to nearest whitespace word boundary (or advance up to 20 bytes to finish current word!)
+        let adv = ce
+        while adv < clean.len() && adv < ce + 20u64 && clean.byte(adv) != 32u8 {
+            adv = adv + 1u64
+        }
+        if adv < clean.len() && clean.byte(adv) == 32u8 {
+            adv
+        } else {
+            let back = ce
+            while back > start + 40u64 && clean.byte(back) != 32u8 {
+                back = back - 1u64
+            }
+            if back > start + 40u64 { back } else { ce }
+        }
+    }
+
+    let body: view str = clean[start..end]
+    let out = ""
+    if start > 0u64 { out.push("...") }
+    out.push(body.trim())
+    if end < clean.len() { out.push("...") }
+    out
+}
+
+fn clean_one_line_unclipped(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = true
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+/// Format a list of clause labels with individual quotes: `"A", "B"`.
+pub fn format_quoted_clauses(labels: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for l in labels {
+        quoted.push("\"$l\"")
+    }
+    std.text.join(quoted, ", ")
+}

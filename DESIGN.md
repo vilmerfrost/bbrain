@@ -39,16 +39,19 @@ PAST DECISIONS / VETOES:
 
 ## Architecture
 
-1. **Incremental Multi-Source Indexer (`index.blood`):**
-   - Indexes read-only into one local `pkg/bsqlite` database with BM25/FTS + symbol/path trigram & token inverted index (plus optional SIMD vector scoring via `pkg/blas` in Slice 2):
+1. **Incremental Multi-Source Indexer (`index.blood`, `extract_docs.blood`, `signals.blood`):**
+   - Indexes read-only into one local `pkg/bsqlite` database with BM25/FTS + symbol/path token inverted index + 64-dim `pkg/blas` L2 semantic vectors:
      - **Todos & specs:** `todo` cards (`open`, `doing`, `done`, `dropped`) and markdown specs (`todo-docs/*.md`).
-     - **Git history:** commit hashes, subjects, touched paths, and PR/todo ID references (`T<n>`, `#<n>`).
-     - **Code symbols:** exported functions, structs, classes, CLI commands, and file paths across repos.
-     - **Decisions & vetoes:** structured lessons/decisions/veto records extracted from docs and threads.
-   - Incremental refresh via mtime/size/content hash (`<20 ms` incremental update).
-2. **Sub-5ms Query & Gap Engine (`query.blood`):**
-   - Splits multi-clause queries (e.g. `"X and Y"` or `--have X --want Y`) so each concept is checked independently against `done`/`code` vs `open` vs `missing`.
-   - Returns concise human-readable card OR strict `--json` schema (`status`, `already_built`, `in_flight`, `gaps`, `decisions`, `latency_ms`).
+     - **Repo documentation & manifests:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, `PLAN.md`, `STATUS.md`, `BENCHMARKS.md`, and `docs/**/*.md` chunked by `#`/`##`/`###` heading (preserving tables and tagging limitation sections as `doc|negative_constraint`), plus a synthetic `repo_profile` item summarizing package manifests and language breakdown, and `.toml`/`.yaml` policy config stanzas.
+     - **Git history:** full commit hashes, subjects, bodies, `--name-status` touched/deleted paths, revert/re-land links, retirement commits, and PR/todo ID references (`T<n>`, `#<n>`).
+     - **Code symbols:** functions, methods, classes, structs, enums, top-level `const`/`type` declarations (with numeric unit aliases), full multi-line doc comments/docstrings, `.sh`/extensionless shebang scripts, and bounded function-body sidecar tokens (CLI flags, `UPPER_SNAKE` env vars, dotfiles, pragmas, POSIX macros) across repos, respecting the secret fence.
+     - **Feature-flag signals:** opt-in flag-off detection with inverted polarity for opt-out kill switches (`*_OFF`, `*_NO_*`, `NO_*`, `*_DISABLE*`, `SKIP_*`, `BYPASS_*`, `*_LOCK_*`) and symbol-local binding.
+     - **Decisions & vetoes:** structured lessons/decisions/veto records extracted from docs and JSONL feeds.
+   - Incremental refresh via Git watermark + mtime/size (`<20 ms` incremental update), plus automatic first-query indexing (`--no-auto-index` opt-out).
+2. **Sub-5ms Query & Gap Engine (`query.blood`, `text.blood`, `clause_nlp.blood`, `semantic.blood`):**
+   - Context-preserving clause splitting (preserving noun/flag lists, handling `"A or B"` disjunctions and `"it"` subject propagation), protected technical tokenization (`SQLite`, `HTTP/2`, `.env`, `-A`/`-B`/`-C`, non-inflating `snake_case`/`--flag` boosts), multi-symbol union coverage, production-first test down-weighting, calibrated concept-density semantic vectors, and round-robin per-clause quotas.
+   - Truthful status classification: `ALREADY_BUILT`, `PARTIAL`, `IN_FLIGHT`, `GAP`, `REVERTED`, `REMOVED`, `PARTIAL_REMOVED`, `SUPERSEDED`, `FLAG_OFF`, `EXCLUDED`, and `CONTRADICTED` (universal/no-fallback claims qualified by scoping/fallback cues).
+   - Returns concise human-readable evidence card with word-boundary query-centered snippets OR strict `--json` schema (`status`, `already_built`, `in_flight`, `related`, `gaps`, `decisions`, `warnings`, `auto_indexed`, `is_test`, `symbol_kind`, `backed_by_path`, `backed_by_line`, `best_related_score`, `latency_ms`).
 3. **Zero-Friction Integration:**
-   - CLI: `bbrain index`, `bbrain query`, `bbrain dupes` (drop-in `<5 ms` offline replacement for `todo add` dupe hints).
-   - Thin MCP / fleet tool contract (`bbrain mcp` or direct CLI call from `agent-fleet`).
+   - CLI: `bbrain query` / `bbrain dupes` (auto-indexing on first run inside any repo or linked Git worktree, sharing one `~/.cache/bbrain/<main>-<hash12(git-common-dir)>.db`), `bbrain index`, `bbrain watch`, `bbrain mcp`, `bbrain torture-check --all`.
+   - Thin MCP / stdio tool contract (`bbrain mcp` with per-call `repo` / cwd `git-common-dir` resolution + auto-index when `--db` is omitted, explicit `--db` honored verbatim, and `BBRAIN_OFF=1` fail-open switch).

@@ -7,6 +7,7 @@ pub struct GitCommitRef {
     pub subject: str,
     pub primary_path: str,
     pub seq: i64 = 0,
+    pub deleted_files: Vec<str> = [],
 }
 
 pub struct PendingSignal {
@@ -53,8 +54,50 @@ fn is_negative_flag_name(low_name: str) -> bool {
     low_name.ends_with("_off")
         || low_name.ends_with("_disabled")
         || low_name.ends_with("_disable")
+        || low_name.ends_with("_lock")
+        || low_name.contains("_lock_")
+        || low_name.contains("_no_")
+        || low_name.contains("_disable_")
+        || low_name.contains("_skip_")
+        || low_name.contains("_bypass_")
+        || low_name.starts_with("no_")
+        || low_name.starts_with("skip_")
+        || low_name.starts_with("bypass_")
+        || low_name.starts_with("disable_")
         || low_name == "off"
         || low_name == "disabled"
+}
+
+fn is_non_flag_env_name(low_name: str) -> bool {
+    low_name.ends_with("_step")
+        || low_name.ends_with("_port")
+        || low_name.ends_with("_timeout")
+        || low_name.ends_with("_limit")
+        || low_name.ends_with("_count")
+        || low_name.ends_with("_size")
+        || low_name.ends_with("_slots")
+        || low_name.ends_with("_jobs")
+        || low_name.ends_with("_threads")
+        || low_name.ends_with("_depth")
+        || low_name.ends_with("_budget")
+        || low_name.ends_with("_max")
+        || low_name.ends_with("_min")
+        || low_name.ends_with("_ms")
+        || low_name.ends_with("_sec")
+        || low_name.ends_with("_dir")
+        || low_name.ends_with("_path")
+        || low_name.ends_with("_host")
+        || low_name.ends_with("_url")
+        || low_name.ends_with("_bin")
+        || low_name.ends_with("_python")
+        || low_name.ends_with("_timing")
+        || low_name.ends_with("_home")
+        || low_name.ends_with("_user")
+        || low_name.ends_with("_level")
+        || low_name.ends_with("_log")
+        || low_name.ends_with("_version")
+        || low_name.ends_with("_policy")
+        || low_name.ends_with("_telemetry")
 }
 
 fn strip_inline_comment(s: str) -> str {
@@ -140,6 +183,18 @@ fn env_getter_off_name(line: str) -> Option<str> {
     if !has_env_call {
         return .None
     }
+    // Skip numeric casts, ternary conditional defaults, and explicit opt-out `== 'off'` checks!
+    if low.contains("int(")
+        || low.contains("float(")
+        || low.contains("parse_u64")
+        || low.contains("parse_i64")
+        || low.contains("atoi(")
+        || (low.contains(" if ") && low.contains(" else "))
+        || low.contains("== 'off'")
+        || low.contains("== \"off\"")
+    {
+        return .None
+    }
     let is_default_off = low.contains(", \"0\"")
         || low.contains(", '0'")
         || low.contains(",\"0\"")
@@ -158,9 +213,9 @@ fn env_getter_off_name(line: str) -> Option<str> {
     if !is_default_off {
         return .None
     }
-    // Extract first quoted UPPER/snake env var name on the line
     let n = line.len()
     let i: u64 = 0u64
+    let found_env: Option<str> = .None
     while i < n {
         let b = line.byte(i)
         if b == 34u8 || b == 39u8 {
@@ -178,7 +233,8 @@ fn env_getter_off_name(line: str) -> Option<str> {
                     true
                 }
                 if ok && !is_falsy_literal("\"$cand\"") && !is_truthy_literal("\"$cand\"") {
-                    return .Some(cand.to_owned())
+                    found_env = .Some(cand.to_owned())
+                    break
                 }
             }
             i = j + 1u64
@@ -186,19 +242,29 @@ fn env_getter_off_name(line: str) -> Option<str> {
             i = i + 1u64
         }
     }
-    // Fallback for `process.env.FOO_BAR === "1"`
-    if (try low.find("process.env.")) is .Ok(pos) {
-        let start = pos + 12u64
-        let j = start
-        while j < n && is_ident_byte(line.byte(j)) {
-            j = j + 1u64
-        }
-        if j > start {
-            let cand: view str = line[start..j]
-            return .Some(cand.to_owned())
+    if found_env.is_none() {
+        if (try low.find("process.env.")) is .Ok(pos) {
+            let start = pos + 12u64
+            let j = start
+            while j < n && is_ident_byte(line.byte(j)) {
+                j = j + 1u64
+            }
+            if j > start {
+                let cand: view str = line[start..j]
+                found_env = .Some(cand.to_owned())
+            }
         }
     }
-    .None
+    let .Some(env_name) = found_env else {
+        return .None
+    }
+    let low_env = to_lower_ascii(env_name)
+    // Opt-out kill switches (`*_OFF`, `*_DISABLE*`, `NO_*`, `SKIP_*`, `BYPASS_*`, `*_LOCK_*`)
+    // default to ON when unset; NEVER classify them as `flag OFF by default`!
+    if is_negative_flag_name(low_env) || is_non_flag_env_name(low_env) {
+        return .None
+    }
+    .Some(env_name)
 }
 
 fn extract_lhs_ident(lhs: str) -> str {
@@ -239,12 +305,17 @@ fn extract_lhs_ident(lhs: str) -> str {
     s
 }
 
-fn feature_tokens_from_flag(flag_name: str, file_stem: str) -> Vec<str> {
+fn feature_tokens_from_flag(flag_name: str, file_stem: str, repo_name: str) -> Vec<str> {
+    let repo_toks: Set<str> = Set.new()
+    let rparts = tokenize_index(repo_name)
+    for rt in move rparts {
+        repo_toks.insert(move rt)
+    }
     let raw = tokenize_index("$flag_name $file_stem")
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     for t in move raw {
-        if !is_flag_meta_word(t) && !seen.contains(t) {
+        if !is_flag_meta_word(t) && !repo_toks.contains(t) && !seen.contains(t) {
             seen.insert(t.clone())
             out.push(move t)
         }
@@ -285,7 +356,7 @@ pub fn extract_flag_off_signals(src: SourceFile, text: str) -> Vec<PendingSignal
 
         // 1. Check env-var default-off lookups (`os.environ.get("X", "0")`, etc.)
         if env_getter_off_name(trimmed) is .Some(env_name) {
-            let toks = feature_tokens_from_flag(env_name, stem)
+            let toks = feature_tokens_from_flag(env_name, stem, src.repo_name)
             if !toks.is_empty() {
                 out.push(PendingSignal {
                     sig_kind: "flag_off",
@@ -349,7 +420,7 @@ pub fn extract_flag_off_signals(src: SourceFile, text: str) -> Vec<PendingSignal
             }
 
             if is_off_toggle {
-                let toks = feature_tokens_from_flag(ident, stem)
+                let toks = feature_tokens_from_flag(ident, stem, src.repo_name)
                 if !toks.is_empty() {
                     out.push(PendingSignal {
                         sig_kind: "flag_off",
@@ -595,6 +666,52 @@ pub fn extract_git_signals(c: GitCommitRef) -> Vec<PendingSignal> {
                     source_path: source_path.clone(),
                 })
             }
+        }
+    }
+
+    // 3. Explicit retirement / removal commits (`drop <feature>`, `retire <feature>`, `remove <feature>`)
+    let clean_sub = subject.trim()
+    if (try clean_sub.find(":")) is .Ok(col) {
+        if col <= 24u64 && col + 1u64 < clean_sub.len() {
+            let after_c: view str = clean_sub[(col + 1u64)..clean_sub.len()]
+            clean_sub = after_c.trim()
+        }
+    }
+    let low_sub = to_lower_ascii(clean_sub)
+    let is_retire_verb = low_sub.starts_with("drop ")
+        || low_sub.starts_with("retire ")
+        || low_sub.starts_with("retires ")
+        || low_sub.starts_with("remove ")
+        || low_sub.starts_with("removes ")
+        || low_sub.starts_with("delete ")
+        || low_sub.starts_with("deletes ")
+        || low_sub.contains(" retire the ")
+        || low_sub.contains(" drop ")
+    let has_deleted_code = for df in c.deleted_files {
+        if path_code_priority(df) >= 3 { break true }
+    } else {
+        false
+    }
+    if is_retire_verb && (!c.deleted_files.is_empty() || low_sub.starts_with("retire ") || low_sub.starts_with("drop ")) {
+        let extra_del = std.text.join(c.deleted_files, " ")
+        let toks = dedup_strings(tokenize_index("$clean_sub $extra_del"))
+        let sig_path = if has_deleted_code && !c.deleted_files.is_empty() {
+            c.deleted_files[0u64].clone()
+        } else {
+            primary_path.clone()
+        }
+        if !toks.is_empty() {
+            out.push(PendingSignal {
+                sig_kind: "retire",
+                target_ref: "",
+                target_tokens: toks,
+                actor_ref: short_sha.clone(),
+                path: sig_path,
+                line: 0,
+                seq,
+                detail: "retired/removed by commit $short_sha ($date): $subject",
+                source_path: source_path.clone(),
+            })
         }
     }
     out

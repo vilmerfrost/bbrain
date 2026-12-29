@@ -3,19 +3,19 @@
   <img src="logo/wordmark-light.svg" alt="bbrain" height="56">
 </picture>
 
-bbrain tells a coding agent what is already built, what is live (vs. reverted, superseded, or behind a flag), and what is still a gap — before it builds the same thing twice. Written in [Blood](https://blood-lang.org), it indexes multi-repo code symbols (Python, Blood, TypeScript/JS, C/C++, Rust, Go), full git history, todos, specs, and past decisions into one local SQLite file with hybrid lexical BM25 + offline `pkg/blas` semantic search, live `pkg/watch` auto-refresh, and a stdio MCP server — using **zero network calls**.
+bbrain tells a coding agent what is already built, what is live (vs. reverted, retired, superseded, excluded, or behind a flag), and what is still a gap — before it builds the same thing twice. Written in [Blood](https://blood-lang.org), it indexes multi-repo code symbols (Python, Blood, TypeScript/JS, C/C++, Rust, Go, shell & shebang scripts), repository documentation, policy configs, full git history, todos, specs, and past decisions into one local SQLite file with hybrid lexical BM25 + offline `pkg/blas` semantic search, live `pkg/watch` auto-refresh, and a stdio MCP server — using **zero network calls**.
 
 ## Start
 
-Inside a Git repository no flag is needed:
+Inside a Git or Blood repository no setup or flag is needed:
 
 ```sh
-bbrain index                                 # once per repository, and after changes
-bbrain query "http retry with backoff"       # built, in flight, or a gap?
+bbrain query "http retry with backoff"       # auto-indexes on first query, then answers
 bbrain dupes "Add HTTP retry with backoff"   # is there a todo or commit for this?
+bbrain index                                 # optional explicit refresh after changes
 ```
 
-`--repo` is the Git repository you are in. `--db` is `~/.cache/bbrain/REPO-HASH.db`, one file per repository. Without an index, `query` prints the exact `bbrain index` command that builds it.
+`--repo` defaults to the repository you are in, and `--db` defaults to `~/.cache/bbrain/REPO-HASH.db` (resolving linked Git worktrees via canonical `git-common-dir` so a main checkout and all of its worktrees share one index). On the first `query` or `dupes` against a missing database, bbrain automatically runs `index` and sets `"auto_indexed": true` in JSON. Pass `--no-auto-index` to refuse missing indexes with exit `2` and print the exact `bbrain index` command. Starting `bbrain mcp` without `--db` runs a global MCP server that resolves per-call `repo` (or cwd) through the same worktree-aware `git-common-dir` resolver and auto-indexes on first query; explicit `--db` is always honored verbatim.
 
 ## What it answers
 
@@ -35,7 +35,7 @@ GAP (not found in todos, commits, or code):
 
 Each part of the question gets its own answer, and every hit names a todo, a commit or a file and line. Every answer shows how old the index is (`index_age_s` in JSON).
 
-**Indexed:** names and signatures of functions, methods, classes and types in Python, Blood, TypeScript, JavaScript, C, C++, Rust and Go; every Git commit with its changed files; feature flags that are off by default; and todos, decisions, vetoes and memory records that you name with a flag. **Not indexed:** function bodies, comments, documentation, other languages, files over 1 MiB, secret files, hidden and dependency directories. Use `grep` for those.
+**Indexed:** names, signatures, full multi-line doc comments/docstrings, top-level `const`/`type` declarations (with numeric unit aliases), and CLI flags/env vars/dotfiles from Python, Blood, TypeScript, JavaScript, C, C++, Rust, Go, shell scripts, and extensionless shebang commands; repository Markdown documentation (`README.md`, `AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, `PLAN.md`, `STATUS.md`, `BENCHMARKS.md`, `docs/**/*.md`) chunked by heading with limitation sections tagged; synthetic `repo_profile` manifests & language breakdown; `.toml`/`.yaml` policy stanzas; every Git commit (subject, body, and `--name-status` touched/deleted files); opt-in feature flags (with opt-out kill switches such as `*_OFF` / `*_NO_*` / `NO_*` correctly marked `shipped & ON`); and todos, decisions, vetoes and memory records that you name with a flag. **Not indexed:** arbitrary prose inside function bodies, files over 1 MiB, secret files, hidden and dependency directories. Use `grep` for those.
 
 ## Refresh and query a workspace
 
@@ -85,9 +85,9 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 | **600-process WAL storm** | `450` `query` + `150` `dupes` during `40` live `watch` writes | — | **`0.95 ms`** / `9.08 ms` (**`0`** `SQLITE_BUSY` errors) | — | — |
 | **500-call MCP hammer** | `400` valid + `100` malformed/missing-DB + `BBRAIN_OFF=1` | — | **`0.35 ms`** / `0.43 ms` (**`0`** crashes) | — | — |
 
-A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, or when some are gone and none of the others defines the queried name. The clause records `deleted from HEAD` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. A feature deleted from inside a file that still exists is not detected. Explicit reverts retain `REVERTED`.
+A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`28/28` pass), `./bbrain torture-check --all` (`20/20` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`30/30` pass), `./bbrain torture-check --all` (`28/28` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, zero secret bytes in SQLite/WAL/output, Markdown docs/`repo_profile`/consts/configs/shebangs, tokenizer/disjunctions/union coverage, kill-switch polarity, exclusions/retirements/universal claim guard, word-boundary snippets, auto-index, and linked Git worktree `git-common-dir` + global MCP).
 
 ## Build
 

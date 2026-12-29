@@ -56,11 +56,36 @@ fn check_cli_contract(root: str, mut cases: Vec<TortureCaseResult>) needs { std.
     expect(mut checks, "git root from a subdirectory", git_root(deep) == repo)
     expect(mut checks, "directory outside Git stays itself", git_root(home).ends_with("cli_home"))
     let build = "bbrain index --repo $repo"
-    expect_refusal(mut checks, home, ["query", "--repo", repo.clone(), "http retry"], ["no index yet", build.clone()])
-    expect_refusal(mut checks, home, ["dupes", "--repo", repo.clone(), "http retry"], ["no index yet", build])
+    expect_refusal(mut checks, home, ["query", "--no-auto-index", "--repo", repo.clone(), "http retry"], ["no index yet", build.clone()])
+    expect_refusal(mut checks, home, ["dupes", "--no-auto-index", "--repo", repo.clone(), "http retry"], ["no index yet", build])
     let elsewhere = std.path.join(root, "other place.db")
-    expect_refusal(mut checks, home, ["query", "--repo", repo.clone(), "--db", elsewhere.clone(), "x"], ["bbrain index --db '$elsewhere' --repo $repo"])
-    expect(mut checks, "a question must not create an index", !(std.sys.Fs.exists(db) ?? true) && !(std.sys.Fs.exists(elsewhere) ?? true))
+    expect_refusal(mut checks, home, ["query", "--no-auto-index", "--repo", repo.clone(), "--db", elsewhere.clone(), "x"], ["bbrain index --db '$elsewhere' --repo $repo"])
+    expect(mut checks, "a --no-auto-index question must not create an index", !(std.sys.Fs.exists(db) ?? true) && !(std.sys.Fs.exists(elsewhere) ?? true))
+
+    // Auto-index on first query without --no-auto-index builds the index automatically and reports auto_indexed=true!
+    let auto_db = std.path.join(root, "auto_created.db")
+    let (auto_ok, auto_json) = run_cli(["query", "--repo", repo.clone(), "--db", auto_db.clone(), "http retry with backoff", "--json"], home)
+    let auto_dec = match try std.json.decode<QueryReport>(auto_json.trim()) {
+        .Ok(r) => r.status == "ALREADY_BUILT" && r.auto_indexed && (std.sys.Fs.exists(auto_db) ?? false),
+        .Err(_) => false,
+    }
+    expect(mut checks, "auto-index on first query: $auto_json", auto_ok && auto_dec)
+    // Second query on the auto-created DB reports auto_indexed=false
+    let (warm_ok, warm_json) = run_cli(["query", "--repo", repo.clone(), "--db", auto_db.clone(), "http retry with backoff", "--json"], home)
+    let warm_dec = match try std.json.decode<QueryReport>(warm_json.trim()) {
+        .Ok(r) => r.status == "ALREADY_BUILT" && !r.auto_indexed,
+        .Err(_) => false,
+    }
+    expect(mut checks, "warm query after auto-index: $warm_json", warm_ok && warm_dec)
+
+    // Auto-index on first dupes also works!
+    let auto_dupes_db = std.path.join(root, "auto_dupes.db")
+    let (ad_ok, ad_json) = run_cli(["dupes", "--repo", repo.clone(), "--db", auto_dupes_db.clone(), "Add HTTP retry with backoff", "--json"], home)
+    let ad_dec = match try std.json.decode<DupeReport>(ad_json.trim()) {
+        .Ok(r) => !r.matches.is_empty() && r.auto_indexed && (std.sys.Fs.exists(auto_dupes_db) ?? false),
+        .Err(_) => false,
+    }
+    expect(mut checks, "auto-index on first dupes: $ad_json", ad_ok && ad_dec)
 
     let (built, made) = run_cli(["index", "--repo", repo.clone(), "--json"], home)
     expect(mut checks, "index without --db: $made", built && made.contains(db) && (std.sys.Fs.exists(db) ?? false))

@@ -1,0 +1,393 @@
+namespace bbrain
+
+// Torture #21-#27: Comprehensive adversarial verification of all 7 overhaul buckets + auto-index in bbrain 1.6.0.
+// 100% synthetic, general-purpose fixtures (zero private paths or names).
+
+fn run_v160_torture_checks(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { BrainError } {
+    check_v160_bucket1_indexing(root, mut cases)?
+    check_v160_bucket2_3_tokenizer_clauses(mut cases)
+    check_v160_bucket4_ranking_union_tests(root, mut cases)?
+    check_v160_bucket5_flag_polarity_locality(root, mut cases)?
+    check_v160_bucket6_exclusion_retirement_universal(root, mut cases)?
+    check_v160_bucket7_ux_snippets_json(root, mut cases)?
+    check_v160_auto_index_contract(root, mut cases)?
+    check_v160_worktree_common_dir_and_global_mcp(root, mut cases)?
+}
+
+// Torture #21: Bucket 1 — Docs, repo_profile, consts, multi-line docs, CLI flags, env vars, TOML configs, sh & shebangs
+priv fn check_v160_bucket1_indexing(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b1_repo")
+    let src = std.path.join(repo, "src")
+    let docs = std.path.join(repo, "docs")
+    let cfg = std.path.join(repo, "config")
+    let bin_dir = std.path.join(repo, "bin")
+    let scripts = std.path.join(repo, "scripts")
+    let db = std.path.join(root, "b1.db")
+
+    make_fixture_dir(src)?
+    make_fixture_dir(docs)?
+    make_fixture_dir(cfg)?
+    make_fixture_dir(bin_dir)?
+    make_fixture_dir(scripts)?
+
+    write_fixture_file(std.path.join(repo, "package.blood"), "Package {\n    name: \"demoapp\"\n    version: \"2.1.0\"\n    deps: [\n        Dep { name: \"bsafe\", source: .Blood }\n    ]\n}\n")?
+    write_fixture_file(std.path.join(repo, "README.md"), "# demoapp\n\nPure Blood tool for fast verification.\n\n## CLI Flags\n| Flag | Effect |\n|---|---|\n| --trust-cache | Reuse pre-verified cache without re-scanning |\n\n## Limits\nHTTP/2 and WebSockets are not supported.\n")?
+    write_fixture_file(std.path.join(docs, "arch.md"), "# Architecture\n\n## Snapshot Isolation\nSnapshots pin directory descriptors before hashing.\n")?
+    write_fixture_file(std.path.join(cfg, "20-escalate.toml"), "# Escalation rules for tool hooks\n[[escalate]]\nname = \"escalate-admin-merge\"\nprovider = \"claude\"\nreason = \"require fallback review\"\n")?
+    write_fixture_file(std.path.join(bin_dir, "setup-tool"), "#!/usr/bin/env python3\n# Bootstrap workspace hooks cleanly\ndef run_setup_tool():\n    return True\n")?
+    write_fixture_file(std.path.join(scripts, "guard.sh"), "#!/bin/sh\nscope_off() {\n    echo off\n}\n")?
+    write_fixture_file(std.path.join(src, "engine.blood"), "namespace demoapp\n\n// Multi-line module header describing the policy engine and exit code 77.\n// Enforces client-side policy before dialing any remote host.\n\n/// Maximum editable file size in bytes.\npub const MAX_FILE: u64 = 33_554_432\n\n/// First line explains directory locking before exchange.\n/// Second line adds concurrent writer notes.\npub fn lock_folders(password: str, flag: str) -> bool {\n    let _ = flag == \"--trust-cache\"\n    let _ = std.sys.Env.var(\"DEMO_LOCK_FENCE\")\n    true\n}\n")?
+
+    let stats = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let q_lang = run_query(QueryOptions { db_path: db.clone(), query: "is demoapp written in Blood or Rust?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_const = run_query(QueryOptions { db_path: db.clone(), query: "32 MiB max file size", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_toml = run_query(QueryOptions { db_path: db.clone(), query: "where is escalate configured for claude hooks?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_shebang = run_query(QueryOptions { db_path: db.clone(), query: "does demoapp have a setup-tool command?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_doc = run_query(QueryOptions { db_path: db.clone(), query: "directory locking before exchange", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_flag = run_query(QueryOptions { db_path: db.clone(), query: "DEMO_LOCK_FENCE --trust-cache", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+
+    let kept_first_doc = for h in q_doc.already_built {
+        if h.ref_id == "lock_folders" && h.snippet.contains("directory locking") && h.snippet.contains("password: str") {
+            break true
+        }
+    } else {
+        false
+    }
+    let hit_toml = for h in q_toml.already_built {
+        if h.path.ends_with("20-escalate.toml") { break true }
+    } else {
+        false
+    }
+    let hit_shebang = for h in q_shebang.already_built {
+        if h.path.ends_with("setup-tool") { break true }
+    } else {
+        false
+    }
+    let ok = stats.specs_count >= 5u64
+        && q_lang.status == "ALREADY_BUILT"
+        && q_const.status == "ALREADY_BUILT"
+        && hit_toml
+        && hit_shebang
+        && kept_first_doc
+        && q_flag.status == "ALREADY_BUILT"
+    check_case(
+        mut cases,
+        "v160_docs_profile_consts_shebangs",
+        ok,
+        "specs=${stats.specs_count}, lang=${q_lang.status}, const=${q_const.status}, toml=$hit_toml, shebang=$hit_shebang, doc=$kept_first_doc, flag=${q_flag.status}",
+    )
+}
+
+// Torture #22: Buckets 2 & 3 — Tokenizer, stemming, punctuation preservation, clause splitting & disjunctions
+priv fn check_v160_bucket2_3_tokenizer_clauses(mut cases: Vec<TortureCaseResult>) {
+    let stems_ok = normalize_token("searches") == "search"
+        && normalize_token("processes") == "process"
+        && normalize_token("fixes") == "fix"
+        && normalize_token("caches") == "cache"
+        && normalize_token("branches") == "branch"
+        && normalize_token("postgres") == "postgres"
+        && normalize_token("sqlite") == "sqlite"
+        && normalize_token("windows") == "windows"
+        && normalize_token("macos") == "macos"
+        && normalize_token("https") == "https"
+        && normalize_token("tls") == "tls"
+        && normalize_token("headless") == "headless"
+
+    let t_sqlite = tokenize_query("SQLite BM25")
+    let t_http2 = tokenize_query("HTTP/2 protocol")
+    let t_dotenv = tokenize_query("block .env and .ssh files")
+    let t_flags = tokenize_query("ripgrep context flags -A -B -C and -k -x")
+    let (t_snake, b_snake) = tokenize_query_split("quota_endpoints --trust-cache")
+
+    let tok_ok = t_sqlite.contains("sqlite") && !t_sqlite.contains("sq") && !t_sqlite.contains("lite")
+        && t_http2.contains("http/2") && !t_http2.contains("http")
+        && t_dotenv.contains(".env") && !t_dotenv.contains("env") && t_dotenv.contains(".ssh")
+        && t_flags.contains("-A") && t_flags.contains("-B") && t_flags.contains("-C") && t_flags.contains("-k") && t_flags.contains("-x")
+        && !t_snake.contains("quota_endpoints") && b_snake.contains("quota_endpoints") && b_snake.contains("trust_cache")
+
+    let c_mac = split_clauses("what primitives does it use on macOS and Linux?")
+    let c_flags = split_clauses("does demo have ripgrep flags like -A, -B, and -C?")
+    let c_while = split_clauses("does demo support inline pragma comments while keeping CRITICAL findings unsuppressed?")
+    let c_disj = split_clauses("is demo written in Blood or Rust?")
+    let c_it = split_clauses("have we built child subprocess zygote and does it support linux?")
+
+    let clause_ok = c_mac.len() == 1u64
+        && c_flags.len() == 1u64 && c_flags[0u64].tokens.contains("-B") && c_flags[0u64].tokens.contains("-C")
+        && c_while.len() == 2u64
+        && c_disj.len() == 1u64 && !c_disj[0u64].disjunctive_pairs.is_empty()
+        && c_it.len() == 2u64 && !c_it[1u64].context_tokens.is_empty()
+        && !c_it[1u64].label.starts_with("it ")
+
+    let ok = stems_ok && tok_ok && clause_ok
+    check_case(
+        mut cases,
+        "v160_tokenizer_stemming_and_disjunctions",
+        ok,
+        "stems=$stems_ok, tok=$tok_ok, clauses=$clause_ok",
+    )
+}
+
+// Torture #23: Bucket 4 — Multi-symbol union coverage, test down-weighting, cross-link overlap, semantic calibration, per-clause quota
+priv fn check_v160_bucket4_ranking_union_tests(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b4_repo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "b4.db")
+    make_fixture_dir(src)?
+
+    write_fixture_file(std.path.join(src, "docker.blood"), "namespace b4\n/// Read container docker logs cleanly.\npub fn docker_logs(id: str) -> str { id }\n")?
+    write_fixture_file(std.path.join(src, "redact.blood"), "namespace b4\n/// Scrub passwords and secrets from output streams.\npub fn redact_passwords_and_secrets(s: str) -> str { s }\n")?
+    write_fixture_file(std.path.join(src, "torture_docker.blood"), "namespace b4\n/// Torture test for docker logs and passwords.\npub fn run_torture_docker_logs_passwords() -> bool { true }\n")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // Union of docker_logs + redact_passwords_and_secrets satisfies the clause; torture file is tagged is_test=true and ranked lower!
+    let q_union = run_query(QueryOptions {
+        db_path: db.clone(),
+        query: "docker logs without leaking passwords or secrets",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5,
+        budget_lines: 0,
+    })?
+    // Absent negative term ("firefox" / "webkit") MUST stay GAP (0 FP!)
+    let q_neg = run_query(QueryOptions {
+        db_path: db.clone(),
+        query: "support Firefox or WebKit browsers",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5,
+        budget_lines: 0,
+    })?
+    // Semantic calibration: unrelated negative trick query must score < 0.45 against a git merge commit
+    let cos_trick = semantic_cosine(
+        embed_text_vec("force-push landed commits to GitHub pull requests using an interactive merge conflict GUI"),
+        embed_text_vec("use commit-tree OID for git 2.43 merge-tree compatibility"),
+    )
+
+    let prod_first = !q_union.already_built.is_empty() && !q_union.already_built[0u64].is_test
+    let ok = q_union.status == "ALREADY_BUILT"
+        && prod_first
+        && q_neg.status == "GAP"
+        && q_neg.already_built.is_empty()
+        && cos_trick < 0.45
+    check_case(
+        mut cases,
+        "v160_union_coverage_test_downweight_quota",
+        ok,
+        "union=${q_union.status}, prod_first=$prod_first, neg=${q_neg.status}, cos_trick=${round_score_f64(cos_trick)}",
+    )
+}
+
+// Torture #24: Bucket 5 — Kill-switch polarity inversion, ternary defaults, numeric env vars, and flag locality
+priv fn check_v160_bucket5_flag_polarity_locality(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b5_repo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "b5.db")
+    make_fixture_dir(src)?
+
+    write_fixture_file(std.path.join(src, "proxy.py"), "import os\n\ndef is_proxy_disabled():\n    return os.environ.get('PROXY_OFF') == '1'\n\ndef is_no_zygote():\n    return os.environ.get('DEMO_NO_ZYGOTE') == '1'\n\ndef cpu_slots_off(single):\n    return os.getenv('B5_REPO_CPU_SLOTS', 'off' if single else '') == 'off'\n\ndef step_counter():\n    return int(os.environ.get('DEMO_STEP', '0'))\n\ndef serve_http_proxy(req):\n    return req\n")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+    let q = run_query(QueryOptions {
+        db_path: db.clone(),
+        query: "serve http proxy",
+        have_clauses: [],
+        want_clauses: [],
+        max_results: 5,
+        budget_lines: 0,
+    })?
+    let ok = q.status == "ALREADY_BUILT"
+        && !q.clauses.is_empty()
+        && q.clauses[0u64].live_status == "shipped & ON"
+        && !contains_live_status(q.already_built, "flag OFF")
+    check_case(
+        mut cases,
+        "v160_killswitch_polarity_and_flag_locality",
+        ok,
+        "status=${q.status}, live=${if q.clauses.is_empty() { "" } else { q.clauses[0u64].live_status }}",
+    )
+}
+
+// Torture #25: Bucket 6 — Explicit exclusions/limitations, retirement commits superseding add commits, and universal claim guard
+priv fn check_v160_bucket6_exclusion_retirement_universal(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b6_repo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "b6.db")
+    make_fixture_dir(src)?
+
+    run_git_cmd(repo, ["init", "-q"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    commit_fixture(repo, [
+        ("README.md", "# demo\n\n## Limits\nHTTP/2 and WebSockets are unsupported and refused.\n"),
+        ("src/hooks.py", "def legacy_glob_quote():\n    return True\n"),
+        ("src/guard.blood", "namespace b6\n/// Judge ordinary tool calls in native Blood before the Python fallback.\npub fn native_tool_guard(cmd: str) -> bool { true }\n"),
+        ("src/submod.blood", "namespace b6\n/// Resolve repo root. A submodule, a link and a one-sided pointer stay refused.\npub fn resolve_submodule_root(p: str) -> str { p }\n"),
+    ], [], "feat: add legacy glob-quote and native tool guard before the Python fallback")?
+
+    // Newer commit retires legacy_glob_quote
+    commit_fixture(repo, [], ["src/hooks.py"], "drop legacy glob-quote hook")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let q_excl = run_query(QueryOptions { db_path: db.clone(), query: "does b6_repo support HTTP/2?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_submod = run_query(QueryOptions { db_path: db.clone(), query: "following git submodules", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_ret = run_query(QueryOptions { db_path: db.clone(), query: "is legacy glob-quote still enforced?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_univ = run_query(QueryOptions { db_path: db.clone(), query: "does native tool guard cover 100% of calls without any Python fallback?", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+
+    let ok = q_excl.status == "EXCLUDED"
+        && q_submod.status == "EXCLUDED"
+        && q_ret.status == "REMOVED"
+        && q_univ.status == "CONTRADICTED"
+        && !q_univ.warnings.is_empty()
+    check_case(
+        mut cases,
+        "v160_exclusion_retirement_and_universal_guard",
+        ok,
+        "excl=${q_excl.status}, submod=${q_submod.status}, ret=${q_ret.status}, univ=${q_univ.status}(warns=${q_univ.warnings.len()})",
+    )
+}
+
+// Torture #26: Bucket 7 — Word-boundary snippets, best_related_score, union missing_terms, typed JSON fields
+priv fn check_v160_bucket7_ux_snippets_json(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b7_repo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "b7.db")
+    make_fixture_dir(src)?
+
+    write_fixture_file(std.path.join(src, "diff.blood"), "namespace b7\n/// Runs git diff with full index and explicit --no-renames flag so diff paths stay deterministic across commits and never invent rename scores.\npub fn compute_tree_diff(a: str, b: str) -> str { a }\n")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let q_snip = run_query(QueryOptions { db_path: db.clone(), query: "compute_tree_diff", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+    let q_zero = run_query(QueryOptions { db_path: db.clone(), query: "quantum warp drive thruster", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0 })?
+
+    let snip_ok = !q_snip.already_built.is_empty()
+        && q_snip.already_built[0u64].snippet.contains("--no-renames")
+        && q_snip.already_built[0u64].symbol_kind == "fn"
+        && !q_snip.already_built[0u64].is_test
+    let zero_ok = q_zero.status == "GAP"
+        && !q_zero.gaps.is_empty()
+        && !q_zero.gaps[0u64].missing_terms.is_empty()
+        && q_zero.gaps[0u64].missing_terms.contains("quantum")
+    let ok = snip_ok && zero_ok
+    check_case(
+        mut cases,
+        "v160_snippets_json_contract_and_union_gaps",
+        ok,
+        "snip=$snip_ok, zero_missing=${if q_zero.gaps.is_empty() { 0u64 } else { q_zero.gaps[0u64].missing_terms.len() }}",
+    )
+}
+
+// Torture #27: Deliverable #1 — Auto-index on first query / dupes and --no-auto-index refusal
+priv fn check_v160_auto_index_contract(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "b8_auto_repo")
+    let home = std.path.join(root, "b8_home")
+    let src = std.path.join(repo, "src")
+    make_fixture_dir(src)?
+    make_fixture_dir(home)?
+
+    write_fixture_file(std.path.join(repo, "package.blood"), "Package { name: \"autoapp\", version: \"1.0.0\" }\n")?
+    write_fixture_file(std.path.join(src, "alpha.blood"), "namespace autoapp\npub fn auto_indexed_beacon() -> bool { true }\n")?
+
+    let db = std.path.join(root, "auto_v160.db")
+    let no_auto = try dispatch_with_home(["query", "--no-auto-index", "--repo", repo.clone(), "--db", db.clone(), "auto_indexed_beacon"], home)
+    let refused_ok = no_auto.is_err() && !(std.sys.Fs.exists(db) ?? true)
+
+    let first_json = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "auto_indexed_beacon", "--json"], home)?
+    let first = match try std.json.decode<QueryReport>(first_json.trim()) {
+        .Ok(r) => r,
+        .Err(e) => fail BrainError.Json(e),
+    }
+    let second_json = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "auto_indexed_beacon", "--json"], home)?
+    let second = match try std.json.decode<QueryReport>(second_json.trim()) {
+        .Ok(r) => r,
+        .Err(e) => fail BrainError.Json(e),
+    }
+
+    let ok = refused_ok
+        && first.status == "ALREADY_BUILT"
+        && first.auto_indexed
+        && second.status == "ALREADY_BUILT"
+        && !second.auto_indexed
+    check_case(
+        mut cases,
+        "v160_auto_index_cli_contract",
+        ok,
+        "refused=$refused_ok, first_auto=${first.auto_indexed}, second_auto=${second.auto_indexed}",
+    )
+}
+
+// Torture #28: Linked Git worktree `git-common-dir` default DB resolution + global zero-flag `bbrain mcp`
+priv fn check_v160_worktree_common_dir_and_global_mcp(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let home = std.path.join(root, "b9_home")
+    let main_repo = std.path.join(root, "b9_main_app")
+    let wt_parent = std.path.join(root, "b9_worktrees")
+    let wt_repo = std.path.join(wt_parent, "_integration")
+    make_fixture_dir(home)?
+    make_fixture_dir(std.path.join(main_repo, "src"))?
+    make_fixture_dir(wt_parent)?
+
+    run_git_cmd(main_repo, ["init", "-q"])?
+    run_git_cmd(main_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(main_repo, ["config", "user.name", "Torture"])?
+    commit_fixture(main_repo, [
+        ("src/ledger.py", "def post_ledger_entry(amount):\n    return amount\n"),
+    ], [], "feat: add post_ledger_entry")?
+    run_git_cmd(main_repo, ["worktree", "add", "-q", "-b", "wt-integration", wt_repo.clone()])?
+
+    let db_main = default_db_path(main_repo, home)
+    let db_wt = default_db_path(wt_repo, home)
+    let db_wt_sub = default_db_path(std.path.join(wt_repo, "src"), home)
+    let same_db = db_main == db_wt && db_main == db_wt_sub && db_main.contains("/b9_main_app-") && !db_wt.contains("_integration-")
+
+    // Explicit --db must stay untouched even on a linked worktree
+    let explicit_db = std.path.join(root, "custom_explicit.db")
+    let exp_args = parse_args(["query", "--repo", wt_repo.clone(), "--db", explicit_db.clone(), "post_ledger_entry"])?
+    let exp_ok = command_target(exp_args, home)?.db == explicit_db
+
+    // Global `bbrain mcp` (no startup `--db`) with per-call `repo` on linked worktree auto-indexes shared DB
+    let wt_q = json_quote_str(wt_repo)
+    let main_q = json_quote_str(main_repo)
+    let req_wt = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"post_ledger_entry\",\"repo\":$wt_q}}}"
+    let req_main = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"post_ledger_entry\",\"repo\":$main_q}}}"
+    let resp_wt = handle_mcp_request_auto(req_wt, "", false, home, 1_800_000_000u64) ?? ""
+    let resp_main = handle_mcp_request_auto(req_main, "", false, home, 1_800_000_000u64) ?? ""
+
+    let mcp_wt_ok = resp_wt.contains("ALREADY_BUILT") && resp_wt.contains("\\\"auto_indexed\\\":true") && (std.sys.Fs.exists(db_main) ?? false)
+    let mcp_main_ok = resp_main.contains("ALREADY_BUILT") && resp_main.contains("\\\"auto_indexed\\\":false")
+
+    let ok = same_db && exp_ok && mcp_wt_ok && mcp_main_ok
+    check_case(
+        mut cases,
+        "v160_worktree_common_dir_and_global_mcp",
+        ok,
+        "same_db=$same_db, explicit_db=$exp_ok, mcp_wt_auto=$mcp_wt_ok, mcp_main_shared=$mcp_main_ok",
+    )
+}

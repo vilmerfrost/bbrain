@@ -32,6 +32,10 @@ pub struct QueryHit {
     pub match_mode: str = "lexical",
     pub clause: str,
     pub extra: str,
+    pub is_test: bool = false,
+    pub symbol_kind: str = "",
+    pub backed_by_path: str = "",
+    pub backed_by_line: i64 = 0,
 }
 
 @derive(std.Json, std.Show)
@@ -41,11 +45,14 @@ pub struct ClauseResult {
     pub live_status: str = "",
     pub live_evidence: str = "",
     pub top_score: f64,
+    pub best_related_score: f64 = 0.0,
     pub matched_ref: str,
     pub repo: str = "",
     pub path: str = "",
     pub line: i64 = 0,
     pub commit_sha: str = "",
+    pub backed_by_path: str = "",
+    pub backed_by_line: i64 = 0,
 }
 
 @derive(std.Json, std.Show)
@@ -89,6 +96,7 @@ pub struct QueryReport {
     pub warnings: Vec<Warning> = [],
     /// Relevant warnings beyond the cap; raise `--max` to see them.
     pub warnings_omitted: u64 = 0,
+    pub auto_indexed: bool = false,
     pub latency_ms: f64,
     pub elapsed_ms: f64 = 0.0,
 }
@@ -134,7 +142,9 @@ pub struct DupeReport {
     pub index_age_s: Option<u64> = .None,
     pub exclude: Vec<str>,
     pub matches: Vec<DupeHit>,
+    pub auto_indexed: bool = false,
     pub latency_ms: f64,
+    pub elapsed_ms: f64 = 0.0,
 }
 
 struct RepoScope {
@@ -226,6 +236,7 @@ struct CorpusStats {
     has_v5: bool,
     repo_bounds: str,
     indexed_at_s: u64,
+    specs_count: u64,
 }
 
 struct TokenDf {
@@ -241,7 +252,7 @@ struct TruncatedToken {
 }
 
 fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds', 'indexed_at_s')")?
+    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds', 'indexed_at_s', 'count_specs')")?
     let total_docs: f64 = 1.0
     let avg_dl: f64 = 12.0
     let as_of_sha = "no-git"
@@ -250,6 +261,7 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
     let has_v5 = false
     let repo_bounds = ""
     let indexed_at_s: u64 = 0u64
+    let specs_count: u64 = 0u64
     for i in 0u64..rows.len() {
         let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
         let val = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -265,6 +277,8 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
             repo_bounds = move val
         } else if k == "indexed_at_s" {
             indexed_at_s = std.num.parse_u64(val) ?? 0u64
+        } else if k == "count_specs" {
+            specs_count = std.num.parse_u64(val) ?? 0u64
         } else if k == "schema_version" {
             if val == "5" {
                 has_v3 = true
@@ -279,7 +293,7 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
         }
     }
     if avg_dl < 1.0 { avg_dl = 1.0 }
-    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds, indexed_at_s }
+    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds, indexed_at_s, specs_count }
 }
 
 /// Names of the repositories in the index, for `--repo-filter`.
@@ -617,9 +631,9 @@ fn collect_relevant_signals(
         if r1 is .Err(e) { fail e }
     }
 
-    // 2. Direct file path lookup for flag_off, revert, and reland signals
+    // 2. Direct file path lookup for flag_off, revert, reland, and retire signals
     if !paths.is_empty() {
-        let st_path = db.prepare("SELECT id, sig_kind, target_ref, actor_ref, path, line, $seq_expr, detail FROM signals WHERE path = ? AND sig_kind IN ('flag_off', 'revert', 'reland')")?
+        let st_path = db.prepare("SELECT id, sig_kind, target_ref, actor_ref, path, line, $seq_expr, detail FROM signals WHERE path = ? AND sig_kind IN ('flag_off', 'revert', 'reland', 'retire')")?
         let r2 = try {
             for p in paths {
                 if p.is_empty() { continue }
@@ -744,11 +758,15 @@ fn find_cancelling_reland(rev: SignalRow, signals: Vec<SignalRow>) -> Option<str
 }
 
 fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) -> bool {
-    // Do not mark a superseding commit/todo as superseded by itself!
-    if sig.sig_kind == "supersede" && !sig.actor_ref.is_empty() {
+    // Do not mark a superseding or retiring commit/todo as superseded/retired by itself!
+    if (sig.sig_kind == "supersede" || sig.sig_kind == "retire") && !sig.actor_ref.is_empty() {
         if to_lower_ascii(sig.actor_ref) == item.ref_key {
             return false
         }
+    }
+    // Never mark a live code symbol as retired by a commit signal (live symbols are checked directly!)
+    if sig.sig_kind == "retire" && item.kind_code == KIND_SYMBOL {
+        return false
     }
     // 1. Exact ref_key match (e.g. T501)
     if !sig.target_ref.is_empty() && sig.target_ref == item.ref_key {
@@ -763,27 +781,37 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
             }
         }
     }
-    // 3. Same file path for revert/reland; for flag_off require either token overlap or close proximity
-    //    so a single flag in a 2,000-line file never poisons unrelated functions far away!
-    if (sig.sig_kind == "revert" || sig.sig_kind == "reland")
+    // 3. Same file path for revert/reland/retire
+    if (sig.sig_kind == "revert" || sig.sig_kind == "reland" || sig.sig_kind == "retire")
         && !sig.path.is_empty()
         && sig.path == item.path
     {
         return true
     }
-    if sig.sig_kind == "flag_off" && !sig.path.is_empty() && sig.path == item.path {
-        let near_lines = sig.line > 0 && item.line > 0 && {
-            let diff = if item.line >= sig.line { item.line - sig.line } else { sig.line - item.line }
-            diff <= 60
+    // 3B. Flag locality (Bucket 5): never bleed a file's flag onto unrelated functions or commits!
+    // Require genuine feature-token overlap OR immediate local proximity (<= 16 lines) in the same file.
+    if sig.sig_kind == "flag_off" {
+        let shared_flag_toks: u64 = 0u64
+        for st in sig.sig_toks {
+            if st == "flag" || st == "off" || st == "default" || st == "enable" || st == "disable" { continue }
+            if item_toks.contains(st) {
+                shared_flag_toks = shared_flag_toks + 1u64
+            }
         }
-        let shared_flag_tok = for st in sig.sig_toks {
-            if item_toks.contains(st) { break true }
-        } else {
-            false
+        if !sig.path.is_empty() && sig.path == item.path {
+            let near_lines = sig.line > 0 && item.line > 0 && {
+                let diff = if item.line >= sig.line { item.line - sig.line } else { sig.line - item.line }
+                diff <= 16
+            }
+            if shared_flag_toks >= 2u64 || (shared_flag_toks >= 1u64 && near_lines) {
+                return true
+            }
+            if item.kind_code != KIND_SYMBOL && shared_flag_toks >= 2u64 {
+                return true
+            }
+            return false
         }
-        if near_lines || shared_flag_tok || item.kind_code != KIND_SYMBOL {
-            return true
-        }
+        return shared_flag_toks >= 2u64
     }
     // 4. For `supersede` with an explicit target_ref (e.g. "t503"), only match items targeting that exact ref!
     if sig.sig_kind == "supersede" && !sig.target_ref.is_empty() {
@@ -792,7 +820,7 @@ fn item_matches_signal(item: ScoredItem, item_toks: Set<str>, sig: SignalRow) ->
     // 5. Token overlap between precomputed item tokens and precomputed signal tokens (>= 2 shared meaningful tokens)
     let shared: u64 = 0u64
     for st in sig.sig_toks {
-        if st == "revert" || st == "reland" { continue }
+        if st == "revert" || st == "reland" || st == "retire" || st == "drop" || st == "remove" { continue }
         if item_toks.contains(st) {
             shared = shared + 1u64
             if shared >= 2u64 {
@@ -904,11 +932,11 @@ fn cross_link_commit_live_symbol(
     })
 
     let st_sym = if !repo_scope.active {
-        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 LIMIT 48")?
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 LIMIT 512")?
     } else if repo_scope.exact_single {
-        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND repo = ? LIMIT 48")?
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND repo = ? LIMIT 512")?
     } else {
-        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND lower(repo) = ? LIMIT 48")?
+        db.prepare("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra FROM items WHERE path = ? AND kind_code = 6 AND lower(repo) = ? LIMIT 512")?
     }
 
     let best_opt: Option<ScoredItem> = .None
@@ -979,8 +1007,16 @@ fn cross_link_commit_live_symbol(
                         sym_hits = sym_hits + 1
                     }
                 }
-                let prod_bonus: i64 = if extra.starts_with("test|") { 0 } else { 40 }
-                let rank = p_sc + sym_hits * 60 + prod_bonus
+                // Bucket 4: require genuine lexical overlap with the query instead of grabbing line 1's unrelated helper!
+                if sym_hits == 0 {
+                    continue
+                }
+                let low_ref = to_lower_ascii(ref_id)
+                let err_pen: i64 = if low_ref.ends_with("error") || low_ref.ends_with("exception")
+                    || low_ref == "refused" || low_ref == "problem" || low_ref == "invalid"
+                { -35 } else { 0 }
+                let prod_bonus: i64 = if extra.starts_with("test|") { -40 } else if extra.starts_with("pub|") { 65 } else { 40 }
+                let rank = p_sc + sym_hits * 60 + prod_bonus + err_pen
                 if rank > best_rank {
                     best_rank = rank
                     best_opt = .Some(move cand)
@@ -1020,6 +1056,17 @@ fn resolve_item_live_status(
         }
     }
 
+    if item.kind_code == KIND_COMMIT && item.status == "retired" {
+        for sig in signals {
+            if sig.sig_kind == "retire" && (to_lower_ascii(sig.actor_ref) == item.ref_key || item_matches_signal(item, item_toks, sig)) {
+                if find_cancelling_reland(sig, signals) is .Some(rel_detail) {
+                    return ("retired (later re-landed)", rel_detail)
+                }
+            }
+        }
+        return ("retired / removed", "retirement commit ${item.ref_id}: ${item.title}")
+    }
+
     if item.kind_code == KIND_COMMIT && item.status == "reverted" {
         // Check whether this historical revert commit was later cancelled by a re-land!
         for sig in signals {
@@ -1049,6 +1096,24 @@ fn resolve_item_live_status(
         if latest_active_rev_seq >= 0 {
             return ("reverted", latest_active_rev_detail)
         }
+        // Precedence 1B: Retired / removed commit signal (when no live code symbol exists)
+        if !has_live_symbol && item.kind_code == KIND_COMMIT {
+            let latest_ret_seq: i64 = -1
+            let latest_ret_detail = ""
+            for sig in signals {
+                if sig.sig_kind == "retire" && item_matches_signal(item, item_toks, sig) {
+                    if find_cancelling_reland(sig, signals).is_none() {
+                        if sig.seq >= latest_ret_seq {
+                            latest_ret_seq = sig.seq
+                            latest_ret_detail = sig.detail.clone()
+                        }
+                    }
+                }
+            }
+            if latest_ret_seq >= 0 {
+                return ("retired / removed", latest_ret_detail)
+            }
+        }
         // Precedence 2: Superseded
         for sig in signals {
             if sig.sig_kind == "supersede" && item_matches_signal(item, item_toks, sig) {
@@ -1062,8 +1127,17 @@ fn resolve_item_live_status(
             }
         }
     }
-    // Precedence 4: Open / doing / spec
-    if item.kind_code == KIND_TODO_OPEN || item.kind_code == KIND_TODO_DOING || item.kind_code == KIND_SPEC {
+    // Precedence 4: Docs, limitations, and open/doing/spec items
+    if item.kind_code == KIND_SPEC {
+        if item.status == "limitation" || item.extra.contains("negative_constraint") {
+            return ("documented (limitation)", "documented limitation at ${item.path}:${item.line}")
+        }
+        if item.status == "doc" || item.extra.starts_with("doc|") {
+            return ("documented (doc)", "documented at ${item.path}:${item.line}")
+        }
+        return ("in flight", "")
+    }
+    if item.kind_code == KIND_TODO_OPEN || item.kind_code == KIND_TODO_DOING {
         return ("in flight", "")
     }
     // Precedence 5: Live code symbol vs commit/done todo
@@ -1343,6 +1417,58 @@ fn scan_semantic_postings_ids(
     scanned
 }
 
+priv fn add_boost_postings(
+    mut db: bsqlite.Database,
+    mut st_df: bsqlite.Statement,
+    mut st_post: bsqlite.Statement,
+    mut cands: Map<i64, CandAcc>,
+    terms: Vec<str>,
+    weight_mult: f64,
+    count_as_match: bool,
+    total_docs: f64,
+    avg_dl: f64,
+    max_kind_code: i64,
+    has_v5: bool,
+    repo_scope: RepoScope,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for tok in terms {
+        let df = lookup_df(mut db, mut st_df, tok)?
+        if df == 0u64 { continue }
+        let df_f = df.to_f64()
+        let num = total_docs - df_f + 0.5
+        let idf_raw = std.f64.ln(1.0 + (if num > 0.5 { num } else { 0.5 }) / (df_f + 0.5))
+        let idf = (if idf_raw < 0.25 { 0.25 } else { idf_raw }) * weight_mult
+        let seen_dummy: Set<i64> = Set.new()
+        let local_cands: Map<i64, CandAcc> = Map.new()
+        let _ = scan_postings_range(
+            mut db, mut st_post, mut local_cands, mut seen_dummy, false,
+            tok, 0, max_kind_code, has_v5, 160u64, idf, avg_dl, repo_scope,
+        )?
+        for cid in local_cands.keys_view() {
+            if local_cands.get_view(cid) is .Some(la) {
+                let inc_m: u64 = if count_as_match { 1u64 } else { 0u64 }
+                if cands.get_view(cid) is .Some(prev) {
+                    cands.insert(cid, CandAcc {
+                        score: prev.score + la.score,
+                        matched_terms: prev.matched_terms + inc_m,
+                        title_or_ref_hits: prev.title_or_ref_hits + la.title_or_ref_hits,
+                        exact_hit: prev.exact_hit,
+                        kind_code: prev.kind_code,
+                    })
+                } else if count_as_match {
+                    cands.insert(cid, CandAcc {
+                        score: la.score,
+                        matched_terms: 1u64,
+                        title_or_ref_hits: la.title_or_ref_hits,
+                        exact_hit: false,
+                        kind_code: la.kind_code,
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn score_tokens_against_db(
     mut db: bsqlite.Database,
     mut st_df: bsqlite.Statement,
@@ -1362,6 +1488,9 @@ priv fn score_tokens_against_db(
     avg_dl: f64,
     max_kind_code: i64,
     top_k: u64,
+    boost_tokens: Vec<str> = [],
+    context_tokens: Vec<str> = [],
+    disjunctive_pairs: Vec<(str, str)> = [],
 ) -> (Vec<ScoredItem>, u64, u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let cands: Map<i64, CandAcc> = Map.new()
     let missing_tokens: u64 = 0u64
@@ -1414,19 +1543,50 @@ priv fn score_tokens_against_db(
         st_ref.reset(mut db)?
     }
 
-    // 2A. Look up DFs and sort query terms RAREST-FIRST for optimal selectivity on 10M+ postings!
+    // 2A. Look up DFs (with synonym fallback and disjunctive pair awareness) and sort RAREST-FIRST!
     let tok_dfs: Vec<TokenDf> = []
+    let present_toks: Set<str> = Set.new()
+    let missing_list: Vec<str> = []
+    let syn_terms_to_scan: Vec<str> = []
     for tok in tokens {
         let df = lookup_df(mut db, mut st_df, tok)?
         if df == 0u64 {
-            missing_tokens = missing_tokens + 1u64
+            // Check curated synonym bridge before declaring this token absent!
+            let syn_found = false
+            for syn in query_synonym_boosts(tok) {
+                if tokens.contains(syn) { continue }
+                let sdf = lookup_df(mut db, mut st_df, syn)?
+                if sdf > 0u64 {
+                    syn_found = true
+                    if !syn_terms_to_scan.contains(syn) { syn_terms_to_scan.push(syn.clone()) }
+                }
+            }
+            if syn_found {
+                present_toks.insert(tok.clone())
+            } else {
+                missing_list.push(tok.clone())
+            }
             continue
         }
+        present_toks.insert(tok.clone())
         let df_f = df.to_f64()
         let num = total_docs - df_f + 0.5
         let idf_raw = std.f64.ln(1.0 + (if num > 0.5 { num } else { 0.5 }) / (df_f + 0.5))
         let idf = if idf_raw < 0.25 { 0.25 } else { idf_raw }
         tok_dfs.push(TokenDf { tok: tok.clone(), df, idf })
+    }
+    // Count missing tokens, excusing the absent alternative of a satisfied `A or B` disjunction!
+    for mt in missing_list {
+        let excused = for dp in disjunctive_pairs {
+            if (dp.0 == mt && present_toks.contains(dp.1)) || (dp.1 == mt && present_toks.contains(dp.0)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !excused {
+            missing_tokens = missing_tokens + 1u64
+        }
     }
     tok_dfs.sort_by(|a, b| {
         if a.df < b.df { .Less } else if a.df > b.df { .Greater } else { .Equal }
@@ -1509,6 +1669,17 @@ priv fn score_tokens_against_db(
             let (cid, _, _, _) = probe_pool[pi]
             probe_cand_terms_batch(mut db, mut st_probe, mut cands, cid, trunc_idfs, trunc_seen, avg_dl)?
         }
+    }
+
+    // 2D. Score compound boost tokens (`snake_case`, `--flags`), synonym bridges, and anaphoric context tokens!
+    if !boost_tokens.is_empty() {
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, boost_tokens, 1.35, false, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
+    }
+    if !syn_terms_to_scan.is_empty() {
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, syn_terms_to_scan, 0.65, true, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
+    }
+    if !context_tokens.is_empty() {
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, context_tokens, 0.45, false, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
     }
 
     // 3. Offline hybrid semantic candidate recall (`~c:<concept>` postings + bridge fallback on legacy v2 DBs)
@@ -1639,8 +1810,12 @@ priv fn score_tokens_against_db(
                     mode = "hybrid"
                 }
             }
-            if row.kind_code == KIND_SYMBOL && row.extra.starts_with("test|") {
+            if row.extra.starts_with("test|") {
                 adj_score = adj_score * 0.22
+            } else if row.kind_code == KIND_SYMBOL && row.extra.starts_with("pub|") {
+                adj_score = adj_score * 1.18
+            } else if row.kind_code == KIND_SPEC && row.extra == "doc|repo_profile" {
+                adj_score = adj_score * 1.25
             }
             hydrated.push(ScoredItem {
                 id: row.id,
@@ -1747,13 +1922,90 @@ fn is_strong_semantic_paraphrase(item: ScoredItem, mapped_toks: u64, content_tok
     if !query_mapped_ok {
         return false
     }
-    if item.matched_terms == 0u64 {
-        return item.semantic_score >= 0.50 && item.concept_cov >= 0.50
+    // Bucket 4 fix: having matched lexical terms must NEVER make the semantic bar stricter than 0-match!
+    item.semantic_score >= 0.50 && item.concept_cov >= 0.50
+}
+
+fn effective_clause_len(cl: ClauseInput, item_text: str) -> u64 {
+    let q_len = cl.tokens.len()
+    if cl.disjunctive_pairs.is_empty() || q_len <= 1u64 {
+        return q_len
     }
-    item.semantic_score >= 0.58 && item.concept_cov >= 0.65 && mapped_toks >= content_toks
+    let low = to_lower_ascii(item_text)
+    let saved: u64 = 0u64
+    for dp in cl.disjunctive_pairs {
+        let has_a = low.contains(dp.0)
+        let has_b = low.contains(dp.1)
+        if (has_a && !has_b) || (has_b && !has_a) {
+            saved = saved + 1u64
+        }
+    }
+    if q_len > saved { q_len - saved } else { 1u64 }
+}
+
+fn is_single_symbol_query(cl: ClauseInput) -> bool {
+    !cl.exact_symbols.is_empty() && !cl.label.contains(" ")
+}
+
+fn is_strong_clause_hit_ex(
+    item: ScoredItem,
+    cl: ClauseInput,
+    missing_tokens: u64,
+    mapped_toks: u64,
+    content_toks: u64,
+    has_strong_lex_cand: bool = false,
+) -> bool {
+    // Limitation docs and negative constraints NEVER promote to ALREADY_BUILT!
+    if item.status == "limitation" || item.extra.contains("negative_constraint") {
+        return false
+    }
+    if item.exact_hit {
+        return true
+    }
+    let single_sym = is_single_symbol_query(cl)
+    if !single_sym && !has_strong_lex_cand && is_strong_semantic_paraphrase(item, mapped_toks, content_toks) {
+        if item.matched_terms == 0u64 || missing_tokens == 0u64 {
+            return true
+        }
+    }
+    let q_len = effective_clause_len(cl, "${item.title} ${item.summary} ${item.ref_id} ${item.path}")
+    if q_len == 0u64 {
+        return false
+    }
+    if q_len == 1u64 {
+        return item.matched_terms >= 1u64 && item.score >= 1.5
+    }
+    if q_len == 2u64 {
+        if missing_tokens >= 1u64 {
+            return false
+        }
+        return item.matched_terms >= 2u64 && item.score >= 2.0
+    }
+    // 3+ tokens: require missing_tokens == 0 (or small ratio) and >= 60% coverage (or strong prod symbol rescue)
+    if missing_tokens * 2u64 > q_len {
+        return false
+    }
+    let cov = item.matched_terms.to_f64() / q_len.to_f64()
+    if item.matched_terms >= 2u64 && cov >= 0.60 && item.score >= 2.4 {
+        return true
+    }
+    // Direct high-scoring production symbol or commit rescue when all content tokens exist in the corpus
+    if missing_tokens == 0u64
+        && item.matched_terms >= 2u64
+        && cov >= 0.45
+        && !item.extra.starts_with("test|")
+        && item.score >= 25.0
+        && (item.kind_code == KIND_SYMBOL || item.kind_code == KIND_COMMIT)
+    {
+        return true
+    }
+    false
 }
 
 fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64, mapped_toks: u64, content_toks: u64) -> bool {
+    if item.status == "limitation" || item.extra.contains("negative_constraint") {
+        return false
+    }
     if item.exact_hit {
         return true
     }
@@ -1764,7 +2016,7 @@ fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64, mappe
         return false
     }
     if q_len == 1u64 {
-        return item.matched_terms >= 1u64 && item.score >= 1.2
+        return item.matched_terms >= 1u64 && item.score >= 1.5
     }
     if q_len == 2u64 {
         if missing_tokens >= 1u64 {
@@ -1772,8 +2024,6 @@ fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64, mappe
         }
         return item.matched_terms >= 2u64 && item.score >= 2.0
     }
-    // 3+ tokens: require >= 60% token coverage so near-collisions like
-    // "dependency lane park auto-wake" vs "lane park CLI command" (2/5 = 40%) are NOT falsely suppressed!
     if missing_tokens * 2u64 > q_len {
         return false
     }
@@ -1782,8 +2032,11 @@ fn is_strong_clause_hit(item: ScoredItem, q_len: u64, missing_tokens: u64, mappe
 }
 
 fn is_partial_overlap_hit(item: ScoredItem, q_len: u64) -> bool {
-    if q_len < 3u64 {
-        return false
+    if q_len <= 1u64 {
+        return item.matched_terms >= 1u64 && item.score >= 1.2
+    }
+    if q_len == 2u64 {
+        return item.matched_terms >= 1u64 && item.score >= 2.0
     }
     item.matched_terms >= 2u64 && item.score >= 2.0
 }
@@ -1806,14 +2059,116 @@ fn partition_shared_missing_terms(q_toks: Vec<str>, text: str) -> (Vec<str>, Vec
     (shared, missing)
 }
 
-fn make_query_hit(
+fn partition_union_shared_missing(q_toks: Vec<str>, hits: Vec<ScoredItem>) -> (Vec<str>, Vec<str>) {
+    let t_set: Set<str> = Set.new()
+    let lim = if hits.len() < 5u64 { hits.len() } else { 5u64 }
+    for i in 0u64..lim {
+        let h = hits[i]
+        let t_toks = tokenize_index("${h.title} ${h.summary} ${h.ref_id} ${h.path}")
+        for t in move t_toks {
+            t_set.insert(move t)
+        }
+    }
+    let shared: Vec<str> = []
+    let missing: Vec<str> = []
+    for qt in q_toks {
+        let hit = t_set.contains(qt) || {
+            for syn in query_synonym_boosts(qt) {
+                if t_set.contains(syn) { break true }
+            } else {
+                false
+            }
+        }
+        if hit {
+            shared.push(qt.clone())
+        } else {
+            missing.push(qt.clone())
+        }
+    }
+    (shared, missing)
+}
+
+/// Bucket 4 multi-symbol union coverage: return IDs of up to 3 live production symbols / non-limitation doc chunks
+/// in the same repo that jointly cover every non-filler content token of `cl` (with 0 absent negative terms).
+fn find_union_coverage_ids(cl: ClauseInput, scored: Vec<ScoredItem>, missing_tokens: u64) -> Set<i64> {
+    let promoted: Set<i64> = Set.new()
+    if cl.tokens.len() < 2u64 || scored.is_empty() {
+        return promoted
+    }
+    // Never promote if an unmapped content term is absent (allow 1 missing term ONLY if it has a hit synonym)
+    if missing_tokens > 1u64 || (missing_tokens == 1u64 && cl.tokens.len() <= 3u64) {
+        return promoted
+    }
+    let top3: Vec<ScoredItem> = []
+    let anchor_repo = ""
+    for it in scored {
+        if it.kind_code == KIND_DECISION || it.kind_code == KIND_TODO_DROPPED { continue }
+        if it.status == "limitation" || it.extra.contains("negative_constraint") { continue }
+        if it.extra.starts_with("test|") { continue }
+        if it.score < 3.0 { continue }
+        if anchor_repo.is_empty() {
+            anchor_repo = it.repo.clone()
+        } else if !it.repo.is_empty() && it.repo != anchor_repo {
+            continue
+        }
+        top3.push(it.clone())
+        if top3.len() >= 3u64 { break }
+    }
+    if top3.len() < 2u64 || top3[0u64].score < 8.0 {
+        return promoted
+    }
+    let (sh, ms) = partition_union_shared_missing(cl.tokens, top3)
+    // Filter out excused disjunction alternatives from `ms` (`partition_union_shared_missing` already checks synonyms!)
+    let unexcused_ms: u64 = 0u64
+    for m in ms {
+        let exc = for dp in cl.disjunctive_pairs {
+            if (dp.0 == m && sh.contains(dp.1)) || (dp.1 == m && sh.contains(dp.0)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exc { unexcused_ms = unexcused_ms + 1u64 }
+    }
+    if unexcused_ms == 0u64 && !sh.is_empty() {
+        for it in top3 {
+            promoted.insert(it.id)
+        }
+    }
+    promoted
+}
+
+fn extract_symbol_kind(kind: str, extra: str) -> str {
+    if kind != "symbol" && kind != "spec" {
+        return ""
+    }
+    let s = extra.clone()
+    if s.starts_with("test|") { s = s[5u64..s.len()].clone() }
+    if s.starts_with("pub|") { s = s[4u64..s.len()].clone() }
+    else if s.starts_with("priv|") { s = s[5u64..s.len()].clone() }
+    else if s.starts_with("doc|") { s = s[4u64..s.len()].clone() }
+    s
+}
+
+fn make_query_hit_ex(
     item: ScoredItem,
     clause_label: str,
     live_status: str,
     live_evidence: str,
+    q_tokens: Vec<str>,
+    backed_path: str = "",
+    backed_line: i64 = 0,
+    extra_commit_sha: str = "",
 ) -> QueryHit {
     let date = extract_date_from_extra(item.extra)
-    let commit_sha = if item.kind_code == KIND_COMMIT { item.ref_id.clone() } else { "" }
+    let commit_sha = if item.kind_code == KIND_COMMIT {
+        item.ref_id.clone()
+    } else {
+        extra_commit_sha.clone()
+    }
+    let is_test = item.extra.starts_with("test|")
+    let sym_kind = extract_symbol_kind(item.kind, item.extra)
+    let snippet = make_query_snippet(item.summary, q_tokens, 240u64)
     QueryHit {
         id: item.id,
         kind: item.kind.clone(),
@@ -1825,7 +2180,7 @@ fn make_query_hit(
         date,
         commit_sha,
         title: item.title.clone(),
-        snippet: item.summary.clone(),
+        snippet,
         path: item.path.clone(),
         line: item.line,
         score: item.score,
@@ -1833,7 +2188,20 @@ fn make_query_hit(
         match_mode: item.match_mode.clone(),
         clause: clause_label.clone(),
         extra: item.extra.clone(),
+        is_test,
+        symbol_kind: sym_kind,
+        backed_by_path: backed_path.clone(),
+        backed_by_line: backed_line,
     }
+}
+
+fn make_query_hit(
+    item: ScoredItem,
+    clause_label: str,
+    live_status: str,
+    live_evidence: str,
+) -> QueryHit {
+    make_query_hit_ex(item, clause_label, live_status, live_evidence, [])
 }
 
 fn upsert_hit_bucket(mut bucket: Map<i64, QueryHit>, move hit: QueryHit) {
@@ -1866,6 +2234,10 @@ fn clone_hit_rounded(h: QueryHit) -> QueryHit {
         match_mode: h.match_mode.clone(),
         clause: h.clause.clone(),
         extra: h.extra.clone(),
+        is_test: h.is_test,
+        symbol_kind: h.symbol_kind.clone(),
+        backed_by_path: h.backed_by_path.clone(),
+        backed_by_line: h.backed_by_line,
     }
 }
 
@@ -1883,21 +2255,27 @@ fn drain_sorted_hits(bucket: Map<i64, QueryHit>, max_n: u64) -> Vec<QueryHit> {
     }
     let trimmed: Vec<QueryHit> = Vec.with_capacity(max_n)
     let picked_idx: Set<u64> = Set.new()
-    let seen_clauses: Set<str> = Set.new()
+    let clause_counts: Map<str, u64> = Map.new()
     let path_counts: Map<str, u64> = Map.new()
 
-    // First pass: guarantee every matched clause gets its top evidence hit before filling remaining slots
-    for i in 0u64..all.len() {
-        if trimmed.len() >= max_n { break }
-        let h = all[i]
-        if !h.clause.is_empty() && !seen_clauses.contains(h.clause) {
-            seen_clauses.insert(h.clause.clone())
-            picked_idx.insert(i)
-            if h.kind == "symbol" && !h.path.is_empty() {
-                let cnt = path_counts.get_view(h.path) ?? 0u64
-                path_counts.insert(h.path.clone(), cnt + 1u64)
+    // Round-robin per-clause quota (Bucket 4): guarantee up to 2 distinct hits per clause
+    // before filling remaining slots by score so multi-clause queries never starve sibling clauses!
+    for round in 1u64..3u64 {
+        for i in 0u64..all.len() {
+            if trimmed.len() >= max_n { break }
+            if picked_idx.contains(i) { continue }
+            let h = all[i]
+            if h.clause.is_empty() { continue }
+            let c_cnt = clause_counts.get_view(h.clause) ?? 0u64
+            if c_cnt < round {
+                clause_counts.insert(h.clause.clone(), c_cnt + 1u64)
+                picked_idx.insert(i)
+                if h.kind == "symbol" && !h.path.is_empty() {
+                    let cnt = path_counts.get_view(h.path) ?? 0u64
+                    path_counts.insert(h.path.clone(), cnt + 1u64)
+                }
+                trimmed.push(clone_hit_rounded(h))
             }
-            trimmed.push(clone_hit_rounded(h))
         }
     }
 
@@ -1969,9 +2347,73 @@ fn drain_warnings(bucket: Map<i64, RankedWarning>, cap: u64) -> (Vec<Warning>, u
     (out, bucket.len() - out.len())
 }
 
+fn parse_repo_names_from_bounds(repo_bounds: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ln in repo_bounds.lines() {
+        let nm = ln.split("\t")[0u64].trim()
+        if !nm.is_empty() && !out.contains(nm) {
+            out.push(move nm)
+        }
+    }
+    out
+}
+
+/// Strip the active repo's own name out of `cl.tokens` (moving it to `cl.boost_tokens`)
+/// so repo names never poison `missing_terms` or inflate negative-query BM25 scores!
+fn strip_repo_self_tokens(mut cl: ClauseInput, repo_names: Vec<str>, repo_filter: str) {
+    let active_repos: Vec<str> = if !repo_filter.trim().is_empty() {
+        [repo_filter.trim()]
+    } else if repo_names.len() == 1u64 {
+        [repo_names[0u64].clone()]
+    } else {
+        []
+    }
+    if active_repos.is_empty() || cl.tokens.len() <= 1u64 {
+        return
+    }
+    let repo_tok_set: Set<str> = Set.new()
+    for rn in active_repos {
+        let low_r = to_lower_ascii(rn)
+        repo_tok_set.insert(low_r.clone())
+        repo_tok_set.insert(normalize_token(low_r))
+        let rparts = tokenize_index(low_r)
+        for part in move rparts {
+            repo_tok_set.insert(move part)
+        }
+    }
+    let kept: Vec<str> = []
+    let moved: Vec<str> = []
+    for t in cl.tokens {
+        if repo_tok_set.contains(t) {
+            moved.push(t.clone())
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    if !kept.is_empty() && !moved.is_empty() {
+        cl.tokens = kept
+        for m in move moved {
+            if !cl.boost_tokens.contains(m) {
+                cl.boost_tokens.push(move m)
+            }
+        }
+    }
+}
+
+/// Fast verification that a commit's code files exist in the indexed working tree (`sources` table),
+/// preventing false `"no live code symbol verified in current tree"` stamps on HEAD commits.
+fn commit_has_live_source_file(mut db: bsqlite.Database, item: ScoredItem) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if item.kind_code != KIND_COMMIT {
+        return false
+    }
+    let files = commit_code_files(mut db, item)?
+    !files.alive.is_empty()
+}
+
 fn clause_live_evidence(
     mut db: bsqlite.Database, has_v4: bool, repo_scope: RepoScope, cl: ClauseInput,
     scored: Vec<ScoredItem>, missing_toks: u64, mapped_toks: u64, content_toks: u64,
+    union_ids: Set<i64>,
 ) -> (Vec<SignalRow>, bool, Option<ScoredItem>, Map<i64, CommitFate>) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Gather refs & paths ONLY from top-12 strong/partial candidates for fast (<0.3ms) Done != Live signal resolution
     let q_len = cl.tokens.len()
@@ -1986,7 +2428,8 @@ fn clause_live_evidence(
     let sig_scan_lim = if scored.len() < 12u64 { scored.len() } else { 12u64 }
     for si in 0u64..sig_scan_lim {
         let it = scored[si]
-        if !is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) && !is_partial_overlap_hit(it, q_len) {
+        let is_st = union_ids.contains(it.id) || is_strong_clause_hit_ex(it, cl, missing_toks, mapped_toks, content_toks)
+        if !is_st && !is_partial_overlap_hit(it, q_len) {
             continue
         }
         if !it.ref_key.is_empty() && !seen_r.contains(it.ref_key) {
@@ -2009,7 +2452,8 @@ fn clause_live_evidence(
 
     // Check if any strong hit is a live production code symbol (un-reverted and not flag-OFF)
     let has_live_symbol = for it in scored {
-        if it.kind_code == KIND_SYMBOL && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
+        let is_st = union_ids.contains(it.id) || is_strong_clause_hit_ex(it, cl, missing_toks, mapped_toks, content_toks)
+        if it.kind_code == KIND_SYMBOL && is_st {
             let (ls, _) = resolve_item_live_status(it, sigs, true)
             if ls == "shipped & ON" {
                 break true
@@ -2027,7 +2471,9 @@ fn clause_live_evidence(
         let commit_code_paths: Vec<str> = []
         let best_commit_score: f64 = 0.0
         for it in scored {
-            if it.kind_code == KIND_COMMIT && is_strong_clause_hit(it, q_len, missing_toks, mapped_toks, content_toks) {
+            let is_st = union_ids.contains(it.id) || is_strong_clause_hit_ex(it, cl, missing_toks, mapped_toks, content_toks)
+            if it.kind_code == KIND_COMMIT && is_st {
+                if it.status == "retired" { continue }
                 let (cls, _) = resolve_item_live_status(it, sigs, false)
                 if cls != "reverted" && cls != "flag OFF" && cls != "superseded" && cls != "reverted (later re-landed)" {
                     if it.score > best_commit_score {
@@ -2038,8 +2484,6 @@ fn clause_live_evidence(
             }
         }
         fates = commit_fates(mut db, commits, cl)?
-        // Once a commit lost its feature, any symbol of a neighbouring file proves nothing: the
-        // name itself is not live, and plain words need a file that still answers to them.
         let lost = has_lost_commit(fates)
         for it in commits {
             if lost && (!cl.exact_symbols.is_empty() || fates.lookup(it.id) != .Some(.Kept)) { continue }
@@ -2128,6 +2572,8 @@ fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_displa
 
 fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     let built_labels: Vec<str> = []
+    let excluded_labels: Vec<str> = []
+    let contradicted_labels: Vec<str> = []
     let reverted_labels: Vec<str> = []
     let removed_labels: Vec<str> = []
     let partial_labels: Vec<str> = []
@@ -2138,6 +2584,8 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     for cl in clauses {
         match cl.state {
             "already_built" => built_labels.push(cl.clause.clone()),
+            "excluded" => excluded_labels.push(cl.clause.clone()),
+            "contradicted" => contradicted_labels.push(cl.clause.clone()),
             "reverted" => reverted_labels.push(cl.clause.clone()),
             "removed" => removed_labels.push(cl.clause.clone()),
             "partial_removed" => partial_labels.push(cl.clause.clone()),
@@ -2150,6 +2598,8 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     let n = clauses.len()
     let status = if n == 0 || gap_labels.len() == n { "GAP" }
         else if built_labels.len() == n { "ALREADY_BUILT" }
+        else if excluded_labels.len() == n { "EXCLUDED" }
+        else if contradicted_labels.len() == n { "CONTRADICTED" }
         else if reverted_labels.len() == n { "REVERTED" }
         else if removed_labels.len() == n { "REMOVED" }
         else if partial_labels.len() == n { "PARTIAL_REMOVED" }
@@ -2159,36 +2609,34 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
         else { "PARTIAL" }
     let summary_parts: Vec<str> = []
     if !built_labels.is_empty() {
-        let bj = std.text.join(built_labels, ", ")
-        summary_parts.push("foundation \"$bj\" exists (see live_status)")
+        summary_parts.push("shipped: ${format_quoted_clauses(built_labels)} (see live_status)")
+    }
+    if !excluded_labels.is_empty() {
+        summary_parts.push("excluded/unsupported: ${format_quoted_clauses(excluded_labels)}")
+    }
+    if !contradicted_labels.is_empty() {
+        summary_parts.push("partial/has fallback: ${format_quoted_clauses(contradicted_labels)}")
     }
     if !reverted_labels.is_empty() {
-        let rj = std.text.join(reverted_labels, ", ")
-        summary_parts.push("\"$rj\" REVERTED (not live)")
+        summary_parts.push("REVERTED (not live): ${format_quoted_clauses(reverted_labels)}")
     }
     if !removed_labels.is_empty() {
-        let names = std.text.join(removed_labels, ", ")
-        summary_parts.push("\"$names\" REMOVED (deleted from HEAD)")
+        summary_parts.push("REMOVED (deleted from HEAD): ${format_quoted_clauses(removed_labels)}")
     }
     if !partial_labels.is_empty() {
-        let names = std.text.join(partial_labels, ", ")
-        summary_parts.push("\"$names\" PARTIAL_REMOVED (code files deleted from HEAD, no live symbol left)")
+        summary_parts.push("PARTIAL_REMOVED (code files deleted from HEAD): ${format_quoted_clauses(partial_labels)}")
     }
     if !flag_off_labels.is_empty() {
-        let fj = std.text.join(flag_off_labels, ", ")
-        summary_parts.push("\"$fj\" parked behind flag OFF")
+        summary_parts.push("parked behind flag OFF: ${format_quoted_clauses(flag_off_labels)}")
     }
     if !superseded_labels.is_empty() {
-        let sj = std.text.join(superseded_labels, ", ")
-        summary_parts.push("\"$sj\" superseded")
+        summary_parts.push("superseded: ${format_quoted_clauses(superseded_labels)}")
     }
     if !flight_labels.is_empty() {
-        let ij = std.text.join(flight_labels, ", ")
-        summary_parts.push("\"$ij\" in flight")
+        summary_parts.push("in flight: ${format_quoted_clauses(flight_labels)}")
     }
     if !gap_labels.is_empty() {
-        let gj = std.text.join(gap_labels, ", ")
-        summary_parts.push("\"$gj\" not found")
+        summary_parts.push("not found: ${format_quoted_clauses(gap_labels)}")
     }
     let summary = if summary_parts.is_empty() {
         "no indexed evidence matched"
@@ -2370,6 +2818,481 @@ fn has_lost_commit(fates: Map<i64, CommitFate>) -> bool {
     false
 }
 
+struct QueryBuckets {
+    built_map: Map<i64, QueryHit>,
+    flight_map: Map<i64, QueryHit>,
+    related_map: Map<i64, QueryHit>,
+    dec_map: Map<i64, QueryHit>,
+    warn_map: Map<i64, RankedWarning>,
+    clause_results: Vec<ClauseResult>,
+    gaps: Vec<GapItem>,
+    synth_warn_id: i64,
+}
+
+priv fn record_gap_clause(
+    mut db: bsqlite.Database,
+    cl: ClauseInput,
+    move partial_hits: Vec<ScoredItem>,
+    sigs: Vec<SignalRow>,
+    mut b: QueryBuckets,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let best_rel_sc: f64 = if !partial_hits.is_empty() { round_score_f64(partial_hits[0u64].score) } else { 0.0 }
+    b.clause_results.push(ClauseResult {
+        clause: cl.label.clone(),
+        state: "gap",
+        live_status: "not found",
+        top_score: best_rel_sc,
+        best_related_score: best_rel_sc,
+        matched_ref: "",
+    })
+    let gap_shared: Vec<str> = []
+    let gap_missing: Vec<str> = cl.tokens.clone()
+    let gap_reason = "no matching symbol, spec, or merged commit"
+    if !partial_hits.is_empty() {
+        let best = partial_hits[0u64]
+        let (sh, ms) = partition_union_shared_missing(cl.tokens, partial_hits)
+        gap_shared = sh
+        gap_missing = ms
+        let sh_str = std.text.join(gap_shared, ", ")
+        let ms_str = std.text.join(gap_missing, ", ")
+        if !gap_shared.is_empty() && !gap_missing.is_empty() {
+            gap_reason = "partial overlap with ${best.ref_id} on [$sh_str]; missing sub-feature terms: $ms_str"
+        }
+        let has_rel_sym = for ph in partial_hits {
+            if ph.kind_code == KIND_SYMBOL { break true }
+        } else {
+            false
+        }
+        for ph in move partial_hits {
+            let (ls, le) = resolve_item_live_status(ph, sigs, has_rel_sym)
+            if ph.kind_code == KIND_COMMIT && ls == "merged on main / adoption unknown" {
+                if commit_has_live_source_file(mut db, ph)? {
+                    ls = "shipped & ON"
+                    le = "live source files verified in current tree (${ph.path})"
+                }
+            }
+            upsert_hit_bucket(mut b.related_map, move make_query_hit_ex(ph, cl.label, ls, le, cl.tokens))
+        }
+    }
+    b.gaps.push(GapItem {
+        clause: cl.label.clone(),
+        reason: gap_reason,
+        shared_terms: gap_shared,
+        missing_terms: gap_missing,
+    })
+}
+
+priv fn evaluate_query_clause(
+    mut db: bsqlite.Database,
+    has_v4: bool,
+    repo_scope: RepoScope,
+    cl: ClauseInput,
+    move scored: Vec<ScoredItem>,
+    missing_toks: u64,
+    mapped_toks: u64,
+    content_toks: u64,
+    mut b: QueryBuckets,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q_len = cl.tokens.len()
+    let has_strong_lex_cand = for it in scored {
+        if it.kind_code != KIND_DECISION && it.kind_code != KIND_TODO_DROPPED
+            && q_len >= 2u64 && (it.exact_hit || it.matched_terms * 4u64 >= q_len * 3u64)
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    let any_single_prod_strong = for it in scored {
+        if it.kind_code != KIND_DECISION && it.kind_code != KIND_TODO_DROPPED
+            && !it.extra.starts_with("test|")
+            && is_strong_clause_hit_ex(it, cl, missing_toks, mapped_toks, content_toks, has_strong_lex_cand)
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    let union_ids = if any_single_prod_strong { Set.new() } else { find_union_coverage_ids(cl, scored, missing_toks) }
+
+    let (sigs, has_live_symbol, cross_linked_sym, fates) = clause_live_evidence(
+        mut db, has_v4, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks, union_ids,
+    )?
+    let has_direct_live_symbol = has_live_symbol && cross_linked_sym.is_none()
+    let any_lost_commit = has_lost_commit(fates)
+    let has_live_built = false
+    let removed_sha = ""
+    let partial_sha = ""
+    let has_untraced = false
+    let has_reverted = false
+    let has_retired = false
+    let has_superseded = false
+    let has_flag_off = false
+    let has_flight = false
+    let has_contradicted = false
+    let contradict_ev = ""
+    let has_excluded = false
+    let excl_score: f64 = 0.0
+    let excl_ref = ""
+    let excl_repo = ""
+    let excl_path = ""
+    let excl_line: i64 = 0
+    let excl_ev = ""
+    let saw_add_commit = false
+    let saw_retire_signal = false
+    let top_score: f64 = 0.0
+    let top_is_prod = false
+    let matched_ref = ""
+    let top_live_status = ""
+    let top_live_evidence = ""
+    let top_repo = ""
+    let top_path = ""
+    let top_line: i64 = 0
+    let best_sym_path = ""
+    let best_sym_line: i64 = 0
+    let best_sym_repo = ""
+    let best_commit_sha = ""
+    let partial_hits: Vec<ScoredItem> = []
+    let clause_built_ids: Vec<i64> = []
+
+    if cross_linked_sym is .Some(csym) {
+        best_sym_path = csym.path.clone()
+        best_sym_line = csym.line
+        best_sym_repo = csym.repo.clone()
+        let cl_ev = "live symbol ${csym.ref_id} at ${csym.path}:${csym.line}"
+        let cid_b = csym.id
+        upsert_hit_bucket(mut b.built_map, move make_query_hit_ex(csym, cl.label, "shipped & ON", cl_ev, cl.tokens))
+        clause_built_ids.push(cid_b)
+    }
+
+    for item in move scored {
+        let strong = union_ids.contains(item.id) || is_strong_clause_hit_ex(item, cl, missing_toks, mapped_toks, content_toks, has_strong_lex_cand)
+        let relevant = is_relevant_decision(item, strong)
+        if relevant || (q_len > 0u64 && item.matched_terms >= q_len) { note_warning(mut b.warn_map, item) }
+        if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
+            if relevant {
+                let (ls, le) = resolve_item_live_status(item, sigs, false)
+                upsert_hit_bucket(mut b.dec_map, move make_query_hit_ex(item, cl.label, ls, le, cl.tokens))
+            }
+            continue
+        }
+
+        // Bucket 6: Detect explicit refusals, limitation docs, and retirement guards BEFORE promoting!
+        let (is_excl, excl_why) = is_exclusion_evidence(item, cl.tokens)
+        if is_excl && (strong || is_partial_overlap_hit(item, q_len) || item.score >= 4.0) {
+            if item.score > excl_score {
+                has_excluded = true
+                excl_score = item.score
+                excl_ref = item.ref_id.clone()
+                excl_repo = item.repo.clone()
+                excl_path = item.path.clone()
+                excl_line = item.line
+                excl_ev = "excluded at ${item.path}:${item.line} — $excl_why"
+            }
+            upsert_hit_bucket(mut b.related_map, move make_query_hit_ex(item, cl.label, "explicitly excluded / unsupported", "excluded at ${item.path}:${item.line} — $excl_why", cl.tokens))
+            continue
+        }
+
+        if !strong {
+            if is_partial_overlap_hit(item, q_len) {
+                partial_hits.push(move item)
+            }
+            continue
+        }
+
+        if item.kind_code == KIND_COMMIT {
+            let better_path = pick_best_commit_path(item.path, item.summary, cl.tokens)
+            if !better_path.is_empty() {
+                item.path = move better_path
+            }
+        }
+
+        if cl.is_universal {
+            if has_scoping_or_fallback_cue(item.title, item.summary) is .Some(cue) {
+                has_contradicted = true
+                contradict_ev = "qualified by '$cue' at ${item.path}:${item.line} (${item.ref_id})"
+                b.synth_warn_id = b.synth_warn_id - 1
+                b.warn_map.insert(b.synth_warn_id, RankedWarning {
+                    score: item.score + 5.0,
+                    warning: Warning {
+                        kind: "trap",
+                        ref_id: item.ref_id.clone(),
+                        title: "Universal claim qualified by fallback/scoping cue '$cue'",
+                        status: "partial",
+                        snippet: make_query_snippet("${item.title} — ${item.summary}", cl.tokens, 220u64),
+                        path: item.path.clone(),
+                    },
+                })
+            }
+        }
+
+        let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
+        let fate = if item.kind_code == KIND_COMMIT && !has_live_symbol && (ls == "merged on main / adoption unknown" || ls == "retired / removed") {
+            fates.lookup(item.id) ?? CommitFate.Kept
+        } else {
+            CommitFate.Kept
+        }
+        if fate == .Removed {
+            ls = "deleted from HEAD"
+            le = "formerly in ${item.ref_id}, deleted from HEAD"
+        } else if fate == .PartlyRemoved {
+            ls = "partly deleted from HEAD"
+            le = partly_removed_evidence(item.ref_id)
+        } else if item.kind_code == KIND_COMMIT && ls == "merged on main / adoption unknown" && fate == .Kept && !any_lost_commit {
+            if commit_has_live_source_file(mut db, item)? {
+                ls = "shipped & ON"
+                le = "live source files verified in current tree (${item.path})"
+            }
+        }
+        if item.kind_code == KIND_COMMIT {
+            if ls == "retired / removed" {
+                saw_retire_signal = true
+                has_retired = true
+                if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
+            } else if ls != "reverted" && ls != "deleted from HEAD" && ls != "partly deleted from HEAD" {
+                saw_add_commit = true
+            }
+        }
+        let bp = ""
+        let bl: i64 = 0
+        if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !best_sym_path.is_empty() && best_sym_line > 0 {
+            le = "backed by live symbol at ${best_sym_path}:${best_sym_line}"
+            bp = best_sym_path.clone()
+            bl = best_sym_line
+        }
+        let is_hist_relanded_rev = ls == "reverted (later re-landed)"
+        let item_is_prod = !item.extra.starts_with("test|")
+        if item.kind_code == KIND_SYMBOL && ls == "shipped & ON" && item_is_prod && best_sym_path.is_empty() {
+            best_sym_path = item.path.clone()
+            best_sym_line = item.line
+            best_sym_repo = item.repo.clone()
+        }
+        if item.kind_code == KIND_COMMIT && !is_hist_relanded_rev && best_commit_sha.is_empty() {
+            best_commit_sha = item.ref_id.clone()
+        }
+        let better_top = !is_hist_relanded_rev && (
+            (item_is_prod && !top_is_prod)
+            || (item_is_prod == top_is_prod && item.score > top_score)
+            || top_score == 0.0
+        )
+        if better_top {
+            top_score = item.score
+            top_is_prod = item_is_prod
+            matched_ref = item.ref_id.clone()
+            top_live_status = ls.clone()
+            top_live_evidence = le.clone()
+            top_repo = item.repo.clone()
+            top_path = item.path.clone()
+            top_line = item.line
+        }
+        let is_doc_built = item.kind_code == KIND_SPEC && (item.status == "doc" || item.extra.starts_with("doc|"))
+        if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL || is_doc_built {
+            if ls == "reverted" {
+                has_reverted = true
+            } else if ls == "retired / removed" {
+                has_retired = true
+                if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
+            } else if ls == "deleted from HEAD" {
+                if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
+            } else if ls == "partly deleted from HEAD" {
+                if partial_sha.is_empty() { partial_sha = item.ref_id.clone() }
+            } else if fate == .NoTrace {
+                has_untraced = true
+            } else if is_hist_relanded_rev {
+                ()
+            } else if ls == "superseded" {
+                has_superseded = true
+            } else if ls == "flag OFF" {
+                has_flag_off = true
+            } else {
+                has_live_built = true
+            }
+            let cid_b = item.id
+            upsert_hit_bucket(mut b.built_map, move make_query_hit_ex(item, cl.label, ls, le, cl.tokens, bp, bl))
+            clause_built_ids.push(cid_b)
+        } else {
+            has_flight = true
+            upsert_hit_bucket(mut b.flight_map, move make_query_hit_ex(item, cl.label, ls, le, cl.tokens))
+        }
+    }
+
+    if !best_commit_sha.is_empty() {
+        for bid in clause_built_ids {
+            if b.built_map.get_view(bid) is .Some(prev) {
+                if prev.kind == "symbol" && prev.commit_sha.is_empty() {
+                    let updated = clone_hit_rounded(prev)
+                    updated.commit_sha = best_commit_sha.clone()
+                    updated.score = prev.score
+                    b.built_map.insert(bid, move updated)
+                }
+            }
+        }
+    }
+
+    if saw_add_commit && saw_retire_signal {
+        b.synth_warn_id = b.synth_warn_id - 1
+        b.warn_map.insert(b.synth_warn_id, RankedWarning {
+            score: top_score + 1.0,
+            warning: Warning {
+                kind: "regression",
+                ref_id: removed_sha.clone(),
+                title: "Conflicting add and retirement commits for '${cl.label}'",
+                status: "retired",
+                snippet: top_live_evidence.clone(),
+                path: top_path.clone(),
+            },
+        })
+    }
+
+    has_live_built = has_live_built || (has_untraced && removed_sha.is_empty() && partial_sha.is_empty())
+    let cl_path = if !best_sym_path.is_empty() { best_sym_path.clone() } else { top_path.clone() }
+    let cl_line = if best_sym_line > 0 { best_sym_line } else { top_line }
+    let cl_repo = if !best_sym_repo.is_empty() { best_sym_repo } else { top_repo }
+
+    if has_excluded && ((!has_live_symbol && !has_live_built) || excl_score > top_score) {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "excluded",
+            live_status: "explicitly excluded / unsupported",
+            live_evidence: excl_ev,
+            top_score: round_score_f64(excl_score),
+            best_related_score: round_score_f64(excl_score),
+            matched_ref: excl_ref,
+            repo: excl_repo,
+            path: excl_path,
+            line: excl_line,
+            commit_sha: best_commit_sha,
+        })
+    } else if has_contradicted && has_live_built {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "contradicted",
+            live_status: "partial / has fallback",
+            live_evidence: contradict_ev,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+            backed_by_path: best_sym_path,
+            backed_by_line: best_sym_line,
+        })
+    } else if !has_live_symbol && (top_live_status == "reverted" || (!has_live_built && has_reverted)) {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "reverted",
+            live_status: "reverted",
+            live_evidence: top_live_evidence,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+        })
+    } else if top_live_status == "flag OFF" || (!has_live_built && has_flag_off) {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "flag_off",
+            live_status: "flag OFF",
+            live_evidence: top_live_evidence,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+        })
+    } else if top_live_status == "superseded" || (!has_live_built && has_superseded) {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "superseded",
+            live_status: "superseded",
+            live_evidence: top_live_evidence,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+        })
+    } else if (!has_live_symbol && (top_live_status == "deleted from HEAD" || (!has_live_built && !removed_sha.is_empty())))
+        || (!has_direct_live_symbol && (top_live_status == "retired / removed" || has_retired))
+    {
+        let rem_ls = if top_live_status == "retired / removed" || has_retired { "retired / removed" } else { "deleted from HEAD" }
+        let rem_ev = if top_live_status == "retired / removed" {
+            top_live_evidence
+        } else if has_retired {
+            "retired in $removed_sha (supersedes earlier add commit)"
+        } else {
+            "formerly in $removed_sha, deleted from HEAD"
+        }
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "removed",
+            live_status: rem_ls,
+            live_evidence: rem_ev,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: removed_sha,
+        })
+    } else if !has_live_symbol && (top_live_status == "partly deleted from HEAD" || (!has_live_built && !partial_sha.is_empty())) {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "partial_removed",
+            live_status: "partly deleted from HEAD",
+            live_evidence: partly_removed_evidence(partial_sha),
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: partial_sha,
+        })
+    } else if has_live_built {
+        let cl_ls = if has_live_symbol {
+            "shipped & ON"
+        } else if !top_live_status.is_empty() {
+            top_live_status
+        } else {
+            "merged on main / adoption unknown"
+        }
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "already_built",
+            live_status: cl_ls,
+            live_evidence: top_live_evidence,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+            backed_by_path: best_sym_path,
+            backed_by_line: best_sym_line,
+        })
+    } else if has_flight {
+        b.clause_results.push(ClauseResult {
+            clause: cl.label.clone(),
+            state: "in_flight",
+            live_status: if top_live_status.is_empty() { "in flight" } else { top_live_status },
+            live_evidence: top_live_evidence,
+            top_score: round_score_f64(top_score),
+            matched_ref,
+            repo: cl_repo,
+            path: cl_path,
+            line: cl_line,
+            commit_sha: best_commit_sha,
+        })
+    } else {
+        record_gap_clause(mut db, cl, move partial_hits, sigs, mut b)?
+    }
+}
+
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
@@ -2453,16 +3376,21 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         }
     }
 
-    let built_map: Map<i64, QueryHit> = Map.new()
-    let flight_map: Map<i64, QueryHit> = Map.new()
-    let related_map: Map<i64, QueryHit> = Map.new()
-    let dec_map: Map<i64, QueryHit> = Map.new()
-    let warn_map: Map<i64, RankedWarning> = Map.new()
-    let clause_results: Vec<ClauseResult> = []
-    let gaps: Vec<GapItem> = []
+    let buckets = QueryBuckets {
+        built_map: Map.new(),
+        flight_map: Map.new(),
+        related_map: Map.new(),
+        dec_map: Map.new(),
+        warn_map: Map.new(),
+        clause_results: [],
+        gaps: [],
+        synth_warn_id: -1000,
+    }
+    let repo_names = parse_repo_names_from_bounds(repo_bounds)
 
     let run_res = try {
-        for cl in clauses {
+        for cl in move clauses {
+            strip_repo_self_tokens(mut cl, repo_names, opts.repo_filter)
             let (scored, missing_toks, mapped_toks, content_toks) = score_tokens_against_db(
                 mut db,
                 mut st_df,
@@ -2481,268 +3409,22 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 total_docs,
                 avg_dl,
                 KIND_DECISION,
-                20u64,
+                24u64,
+                cl.boost_tokens,
+                cl.context_tokens,
+                cl.disjunctive_pairs,
             )?
-
-            let q_len = cl.tokens.len()
-            let (sigs, has_live_symbol, cross_linked_sym, fates) = clause_live_evidence(
-                mut db, has_v4, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks,
+            evaluate_query_clause(
+                mut db,
+                has_v4,
+                repo_scope,
+                cl,
+                move scored,
+                missing_toks,
+                mapped_toks,
+                content_toks,
+                mut buckets,
             )?
-            let has_live_built = false
-            let removed_sha = ""
-            let partial_sha = ""
-            let has_untraced = false
-            let has_reverted = false
-            let has_superseded = false
-            let has_flag_off = false
-            let has_flight = false
-            let top_score: f64 = 0.0
-            let matched_ref = ""
-            let top_live_status = ""
-            let top_live_evidence = ""
-            let top_repo = ""
-            let top_path = ""
-            let top_line: i64 = 0
-            let best_sym_path = ""
-            let best_sym_line: i64 = 0
-            let best_sym_repo = ""
-            let best_commit_sha = ""
-            let partial_hits: Vec<ScoredItem> = []
-
-            if cross_linked_sym is .Some(csym) {
-                best_sym_path = csym.path.clone()
-                best_sym_line = csym.line
-                best_sym_repo = csym.repo.clone()
-                let cl_ev = "live symbol ${csym.ref_id} at ${csym.path}:${csym.line}"
-                upsert_hit_bucket(mut built_map, move make_query_hit(csym, cl.label, "shipped & ON", cl_ev))
-            }
-
-            for item in move scored {
-                let strong = is_strong_clause_hit(item, q_len, missing_toks, mapped_toks, content_toks)
-                let relevant = is_relevant_decision(item, strong)
-                // Scores depend on the corpus: in a small one, a full match can stay below the bar.
-                if relevant || (q_len > 0u64 && item.matched_terms >= q_len) { note_warning(mut warn_map, item) }
-                if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
-                    if relevant {
-                        let (ls, le) = resolve_item_live_status(item, sigs, false)
-                        upsert_hit_bucket(mut dec_map, move make_query_hit(item, cl.label, ls, le))
-                    }
-                    continue
-                }
-                if !strong {
-                    if is_partial_overlap_hit(item, q_len) {
-                        partial_hits.push(move item)
-                    }
-                    continue
-                }
-
-                // Prefer code files matching query tokens over metadata .json on commit hits
-                if item.kind_code == KIND_COMMIT {
-                    let better_path = pick_best_commit_path(item.path, item.summary, cl.tokens)
-                    if !better_path.is_empty() {
-                        item.path = move better_path
-                    }
-                }
-
-                let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
-                let fate = if item.kind_code == KIND_COMMIT && !has_live_symbol && ls == "merged on main / adoption unknown" {
-                    fates.lookup(item.id) ?? CommitFate.Kept
-                } else {
-                    CommitFate.Kept
-                }
-                if fate == .Removed {
-                    ls = "deleted from HEAD"
-                    le = "formerly in ${item.ref_id}, deleted from HEAD"
-                } else if fate == .PartlyRemoved {
-                    ls = "partly deleted from HEAD"
-                    le = partly_removed_evidence(item.ref_id)
-                }
-                if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !best_sym_path.is_empty() && best_sym_line > 0 {
-                    le = "backed by live symbol at ${best_sym_path}:${best_sym_line}"
-                }
-                let is_hist_relanded_rev = ls == "reverted (later re-landed)"
-                if item.kind_code == KIND_SYMBOL && ls == "shipped & ON" && best_sym_path.is_empty() {
-                    best_sym_path = item.path.clone()
-                    best_sym_line = item.line
-                    best_sym_repo = item.repo.clone()
-                }
-                if item.kind_code == KIND_COMMIT && !is_hist_relanded_rev && best_commit_sha.is_empty() {
-                    best_commit_sha = item.ref_id.clone()
-                }
-                if !is_hist_relanded_rev && item.score > top_score {
-                    top_score = item.score
-                    matched_ref = item.ref_id.clone()
-                    top_live_status = ls.clone()
-                    top_live_evidence = le.clone()
-                    top_repo = item.repo.clone()
-                    top_path = item.path.clone()
-                    top_line = item.line
-                }
-                if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL {
-                    if ls == "reverted" {
-                        has_reverted = true
-                    } else if ls == "deleted from HEAD" {
-                        if removed_sha.is_empty() { removed_sha = item.ref_id.clone() }
-                    } else if ls == "partly deleted from HEAD" {
-                        if partial_sha.is_empty() { partial_sha = item.ref_id.clone() }
-                    } else if fate == .NoTrace {
-                        has_untraced = true
-                    } else if is_hist_relanded_rev {
-                        // Historical revert that was later re-landed does not block live status
-                        ()
-                    } else if ls == "superseded" {
-                        has_superseded = true
-                    } else if ls == "flag OFF" {
-                        has_flag_off = true
-                    } else {
-                        has_live_built = true
-                    }
-                    upsert_hit_bucket(mut built_map, move make_query_hit(item, cl.label, ls, le))
-                } else {
-                    has_flight = true
-                    upsert_hit_bucket(mut flight_map, move make_query_hit(item, cl.label, ls, le))
-                }
-            }
-
-            has_live_built = has_live_built || (has_untraced && removed_sha.is_empty() && partial_sha.is_empty())
-            let cl_path = if !best_sym_path.is_empty() { best_sym_path } else { top_path }
-            let cl_line = if best_sym_line > 0 { best_sym_line } else { top_line }
-            let cl_repo = if !best_sym_repo.is_empty() { best_sym_repo } else { top_repo }
-
-            // Classify clause accurately (Done != Live: if the top match is reverted/flag OFF/superseded,
-            // never let a secondary commit message mentioning it override the clause into flat ALREADY_BUILT;
-            // conversely, if a feature was reverted and LATER RE-LANDED with a live symbol, report ALREADY_BUILT!)
-            if !has_live_symbol && (top_live_status == "reverted" || (!has_live_built && has_reverted)) {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "reverted",
-                    live_status: "reverted",
-                    live_evidence: top_live_evidence,
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: best_commit_sha,
-                })
-            } else if top_live_status == "flag OFF" || (!has_live_built && has_flag_off) {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "flag_off",
-                    live_status: "flag OFF",
-                    live_evidence: top_live_evidence,
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: best_commit_sha,
-                })
-            } else if top_live_status == "superseded" || (!has_live_built && has_superseded) {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "superseded",
-                    live_status: "superseded",
-                    live_evidence: top_live_evidence,
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: best_commit_sha,
-                })
-            } else if !has_live_symbol && (top_live_status == "deleted from HEAD" || (!has_live_built && !removed_sha.is_empty())) {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "removed",
-                    live_status: "deleted from HEAD",
-                    live_evidence: "formerly in $removed_sha, deleted from HEAD",
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: removed_sha,
-                })
-            } else if !has_live_symbol && (top_live_status == "partly deleted from HEAD" || (!has_live_built && !partial_sha.is_empty())) {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "partial_removed",
-                    live_status: "partly deleted from HEAD",
-                    live_evidence: partly_removed_evidence(partial_sha),
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: partial_sha,
-                })
-            } else if has_live_built {
-                let cl_ls = if has_live_symbol { "shipped & ON" } else { "merged on main / adoption unknown" }
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "already_built",
-                    live_status: cl_ls,
-                    live_evidence: top_live_evidence,
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: best_commit_sha,
-                })
-            } else if has_flight {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "in_flight",
-                    live_status: if top_live_status.is_empty() { "in flight" } else { top_live_status },
-                    live_evidence: top_live_evidence,
-                    top_score: round_score_f64(top_score),
-                    matched_ref,
-                    repo: cl_repo,
-                    path: cl_path,
-                    line: cl_line,
-                    commit_sha: best_commit_sha,
-                })
-            } else {
-                clause_results.push(ClauseResult {
-                    clause: cl.label.clone(),
-                    state: "gap",
-                    live_status: "not found",
-                    top_score: 0.0,
-                    matched_ref: "",
-                })
-                // Surface any near-collision overlapping foundations explicitly as `related` without falsely suppressing the gap!
-                let gap_shared: Vec<str> = []
-                let gap_missing: Vec<str> = []
-                let gap_reason = "no matching symbol, spec, or merged commit"
-                if !partial_hits.is_empty() {
-                    let best = partial_hits[0u64]
-                    let (sh, ms) = partition_shared_missing_terms(cl.tokens, "${best.title} ${best.summary} ${best.ref_id}")
-                    gap_shared = sh
-                    gap_missing = ms
-                    let sh_str = std.text.join(gap_shared, ", ")
-                    let ms_str = std.text.join(gap_missing, ", ")
-                    if !gap_shared.is_empty() && !gap_missing.is_empty() {
-                        gap_reason = "partial overlap with ${best.ref_id} on [$sh_str]; missing sub-feature terms: $ms_str"
-                    }
-                    let has_rel_sym = for ph in partial_hits {
-                        if ph.kind_code == KIND_SYMBOL { break true }
-                    } else {
-                        false
-                    }
-                    for ph in move partial_hits {
-                        let (ls, le) = resolve_item_live_status(ph, sigs, has_rel_sym)
-                        upsert_hit_bucket(mut related_map, move make_query_hit(ph, cl.label, ls, le))
-                    }
-                }
-                gaps.push(GapItem {
-                    clause: cl.label.clone(),
-                    reason: gap_reason,
-                    shared_terms: gap_shared,
-                    missing_terms: gap_missing,
-                })
-            }
         }
     }
     close_stmt(move st_vec, mut db)
@@ -2756,13 +3438,18 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     }
 
     let max_n = if opts.max_results == 0u64 { 5u64 } else { opts.max_results }
-    let already_built = drain_sorted_hits(built_map, max_n)
-    let in_flight = drain_sorted_hits(flight_map, max_n)
-    let related = drain_sorted_hits(related_map, max_n)
-    let decisions = drain_sorted_hits(dec_map, max_n)
-    let (warnings, warnings_omitted) = drain_warnings(warn_map, std.num.max(max_n, MIN_WARNING_CAP))
+    let effective_max = if buckets.clause_results.len() > 1u64 {
+        std.num.max(max_n, buckets.clause_results.len() * 3u64)
+    } else {
+        max_n
+    }
+    let already_built = drain_sorted_hits(buckets.built_map, effective_max)
+    let in_flight = drain_sorted_hits(buckets.flight_map, effective_max)
+    let related = drain_sorted_hits(buckets.related_map, effective_max)
+    let decisions = drain_sorted_hits(buckets.dec_map, effective_max)
+    let (warnings, warnings_omitted) = drain_warnings(buckets.warn_map, std.num.max(max_n, MIN_WARNING_CAP))
 
-    let (status, summary) = summarize_clauses(clause_results)
+    let (status, summary) = summarize_clauses(buckets.clause_results)
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
     QueryReport {
@@ -2772,14 +3459,15 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         repo_filter: opts.repo_filter.trim(),
         as_of_sha,
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
-        clauses: clause_results,
+        clauses: buckets.clause_results,
         already_built,
         in_flight,
         related,
-        gaps,
+        gaps: buckets.gaps,
         decisions,
         warnings,
         warnings_omitted,
+        auto_indexed: false,
         latency_ms: ms,
         elapsed_ms: ms,
     }
@@ -2844,7 +3532,8 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
     let lines: Vec<str> = []
     let ms = rep.latency_ms
     let rf_part = if rep.repo_filter.is_empty() { "" } else { ", repo=${rep.repo_filter}" }
-    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}, ${ms} ms]")
+    let ai_part = if rep.auto_indexed { ", auto-indexed" } else { "" }
+    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}$ai_part, ${ms} ms]")
 
     if rep.clauses.len() > 1u64 {
         lines.push("")
@@ -2855,6 +3544,8 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
             } else {
                 let state_tag = match cl.state {
                     "already_built" => "BUILT / LIVE",
+                    "excluded" => "EXCLUDED / UNSUPPORTED",
+                    "contradicted" => "PARTIAL / FALLBACK",
                     "reverted" => "REVERTED",
                     "removed" => "REMOVED",
                     "partial_removed" => "PARTIAL_REMOVED",
@@ -2975,6 +3666,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
 
     if repo_scope.empty_match {
         let elapsed_ns = std.perf.now_ns() - t0
+        let ms = round_ms_f64(elapsed_ns)
         return DupeReport {
             title: opts.title.clone(),
             repo_filter: opts.repo_filter.trim(),
@@ -2982,7 +3674,9 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
             exclude: opts.excludes.clone(),
             matches: [],
-            latency_ms: round_ms_f64(elapsed_ns),
+            auto_indexed: false,
+            latency_ms: ms,
+            elapsed_ms: ms,
         }
     }
 
@@ -3226,6 +3920,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     }
 
     let elapsed_ns = std.perf.now_ns() - t0
+    let ms = round_ms_f64(elapsed_ns)
     DupeReport {
         title: opts.title.clone(),
         repo_filter: opts.repo_filter.trim(),
@@ -3233,7 +3928,9 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         exclude: opts.excludes.clone(),
         matches: capped,
-        latency_ms: round_ms_f64(elapsed_ns),
+        auto_indexed: false,
+        latency_ms: ms,
+        elapsed_ms: ms,
     }
 }
 

@@ -43,7 +43,41 @@ fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
 }
 
 fn mcp_tools_list_payload() -> str {
-    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
+    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo\":{\"type\":\"string\",\"description\":\"Optional repository or linked Git worktree path (resolves git-common-dir default DB and auto-indexes if needed)\"},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override (honored verbatim)\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo\":{\"type\":\"string\",\"description\":\"Optional repository or linked Git worktree path (resolves git-common-dir default DB and auto-indexes if needed)\"},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override (honored verbatim)\"}},\"required\":[\"title\"]}}]}"
+}
+
+/// Resolve `(db_path, auto_index_repo, explicit_db)` for one MCP tool call.
+/// Precedence: per-call `db` (verbatim) > per-call `repo` (git-common-dir default DB) >
+/// startup `default_db` > cwd (git-common-dir default DB for global `bbrain mcp`).
+priv fn resolve_mcp_call_db(
+    args_c: std.json.Cursor,
+    default_db: str,
+    home_dir: str,
+) -> (str, str, bool, str) needs { std.sys.Fs } {
+    let db_override = (args_c.str_or("db", "") ?? "").trim()
+    if !db_override.is_empty() {
+        return (expand_tilde_with_home(db_override, home_dir), "", true, "")
+    }
+    let repo_override = (args_c.str_or("repo", "") ?? "").trim()
+    if !repo_override.is_empty() {
+        let expanded = expand_tilde_with_home(repo_override, home_dir)
+        if !(std.sys.Fs.exists(expanded) ?? false) {
+            return ("", "", false, "repo path not found: $repo_override")
+        }
+        if home_dir.is_empty() {
+            return ("", "", false, "HOME is not set, so there is no default index file. Pass db.")
+        }
+        let repo_root = git_root(expanded)
+        return (default_db_path(repo_root, home_dir), repo_root, false, "")
+    }
+    if !default_db.is_empty() {
+        return (expand_tilde_with_home(default_db, home_dir), "", true, "")
+    }
+    if home_dir.is_empty() {
+        return ("", "", false, "missing --db path")
+    }
+    let cwd_root = git_root(".")
+    (default_db_path(cwd_root, home_dir), cwd_root, false, "")
 }
 
 /// Handle one JSON-RPC 2.0 MCP message with an optional `home_dir` for `~/` expansion and the Unix time
@@ -58,20 +92,53 @@ pub fn handle_mcp_request_with_home(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Fs } {
     let info = CallInfo {}
-    handle_tracked(req_json, default_db, disabled, home_dir, now_s, mut info)
+    handle_tracked_ex(req_json, default_db, disabled, home_dir, now_s, mut info, { _db, _repo => false })
+}
+
+/// Same as `handle_mcp_request_with_home`, with worktree-aware auto-index enabled when
+/// `--db` is omitted and a valid repository or linked worktree is resolved.
+pub fn handle_mcp_request_auto(
+    req_json: str,
+    default_db: str,
+    disabled: bool,
+    home_dir: str,
+    now_s: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let info = CallInfo {}
+    handle_tracked_ex(req_json, default_db, disabled, home_dir, now_s, mut info, { db, repo =>
+        mcp_auto_index_repo(db, repo, now_s)
+    })
+}
+
+priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if db_path.is_empty() || repo_root.is_empty() || !is_repo_root_dir(repo_root) {
+        return false
+    }
+    match try run_index(IndexOptions {
+        db_path: db_path.clone(),
+        repos: [repo_root.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s,
+    }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }
 
 // An empty label means this frame is outside tools/call. Default to failure
 // so validation errors and early JSON-RPC error replies count too.
 priv struct CallInfo { cmd: str = "", code: u8 = 1 }
 
-priv fn handle_tracked(
+@inline
+priv fn handle_tracked_ex(
     req_json: str,
     default_db: str,
     disabled: bool,
     home_dir: str,
     now_s: u64,
     mut info: CallInfo,
+    try_auto_index: (str, str) -> bool,
 ) -> Option<str> needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -148,70 +215,74 @@ priv fn handle_tracked(
             _ => std.json.Cursor.new("{}"),
         }
 
-        if tool_name == "bbrain_query" {
-            let q = args_c.str_or("query", "") ?? ""
-            let have_clauses = cursor_opt_str_array(args_c, "have")
-            let want_clauses = cursor_opt_str_array(args_c, "want")
-            let repo_filter = args_c.str_or("repo_filter", "") ?? ""
-            let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
-            let budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64
-            let db_override = args_c.str_or("db", "") ?? ""
-            let raw_db = if db_override.is_empty() { default_db.clone() } else { db_override }
-            let db_path = expand_tilde_with_home(raw_db, home_dir)
-
+        if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" {
+            let (db_path, auto_repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, home_dir)
+            if !db_err.is_empty() {
+                let msg = json_quote_str(db_err)
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+            }
             if db_path.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
             }
+
+            if tool_name == "bbrain_query" {
+                let q = args_c.str_or("query", "") ?? ""
+                let have_clauses = cursor_opt_str_array(args_c, "have")
+                let want_clauses = cursor_opt_str_array(args_c, "want")
+                if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
+                }
+            } else {
+                let title = args_c.str_or("title", "") ?? ""
+                if title.trim().is_empty() {
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_dupes requires title\"}", true))
+                }
+            }
+
+            let did_auto = false
             if !(std.sys.Fs.exists(db_path) ?? false) {
-                let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-            }
-            if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
-            }
-
-            return match try run_query(QueryOptions {
-                db_path,
-                query: q,
-                have_clauses,
-                want_clauses,
-                repo_filter,
-                max_results,
-                budget_lines,
-                now_s,
-            }) {
-                .Ok(rep) => {
-                    info.code = 0
-                    let encoded = std.json.encode<QueryReport>(rep)
-                    .Some(mcp_tool_text_result(id_raw, encoded, false))
-                }
-                .Err(e) => {
-                    let msg = json_quote_str(brain_error_message(e))
-                    .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                if !explicit_db && !auto_repo.is_empty() && try_auto_index(db_path, auto_repo) {
+                    did_auto = true
+                } else {
+                    let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
             }
-        }
 
-        if tool_name == "bbrain_dupes" {
+            if tool_name == "bbrain_query" {
+                let q = args_c.str_or("query", "") ?? ""
+                let have_clauses = cursor_opt_str_array(args_c, "have")
+                let want_clauses = cursor_opt_str_array(args_c, "want")
+                let repo_filter = args_c.str_or("repo_filter", "") ?? ""
+                let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
+                let budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64
+                return match try run_query(QueryOptions {
+                    db_path,
+                    query: q,
+                    have_clauses,
+                    want_clauses,
+                    repo_filter,
+                    max_results,
+                    budget_lines,
+                    now_s,
+                }) {
+                    .Ok(rep) => {
+                        rep.auto_indexed = did_auto
+                        info.code = 0
+                        let encoded = std.json.encode<QueryReport>(rep)
+                        .Some(mcp_tool_text_result(id_raw, encoded, false))
+                    }
+                    .Err(e) => {
+                        let msg = json_quote_str(brain_error_message(e))
+                        .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                    }
+                }
+            }
+
             let title = args_c.str_or("title", "") ?? ""
             let excludes = cursor_opt_str_array(args_c, "exclude")
             let repo_filter = args_c.str_or("repo_filter", "") ?? ""
             let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
-            let db_override = args_c.str_or("db", "") ?? ""
-            let raw_db = if db_override.is_empty() { default_db.clone() } else { db_override }
-            let db_path = expand_tilde_with_home(raw_db, home_dir)
-
-            if db_path.is_empty() {
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
-            }
-            if !(std.sys.Fs.exists(db_path) ?? false) {
-                let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-            }
-            if title.trim().is_empty() {
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_dupes requires title\"}", true))
-            }
-
             return match try run_dupes(DupeOptions {
                 db_path,
                 title,
@@ -221,6 +292,7 @@ priv fn handle_tracked(
                 now_s,
             }) {
                 .Ok(rep) => {
+                    rep.auto_indexed = did_auto
                     info.code = 0
                     let encoded = std.json.encode<DupeReport>(rep)
                     .Some(mcp_tool_text_result(id_raw, encoded, false))
@@ -395,13 +467,13 @@ pub fn serve_mcp_stdio_with_flag(
     default_db: str,
     disabled: bool,
     home_dir: str,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     serve_recorded(default_db, disabled, home_dir, { _cmd, _us, _bytes, _code => () })?
 }
 
 @inline
 fn serve_recorded(default_db: str, disabled: bool, home_dir: str, record: (str, u64, u64, u8) -> ())
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BrainError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError }
 {
     let resolved_default = expand_tilde_with_home(default_db, home_dir)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
@@ -427,7 +499,10 @@ fn serve_recorded(default_db: str, disabled: bool, home_dir: str, record: (str, 
                     if !body.trim().is_empty() {
                         let info = CallInfo {}
                         let start = std.sys.Clock.now()
-                        if handle_tracked(body, resolved_default, disabled, home_dir, unix_seconds(), mut info) is .Some(resp) {
+                        let now_s = unix_seconds()
+                        if handle_tracked_ex(body, resolved_default, disabled, home_dir, now_s, mut info, { db, repo =>
+                            mcp_auto_index_repo(db, repo, now_s)
+                        }) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)
                             if info.cmd != "" {
@@ -449,9 +524,9 @@ fn serve_recorded(default_db: str, disabled: bool, home_dir: str, record: (str, 
     }
 }
 
-/// Interactive stdio JSON-RPC 2.0 MCP server (`bbrain mcp --db PATH`).
+/// Interactive stdio JSON-RPC 2.0 MCP server (`bbrain mcp [--db PATH]`).
 /// Supports both NDJSON and `Content-Length` framing, zero network, honors `BBRAIN_OFF=1`.
-pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     let disabled = is_bbrain_disabled()
     let home = std.sys.Env.var("HOME") ?? ""
     serve_mcp_stdio_with_flag(default_db, disabled, home)?

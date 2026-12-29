@@ -1021,6 +1021,15 @@ fn match_kv_secret_at(low: str, pos: u64) -> Option<u64> {
     .None
 }
 
+fn is_bare_type_keyword(tok: str) -> bool {
+    match tok {
+        "str" | "string" | "String" | "bytes" | "Bytes" | "bool" | "u8" | "u16" | "u32" | "u64"
+        | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" | "Option" | "Vec" | "None" | "null"
+        | "any" | "unknown" | "int" | "float" | "bytes_view" => true,
+        _ => false,
+    }
+}
+
 /// Scrub inline API tokens (`ghp_...`, `sk-...`, `AKIA...`), PEM keys, Bearer tokens, and
 /// key-value secrets before storing ANY text in SQLite so 0 secret bytes ever reach the DB.
 pub fn redact_secrets_in_text(text: str) -> str {
@@ -1045,12 +1054,15 @@ pub fn redact_secrets_in_text(text: str) -> str {
             continue
         }
         if match_kv_secret_at(low, i) is .Some(val_start) {
+            let is_colon_kv = val_start > 0u64 && text.byte(val_start - 1u64) == 58u8
             // Preserve the key label, redact the secret value token
             for k in i..val_start {
                 out.push_byte(text.byte(k))
             }
             let j = val_start
+            let saw_quote = false
             while j < n && (text.byte(j) == 32u8 || text.byte(j) == 9u8 || text.byte(j) == 34u8 || text.byte(j) == 39u8) {
+                if text.byte(j) == 34u8 || text.byte(j) == 39u8 { saw_quote = true }
                 out.push_byte(text.byte(j))
                 j = j + 1u64
             }
@@ -1059,7 +1071,17 @@ pub fn redact_secrets_in_text(text: str) -> str {
                 j = j + 1u64
             }
             if j > v0 {
-                out.push_str("[REDACTED]")
+                let tok_v: view str = text[v0..j]
+                let next_b = if j < n { text.byte(j) } else { 0u8 }
+                let looks_like_type_sig = is_colon_kv
+                    && !saw_quote
+                    && is_bare_type_keyword(tok_v.to_owned())
+                    && (j == n || next_b == 44u8 || next_b == 41u8 || next_b == 62u8 || next_b == 60u8 || next_b == 125u8 || next_b == 32u8)
+                if looks_like_type_sig {
+                    out.push_str(tok_v)
+                } else {
+                    out.push_str("[REDACTED]")
+                }
             }
             i = j
             continue
@@ -1152,6 +1174,9 @@ pub fn is_code_file(name: str) -> bool {
         || name.ends_with(".hh")
         || name.ends_with(".rs")
         || name.ends_with(".go")
+        || name.ends_with(".sh")
+        || name.ends_with(".bash")
+        || name.ends_with(".zsh")
 }
 
 fn is_c_header_or_source(rel: str) -> bool {
@@ -1167,15 +1192,40 @@ fn is_cpp_file(rel: str) -> bool {
 }
 
 fn is_test_path(rel: str) -> bool {
-    let base = path_basename(rel)
-    rel.starts_with("tests/")
-        || rel.starts_with("test/")
-        || rel.contains("/tests/")
-        || rel.contains("/test/")
-        || rel.contains("/selftests/")
+    let low = to_lower_ascii(rel)
+    let base = to_lower_ascii(path_basename(rel))
+    low.starts_with("tests/")
+        || low.starts_with("test/")
+        || low.starts_with("bench/")
+        || low.starts_with("examples/")
+        || low.starts_with("example/")
+        || low.starts_with("fixtures/")
+        || low.starts_with("evals/")
+        || low.starts_with("config/evals/")
+        || low.contains("/tests/")
+        || low.contains("/test/")
+        || low.contains("/selftests/")
+        || low.contains("/bench/")
+        || low.contains("/examples/")
+        || low.contains("/fixtures/")
+        || low.contains("/evals/")
         || base.starts_with("test_")
+        || base.starts_with("torture")
+        || base.contains("_torture")
+        || base.starts_with("stress")
+        || base.starts_with("bench")
+        || base.contains("_bench")
+        || base.starts_with("fixture")
+        || base.contains("_fixture")
+        || base.starts_with("mock")
+        || base.starts_with("lab.")
+        || base.starts_with("lab_")
+        || base == "regressions.blood"
+        || base == "cli_contract_tests.blood"
+        || base.ends_with("_cases.blood")
         || base.ends_with("_test.py")
         || base.ends_with("_tests.blood")
+        || base.ends_with("_test.blood")
         || base.ends_with("_spec.blood")
         || base.ends_with(".test.ts")
         || base.ends_with(".test.tsx")
@@ -1265,7 +1315,9 @@ struct ParsedGitCommit {
     short_sha: str,
     date: str,
     subject: str,
+    body: str,
     files: Vec<str>,
+    deleted_files: Vec<str>,
 }
 
 struct PriorRevertInfo {
@@ -1425,20 +1477,25 @@ fn trim_span(s: str, lo: u64, hi: u64) -> (u64, u64) {
     (a, b)
 }
 
-fn span_equals_marker(s: str, lo: u64, hi: u64) -> bool {
-    let marker = "===BBRAIN_COMMIT==="
-    if hi - lo != marker.len() {
+fn span_equals_tag(s: str, lo: u64, hi: u64, tag: str) -> bool {
+    if hi - lo != tag.len() {
         return false
     }
-    for k in 0u64..marker.len() {
-        if s.byte(lo + k) != marker.byte(k) {
+    for k in 0u64..tag.len() {
+        if s.byte(lo + k) != tag.byte(k) {
             return false
         }
     }
     true
 }
 
+fn span_equals_marker(s: str, lo: u64, hi: u64) -> bool {
+    span_equals_tag(s, lo, hi, "===BBRAIN_COMMIT===")
+}
+
 /// Zero-copy parser for one commit block from `git log --reverse` stdout, advancing `pos`.
+/// Supports both `--name-status` with optional `===BBRAIN_BODY===` / `===BBRAIN_FILES===` markers
+/// and legacy `--name-only` blocks.
 fn next_git_commit_from_stdout(stdout: str, pos: u64) -> Option<(ParsedGitCommit, u64)> {
     let n = stdout.len()
     let cur = pos
@@ -1462,7 +1519,10 @@ fn next_git_commit_from_stdout(stdout: str, pos: u64) -> Option<(ParsedGitCommit
             let date = cols[2u64].trim()
             let subject = clean_one_line(cols[3u64], 180u64)
 
+            let body = ""
             let files: Vec<str> = []
+            let deleted_files: Vec<str> = []
+            let in_body = false
             while cur < n {
                 let (f0, f1, nxt3) = next_line_span(stdout, cur)
                 let (ft0, ft1) = trim_span(stdout, f0, f1)
@@ -1470,12 +1530,58 @@ fn next_git_commit_from_stdout(stdout: str, pos: u64) -> Option<(ParsedGitCommit
                     break
                 }
                 cur = nxt3
-                if ft1 > ft0 && files.len() < 16u64 {
+                if span_equals_tag(stdout, ft0, ft1, "===BBRAIN_BODY===") {
+                    in_body = true
+                    continue
+                }
+                if span_equals_tag(stdout, ft0, ft1, "===BBRAIN_FILES===") {
+                    in_body = false
+                    continue
+                }
+                if ft1 <= ft0 { continue }
+                if in_body {
+                    if body.len() < 600u64 {
+                        let bv: view str = stdout[ft0..ft1]
+                        if !body.is_empty() { body.push(" ") }
+                        body.push(bv)
+                    }
+                    continue
+                }
+                if files.len() < 24u64 {
                     let fv: view str = stdout[ft0..ft1]
-                    files.push(fv.to_owned())
+                    let fs = fv.to_owned()
+                    // Handle `--name-status` lines (`M\tpath`, `A\tpath`, `D\tpath`, `R100\told\tnew`)
+                    if fs.len() >= 3u64 && fs.byte(1u64) == 9u8 && (fs.byte(0u64) == 65u8 || fs.byte(0u64) == 77u8 || fs.byte(0u64) == 68u8 || fs.byte(0u64) == 84u8) {
+                        let st_b = fs.byte(0u64)
+                        let pv: view str = fs[2u64..fs.len()]
+                        let p = pv.trim()
+                        if !p.is_empty() {
+                            files.push(p.clone())
+                            if st_b == 68u8 {
+                                deleted_files.push(p)
+                            }
+                        }
+                    } else if fs.starts_with("R") || fs.starts_with("C") {
+                        let parts = fs.split("\t")
+                        if parts.len() >= 3u64 {
+                            let p_new = parts[2u64].trim()
+                            if !p_new.is_empty() { files.push(move p_new) }
+                        } else {
+                            files.push(move fs)
+                        }
+                    } else {
+                        files.push(move fs)
+                    }
                 }
             }
-            return .Some((ParsedGitCommit { short_sha, date, subject, files }, cur))
+            return .Some((ParsedGitCommit {
+                short_sha,
+                date,
+                subject,
+                body: clean_one_line(body, 512u64),
+                files,
+                deleted_files,
+            }, cur))
         }
     }
     .None
@@ -1517,6 +1623,10 @@ pub fn path_code_priority(path: str) -> i64 {
     if low.is_empty() {
         return -1
     }
+    let base = path_basename(low)
+    if base == "package.blood" || base == "package.lock" || base == "cargo.toml" || base == "pyproject.toml" || base == "package.json" {
+        return 1
+    }
     let is_code = low.ends_with(".blood")
         || low.ends_with(".py")
         || low.ends_with(".ts")
@@ -1543,23 +1653,7 @@ pub fn path_code_priority(path: str) -> i64 {
         || low.ends_with(".rb")
         || low.ends_with(".sql")
     if is_code {
-        let is_test = low.starts_with("tests/")
-            || low.starts_with("test/")
-            || low.contains("/tests/")
-            || low.contains("/test/")
-            || low.contains("/test_")
-            || low.starts_with("test_")
-            || low.ends_with("_test.py")
-            || low.ends_with("_tests.py")
-            || low.ends_with("_test.blood")
-            || low.ends_with("_tests.blood")
-            || low.ends_with("_test.rs")
-            || low.ends_with("_test.go")
-            || low.ends_with(".test.ts")
-            || low.ends_with(".spec.ts")
-            || low.ends_with(".test.js")
-            || low.ends_with(".spec.js")
-        return if is_test { 3 } else { 4 }
+        return if is_test_path(path) { 3 } else { 4 }
     }
     if low.ends_with(".json")
         || low.ends_with(".jsonl")
@@ -1617,16 +1711,21 @@ fn process_git_commit_entry(
     let short_sha = c.short_sha.clone()
     let date = c.date.clone()
     let subject = c.subject.clone()
+    let body = c.body.clone()
     let files = sort_commit_paths_code_first(c.files)
 
     let primary_path = if !files.is_empty() { files[0u64].clone() } else { "" }
-    let tids = extract_todo_ids(subject)
+    let tids = extract_todo_ids("$subject $body")
     let files_joined = std.text.join(files, ", ")
     let tids_joined = std.text.join(tids, " ")
-    let summary = if files_joined.is_empty() {
+    let summary = if !body.is_empty() && !files_joined.is_empty() {
+        truncate_utf8("$date | $body | files: $files_joined", 420u64)
+    } else if !body.is_empty() {
+        truncate_utf8("$date | $body", 360u64)
+    } else if files_joined.is_empty() {
         "$date $subject"
     } else {
-        truncate_utf8("$date | files: $files_joined", 320u64)
+        truncate_utf8("$date | files: $files_joined", 360u64)
     }
     let extra = if tids_joined.is_empty() {
         date.clone()
@@ -1652,9 +1751,11 @@ fn process_git_commit_entry(
         subject: subject.clone(),
         primary_path: primary_path.clone(),
         seq: cur_seq,
+        deleted_files: c.deleted_files.clone(),
     })
     let emitted_reland_refs: Set<str> = Set.new()
     let emitted_any_reland = false
+    let emitted_retire = false
     for gs in move g_sigs {
         if gs.sig_kind == "revert" {
             register_revert(mut ridx, PriorRevertInfo {
@@ -1667,8 +1768,13 @@ fn process_git_commit_entry(
             if !gs.target_ref.is_empty() {
                 emitted_reland_refs.insert(gs.target_ref.clone())
             }
+        } else if gs.sig_kind == "retire" {
+            emitted_retire = true
         }
         signals.push(move gs)
+    }
+    if emitted_retire && commit_status == "merged" {
+        commit_status = "retired"
     }
 
     // O(1) indexed chronological re-implementation detection
@@ -1704,6 +1810,12 @@ fn process_git_commit_entry(
         }
     }
 
+    let body_idx_text = if body.is_empty() {
+        files_joined
+    } else {
+        "$body $files_joined"
+    }
+
     items.push(PendingItem {
         kind: "commit",
         kind_code: KIND_COMMIT,
@@ -1719,7 +1831,7 @@ fn process_git_commit_entry(
         extra,
         title_text: subject,
         ref_text,
-        body_text: files_joined,
+        body_text: body_idx_text,
     })
 }
 
@@ -1752,7 +1864,10 @@ fn scan_code_files_bounded(root: str, dir: str, depth: u64, mut out: Vec<str>) n
                 }
             }
             .File => {
-                if is_code_file(e.name) || is_config_file(e.name) {
+                let rel = rel_path_of(root, full)
+                if is_code_file(e.name) || is_config_file(e.name) || is_repo_doc_file(rel) {
+                    out.push(move full)
+                } else if !e.name.contains(".") && !detect_shebang_lang(full).is_empty() {
                     out.push(move full)
                 }
             }
@@ -1807,15 +1922,18 @@ fn extract_python_symbol(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
-fn extract_blood_symbol(trimmed: str) -> Option<(str, str)> {
+fn extract_blood_symbol_vis(raw_line: str, trimmed: str) -> Option<(str, str, str)> {
     let s = trimmed.clone()
-    // Strip leading visibility / modifiers
+    let vis = ""
+    let is_indented = !raw_line.is_empty() && (raw_line.byte(0u64) == 32u8 || raw_line.byte(0u64) == 9u8)
     let mods: Vec<str> = ["pub ", "priv ", "linear ", "shareable ", "extern ", "inline "]
     let changed = true
     while changed {
         changed = false
         for m in mods {
             if s.starts_with(m) {
+                if m == "pub " && vis.is_empty() { vis = "pub" }
+                else if m == "priv " && vis.is_empty() { vis = "priv" }
                 let rest: view str = s[m.len()..s.len()]
                 s = rest.trim()
                 changed = true
@@ -1823,13 +1941,43 @@ fn extract_blood_symbol(trimmed: str) -> Option<(str, str)> {
             }
         }
     }
-    let kws: Vec<str> = ["fn ", "struct ", "enum ", "trait ", "service ", "layer "]
+    let kws: Vec<str> = ["fn ", "struct ", "enum ", "trait ", "service ", "layer ", "const ", "type "]
     for kw in kws {
         if s.starts_with(kw) {
+            if (kw == "const " || kw == "type ") && is_indented {
+                return .None
+            }
             let name = parse_ident_at(s, kw.len())
             if !name.is_empty() {
                 let kind_lbl = kw.trim()
-                return .Some((kind_lbl, move name))
+                return .Some((kind_lbl, move name, vis))
+            }
+        }
+    }
+    .None
+}
+
+fn extract_python_const(raw_line: str, trimmed: str) -> Option<(str, str)> {
+    if !raw_line.is_empty() && (raw_line.byte(0u64) == 32u8 || raw_line.byte(0u64) == 9u8) {
+        return .None
+    }
+    if (try trimmed.find("=")) is .Ok(eq) {
+        if eq >= 3u64 && eq <= 48u64 && !(eq + 1u64 < trimmed.len() && trimmed.byte(eq + 1u64) == 61u8) {
+            let lhs_v: view str = trimmed[0u64..eq]
+            let name = lhs_v.trim()
+            if (try name.find(":")) is .Ok(col) {
+                let nv: view str = name[0u64..col]
+                name = nv.trim()
+            }
+            if name.len() >= 4u64 && is_upper_snake_const(name) && !name.starts_with("_") {
+                let ok = for k in 0u64..name.len() {
+                    if !is_ident_byte(name.byte(k)) { break false }
+                } else {
+                    true
+                }
+                if ok {
+                    return .Some(("const", move name))
+                }
             }
         }
     }
@@ -2207,12 +2355,173 @@ fn short_symbol_name(display_name: str) -> str {
     display_name.clone()
 }
 
-pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
+fn strip_inline_fn_body(sig: str, skind: str) -> str {
+    if skind != "fn" && skind != "func" && skind != "function" {
+        return sig.clone()
+    }
+    // Find opening `{` that starts the function body (skipping `needs { ... }` and `fails { ... }` in Blood!)
+    let n = sig.len()
+    let i: u64 = 0u64
+    let paren_depth: i64 = 0
+    while i < n {
+        let b = sig.byte(i)
+        if b == 40u8 { paren_depth = paren_depth + 1 }
+        else if b == 41u8 && paren_depth > 0 { paren_depth = paren_depth - 1 }
+        else if b == 123u8 && paren_depth == 0 {
+            // Check if preceded by `needs` or `fails`
+            let head_v: view str = sig[0u64..i]
+            let ht = head_v.trim()
+            if ht.ends_with("needs") || ht.ends_with("fails") {
+                // Skip past matching `}`
+                while i < n && sig.byte(i) != 125u8 { i = i + 1u64 }
+            } else {
+                return ht.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    sig.clone()
+}
+
+priv fn collect_multiline_sig_and_fields(
+    lines: Vec<str>,
+    idx: u64,
+    skind: str,
+    is_blood: bool,
+    is_py: bool,
+) -> (str, str) {
+    let trimmed = lines[idx].trim()
+    let sig_acc = trimmed.clone()
+    let extra_doc = ""
+    let n = lines.len()
+
+    // 1. Multi-line Blood/Rust/C function signatures (`fn foo(\n a: T,\n) -> R {`)
+    if (skind == "fn" || skind == "func" || skind == "function") && !trimmed.contains("{") {
+        let end_l = if idx + 8u64 < n { idx + 8u64 } else { n }
+        for j in (idx + 1u64)..end_l {
+            let lt = lines[j].trim()
+            if lt.is_empty() || lt.starts_with("//") { break }
+            sig_acc.push(" ")
+            sig_acc.push(lt)
+            if lt.contains("{") || lt.ends_with(";") { break }
+            if sig_acc.len() > 280u64 { break }
+        }
+    }
+    let clean_sig = clean_one_line(strip_inline_fn_body(sig_acc, skind), 220u64)
+
+    // 2. For `const`: preserve RHS literal up to 400 bytes + numeric unit aliases (`32 mib`)
+    if skind == "const" {
+        let rhs_acc = trimmed.clone()
+        if !trimmed.contains("\"\"\"") && trimmed.ends_with("=") && idx + 1u64 < n {
+            rhs_acc.push(" ")
+            rhs_acc.push(lines[idx + 1u64].trim())
+        }
+        let unit_alias = numeric_unit_aliases(rhs_acc)
+        if !unit_alias.is_empty() {
+            extra_doc = unit_alias
+        }
+        return (clean_one_line(rhs_acc, 320u64), extra_doc)
+    }
+
+    // 3. For Blood/Rust/Go/TS `struct` / `enum`: capture field/variant names + `///` field doc comments!
+    if (is_blood || skind == "struct" || skind == "enum") && (skind == "struct" || skind == "enum") && trimmed.contains("{") && !trimmed.contains("}") {
+        let end_s = if idx + 28u64 < n { idx + 28u64 } else { n }
+        let fparts: Vec<str> = []
+        for j in (idx + 1u64)..end_s {
+            let lt = lines[j].trim()
+            if lt == "}" || lt.starts_with("}") { break }
+            if lt.starts_with("///") {
+                let d: view str = lt[3u64..lt.len()]
+                let dt = d.trim()
+                if !dt.is_empty() && extra_doc.len() < 280u64 {
+                    if !extra_doc.is_empty() { extra_doc.push(" ") }
+                    extra_doc.push(dt)
+                }
+            } else if !lt.is_empty() && !lt.starts_with("//") && fparts.len() < 16u64 {
+                fparts.push(clean_one_line(lt, 48u64))
+            }
+        }
+        if !fparts.is_empty() {
+            let fj = std.text.join(fparts, " ")
+            if extra_doc.is_empty() { extra_doc = fj } else { extra_doc.push(" $fj") }
+        }
+    }
+
+    // 4. For Python `def` / `class`: capture immediate `"""..."""` or `'''...'''` docstring!
+    if is_py && idx + 1u64 < n {
+        let j = idx + 1u64
+        while j < n && j < idx + 4u64 && lines[j].trim().is_empty() { j = j + 1u64 }
+        if j < n {
+            let lt = lines[j].trim()
+            if lt.starts_with("\"\"\"") || lt.starts_with("'''") {
+                let q = if lt.starts_with("\"\"\"") { "\"\"\"" } else { "'''" }
+                let rest_v: view str = lt[3u64..lt.len()]
+                let rest = rest_v.trim()
+                if (try rest.find(q)) is .Ok(eq) {
+                    let inner: view str = rest[0u64..eq]
+                    extra_doc = clean_one_line(inner.trim(), 280u64)
+                } else {
+                    let dacc = rest.clone()
+                    let end_d = if j + 6u64 < n { j + 6u64 } else { n }
+                    for k in (j + 1u64)..end_d {
+                        let kt = lines[k].trim()
+                        if (try kt.find(q)) is .Ok(eq) {
+                            let inner: view str = kt[0u64..eq]
+                            if !inner.trim().is_empty() { dacc.push(" ${inner.trim()}") }
+                            break
+                        }
+                        if !kt.is_empty() { dacc.push(" $kt") }
+                    }
+                    extra_doc = clean_one_line(dacc, 280u64)
+                }
+            }
+        }
+    }
+    (clean_sig, extra_doc)
+}
+
+fn find_symbol_body_end(lines: Vec<str>, idx: u64, is_py: bool) -> u64 {
+    let n = lines.len()
+    let lim = if idx + 90u64 < n { idx + 90u64 } else { n }
+    if is_py {
+        let base_indent: u64 = 0u64
+        let l0 = lines[idx]
+        while base_indent < l0.len() && (l0.byte(base_indent) == 32u8 || l0.byte(base_indent) == 9u8) {
+            base_indent = base_indent + 1u64
+        }
+        for j in (idx + 1u64)..lim {
+            let lj = lines[j]
+            let lt = lj.trim()
+            if lt.is_empty() || lt.starts_with("#") { continue }
+            let ind: u64 = 0u64
+            while ind < lj.len() && (lj.byte(ind) == 32u8 || lj.byte(ind) == 9u8) {
+                ind = ind + 1u64
+            }
+            if ind <= base_indent { return j }
+        }
+        return lim
+    }
+    for j in (idx + 1u64)..lim {
+        let lj = lines[j]
+        if !lj.is_empty() && lj.byte(0u64) == 125u8 { // top-level `}`
+            return j + 1u64
+        }
+    }
+    lim
+}
+
+pub fn parse_code_symbols(
+    src: SourceFile,
+    text: str,
+    shebang_lang: str = "",
+    include_extras: bool = false,
+) -> Vec<PendingItem> {
     let repo_name = src.repo_name
     let rel_path = src.rel_path
     let source_path = src.source_path
     let out: Vec<PendingItem> = []
-    let is_py = rel_path.ends_with(".py")
+    let is_py = rel_path.ends_with(".py") || shebang_lang == "py"
+    let is_sh = is_shell_file(rel_path) || shebang_lang == "sh"
     let is_blood = rel_path.ends_with(".blood")
     let is_c = is_c_header_or_source(rel_path)
     let is_cpp = is_cpp_file(rel_path)
@@ -2220,57 +2529,98 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
     let is_go = rel_path.ends_with(".go")
     let is_c_like = is_c || is_cpp || is_rs || is_go
     let is_test = is_test_path(rel_path)
+    let file_stem = strip_extension(path_basename(rel_path))
     let lines = text.lines()
-    let prev_doc = ""
+    let prev_doc_lines: Vec<str> = []
     let current_class = ""
     let in_block_comment = false
 
+    // Extensionless shebang CLI scripts get a synthetic line-1 CLI entrypoint symbol for their basename
+    if include_extras && !shebang_lang.is_empty() {
+        let base = path_basename(rel_path)
+        let first_doc = ""
+        for li in 1u64..(if lines.len() < 15u64 { lines.len() } else { 15u64 }) {
+            let lt = lines[li].trim()
+            if lt.starts_with("#") {
+                let cv: view str = lt[1u64..lt.len()]
+                if first_doc.len() < 240u64 {
+                    if !first_doc.is_empty() { first_doc.push(" ") }
+                    first_doc.push(cv.trim())
+                }
+            } else if lt.starts_with("\"\"\"") {
+                let cv = lt[3u64..lt.len()].clone()
+                if !cv.trim().is_empty() { first_doc.push(cv.replace("\"\"\"", "").trim()) }
+            }
+        }
+        let sum = if first_doc.is_empty() { "executable $shebang_lang CLI script $rel_path" } else { clean_one_line(first_doc, 320u64) }
+        out.push(PendingItem {
+            kind: "symbol",
+            kind_code: KIND_SYMBOL,
+            ref_id: base.clone(),
+            ref_key: to_lower_ascii(base),
+            repo: repo_name.clone(),
+            title: "cli $base",
+            summary: sum.clone(),
+            path: rel_path.clone(),
+            line: 1,
+            status: "symbol",
+            source_path: source_path.clone(),
+            extra: if is_test { "test|cli" } else { "pub|cli" },
+            title_text: "$base $rel_path",
+            ref_text: "$base $rel_path",
+            body_text: "$base command cli script $sum $rel_path",
+        })
+    }
+
     for idx in 0u64..lines.len() {
         let line = lines[idx]
-        // Guard against minified JS/code blobs with giant lines
         if line.len() > 4096u64 {
-            prev_doc = ""
+            prev_doc_lines = []
             continue
         }
         let trimmed = line.trim()
         if trimmed.is_empty() {
-            prev_doc = ""
+            prev_doc_lines = []
             continue
         }
-        // Track /* ... */ multiline block comments in C/C++/Rust/Go so comment prose never spawns fake symbols
         if is_c_like {
             if in_block_comment {
-                if trimmed.contains("*/") {
-                    in_block_comment = false
-                }
+                if trimmed.contains("*/") { in_block_comment = false }
                 continue
             }
             if trimmed.starts_with("/*") {
-                if !trimmed.contains("*/") {
-                    in_block_comment = true
-                }
+                if !trimmed.contains("*/") { in_block_comment = true }
                 continue
             }
         }
-        // Capture immediately preceding doc comment
+        // Accumulate FULL contiguous multi-line doc comments (up to 16 lines)
         if trimmed.starts_with("///") {
             let d: view str = trimmed[3u64..trimmed.len()]
-            prev_doc = clean_one_line(d, 160u64)
+            let dt = d.trim()
+            if !dt.is_empty() && prev_doc_lines.len() < 16u64 { prev_doc_lines.push(move dt) }
             continue
         }
-        if is_py && trimmed.starts_with("#") {
-            let d: view str = trimmed[1u64..trimmed.len()]
-            prev_doc = clean_one_line(d, 160u64)
+        if (is_py || is_sh) && trimmed.starts_with("#") {
+            if !trimmed.starts_with("#!") {
+                let d: view str = trimmed[1u64..trimmed.len()]
+                let dt = d.trim()
+                if !dt.is_empty() && prev_doc_lines.len() < 16u64 { prev_doc_lines.push(move dt) }
+            }
             continue
         }
-        if !is_py && trimmed.starts_with("//") {
+        if !is_py && !is_sh && trimmed.starts_with("//") {
             let d: view str = trimmed[2u64..trimmed.len()]
-            prev_doc = clean_one_line(d, 160u64)
+            let dt = d.trim()
+            if !dt.is_empty() && prev_doc_lines.len() < 16u64 { prev_doc_lines.push(move dt) }
+            continue
+        }
+        // Preserve preceding doc comments across `@derive(...)` / `@inline` / `@decorator` attributes!
+        if trimmed.starts_with("@") || trimmed.starts_with("#[") {
             continue
         }
 
+        let vis = ""
         let sym: Option<(str, str)> = if is_py {
-            // Track top-level Python class for method context
             if line.byte(0u64) != 32u8 && line.byte(0u64) != 9u8 {
                 if trimmed.starts_with("class ") {
                     current_class = parse_ident_at(trimmed, 6u64)
@@ -2278,21 +2628,34 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
                     current_class = ""
                 }
             }
-            extract_python_symbol(trimmed)
+            match extract_python_symbol(trimmed) {
+                .Some(p) => .Some(p),
+                .None => if include_extras { extract_python_const(line, trimmed) } else { .None },
+            }
+        } else if is_sh {
+            extract_shell_symbol(trimmed)
         } else if is_blood {
-            extract_blood_symbol(trimmed)
+            match extract_blood_symbol_vis(line, trimmed) {
+                .Some((sk, nm, v)) => {
+                    vis = v
+                    .Some((sk, nm))
+                }
+                .None => .None,
+            }
         } else if is_c || is_cpp {
             extract_c_cpp_symbol(line, trimmed, is_cpp)
         } else if is_rs {
+            if trimmed.starts_with("pub ") { vis = "pub" }
             extract_rust_symbol(trimmed)
         } else if is_go {
             extract_go_symbol(trimmed)
         } else {
+            if trimmed.starts_with("export ") { vis = "pub" }
             extract_ts_symbol(trimmed)
         }
 
         if sym is .Some((skind, raw_name)) {
-            let display_name = if is_py && !current_class.is_empty() && skind != "class"
+            let display_name = if is_py && !current_class.is_empty() && skind != "class" && skind != "const"
                 && (line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8)
             {
                 "$current_class.$raw_name"
@@ -2300,17 +2663,46 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
                 raw_name.clone()
             }
             let sname = short_symbol_name(display_name)
-            let sig = clean_one_line(trimmed, 160u64)
-            let summary = if prev_doc.is_empty() {
-                sig.clone()
+            let prev_doc = if prev_doc_lines.is_empty() {
+                ""
             } else {
-                clean_one_line("$sig — $prev_doc", 220u64)
+                clean_one_line(std.text.join(prev_doc_lines, " "), 520u64)
             }
-            let extra = if is_test { "test|$skind" } else { skind.clone() }
+            let (sig, extra_doc) = collect_multiline_sig_and_fields(lines, idx, skind, is_blood, is_py)
+            let full_doc = if prev_doc.is_empty() {
+                extra_doc.clone()
+            } else if extra_doc.is_empty() {
+                prev_doc.clone()
+            } else {
+                "$prev_doc $extra_doc"
+            }
+            let summary = if full_doc.is_empty() {
+                clean_one_line(sig, 360u64)
+            } else {
+                clean_one_line("$sig — $full_doc", 360u64)
+            }
+            let sidecar = if include_extras && (skind == "fn" || skind == "def" || skind == "async def" || skind == "func" || skind == "function") {
+                let body_end = find_symbol_body_end(lines, idx, is_py)
+                extract_body_sidecar_tokens(lines, idx, body_end, is_c || is_cpp)
+            } else {
+                ""
+            }
+            let extra = if is_test {
+                "test|$skind"
+            } else if !vis.is_empty() {
+                "$vis|$skind"
+            } else {
+                skind.clone()
+            }
             let ref_text = if is_test {
                 display_name.clone()
             } else {
                 "$display_name $sname"
+            }
+            let body_text = if sidecar.is_empty() {
+                "$sig $full_doc $rel_path $file_stem"
+            } else {
+                "$sig $full_doc $sidecar $rel_path $file_stem"
             }
             out.push(PendingItem {
                 kind: "symbol",
@@ -2319,7 +2711,7 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
                 ref_key: to_lower_ascii(sname),
                 repo: repo_name.clone(),
                 title: "$skind $display_name",
-                summary: summary.clone(),
+                summary,
                 path: rel_path.clone(),
                 line: (idx + 1u64).to_i64(),
                 status: "symbol",
@@ -2327,11 +2719,23 @@ pub fn parse_code_symbols(src: SourceFile, text: str) -> Vec<PendingItem> {
                 extra,
                 title_text: "$display_name $sname",
                 ref_text,
-                body_text: "$sig $prev_doc $rel_path",
+                body_text,
             })
-            prev_doc = ""
+            prev_doc_lines = []
         } else {
-            prev_doc = ""
+            prev_doc_lines = []
+        }
+    }
+
+    if include_extras {
+        if extract_module_doc_item(src, lines, is_py, is_sh) is .Some(mdoc) {
+            out.push(move mdoc)
+        }
+        if is_blood {
+            let emb = extract_embedded_python_symbols(src, lines, is_test)
+            for ep in move emb {
+                out.push(move ep)
+            }
         }
     }
     out
@@ -4152,6 +4556,7 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
                             let plan = plan_from_status(repo, resolved_db, name, meta_map, opts.full, statuses[at])
                             if !plan.incremental { scoped = false }
                             keys.push("git:$repo")
+                            keys.push("profile:$repo")
                             for fp in plan.paths { keys.push(fp.clone()) }
                             plans.insert(repo.clone(), move plan)
                         }
@@ -4208,6 +4613,75 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
         }
     }
     .None
+}
+
+priv fn parse_repo_file_items(sf: SourceFile, txt: str) -> (Vec<PendingItem>, Vec<PendingSignal>) needs { std.sys.Fs } {
+    let base_f = path_basename(sf.source_path)
+    let syms = if is_repo_doc_file(sf.rel_path) {
+        parse_repo_doc_markdown(sf, txt)
+    } else if is_code_file(base_f) {
+        parse_code_symbols(sf, txt, "", true)
+    } else if is_config_file(base_f) {
+        parse_config_doc(sf, txt)
+    } else {
+        let sh_lang = detect_shebang_lang(sf.source_path)
+        if !sh_lang.is_empty() {
+            parse_code_symbols(sf, txt, sh_lang, true)
+        } else {
+            []
+        }
+    }
+    let sf2 = SourceFile { repo_name: sf.repo_name.clone(), rel_path: sf.rel_path.clone(), source_path: sf.source_path.clone() }
+    let flag_sigs = if is_repo_doc_file(sf2.rel_path) { [] } else { extract_flag_off_signals(sf2, txt) }
+    (syms, flag_sigs)
+}
+
+priv fn flush_index_chunk_if_needed(
+    db_path: str,
+    need_schema_init: bool,
+    is_cold_db: bool,
+    existing_sources: Map<str, SourceMeta>,
+    mut db_opt: Option<bsqlite.Database>,
+    mut deferred_indexes: bool,
+    mut updates: Vec<FileUpdate>,
+    mut pending_items_cnt: u64,
+    mut items_added: u64,
+    mut chunks_flushed: u64,
+    mut delta: CorpusDelta,
+) needs { std.sys.Fs } fails { BrainError } {
+    if pending_items_cnt < 8_000u64 && updates.len() < 500u64 {
+        return
+    }
+    let db = match move db_opt {
+        .Some(d) => d,
+        .None => match try open_and_prepare_rw(db_path, need_schema_init, is_cold_db) {
+            .Ok((d, di)) => {
+                deferred_indexes = di
+                d
+            }
+            .Err(e) => {
+                db_opt = .None
+                fail e
+            }
+        }
+    }
+    let batch = move updates
+    updates = []
+    pending_items_cnt = 0u64
+    let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
+        .Ok(n) => n,
+        .Err(e) => {
+            db.close()
+            db_opt = .None
+            fail BrainError.Db(e)
+        }
+    }
+    items_added = items_added + flushed
+    chunks_flushed = chunks_flushed + 1u64
+    if chunks_flushed % 4u64 == 0u64 {
+        let _ = passive_wal_checkpoint(mut db)
+    }
+    db_opt = .Some(move db)
 }
 
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -4275,6 +4749,10 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             if (meta_map.get_view("repo_name:$repo") ?? "") != repo_name {
                 meta_updates.push(("repo_name:$repo", repo_name.clone()))
             }
+            let profile_files_snapshot: Vec<str> = []
+            for fp in code_files {
+                profile_files_snapshot.push(fp.clone())
+            }
             for fp in move code_files {
                 files_scanned = files_scanned + 1u64
                 let st = match try std.sys.Fs.stat(fp) {
@@ -4293,14 +4771,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
                     seen_paths.insert(fp.clone())
                     let rel = rel_path_of(repo, fp)
-                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                    let syms = if is_code_file(path_basename(fp)) {
-                        parse_code_symbols(sf, txt)
-                    } else {
-                        []
-                    }
-                    let sf2 = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
-                    let flag_sigs = extract_flag_off_signals(sf2, txt)
+                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
+                    let (syms, flag_sigs) = parse_repo_file_items(sf, txt)
                     pending_items_cnt = pending_items_cnt + syms.len()
                     updates.push(FileUpdate {
                         source_path: fp,
@@ -4313,36 +4785,35 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         signals: flag_sigs,
                     })
                     files_indexed = files_indexed + 1u64
-
-                    // Flush bounded chunk directly to SQLite so RSS stays lean!
-                    if pending_items_cnt >= 8_000u64 || updates.len() >= 500u64 {
-                        let db = match move db_opt {
-                            .Some(d) => d,
-                            .None => {
-                                let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
-                                deferred_indexes = di
-                                d
-                            }
-                        }
-                        let batch = move updates
-                        updates = []
-                        pending_items_cnt = 0u64
-                        let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
-                            .Ok(n) => n,
-                            .Err(e) => {
-                                db.close()
-                                fail BrainError.Db(e)
-                            }
-                        }
-                        items_added = items_added + flushed
-                        chunks_flushed = chunks_flushed + 1u64
-                        if chunks_flushed % 4u64 == 0u64 {
-                            let _ = passive_wal_checkpoint(mut db)
-                        }
-                        db_opt = .Some(move db)
+                    if (try flush_index_chunk_if_needed(
+                        opts.db_path, need_schema_init, is_cold_db, existing_sources,
+                        mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
+                        mut items_added, mut chunks_flushed, mut delta,
+                    )) is .Err(e) {
+                        close_db_opt(move db_opt)
+                        fail e
                     }
                 } else {
                     files_skipped = files_skipped + 1u64
+                }
+            }
+
+            // Synthetic `repo_profile` item summarizing manifests + language ratios (never bumps files_scanned/files_indexed!)
+            let profile_key = "profile:$repo"
+            seen_paths.insert(profile_key.clone())
+            if !plan.incremental && (force || !existing_sources.contains(profile_key)) {
+                if build_repo_profile_item(repo, repo_name, profile_files_snapshot) is .Some(prof_item) {
+                    pending_items_cnt = pending_items_cnt + 1u64
+                    updates.push(FileUpdate {
+                        source_path: profile_key,
+                        root: root_key.clone(),
+                        kind: "profile",
+                        mtime_ns: 0,
+                        size: 1,
+                        append_only: false,
+                        items: [prof_item],
+                        signals: [],
+                    })
                 }
             }
         }
@@ -4400,8 +4871,8 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             }
             argv.push("--reverse")
             argv.push("--no-renames")
-            argv.push("--name-only")
-            argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
+            argv.push("--name-status")
+            argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s%n===BBRAIN_BODY===%n%b%n===BBRAIN_FILES===")
 
             let cmd = std.sys.argv_command(argv)
             cmd.stdout = std.sys.Stream.Capture
@@ -4477,32 +4948,13 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                         })
                         chunk_items = []
                         chunk_sigs = []
-
-                        if pending_items_cnt >= 8_000u64 || updates.len() >= 500u64 {
-                            let db = match move db_opt {
-                                .Some(d) => d,
-                                .None => {
-                                    let (d, di) = open_and_prepare_rw(opts.db_path, need_schema_init, is_cold_db)?
-                                    deferred_indexes = di
-                                    d
-                                }
-                            }
-                            let batch = move updates
-                            updates = []
-                            pending_items_cnt = 0u64
-                            let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
-                                .Ok(n) => n,
-                                .Err(e) => {
-                                    db.close()
-                                    fail BrainError.Db(e)
-                                }
-                            }
-                            items_added = items_added + flushed
-                            chunks_flushed = chunks_flushed + 1u64
-                            if chunks_flushed % 4u64 == 0u64 {
-                                let _ = passive_wal_checkpoint(mut db)
-                            }
-                            db_opt = .Some(move db)
+                        if (try flush_index_chunk_if_needed(
+                            opts.db_path, need_schema_init, is_cold_db, existing_sources,
+                            mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
+                            mut items_added, mut chunks_flushed, mut delta,
+                        )) is .Err(e) {
+                            close_db_opt(move db_opt)
+                            fail e
                         }
                     }
                 }
@@ -4663,7 +5115,12 @@ fn parse_single_watched_file(spec: WatchFileSpec) -> Option<FileUpdate> needs { 
     let rel = if spec.full_path == spec.root_dir { base.clone() } else { rel_path_of(spec.root_dir, spec.full_path) }
 
     if spec.category == "code" {
-        if !is_code_file(base) && !is_config_file(base) {
+        let sh_lang = if !is_code_file(base) && !is_config_file(base) && !is_repo_doc_file(rel) {
+            detect_shebang_lang(spec.full_path)
+        } else {
+            ""
+        }
+        if !is_code_file(base) && !is_config_file(base) && !is_repo_doc_file(rel) && sh_lang.is_empty() {
             return .None
         }
         let txt = match read_text_bounded(spec.full_path, 1_048_576u64) {
@@ -4671,9 +5128,17 @@ fn parse_single_watched_file(spec: WatchFileSpec) -> Option<FileUpdate> needs { 
             .None => return .None,
         }
         let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
-        let syms = if is_code_file(base) { parse_code_symbols(sf, txt) } else { [] }
-        let sf2 = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel, source_path: spec.full_path.clone() }
-        let flag_sigs = extract_flag_off_signals(sf2, txt)
+        let syms = if is_repo_doc_file(rel) {
+            parse_repo_doc_markdown(sf, txt)
+        } else if is_code_file(base) {
+            parse_code_symbols(sf, txt, "", true)
+        } else if is_config_file(base) {
+            parse_config_doc(sf, txt)
+        } else {
+            parse_code_symbols(sf, txt, sh_lang, true)
+        }
+        let sf2 = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
+        let flag_sigs = if is_repo_doc_file(rel) { [] } else { extract_flag_off_signals(sf2, txt) }
         return .Some(FileUpdate {
             source_path: spec.full_path.clone(),
             root: spec.root_key.clone(),
@@ -4864,8 +5329,8 @@ pub fn apply_watch_incremental_update(
                 }
                 argv.push("--reverse")
                 argv.push("--no-renames")
-                argv.push("--name-only")
-                argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s")
+                argv.push("--name-status")
+                argv.push("--pretty=format:===BBRAIN_COMMIT===%n%H%x09%h%x09%cs%x09%s%n===BBRAIN_BODY===%n%b%n===BBRAIN_FILES===")
                 let cmd = std.sys.argv_command(argv)
                 cmd.stdout = std.sys.Stream.Capture
                 let run_opt: Option<std.sys.Output> = try {
