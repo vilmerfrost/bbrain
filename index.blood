@@ -16,6 +16,8 @@ pub const FIELD_REF: i64 = 4
 pub struct IndexOptions {
     pub db_path: str,
     pub repos: Vec<str>,
+    /// Only the implicit cache follows the most recently indexed checkout.
+    pub shared_default: bool = false,
     pub full: bool = false,
     pub repo_names: Map<str, str> = Map.new(),
     pub todos_dirs: Vec<str>,
@@ -921,7 +923,10 @@ pub fn contains_secret_material(text: str) -> bool {
         return true
     }
     // Check `sk-` followed by >= 12 alnum chars (OpenAI/Stripe/etc. keys)
-    if (try text.find("sk-")) is .Ok(pos) {
+    let from: u64 = 0u64
+    while (try text.find_from("sk-", from)) is .Ok(pos) {
+        from = pos + 3u64
+        if pos > 0u64 && is_ascii_alnum(text.byte(pos - 1u64)) { continue }
         let j = pos + 3u64
         let alnum_run: u64 = 0u64
         while j < text.len() && (is_ascii_alnum(text.byte(j)) || text.byte(j) == 45u8 || text.byte(j) == 95u8) {
@@ -936,6 +941,8 @@ pub fn contains_secret_material(text: str) -> bool {
     if low.contains("bearer ")
         || low.contains("password=")
         || low.contains("password:")
+        || low.contains("api_key:")
+        || low.contains("apikey:")
         || low.contains("api_key=")
         || low.contains("apikey=")
         || low.contains("secret_key=")
@@ -984,6 +991,7 @@ fn match_secret_prefix_at(text: str, pos: u64) -> Option<u64> {
     for pair in prefixes {
         let (pref, min_tail) = pair
         let plen = pref.len()
+        if pref == "sk-" && pos > 0u64 && is_ascii_alnum(text.byte(pos - 1u64)) { continue }
         if rem >= plen + min_tail && bytes_match_at(text, pos, pref) {
             let j = pos + plen
             let tail_len: u64 = 0u64
@@ -1291,7 +1299,12 @@ fn read_git_head_fast(repo: str) -> Option<str> needs { std.sys.Fs } {
     if head_txt.starts_with("ref:") {
         let ref_slice: view str = head_txt[4u64..head_txt.len()]
         let ref_name = ref_slice.trim()
-        let ref_path = std.path.join(git_dir, ref_name)
+        let common = git_dir.clone()
+        if read_text_opt(std.path.join(git_dir, "commondir")) is .Some(raw) {
+            let c = raw.trim()
+            common = if c.starts_with("/") { c } else { std.path.join(git_dir, c) }
+        }
+        let ref_path = std.path.join(common, ref_name)
         if read_text_opt(ref_path) is .Some(sha) {
             let trimmed = sha.trim()
             if trimmed.len() >= 12u64 {
@@ -1299,7 +1312,7 @@ fn read_git_head_fast(repo: str) -> Option<str> needs { std.sys.Fs } {
             }
         }
         // Check packed-refs
-        let packed_path = std.path.join(git_dir, "packed-refs")
+        let packed_path = std.path.join(common, "packed-refs")
         if read_text_opt(packed_path) is .Some(packed) {
             for ln in packed.lines() {
                 if !ln.starts_with("#") && !ln.starts_with("^") {
@@ -1885,7 +1898,21 @@ fn scan_code_files_bounded(root: str, dir: str, depth: u64, mut out: Vec<str>) n
     }
 }
 
-fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+fn scan_code_files(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    if git_text(["git", "-C", root.clone(), "ls-files", "-co", "--exclude-standard", "-z"]) is .Some(paths) {
+        for rel in paths.split("\x00") {
+            if rel.is_empty() { continue }
+            let base = path_basename(rel)
+            let known = is_code_file(base) || is_config_file(base) || is_repo_doc_file(rel)
+            if !known && base.contains(".") { continue }
+            if !safe_changed_file(root, rel) { continue }
+            let file = std.path.join(root, rel)
+            if (try std.sys.Fs.lstat(file)) is .Ok(st) && st.kind is .File {
+                if known || !detect_shebang_lang(file).is_empty() { out.push(move file) }
+            }
+        }
+        return
+    }
     scan_code_files_bounded(root, dir, 0u64, mut out)
 }
 
@@ -2685,7 +2712,6 @@ pub fn parse_code_symbols(
     let is_cpp = is_cpp_file(rel_path)
     let is_rs = rel_path.ends_with(".rs")
     let is_go = rel_path.ends_with(".go")
-    let is_c_like = is_c || is_cpp || is_rs || is_go
     let is_test = is_test_path(rel_path)
     let file_stem = strip_extension(path_basename(rel_path))
     let lines = text.lines()
@@ -2725,19 +2751,21 @@ pub fn parse_code_symbols(
             continue
         }
         let trimmed = line.trim()
+        if !is_py && !is_sh && !is_blood && (in_block_comment || trimmed.starts_with("/*")) {
+            if !in_block_comment { prev_doc_lines = [] }
+            let end = trimmed.find("*/") ?? trimmed.len()
+            let start: u64 = 0u64
+            while start < end && (trimmed.byte(start) == 47u8 || trimmed.byte(start) == 42u8) { start = start + 1u64 }
+            let doc = trimmed[start..end].trim()
+            if !doc.is_empty() && prev_doc_lines.len() < 16u64 { prev_doc_lines.push(move doc) }
+            in_block_comment = end == trimmed.len()
+            if in_block_comment { continue }
+            trimmed = trimmed[(end + 2u64)..trimmed.len()].trim()
+            if trimmed.is_empty() { continue }
+        }
         if trimmed.is_empty() {
             prev_doc_lines = []
             continue
-        }
-        if is_c_like {
-            if in_block_comment {
-                if trimmed.contains("*/") { in_block_comment = false }
-                continue
-            }
-            if trimmed.starts_with("/*") {
-                if !trimmed.contains("*/") { in_block_comment = true }
-                continue
-            }
         }
         // Accumulate FULL contiguous multi-line doc comments (up to 16 lines)
         if trimmed.starts_with("///") {
@@ -4235,16 +4263,32 @@ fn count_query_u64(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs
     0u64
 }
 
+// Cold chunks commit only to a private file. Warm chunks share a transaction
+// with their counts and watermarks. Closing on any error rolls it back.
+@inline
+priv fn index_transaction(mut db: bsqlite.Database, cold: bool, finish: bool,
+    body: |mut bsqlite.Database| -> u64 fails E) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if !db.is_in_transaction() { let _ = db.exec("BEGIN IMMEDIATE")? }
+    let result = body(mut db)?
+    if cold || finish { let _ = db.exec("COMMIT")? }
+    result
+}
+
+fn source_count(mut db: bsqlite.Database, path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT doc_count FROM sources WHERE path = ?", [bsqlite.OwnedVal.text(path)])?
+    if rows.cell(0u64, 0u64) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
 fn write_updates_chunk(
     mut db: bsqlite.Database,
     move batch: Vec<FileUpdate>,
-    existing_sources: Map<str, SourceMeta>,
+    cold: bool,
     mut delta: CorpusDelta,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     if batch.is_empty() {
         return 0u64
     }
-    db.transaction_immediate(|mut d| {
+    index_transaction(mut db, cold, false, |mut d| {
         let st_item = d.prepare(
             "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )?
@@ -4282,7 +4326,9 @@ fn write_updates_chunk(
         let added_local: u64 = 0u64
         let write_res = try {
             for u in move batch {
-                if !u.append_only && existing_sources.contains(u.source_path) {
+                if u.append_only {
+                    if source_count(mut d, u.source_path)? != u.size - u.items.len().to_i64() { fail bsqlite.Error.Busy }
+                } else if !cold {
                     delete_source_items(mut d, u.source_path, mut delta)?
                 }
                 let doc_cnt = if u.append_only { u.size } else { u.items.len().to_i64() }
@@ -4586,20 +4632,10 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
 
 priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: bool, chunks_flushed: u64,
     move deferred_indexes: bool, move db_opt: Option<bsqlite.Database>, move updates: Vec<FileUpdate>,
-    existing_sources: Map<str, SourceMeta>, move meta_map: Map<str, str>, move meta_updates: Vec<(str, str)>,
+    started: u64, obsolete: Vec<str>, move meta_map: Map<str, str>, move meta_updates: Vec<(str, str)>,
     to_remove: Vec<str>, move delta: CorpusDelta, mut items_added: u64) -> Map<str, str> needs { std.sys.Fs } fails { BrainError } {
     // Stage 2: Flush any remaining buffered updates, apply removals/terms/meta, and build deferred cold indexes!
-    let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty()
-    let base_docs = meta_u64(meta_map, "total_docs")
-    let base_sum_dl = meta_u64(meta_map, "sum_dl")
-    let base_postings = meta_u64(meta_map, "count_postings")
-    let base_terms = meta_u64(meta_map, "count_terms")
-    let base_todos = meta_u64(meta_map, "count_todos")
-    let base_specs = meta_u64(meta_map, "count_specs")
-    let base_commits = meta_u64(meta_map, "count_commits")
-    let base_symbols = meta_u64(meta_map, "count_symbols")
-    let base_decisions = meta_u64(meta_map, "count_decisions")
-
+    let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty() || !obsolete.is_empty()
     let fresh_meta = move meta_map
     if did_mutate {
         let db = match move db_opt {
@@ -4615,7 +4651,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
         if !updates.is_empty() {
             let tail_batch = move updates
 
-            let flushed = match try write_updates_chunk(mut db, move tail_batch, existing_sources, mut delta) {
+            let flushed = match try write_updates_chunk(mut db, move tail_batch, is_cold_db, mut delta) {
                 .Ok(n) => n,
                 .Err(e) => fail BrainError.Db(e),
             }
@@ -4632,7 +4668,22 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
         }
 
         let fin_res = try {
-            db.transaction_immediate(|mut d| {
+            index_transaction(mut db, is_cold_db, true, |mut d| {
+                let base = load_meta_map(mut d)?
+                let base_docs = meta_u64(base, "total_docs")
+                let base_sum_dl = meta_u64(base, "sum_dl")
+                let base_postings = meta_u64(base, "count_postings")
+                let base_terms = meta_u64(base, "count_terms")
+                let base_todos = meta_u64(base, "count_todos")
+                let base_specs = meta_u64(base, "count_specs")
+                let base_commits = meta_u64(base, "count_commits")
+                let base_symbols = meta_u64(base, "count_symbols")
+                let base_decisions = meta_u64(base, "count_decisions")
+                for repo in obsolete {
+                    for key in ["git_head", "git_seq", "git_max", "repo_name", "last_indexed_sha"] {
+                        let _ = d.exec_params("DELETE FROM meta WHERE k = ?", [bsqlite.OwnedVal.text("$key:$repo")])?
+                    }
+                }
                 for rm_path in to_remove {
                     delete_source_tree(mut d, rm_path, mut delta)?
                 }
@@ -4692,8 +4743,12 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
                 let total_f = if src_rows.cell(0u64, 0u64) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0u64 }
                 set_meta(mut d, "count_files", "$total_f")?
-                if opts.now_s > 0u64 { set_meta(mut d, "indexed_at_s", "${opts.now_s}")? }
                 refresh_repo_bounds_meta(mut d)?
+                refresh_sha_label(mut d)?
+                if opts.now_s > 0u64 {
+                    let end_s = opts.now_s + (std.perf.now_ns() - started) / 1_000_000_000u64
+                    set_meta(mut d, "indexed_at_s", "$end_s")?
+                }
                 0u64
             })?
         }
@@ -4713,10 +4768,9 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
     fresh_meta
 }
 
-/// An unchanged index is fresh again, but one write per minute is enough. A failed write only leaves
-/// an age that is too high.
+/// Throttle no-op timestamp writes to one every fifteen minutes.
 priv fn stamp_index_time(opts: IndexOptions, mut meta_map: Map<str, str>) needs { std.sys.Fs } {
-    if opts.now_s < meta_u64(meta_map, "indexed_at_s") + 60u64 { return }
+    if opts.now_s < meta_u64(meta_map, "indexed_at_s") + 900u64 { return }
     if (try open_db_rw(opts.db_path)) is .Ok(db) {
         if (try set_meta(mut db, "indexed_at_s", "${opts.now_s}")) is .Ok(_) {
             meta_map.insert("indexed_at_s", "${opts.now_s}")
@@ -4860,7 +4914,6 @@ priv fn flush_index_chunk_if_needed(
     db_path: str,
     need_schema_init: bool,
     is_cold_db: bool,
-    existing_sources: Map<str, SourceMeta>,
     mut db_opt: Option<bsqlite.Database>,
     mut deferred_indexes: bool,
     mut updates: Vec<FileUpdate>,
@@ -4888,7 +4941,7 @@ priv fn flush_index_chunk_if_needed(
     let batch = move updates
     updates = []
     pending_items_cnt = 0u64
-    let flushed = match try write_updates_chunk(mut db, move batch, existing_sources, mut delta) {
+    let flushed = match try write_updates_chunk(mut db, move batch, is_cold_db, mut delta) {
         .Ok(n) => n,
         .Err(e) => {
             db.close()
@@ -4898,7 +4951,7 @@ priv fn flush_index_chunk_if_needed(
     }
     items_added = items_added + flushed
     chunks_flushed = chunks_flushed + 1u64
-    if chunks_flushed % 4u64 == 0u64 {
+    if is_cold_db && chunks_flushed % 4u64 == 0u64 {
         let _ = passive_wal_checkpoint(mut db)
     }
     db_opt = .Some(move db)
@@ -4916,21 +4969,83 @@ fn remove_db_sidecars_quiet(path: str) needs { std.sys.Fs } {
         remove_file_if_exists_quiet("$path$suffix")
     }
 }
-
-pub fn update_indexed_at_s(db_path: str, now_s: u64) needs { std.sys.Fs } {
-    if now_s == 0u64 { return }
-    if (try open_db_rw(db_path)) is .Ok(db) {
-        match try set_meta(mut db, "indexed_at_s", "$now_s") {
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
-        let _ = passive_wal_checkpoint(mut db)
-        db.close()
+// An inaccessible database is not permission to overwrite it.
+fn index_is_complete(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return false }
+    let db = match try open_db_ro(path) { .Ok(d) => d, .Err(_) => return true }
+    defer db.close()
+    match try db.query("SELECT v FROM meta WHERE k = 'schema_version'") {
+        .Ok(rows) => rows.len() > 0u64,
+        .Err(.NotFound) => false,
+        .Err(_) => true,
     }
 }
 
-fn db_roots_covered_by_opts(opts: IndexOptions) -> bool needs { std.sys.Fs } {
+fn writer_lock(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { BrainError } {
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail BrainError.Io(e) }
+    }
+    match try std.sys.Fs.lock_path(path) { .Ok(lock) => lock, .Err(e) => fail BrainError.Io(e) }
+}
+
+// Only numeric build names, while holding the same lock as the publisher.
+fn sweep_builds(path: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "."
+    let prefix = "${path_basename(path)}.tmp."
+    if (try std.sys.Fs.list(dir)) is .Ok(files) {
+        for f in files {
+            if !(f.kind is .File) || !f.name.starts_with(prefix) { continue }
+            let tail = f.name[prefix.len()..f.name.len()].clone()
+            let parts = tail.split("-")
+            if parts.len() > 2u64 || parts[0].is_empty() { continue }
+            if parts.len() == 2u64 && parts[1] != "wal" && parts[1] != "shm" && parts[1] != "journal" { continue }
+            let numeric = for b in std.bytes.of_str(parts[0]).view_of() {
+                if b < 48u8 || b > 57u8 { break false }
+            } else { true }
+            if numeric { remove_file_if_exists_quiet(std.path.join(dir, f.name)) }
+        }
+    }
+}
+
+fn obsolete_checkouts(opts: IndexOptions) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !opts.shared_default || opts.repos.is_empty() { return out }
+    let db = match try open_db_ro(opts.db_path) { .Ok(d) => d, .Err(_) => return out }
+    defer db.close()
+    let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => return out }
+    for k in meta.keys_view() {
+        let start = if k.starts_with("git_head:") { 9u64 } else if k.starts_with("repo_name:") { 10u64 } else { continue }
+        let old = k[start..k.len()].clone()
+        if opts.repos.contains(old) || out.contains(old) { continue }
+        let (_, prior) = resolve_repo_identity(old)
+        for repo in opts.repos {
+            let (_, current) = resolve_repo_identity(repo)
+            if prior == current || !(std.sys.Fs.exists(old) ?? true) { out.push(old.clone()); break }
+        }
+    }
+    out
+}
+
+fn refresh_sha_label(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let m = load_meta_map(mut db)?
+    let parts: Vec<str> = []
+    let single = "no-git"
+    for k in m.keys_view() {
+        if !k.starts_with("git_head:") { continue }
+        let head = m.get_view(k) ?? ""
+        if head.len() < 7u64 { continue }
+        let repo = k[9u64..k.len()].clone()
+        let name = m.get("repo_name:$repo") ?? path_basename(repo)
+        single = head[0u64..7u64].clone()
+        parts.push("$name@$single")
+    }
+    parts.sort()
+    set_meta(mut db, "as_of_sha", if parts.len() > 1u64 { std.text.join(parts, ",") } else { single })?
+}
+
+fn db_roots_covered_by_opts(opts: IndexOptions, obsolete: Vec<str>) -> bool needs { std.sys.Fs } {
     let target_roots: Set<str> = Set.new()
+    for old in obsolete { target_roots.insert("repo:$old"); target_roots.insert("git:$old") }
     for r in opts.repos { target_roots.insert("repo:${strip_trailing_slash(r)}") }
     for t in opts.todos_dirs { target_roots.insert("todos:${strip_trailing_slash(t)}") }
     for d in opts.decisions_paths { target_roots.insert("decisions:${strip_trailing_slash(d)}") }
@@ -4956,19 +5071,31 @@ fn db_roots_covered_by_opts(opts: IndexOptions) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Atomic temp-DB swap for `--full` rebuilds on existing DBs when all existing roots are being rebuilt:
-/// builds into `<db>.tmp.<ns>` as a cold DB (2-3x faster than in-place delete + reinsert),
-/// checkpoints to a standalone file, and atomically `rename()`s over `<db>`!
-/// When rebuilding a subset of repos in a multi-repo DB, updates in-place to preserve sibling roots.
+/// Serialize planning and publication across index and watch, including across renames.
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if opts.db_path.is_empty() || opts.db_path == ":memory:" { return run_index_inner(opts, [])? }
+    let lock = writer_lock(opts.db_path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    sweep_builds(opts.db_path)
+    let attempts = 0u64
+    while true {
+        match try publish_index(opts) {
+            .Ok(stats) => return stats.clone(),
+            .Err(.Db(.Busy)) => {
+                if attempts >= 4u64 { fail BrainError.Db(bsqlite.Error.Busy) }
+                attempts = attempts + 1u64
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail BrainError.Db(bsqlite.Error.Busy)
+}
+
+fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
-    if opts.full
-        && !opts.git_only
-        && !opts.db_path.is_empty()
-        && opts.db_path != ":memory:"
-        && (std.sys.Fs.exists(opts.db_path) ?? false)
-        && db_roots_covered_by_opts(opts)
-    {
+    let complete = index_is_complete(opts.db_path)
+    let obsolete = if complete { obsolete_checkouts(opts) } else { [] }
+    if !complete || (!opts.git_only && (opts.full || !obsolete.is_empty()) && db_roots_covered_by_opts(opts, obsolete)) {
         let tmp_db = "${opts.db_path}.tmp.${t0}"
         let tmp_opts = IndexOptions {
             db_path: tmp_db.clone(),
@@ -4981,10 +5108,10 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
             jsonl_paths: opts.jsonl_paths.clone(),
             jsonl_stdin_text: opts.jsonl_stdin_text.clone(),
             max_commits: opts.max_commits,
-            git_only: false,
+            git_only: opts.git_only,
             now_s: opts.now_s,
         }
-        let stats = match try run_index_inner(tmp_opts) {
+        let stats = match try run_index_inner(tmp_opts, []) {
             .Ok(s) => s,
             .Err(e) => {
                 remove_file_if_exists_quiet(tmp_db)
@@ -4992,13 +5119,15 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 fail e
             }
         }
-        // Flush tmp_db WAL cleanly before atomic rename so no stale WAL sidecars exist
-        if (try open_db_rw(tmp_db)) is .Ok(tdb) {
-            match try tdb.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;") {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-            tdb.close()
+        // Last close normally checkpoints. Never publish a file with unmerged pages.
+        errdefer {
+            remove_file_if_exists_quiet(tmp_db)
+            remove_db_sidecars_quiet(tmp_db)
+        }
+        if std.sys.Fs.exists("$tmp_db-wal") ?? false {
+            let tdb = match try open_db_rw(tmp_db) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+            defer tdb.close()
+            if (try tdb.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { fail BrainError.Db(e) }
         }
         remove_db_sidecars_quiet(tmp_db)
         remove_db_sidecars_quiet(opts.db_path)
@@ -5009,22 +5138,14 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
                 fail BrainError.Io(e)
             }
         }
-        // Restore WAL mode cleanly on the swapped DB for concurrent readers
-        if (try open_db_rw(opts.db_path)) is .Ok(ndb) {
-            match try ndb.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-            ndb.close()
-        }
         stats.db_path = opts.db_path.clone()
         stats.elapsed_ms = round_ms_f64(std.perf.now_ns() - t0)
         return stats
     }
-    run_index_inner(opts)?
+    run_index_inner(opts, obsolete)?
 }
 
-fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
     // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
@@ -5034,7 +5155,12 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
     let need_schema_init = true
 
     let plans: Map<str, Refresh> = Map.new()
-    if probe_index(opts, t0, mut existing_sources, mut meta_map, mut prior_reverts_by_src, mut need_schema_init, mut plans) is .Some(stats) { return stats }
+    if probe_index(opts, t0, mut existing_sources, mut meta_map, mut prior_reverts_by_src, mut need_schema_init, mut plans) is .Some(stats) && obsolete.is_empty() { return stats }
+    if !obsolete.is_empty() {
+        let db = match try open_db_ro(opts.db_path) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+        defer db.close()
+        if (try read_sources(mut db, "", mut existing_sources)) is .Err(e) { fail BrainError.Db(e) }
+    }
     let incremental = !opts.repos.is_empty() && !opts.full
     let changed: Set<str> = Set.new()
 
@@ -5062,7 +5188,10 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
     let pending_items_cnt: u64 = 0u64
     let chunks_flushed: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
-    let repo_as_of_parts: Vec<str> = []
+    for old in obsolete {
+        active_roots.insert("repo:$old")
+        active_roots.insert("git:$old")
+    }
 
     // 1A. Repos: code symbols + git history (supports repeatable `--repo` with exact repo tagging!)
     for raw_repo in opts.repos {
@@ -5126,7 +5255,7 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
                     })
                     files_indexed = files_indexed + 1u64
                     if (try flush_index_chunk_if_needed(
-                        opts.db_path, need_schema_init, is_cold_db, existing_sources,
+                        opts.db_path, need_schema_init, is_cold_db,
                         mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
                         mut items_added, mut chunks_flushed, mut delta,
                     )) is .Err(e) {
@@ -5188,17 +5317,6 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
 
         if skip_git {
             git_skipped = git_skipped + 1u64
-            if head_opt is .Some(h) {
-                let s7 = if h.len() >= 7u64 {
-                    let sub: view str = h[0u64..7u64]
-                    sub.to_owned()
-                } else { h }
-                if opts.repos.len() > 1u64 {
-                    repo_as_of_parts.push("$repo_name@$s7")
-                } else {
-                    repo_as_of_parts.push(s7)
-                }
-            }
         } else {
             let do_incremental = try_incremental && ((plan.incremental && (meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha))
             if !do_incremental { incremental = false }
@@ -5289,7 +5407,7 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
                         chunk_items = []
                         chunk_sigs = []
                         if (try flush_index_chunk_if_needed(
-                            opts.db_path, need_schema_init, is_cold_db, existing_sources,
+                            opts.db_path, need_schema_init, is_cold_db,
                             mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
                             mut items_added, mut chunks_flushed, mut delta,
                         )) is .Err(e) {
@@ -5318,17 +5436,6 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
                     .Some(h) => h,
                     .None => newest_sha,
                 }
-                let short_as_of = if new_head.len() >= 7u64 {
-                    let s7: view str = new_head[0u64..7u64]
-                    s7.to_owned()
-                } else {
-                    new_head.clone()
-                }
-                if opts.repos.len() > 1u64 {
-                    repo_as_of_parts.push("$repo_name@$short_as_of")
-                } else {
-                    repo_as_of_parts.push(short_as_of.clone())
-                }
                 let seq_str: str = ""
                 std.text.push_i64(mut seq_str, cur_seq)
                 meta_updates.push((meta_head_key, new_head))
@@ -5341,14 +5448,6 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
             }
         }
     }
-    if !repo_as_of_parts.is_empty() {
-        let combined_as_of = std.text.join(repo_as_of_parts, ",")
-        let prev_as_of = meta_map.get_view("as_of_sha") ?? ""
-        if combined_as_of != prev_as_of {
-            meta_updates.push(("as_of_sha", combined_as_of))
-        }
-    }
-
     let files_reindexed = files_indexed
     collect_documents(opts, existing_sources, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
 
@@ -5368,7 +5467,7 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
 
     // Identify removed files within active roots (skip code-file pruning during `--git-only`)
     let to_remove: Vec<str> = []
-    if !opts.git_only {
+    if !opts.git_only || !obsolete.is_empty() {
         let existing_keys = existing_sources.keys_view()
         for ek in existing_keys {
             if existing_sources.get_view(ek) is .Some(meta) {
@@ -5381,7 +5480,7 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
     files_removed = to_remove.len()
 
     let fresh_meta = finish_index(opts, need_schema_init, is_cold_db, chunks_flushed, deferred_indexes, move db_opt,
-        move updates, existing_sources, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
+        move updates, t0, obsolete, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
     let total_terms = meta_u64(fresh_meta, "count_terms")
@@ -5421,7 +5520,7 @@ fn run_index_inner(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys
     }
 }
 
-/// One changed or deleted file queued by `bbrain watch` for sub-20ms targeted incremental re-indexing.
+/// One changed or deleted file queued for incremental indexing.
 pub struct WatchFileSpec {
     pub full_path: str,
     pub root_key: str,
@@ -5601,6 +5700,27 @@ pub fn apply_watch_incremental_update(
     dirty_git_repos: Vec<str>,
     now_s: u64 = 0u64,
 ) -> WatchDeltaStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let lock = writer_lock(db_path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = open_watch_writer(db_path)?
+    defer db.close()
+    apply_watch_batch(mut db, specs, dirty_git_repos, now_s)?
+}
+
+fn open_watch_writer(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { BrainError } {
+    let db = match try open_db_rw(db_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    errdefer db.close()
+    if (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")) is .Err(e) {
+        fail BrainError.Db(e)
+    }
+    db
+}
+
+fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_git_repos: Vec<str>, now_s: u64)
+    -> WatchDeltaStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let updates: Vec<FileUpdate> = []
     let to_remove: Vec<str> = []
@@ -5614,7 +5734,9 @@ pub fn apply_watch_incremental_update(
             .Ok(st) => st.kind is .File,
             .Err(_) => false,
         }
-        if !exists {
+        let ignored = exists && sp.category == "code" && (std.sys.Fs.exists("${sp.root_dir}/.git") ?? false)
+            && git_text(["git", "-C", sp.root_dir.clone(), "check-ignore", "--", rel_path_of(sp.root_dir, sp.full_path)]).is_some()
+        if !exists || ignored {
             to_remove.push(sp.full_path.clone())
         } else if parse_single_watched_file(sp) is .Some(u) {
             updates.push(move u)
@@ -5623,17 +5745,6 @@ pub fn apply_watch_incremental_update(
 
     let git_updated: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
-    let db = match try open_db_rw(db_path) {
-        .Ok(d) => d,
-        .Err(e) => fail BrainError.Db(e),
-    }
-    defer db.close()
-
-    // Fast WAL + NORMAL synchronous mode: <5 ms incremental watch commits without blocking concurrent readers!
-    if (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")) is .Err(e) {
-        fail BrainError.Db(e)
-    }
-
     let meta_map = match try load_meta_map(mut db) {
         .Ok(m) => m,
         .Err(_) => {
@@ -5662,7 +5773,7 @@ pub fn apply_watch_incremental_update(
         let prev_head = meta_map.get_view(meta_head_key) ?? ""
         if head_opt is .Some(head_sha) {
             if head_sha != prev_head {
-                let repo_name = path_basename(repo)
+                let repo_name = meta_map.get("repo_name:$repo") ?? path_basename(repo)
                 let git_source_key = "git:$repo"
                 let do_inc = prev_head.len() >= 12u64 && is_git_ancestor(repo, prev_head)
                 let argv: Vec<str> = ["git", "-C", repo.clone(), "log"]
@@ -5697,10 +5808,9 @@ pub fn apply_watch_incremental_update(
                         base_seq,
                         move prior_revs,
                     )
-                    let short_sha = if head_sha.len() >= 7u64 {
-                        let s7: view str = head_sha[0u64..7u64]
-                        s7.to_owned()
-                    } else { head_sha.clone() }
+                    let prior = if do_inc {
+                        match try source_count(mut db, git_source_key) { .Ok(n) => n, .Err(e) => fail BrainError.Db(e) }
+                    } else { 0 }
                     let seq_s: str = ""
                     std.text.push_i64(mut seq_s, next_seq)
                     updates.push(FileUpdate {
@@ -5708,7 +5818,7 @@ pub fn apply_watch_incremental_update(
                         root: "repo:$repo",
                         kind: "git",
                         mtime_ns: 0,
-                        size: c_items.len().to_i64(),
+                        size: prior + c_items.len().to_i64(),
                         append_only: do_inc,
                         items: c_items,
                         signals: c_sigs,
@@ -5716,7 +5826,6 @@ pub fn apply_watch_incremental_update(
                     meta_updates.push((meta_head_key, head_sha))
                     meta_updates.push(("git_max:$repo", "0"))
                     meta_updates.push((meta_seq_key, seq_s))
-                    meta_updates.push(("as_of_sha", short_sha))
                     git_updated = git_updated + 1u64
                 }
             }
@@ -5742,65 +5851,24 @@ pub fn apply_watch_incremental_update(
     }
     let files_removed = to_remove.len()
 
-    let base_docs = meta_u64(meta_map, "total_docs")
-    let base_sum_dl = meta_u64(meta_map, "sum_dl")
-    let base_postings = meta_u64(meta_map, "count_postings")
-    let base_terms = meta_u64(meta_map, "count_terms")
-    let base_todos = meta_u64(meta_map, "count_todos")
-    let base_specs = meta_u64(meta_map, "count_specs")
-    let base_commits = meta_u64(meta_map, "count_commits")
-    let base_symbols = meta_u64(meta_map, "count_symbols")
-    let base_decisions = meta_u64(meta_map, "count_decisions")
-
     let items_added = try {
         db.transaction_immediate(|mut d| {
+            let base = load_meta_map(mut d)?
+            let base_docs = meta_u64(base, "total_docs")
+            let base_sum_dl = meta_u64(base, "sum_dl")
+            let base_postings = meta_u64(base, "count_postings")
+            let base_terms = meta_u64(base, "count_terms")
+            let base_todos = meta_u64(base, "count_todos")
+            let base_specs = meta_u64(base, "count_specs")
+            let base_commits = meta_u64(base, "count_commits")
+            let base_symbols = meta_u64(base, "count_symbols")
+            let base_decisions = meta_u64(base, "count_decisions")
             let delta = new_corpus_delta()
             for rm_path in to_remove {
                 delete_source_tree(mut d, rm_path, mut delta)?
             }
 
-            let st_item = d.prepare(
-                "INSERT INTO items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, source_path, doc_len, extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            )?
-            let st_post = match try d.prepare(
-                "INSERT INTO postings (term, item_id, tf, field_mask, doc_len, kind_code, prio) VALUES (?, ?, ?, ?, ?, ?, ?)"
-            ) {
-                .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_item, mut d); fail e }
-            }
-            let st_sig = match try d.prepare(
-                "INSERT INTO signals (sig_kind, target_ref, actor_ref, path, line, seq, detail, source_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            ) {
-                .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
-            }
-            let st_sig_term = match try d.prepare(
-                "INSERT INTO signal_terms (term, signal_id) VALUES (?, ?)"
-            ) {
-                .Ok(s) => s,
-                .Err(e) => { close_stmt(move st_sig, mut d); close_stmt(move st_post, mut d); close_stmt(move st_item, mut d); fail e }
-            }
-
-            let added_local: u64 = 0u64
-            let write_res = try {
-                for u in move updates {
-                    if !u.append_only {
-                        delete_source_items(mut d, u.source_path, mut delta)?
-                    }
-                    let doc_cnt = u.items.len().to_i64()
-                    let n_ins = insert_batch(mut d, move u.items, mut st_item, mut st_post, mut delta)?
-                    if !u.signals.is_empty() {
-                        insert_signals_batch(mut d, move u.signals, mut st_sig, mut st_sig_term)?
-                    }
-                    added_local = added_local + n_ins
-                    upsert_source(mut d, u.source_path, u.root, u.kind, u.mtime_ns, u.size, doc_cnt)?
-                }
-            }
-            close_stmt(move st_sig_term, mut d)
-            close_stmt(move st_sig, mut d)
-            close_stmt(move st_post, mut d)
-            close_stmt(move st_item, mut d)
-            if write_res is .Err(e) { fail e }
+            let added_local = write_updates_chunk(mut d, move updates, false, mut delta)?
 
             for mu in move meta_updates {
                 let (mk, mv) = move mu
@@ -5844,6 +5912,9 @@ pub fn apply_watch_incremental_update(
             set_meta(mut d, "schema_version", "5")?
             if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?
+            if git_updated > 0u64 { refresh_sha_label(mut d)? }
+            let count = count_query_u64(mut d, "SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
+            set_meta(mut d, "count_files", "$count")?
             added_local
         })?
     } catch {

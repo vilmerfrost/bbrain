@@ -8,7 +8,7 @@ pub struct QueryOptions {
     pub repo_filter: str = "",
     pub max_results: u64,
     pub budget_lines: u64,
-    /// CLI fallback for databases without a Git source.
+    /// Checkout to compare with the stored Git sources, when supplied.
     pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
@@ -133,7 +133,7 @@ pub struct DupeOptions {
     pub excludes: Vec<str>,
     pub repo_filter: str = "",
     pub max_results: u64,
-    /// CLI fallback for databases without a Git source.
+    /// Checkout to compare with the stored Git sources, when supplied.
     pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
@@ -360,25 +360,28 @@ pub fn is_index_stale_for_repo(repo_dir: str, as_of_sha: str) -> bool needs { st
     !as_of_sha.starts_with(short_h)
 }
 
-/// Fast read-only `bbrain status` inspection of an existing index DB.
-// Use the sources primary key range, including for databases created before 1.6.2.
-// A filtered workspace query must not compare the SHA of a different checkout.
-fn indexed_stale(mut db: bsqlite.Database, fallback: str, sha: str) -> bool needs { std.sys.Fs } {
-    if sha.is_empty() || sha == "no-git" { return false }
-    if (try db.query("SELECT path FROM sources WHERE path >= 'git:' AND path < 'git;' AND kind = 'git'")) is .Ok(rows) {
-        let found = false
-        for i in 0u64..rows.len() {
-            if rows.cell(i, 0u64) is .Some(v) {
-                let key = v.as_str() ?? ""
-                if key.starts_with("git:") && key.len() > 4u64 {
-                    found = true
-                    if is_index_stale_for_repo(key[4u64..key.len()].clone(), sha) { return true }
-                }
-            }
+// The display label is abbreviated and can be filtered. Compare full per-checkout
+// watermarks, including the calling checkout when a linked tree shares its cache.
+fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool needs { std.sys.Fs } {
+    let m = match try load_meta_map(mut db) { .Ok(meta) => meta, .Err(_) => return true }
+    let wanted = filter.trim().lower()
+    let check_other = !fallback.is_empty() && !m.contains("git_head:$fallback")
+    for key in m.keys_view() {
+        // A checkout with no commits has a name but no saved HEAD yet.
+        let start = if key.starts_with("git_head:") { 9u64 } else if key.starts_with("repo_name:") { 10u64 } else { continue }
+        let repo = key[start..key.len()].clone()
+        if start == 10u64 && m.contains("git_head:$repo") { continue }
+        let name = m.get("repo_name:$repo") ?? path_basename(repo)
+        if !wanted.is_empty() && name.lower() != wanted { continue }
+        let saved = m.get_view("git_head:$repo") ?? ""
+        if (read_git_head_fast(repo) ?? "") != saved { return true }
+        if check_other {
+            let (_, current) = resolve_repo_identity(fallback)
+            let (_, indexed) = resolve_repo_identity(repo)
+            if current == indexed && (read_git_head_fast(fallback) ?? "") != saved { return true }
         }
-        if found { return false }
     }
-    is_index_stale_for_repo(fallback, sha)
+    false
 }
 
 pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Fs } fails { BrainError } {
@@ -405,7 +408,7 @@ pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs
             }
         }
     }
-    let stale = indexed_stale(mut db, repo_dir, as_of_sha)
+    let stale = indexed_stale(mut db, repo_dir, "")
     StatusReport {
         db_path: db_path.clone(),
         as_of_sha: as_of_sha.clone(),
@@ -1388,15 +1391,15 @@ fn prepare_scoped_postings_stmt(
 ) -> bsqlite.Statement needs { std.sys.Fs } fails { bsqlite.Error } {
     if has_v5 {
         if !repo_scope.active {
-            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND prio = ?")?
+            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code = ? AND kind_code <= ? AND prio = ?")?
         }
         if repo_scope.disjoint {
-            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND prio = ? AND item_id >= ? AND item_id <= ?")?
+            return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code = ? AND kind_code <= ? AND prio = ? AND item_id >= ? AND item_id <= ?")?
         }
         if repo_scope.exact_single {
-            return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND i.repo = ?")?
+            return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code = ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND i.repo = ?")?
         }
-        return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code >= ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND lower(i.repo) = ?")?
+        return db.prepare("SELECT p.item_id, p.tf, p.field_mask, p.doc_len, p.kind_code FROM postings p JOIN items i ON i.id = p.item_id WHERE p.term = ? AND p.kind_code = ? AND p.kind_code <= ? AND p.prio = ? AND p.item_id >= ? AND p.item_id <= ? AND lower(i.repo) = ?")?
     }
     if !repo_scope.active {
         return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ?")?
@@ -1495,21 +1498,26 @@ priv fn scan_postings_single_prio(
     avg_dl: f64,
     repo_scope: RepoScope,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    bind_post_scope_params(mut st_post, tok, min_kind, max_kind, prio, has_v5, repo_scope)?
     let scanned: u64 = 0u64
-    while scanned < max_rows && st_post.step(mut db)? is .Row {
-        scanned = scanned + 1u64
-        let item_id = st_post.column(0u32)?.as_i64() ?? 0
-        let tf = st_post.column(1u32)?.as_i64() ?? 1
-        let mask = st_post.column(2u32)?.as_i64() ?? 1
-        let doc_len = st_post.column(3u32)?.as_i64() ?? 10
-        let kcode = st_post.column(4u32)?.as_i64() ?? 0
-        if record_seen {
-            seen_tok.insert(item_id)
+    let kind = min_kind
+    while kind <= max_kind && scanned < max_rows {
+        let last = if has_v5 { kind } else { max_kind }
+        bind_post_scope_params(mut st_post, tok, kind, last, prio, has_v5, repo_scope)?
+        while scanned < max_rows && st_post.step(mut db)? is .Row {
+            scanned = scanned + 1u64
+            let item_id = st_post.column(0u32)?.as_i64() ?? 0
+            let tf = st_post.column(1u32)?.as_i64() ?? 1
+            let mask = st_post.column(2u32)?.as_i64() ?? 1
+            let doc_len = st_post.column(3u32)?.as_i64() ?? 10
+            let kcode = st_post.column(4u32)?.as_i64() ?? 0
+            if record_seen {
+                seen_tok.insert(item_id)
+            }
+            add_bm25_hit(mut cands, item_id, tf, mask, doc_len, kcode, idf, avg_dl)
         }
-        add_bm25_hit(mut cands, item_id, tf, mask, doc_len, kcode, idf, avg_dl)
+        st_post.reset(mut db)?
+        kind = last + 1
     }
-    st_post.reset(mut db)?
     scanned
 }
 
@@ -1594,17 +1602,22 @@ fn scan_semantic_postings_ids(
     weight_inc: u64,
     repo_scope: RepoScope,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    bind_post_scope_params(mut st_post, term_key, min_kind, max_kind, prio, has_v5, repo_scope)?
     let scanned: u64 = 0u64
-    while scanned < max_rows && st_post.step(mut db)? is .Row {
-        scanned = scanned + 1u64
-        let item_id = st_post.column(0u32)?.as_i64() ?? 0
-        if item_id > 0 && !existing.contains(item_id) {
-            let prev = sem_ids.get_view(item_id) ?? 0u64
-            sem_ids.insert(item_id, prev + weight_inc)
+    let kind = min_kind
+    while kind <= max_kind && scanned < max_rows {
+        let last = if has_v5 { kind } else { max_kind }
+        bind_post_scope_params(mut st_post, term_key, kind, last, prio, has_v5, repo_scope)?
+        while scanned < max_rows && st_post.step(mut db)? is .Row {
+            scanned = scanned + 1u64
+            let item_id = st_post.column(0u32)?.as_i64() ?? 0
+            if item_id > 0 && !existing.contains(item_id) {
+                let prev = sem_ids.get_view(item_id) ?? 0u64
+                sem_ids.insert(item_id, prev + weight_inc)
+            }
         }
+        st_post.reset(mut db)?
+        kind = last + 1
     }
-    st_post.reset(mut db)?
     scanned
 }
 
@@ -4761,7 +4774,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         summary,
         query: query_display,
         repo_filter: opts.repo_filter.trim(),
-        stale: indexed_stale(mut db, opts.fallback_repo, as_of_sha),
+        stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
         as_of_sha,
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         clauses: buckets.clause_results,
@@ -4838,7 +4851,8 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
     let ms = rep.latency_ms
     let rf_part = if rep.repo_filter.is_empty() { "" } else { ", repo=${rep.repo_filter}" }
     let ai_part = if rep.auto_indexed { ", auto-indexed" } else { "" }
-    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}$ai_part, ${ms} ms]")
+    let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
+    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}$ai_part, ${ms} ms]$stale_tag")
 
     if rep.clauses.len() > 1u64 {
         lines.push("")
@@ -5230,7 +5244,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     DupeReport {
         title: opts.title.clone(),
         repo_filter: opts.repo_filter.trim(),
-        stale: indexed_stale(mut db, opts.fallback_repo, as_of_sha),
+        stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
         as_of_sha,
         index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         exclude: opts.excludes.clone(),
@@ -5243,11 +5257,12 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
 
 pub fn format_dupes_card(rep: DupeReport) -> str {
     let lines: Vec<str> = []
+    let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
     if rep.matches.is_empty() {
-        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]")
+        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]$stale_tag")
     } else {
         let cnt = rep.matches.len()
-        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]:")
+        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]$stale_tag:")
         for m in rep.matches {
             let tag = match m.kind {
                 "todo_done" => "DONE",

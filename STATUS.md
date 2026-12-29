@@ -1,8 +1,19 @@
 # bbrain Status
 
-- **Version:** `1.5.0`
+- **Version** `1.6.5`
 - **Toolchain:** Blood `0.0.26` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
-- **Status:** **Slice 0 + Slice 1 + Slice 2 + Round 2 Concurrency/Torture Hardening + Mega-Repo Scale Pass Complete** — 100% offline multi-repo indexer (`bbrain index` with repeatable `--repo`, `--vetoes`, multi-language symbol extraction across Python/Blood/TS/JS/C/C++/Headers/Rust/Go, streaming chunked commits + cold deferred index build + `--reverse --no-renames` zero-copy git log streaming + O(N) hash-indexed revert tracking, centralized secret-fence redaction across all indexed items & signals, symlink-cycle & binary/20 MB guards, unlimited default `--max-commits 0` + incremental `<last_sha>..HEAD`, precomputed `meta.repo_bounds`), hybrid lexical BM25 + `pkg/blas` semantic vector search (`semantic.blood`), `<5 ms` p50 compound-intent Already-Built vs. Gap query engine with `prio` title/ref-first covering-index scans + single-seek Phase B candidate intersection + `--repo-filter <name>`, chronological revert-then-reland live-status resolution & `as_of_sha` freshness (`bbrain query`), offline duplicate detector (`bbrain dupes`), native `pkg/watch` incremental auto-refresher with delete/rename pruning & WAL `busy_timeout` + `BEGIN IMMEDIATE` + passive checkpointing (`bbrain watch`), fail-open stdio JSON-RPC 2.0 MCP server behind `BBRAIN_OFF=1` (`bbrain mcp`), concurrency & scale stress suite (`bbrain stress-test`), and 14-check adversarial torture suite (`bbrain torture-check --all`).
+- **Verification** 43 unit tests and 44 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
+
+## 1.6.5
+
+Cold builds publish a complete file. Warm updates commit rows, counts and watermarks together. Writers share a lock. The default cache follows the last indexed worktree. Explicit databases keep independent roots. Freshness uses each repository's Git head. Unchanged refreshes update the timestamp at most once every 15 minutes.
+
+The posting index now seeks by term, kind and priority with one shared row limit. On macOS arm64, seven runs on the same synthetic 108,001-item database gave these median query times. The terms occurred in comments. Ranked JSON matched after excluding age and timing.
+
+| Query | 1.6.4 | 1.6.5 |
+|---|---:|---:|
+| `queue path` | 41.95 ms | 1.28 ms |
+| `handle path` | 26.16 ms | 1.14 ms |
 
 ## Milestones
 
@@ -34,7 +45,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-Self-contained, offline, public-repo-safe suite verifying **20/20 cases**:
+The offline suite covers 44 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -59,8 +70,17 @@ Self-contained, offline, public-repo-safe suite verifying **20/20 cases**:
    - `#17 workspace_watermark_and_warnings` checks both config formats, filtered hits, warnings, changed paths and zero-work refresh.
    - `#18 multi_file_commit_feature_removed` deletes a feature whose commit also touched a surviving file and expects `REMOVED` or `PARTIAL_REMOVED`, also after `--full`; moved and unrelated features stay `ALREADY_BUILT`.
    - `#19 warning_relevance_and_cap` mixes 400 traps that share one generic word with one real match and expects only the match.
-   - `#20 cli_contract_for_agents` runs the commands without flags: default repository and index file, index age, the build command for a missing index, wrong input and help.
+5. **Search and verdicts**
+   - #21–#28 cover extraction, tokenization, ranking, flags, exclusions, snippets, auto-indexing and worktree paths.
+   - #29–#39 cover negation, retirement, profiles, document consensus, freshness, refusals, numbers, provenance and bug reports.
+6. **Index lifecycle and agent output**
+   - #40 interrupts a cold build and races queries and refreshes.
+   - #41 checks linked worktrees, packed refs, stale MCP refresh and deleted branches.
+   - #42 checks watched Markdown, scripts, running commit totals, filtered freshness and stale cards.
+   - #43 checks MCP filter errors, compact cards and matching repository SHAs.
+   - #44 checks ignored files, redaction, searchable words and block comments.
 
+## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
 
 Benchmarked strictly read-only into an isolated temp DB against **9 local multi-language repositories** (1 large monorepo + 8 Blood/tool repositories) with **100% of git history indexed (`--max-commits 0`)**: **3,128 files**, **89,970 indexed items** (**12,706 commits**, **77,260 code symbols**, **51,494 unique terms**, **1,307,685 postings**, `159.34 MB` DB on disk), plus multi-process WAL storm & 500-call MCP hammer:
@@ -74,8 +94,6 @@ Benchmarked strictly read-only into an isolated temp DB against **9 local multi-
 | **Multi-Repo `bbrain dupes`** (`9` repos, `89,970` items, hybrid semantic) | **p50 `1.25 ms`** / **p95 `1.56 ms`** | `<5 ms` p50 |
 | **Query Peak RSS** (`89,970`-item multi-repo DB) | **`11.09 MB`** global / **`17.94 MB`** scoped | `<30 MB` |
 | **Cold 9-Repo Full Index** (`3,128` files + `12,706` commits, `1.31M` postings) | `12,509 ms` | One-time cold build |
-| **Live `bbrain watch` Incremental Update** (WAL + `pkg/watch`, from Slice 2 baseline) | `12.19 ms` per save (`11.05 MB` idle RSS) | `<20 ms`, `<20 MB` |
-| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **28/28 PASS** · `./bbrain torture-check --all` **20/20 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
 | **Network Requirement** | `0` calls (no `.Net` cap anywhere; 100% offline / sandbox-safe) | 100% offline |
 
 ## Public OSS Mega-Repo Stress Benchmarks (`torvalds/linux` & `microsoft/vscode`)

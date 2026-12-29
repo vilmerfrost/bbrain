@@ -1,0 +1,251 @@
+namespace bbrain
+
+test "v165 redacts every key without breaking hyphenated words" {
+    let words = "task-notification-digest disk-encryption-service risk-assessment-engine"
+    assert !contains_secret_material(words)
+    let fake = "sk-"; fake.push("mock0123456789")
+    let clean = redact_secrets_in_text("$words task-list $fake and $fake")
+    assert clean.starts_with(words) && !clean.contains("mock0123456789")
+    for prefix in ["api_key:", "APIKEY:"] {
+        assert !redact_secrets_in_text("$prefix placeholder").contains("placeholder")
+    }
+}
+
+test "v165 block comments provide docs and never declare symbols" {
+    for path in ["demo.ts", "demo.js", "demo.c"] {
+        let sf = SourceFile { source_path: path.clone(), rel_path: path.clone(), repo_name: "demo" }
+        let decl = if path.ends_with(".c") { "int drain(void) {" } else { "export function drain() {" }
+        let items = parse_code_symbols(sf, "/*\n$decl\n*/\n/**\n * Drains the telemetry spool.\n */\n$decl\n}")
+        assert items.len() == 1 && items[0].summary.contains("telemetry spool")
+    }
+}
+
+test "v165 MCP schema and matching workspace labels" {
+    let schema = mcp_tools_list_payload()
+    assert schema.contains("\"format\"") && !schema.contains("budget_lines")
+    assert schema.contains("\"have\"") && !schema.contains("\"required\":[\"query\"]")
+    let names: Set<str> = Set.new()
+    assert matching_shas("abcd123", names).is_empty()
+    names.insert("app")
+    assert matching_shas("other@abcd123,app@abcd456", names) == "app@abcd456"
+}
+
+test "v165 incomplete metadata and no-op age interval" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brain-age-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("cache.db")?
+        let db = open_db_rw(path)?
+        defer db.close()
+        init_schema(mut db)?
+        assert !index_is_complete(path)
+        let opts = IndexOptions { db_path: path.clone(), repos: [], todos_dirs: [], decisions_paths: [], now_s: 950 }
+        let m: Map<str, str> = Map.new()
+        m.insert("indexed_at_s", "100")
+        stamp_index_time(opts, mut m)
+        assert meta_u64(m, "indexed_at_s") == 100
+    }
+}
+
+priv fn fixture_repo(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let path = std.path.join(root, name)
+    make_fixture_dir(path)?
+    run_git_cmd(path, ["init", "-q", "-b", "main"])?
+    run_git_cmd(path, ["config", "user.email", "fixture@example.com"])?
+    run_git_cmd(path, ["config", "user.name", "Fixture"])?
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+priv fn fixture_query(db: str, text: str, filter: str = "") -> QueryOptions {
+    QueryOptions { db_path: db.clone(), query: text.clone(), have_clauses: [], want_clauses: [],
+        max_results: 5, budget_lines: 0, repo_filter: filter.clone() }
+}
+
+priv fn fixture_call(target: (str, str), tool: str, args: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{$args}}}"
+    handle_mcp_request_auto(req, target.1, false, target.0, 0) ?? ""
+}
+
+priv fn parallel_refresh(bin: str, repo: str, db: str, query: bool) -> bool needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0u64..3u64 {
+        let args: Vec<str> = [bin.clone(), if query { "query" } else if i == 0 { "watch" } else { "index" },
+            "--repo", repo.clone(), "--db", db.clone(), "--json"]
+        if query { args.push("quartz scheduler") }
+        else if i == 0 { args.push("--once") }
+        let cmd = std.sys.argv_command(args)
+        cmd.stdout = .Capture
+        cmds.push(move cmd)
+    }
+    let results = match try std.sys.run_batch(cmds, 3) { .Ok(r) => r, .Err(_) => return false }
+    for result in results {
+        if !(result.status is .Code(0)) || (query && !result.stdout.contains("ALREADY_BUILT")) { return false }
+    }
+    results.len() == 3
+}
+
+// #40. Abort our own cold child after the first private chunk appears.
+priv fn check_publication(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "parallel")?
+    let db = std.path.join(root, "parallel.db")
+    // The native unit runner is not a CLI executable. Reproduce the legacy
+    // crash state with real rows and a missing completion marker in that host.
+    if !std.os.args().contains("torture-check") {
+        commit_fixture(repo, [("one.ts", "export function quartz_scheduler() {}\n")], [], "Initial")?
+        let opts = IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] }
+        let base = run_index(opts)?
+        let partial = match try open_db_rw(db) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+        let cleared = try partial.exec("DELETE FROM meta WHERE k = 'schema_version'")
+        partial.close()
+        if cleared is .Err(e) { fail BrainError.Db(e) }
+        let incomplete = !index_is_complete(db)
+        write_fixture_file("$db.tmp.12345", "aborted")?
+        let result = run_index(opts)?
+        check_case(mut cases, "v165_interrupted_index_recovery",
+            incomplete && index_is_complete(db) && result.total_items == base.total_items && !(std.sys.Fs.exists("$db.tmp.12345") ?? true),
+            "incomplete=$incomplete recovered=${result.total_items}")
+        return
+    }
+    let bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail BrainError.Io(e) }
+    let block = ""
+    for i in 0u64..100u64 { block.push("export function quartz_scheduler_${i}() {}\n") }
+    for i in 0u64..110u64 { write_fixture_file("$repo/unit$i.ts", block)? }
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-qm", "Initial import"])?
+    let cmd = std.sys.argv_command([bin.clone(), "index", "--repo", repo.clone(), "--db", db.clone()])
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) { .Ok(c) => c, .Err(e) => fail BrainError.Io(e) }
+    let interrupted = false
+    for _ in 0u64..1000u64 {
+        if (try std.sys.Fs.list(root)) is .Ok(files) {
+            for file in files {
+                if file.name.starts_with("parallel.db.tmp.") { interrupted = true; break }
+            }
+        }
+        if interrupted { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    std.sys.IoChild.abort(move child)
+    let hidden = !(std.sys.Fs.exists(db) ?? true)
+    let cold = parallel_refresh(bin, repo, db, true)
+    commit_fixture(repo, [("more.ts", "export function unique_relay() {}\n")], [], "Relay")?
+    let warm = parallel_refresh(bin, repo, db, false)
+    let status = run_status(db, repo, 0)?
+    let clean = true
+    if (try std.sys.Fs.list(root)) is .Ok(files) {
+        for file in files { if file.name.starts_with("parallel.db.tmp.") { clean = false } }
+    }
+    let actual = match try open_db_ro(db) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+    defer actual.close()
+    let count = count_query_u64(mut actual, "SELECT COUNT(*) FROM items") ?? 0u64
+    check_case(mut cases, "v165_interrupted_and_parallel_publication",
+        interrupted && hidden && cold && warm && clean && status.commits_count == 2 && status.symbols_count == 11001 && count == status.total_items,
+        "interrupted=$interrupted hidden=$hidden cold=$cold warm=$warm clean=$clean commits=${status.commits_count} symbols=${status.symbols_count} rows=$count")
+}
+
+// #41. The default cache follows a checkout. An explicitly shared DB retains both.
+priv fn check_checkout_switch(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "origin-tree")?
+    commit_fixture(repo, [("base.ts", "export function launch() {}\n")], [], "Launch")?
+    let other = "$root/linked"
+    run_git_cmd(repo, ["worktree", "add", "-qb", "variant", other.clone()])?
+    let linked = std.sys.Fs.resolve(other) ?? other.clone()
+    let db = default_db_path(repo, root)
+    let opts = IndexOptions { db_path: db.clone(), shared_default: true, repos: [repo.clone()], todos_dirs: [], decisions_paths: [] }
+    let base = run_index(opts)?
+    commit_fixture(linked, [("branch.ts", "export function holographic_scheduler() {}\n")], [], "Branch")?
+    run_git_cmd(repo, ["pack-refs", "--all"])?
+    let switched = run_status(db, linked, 0)?.stale
+    opts.repos = [linked.clone()]
+    let branch = run_index(opts)?
+    let packed = !run_status(db, linked, 0)?.stale
+    commit_fixture(linked, [("more.ts", "export function photon_mapper() {}\n")], [], "Mapper")?
+    let stale = run_status(db, linked, 0)?.stale
+    let refreshed = fixture_call((root.clone(), ""), "bbrain_query", "\"repo\":${json_quote_str(linked)},\"want\":[\"photon mapper\"]")
+    let explicit = IndexOptions { db_path: "$root/both.db", repos: [repo.clone(), linked.clone()], todos_dirs: [], decisions_paths: [] }
+    let both = run_index(explicit)?
+    run_git_cmd(repo, ["worktree", "remove", other.clone()])?
+    run_git_cmd(repo, ["branch", "-D", "variant"])?
+    opts.repos = [repo.clone()]
+    let restored = run_index(opts)?
+    opts.full = true
+    let rebuilt = run_index(opts)?
+    let ghost = run_query(fixture_query(db, "holographic scheduler"))?
+    check_case(mut cases, "v165_linked_checkout_cache_and_mcp",
+        switched && packed && stale && branch.commits_count == 2 && both.commits_count == 4 &&
+        restored.total_items == base.total_items && rebuilt.total_items == base.total_items && ghost.status == "GAP" &&
+        refreshed.contains("ALREADY_BUILT") && refreshed.contains("\\\"auto_indexed\\\":true"),
+        "switched=$switched packed=$packed stale=$stale restored=${restored.total_items} explicit=${both.commits_count} ghost=${ghost.status} auto=${refreshed.contains("ALREADY_BUILT")}")
+}
+
+// #42 and #43. Drive actual watch classification, then reuse the writer across commits.
+priv fn check_watch_workspace(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let a = fixture_repo(root, "cobalt")?
+    let b = fixture_repo(root, "silver")?
+    let db = "$root/workspaces.db"
+    commit_fixture(a, [("README.md", "# Initial\n"), ("base.ts", "export function base() {}\n")], [], "Baseline")?
+    commit_fixture(b, [("second.ts", "export function moonstone_parser() {}\n")], [], "Second")?
+    let opts = IndexOptions { db_path: db.clone(), repos: [a.clone(), b.clone()], todos_dirs: [], decisions_paths: [] }
+    let _ = run_index(opts)?
+    let writer = open_watch_writer(db)?
+    defer writer.close()
+    let roots: Vec<WatchedRoot> = [WatchedRoot { orig_path: a.clone(), norm_path: normalize_watch_path(a), root_key: "repo:$a",
+        repo_name: "cobalt", category: "code", is_file: false }]
+    let events: Vec<watch.Event> = [watch.Event { path: "$a/README.md", kind: .Update }, watch.Event { path: "$a/tool", kind: .Create },
+        watch.Event { path: "$a/.git/HEAD", kind: .Update }]
+    let (specs, dirty, _) = classify_watch_events(events, roots)
+    commit_fixture(a, [("README.md", "# Giraffe bootstrapper\n\nStarts a giraffe bootstrapper.\n"),
+        ("tool", "#!/bin/sh\nlaunch_badger() {\n    :\n}\n")], [], "Change docs")?
+    let changed = run_query(fixture_query(db, "giraffe bootstrapper", "cobalt"))?
+    let untouched = run_query(fixture_query(db, "moonstone parser", "silver"))?
+    let dupes = run_dupes(DupeOptions { db_path: db.clone(), title: "no unique matches", excludes: [], max_results: 3 })?
+    let cards = format_query_card(changed, 0).contains("[STALE: run bbrain index]") &&
+        format_dupes_card(dupes).contains("[STALE: run bbrain index]")
+    let first = apply_watch_batch(mut writer, specs, dirty, 0)?
+    commit_fixture(a, [("extra.md", "# Other\n")], [], "Next")?
+    let _ = apply_watch_batch(mut writer, [], dirty, 0)?
+    let count = source_count(mut writer, "git:$a") ?? 0
+    let updated = run_query(fixture_query(db, "giraffe bootstrapper"))?
+    let status = run_status(db, "", 0)?
+    check_case(mut cases, "v165_watch_markdown_and_workspace_counts",
+        first.files_updated == 2 && count == 3 && status.commits_count == 4 && !status.stale &&
+        changed.stale && !untouched.stale && cards && updated.status == "ALREADY_BUILT" && status.as_of_sha.contains("silver@"),
+        "files=${first.files_updated} count=$count sha=${status.as_of_sha} cards=$cards stale=${status.stale} docs=${updated.status}")
+
+    let errors = true
+    for tool in ["bbrain_query", "bbrain_dupes"] {
+        let reply = fixture_call((root.clone(), db.clone()), tool, "\"repo_filter\":\"silvre\",\"query\":\"moonstone parser\",\"title\":\"second\"")
+        if !reply.contains("\"isError\":true") || !reply.contains("Did you mean silver") { errors = false }
+    }
+    let card = fixture_call((root.clone(), db.clone()), "bbrain_query", "\"want\":[\"moonstone parser\"],\"format\":\"text\"")
+    let dupe = fixture_call((root.clone(), db.clone()), "bbrain_dupes", "\"title\":\"Second\",\"format\":\"text\"")
+    let json = fixture_call((root.clone(), db.clone()), "bbrain_query", "\"query\":\"moonstone parser\"")
+    check_case(mut cases, "v165_mcp_filters_text_and_shas",
+        errors && card.contains("STATUS:") && dupe.contains("DUPES") && json.contains("silver@") && !json.contains("cobalt@"),
+        "errors=$errors query=${card.contains("STATUS:")} dupes=${dupe.contains("DUPES")} filtered=${!json.contains("cobalt@")}")
+}
+
+priv fn check_safe_extraction(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "extract")?
+    let db = "$root/extract.db"
+    make_fixture_dir("$repo/out")?
+    write_fixture_file("$repo/out/generated.ts", "export function imaginary_router() {}\n")?
+    write_fixture_file("$repo/.gitignore", "out/\n")?
+    let prefix = "sk-"
+    write_fixture_file("$repo/live.ts", "/*\nexport function refundVoucher() {}\n*/\n/** Reconciles marketplace settlements. */\nexport function reconcile() {}\n// task-notification-digest task-list ${prefix}mock9876543210 api_key: placeholder123\nexport function digest() {}\n")?
+    write_fixture_file("$repo/spool.c", "/* Drains the telemetry spool. */\nint drain(void) {\n    return 0;\n}\n")?
+    let opts = IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] }
+    let stats = run_index(opts)?
+    let safe = !db_files_contain_any(db, ["mock9876543210", "placeholder123", "imaginary_router", "refundVoucher"])
+    let docs = run_query(fixture_query(db, "marketplace settlements"))?
+    let spool = run_query(fixture_query(db, "telemetry spool"))?
+    let word = run_query(fixture_query(db, "task-notification-digest"))?
+    check_case(mut cases, "v165_ignored_files_secrets_and_block_comments",
+        safe && stats.symbols_count == 3 && !docs.already_built.is_empty() && !spool.already_built.is_empty() && !word.already_built.is_empty(),
+        "safe=$safe symbols=${stats.symbols_count} js=${docs.status} c=${spool.status} word=${word.status}")
+}

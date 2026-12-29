@@ -2,6 +2,7 @@ namespace bbrain
 
 pub struct WatchOptions {
     pub db_path: str,
+    pub shared_default: bool = false,
     pub repos: Vec<str>,
     pub todos_dirs: Vec<str> = [],
     pub decisions_paths: Vec<str> = [],
@@ -169,9 +170,8 @@ pub fn classify_watch_events(
                         continue
                     }
                     let base = path_basename(full_path)
-                    // Allow deleted directory events (no extension) through so directory deletes/renames prune children!
-                    let is_dir_delete = ev.kind == watch.Kind.Delete && !base.contains(".")
-                    if !is_dir_delete && !is_code_file(base) && !is_config_file(base) {
+                    // Extensionless scripts need a shebang check. Directory deletions prune children.
+                    if base.contains(".") && !is_code_file(base) && !is_config_file(base) && !is_repo_doc_file(rel) {
                         continue
                     }
                 } else {
@@ -199,7 +199,7 @@ pub fn classify_watch_events(
 
 /// Live incremental refresher powered by Blood's native `pkg/watch` (`FSEvents` / `inotify` / IOCP).
 /// - `--once`: runs one fast incremental index pass and returns immediately.
-/// - Live mode: attaches watched roots and incrementally updates ONLY changed files / new commits (`<20 ms` per update).
+/// - Live mode: attaches watched roots and incrementally updates only changed files and new commits.
 /// - Strictly read-only on target repos; skips secret-fenced files (`.env`, `*.pem`, `*.key`, `id_rsa`, etc.).
 pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
@@ -208,6 +208,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
     if opts.once {
         let stats = run_index(IndexOptions {
             db_path: opts.db_path.clone(),
+            shared_default: opts.shared_default,
             repos: opts.repos.clone(),
             todos_dirs: opts.todos_dirs.clone(),
             decisions_paths: opts.decisions_paths.clone(),
@@ -270,6 +271,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
     // this pass is seen again as an event.
     let _ = run_index(IndexOptions {
         db_path: opts.db_path.clone(),
+        shared_default: opts.shared_default,
         repos: opts.repos.clone(),
         todos_dirs: opts.todos_dirs.clone(),
         decisions_paths: opts.decisions_paths.clone(),
@@ -277,6 +279,9 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
         max_commits: 0u64,
         now_s: unix_seconds(),
     })?
+
+    let (writer, identity) = start_watch_writer(opts.db_path)?
+    defer writer.close()
 
     let cycles: u64 = 0u64
     let total_files_updated: u64 = 0u64
@@ -303,6 +308,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
         if n_over > 0u64 {
             let st = run_index(IndexOptions {
                 db_path: opts.db_path.clone(),
+                shared_default: opts.shared_default,
                 repos: opts.repos.clone(),
                 todos_dirs: opts.todos_dirs.clone(),
                 decisions_paths: opts.decisions_paths.clone(),
@@ -321,7 +327,16 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
             let (specs, dirty_git, sec_skip) = classify_watch_events(batch, roots)
             total_secrets_skipped = total_secrets_skipped + sec_skip
             if !specs.is_empty() || !dirty_git.is_empty() {
-                let delta = apply_watch_incremental_update(opts.db_path, specs, dirty_git, unix_seconds())?
+                let lock = writer_lock(opts.db_path)?
+                defer std.sys.Fs.Lock.release(move lock)
+                let current = watch_file_id(opts.db_path)?
+                if current != identity {
+                    let replacement = open_watch_writer(opts.db_path)?
+                    let old = std.mem.replace(mut writer, move replacement)
+                    old.close()
+                    identity = current
+                }
+                let delta = apply_watch_batch(mut writer, specs, dirty_git, unix_seconds())?
                 cycles = cycles + 1u64
                 total_files_updated = total_files_updated + delta.files_updated
                 total_files_removed = total_files_removed + delta.files_removed
@@ -360,4 +375,16 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
 
 pub fn format_watch_report(rep: WatchReport) -> str {
     "WATCH ${rep.db_path}: cycles=${rep.cycles} updated=${rep.files_updated} removed=${rep.files_removed} git=${rep.git_repos_updated} added=${rep.items_added} secrets_skipped=${rep.secret_files_skipped} (last=${rep.last_update_ms} ms, total=${rep.elapsed_ms} ms)\n"
+}
+
+
+fn start_watch_writer(path: str) -> (bsqlite.Database, Option<std.sys.FileId>) needs { std.sys.Fs } fails { BrainError } {
+    let lock = writer_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let id = watch_file_id(path)?
+    (open_watch_writer(path)?, id)
+}
+
+fn watch_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { BrainError } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.file_id(), .Err(e) => fail BrainError.Io(e) }
 }

@@ -24,7 +24,7 @@ Read the installed `blood-engineering` skill for the full Blood `0.0.26` enginee
 - Use the suite's `doctor` command to verify toolchain and installed suite health.
 
 ## Repo-Specific Notes (`bbrain`)
-- Run `./bbrain torture-check --all --json` (`39/39` torture checks) after indexing, WAL, semantic, or MCP edits.
+- Run `./bbrain torture-check --all --json` (`44/44` torture checks) after indexing, WAL, semantic, or MCP edits.
 - Preserve offline `< 5 ms` query latency (`<= 15 ms` on 2,500+ file repos), auto-index on first `query`/`dupes` (`--no-auto-index` opt-out), `Done != Live` status tracking (reverts/re-lands/retirements/exclusions/kill-switches/flags), leading `~/` expansion via `$HOME` + automatic parent-dir creation, DB/usage exit code `2`, `bbrain mcp --db PATH`, `BBRAIN_OFF=1` (MCP only), and zero lock errors under concurrent WAL readers.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
@@ -41,3 +41,5 @@ Since `1.6.3`, the CLI uses the indexed checkout for `query --db` and `dupes --d
 Checks #36–#38 (`torture_v163.blood`) cover grouped integers, parenthesized lists, strong matches, absent names, production citations and refusal topics. Keep the 24-point and 60% thresholds together. Verify retirement against the named target and live backing against the checkout. Rebuild older indexes with `bbrain index --full` to add numeric aliases.
 
 Version `1.6.4` adds torture #39 (`torture_v164.blood`). A matched bug report or fix request returns `PARTIAL` with a `verify_fix` warning. Preserve ranked hits and file locations in `already_built` and `related`. For a weaker match, require a live symbol or document whose name matches the report. Classify the original clause after matching so neutral error-handling questions, missing features, refusals and retirements keep their verdicts.
+
+Version `1.6.5` adds checks #40–#44 in `torture_v165.blood`. Keep first builds private until publication. Serialize writers across renames and read counts inside the transaction. Only the default cache follows a linked checkout. Compare each selected Git head independently. Reuse the watch writer until the file changes. Keep Markdown, shebangs and Git exclusions consistent. Test secret boundaries, block comments, stale cards, MCP refresh, filter suggestions, text format and hit-only SHAs. Run `bbrain index --full` with all sources after upgrading to replace older pages that may contain unredacted text.

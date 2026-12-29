@@ -40,6 +40,7 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
 
     let stats = run_index(IndexOptions {
         db_path: target.db.clone(),
+        shared_default: !has_flag(args, "--db"),
         repos,
         full: has_flag(args, "--full"),
         repo_names,
@@ -52,11 +53,6 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
         git_only: has_flag(args, "--git-only"),
         now_s: unix_seconds(),
     })?
-    if stats.elapsed_ms >= 1000.0 {
-        let fin_s = unix_seconds()
-        update_indexed_at_s(target.db, fin_s)
-        stats.indexed_at_s = fin_s
-    }
 
     if has_flag(args, "--json") { return "${std.json.encode<IndexStats>(stats)}\n" }
     let jsonl_line = if stats.jsonl_records_ingested > 0u64 || stats.jsonl_lines_malformed > 0u64 {
@@ -68,8 +64,8 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
 }
 
 /// A wrong repository name must not look like "nothing was built".
-fn require_repo_filter(args: Args, db_path: str) needs { std.sys.Fs } fails { BrainError } {
-    let want = flag_value(args, "--repo-filter").trim()
+fn require_repo_filter(sub: str, db_path: str, filter: str) needs { std.sys.Fs } fails { BrainError } {
+    let want = filter.trim()
     if want.is_empty() { return }
     let known = match try indexed_repos(db_path) {
         .Ok(names) => names,
@@ -77,7 +73,7 @@ fn require_repo_filter(args: Args, db_path: str) needs { std.sys.Fs } fails { Br
     }
     for name in known { if name.lower() == want.lower() { return } }
     if known.is_empty() { return }
-    fail BrainError.Usage("${args.sub}: no repository '$want' in this index.${did_you_mean(want, known)} Indexed: ${std.text.join(known, ", ")}")
+    fail BrainError.Usage("${sub}: no repository '$want' in this index.${did_you_mean(want, known)} Indexed: ${std.text.join(known, ", ")}")
 }
 
 /// A damaged file needs a new index, a busy one only needs a retry.
@@ -93,7 +89,7 @@ fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError need
 }
 
 fn auto_index_if_needed(args: Args, target: Target, home: str) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    if std.sys.Fs.exists(target.db) ?? false {
+    if index_is_complete(target.db) {
         return (false, 0.0)
     }
     let explicit_repo = !flag_value(args, "--repo").is_empty()
@@ -103,14 +99,12 @@ fn auto_index_if_needed(args: Args, target: Target, home: str) -> (bool, f64) ne
     }
     let stats = run_index(IndexOptions {
         db_path: target.db.clone(),
+        shared_default: !has_flag(args, "--db"),
         repos: [target.repo.clone()],
         todos_dirs: [],
         decisions_paths: [],
         now_s: unix_seconds(),
     })?
-    if stats.elapsed_ms >= 1000.0 {
-        update_indexed_at_s(target.db, unix_seconds())
-    }
     (true, stats.elapsed_ms)
 }
 
@@ -126,7 +120,7 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
     let budget_lines = flag_number(args, "--budget-lines", 0)
     let report = match try run_query(QueryOptions {
-        fallback_repo: target.repo.clone(),
+        fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         db_path: target.db.clone(),
         query,
         have_clauses,
@@ -141,10 +135,8 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     }
     report.auto_indexed = auto_indexed
     report.auto_index_ms = auto_index_ms
-    if auto_indexed { report.stale = false }
-    else if has_flag(args, "--repo") { report.stale = is_index_stale_for_repo(target.repo, report.as_of_sha) }
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
-    require_repo_filter(args, target.db)?
+    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     if has_flag(args, "--json") { return "${std.json.encode<QueryReport>(report)}\n" }
     format_query_card(report, budget_lines)
 }
@@ -163,7 +155,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     let target = command_target(args, home)?
     let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
     let report = match try run_dupes(DupeOptions {
-        fallback_repo: target.repo.clone(),
+        fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         db_path: target.db.clone(),
         title,
         excludes: flag_values(args, "--exclude"),
@@ -176,10 +168,8 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     }
     report.auto_indexed = auto_indexed
     report.auto_index_ms = auto_index_ms
-    if auto_indexed { report.stale = false }
-    else if has_flag(args, "--repo") { report.stale = is_index_stale_for_repo(target.repo, report.as_of_sha) }
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
-    require_repo_filter(args, target.db)?
+    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     if has_flag(args, "--json") { return "${std.json.encode<DupeReport>(report)}\n" }
     format_dupes_card(report)
 }
@@ -187,7 +177,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
 fn cmd_status(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let target = command_target(args, home)?
     require_index(target, home)?
-    let rep = match try run_status(target.db, target.repo, unix_seconds()) {
+    let rep = match try run_status(target.db, if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() }, unix_seconds()) {
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
@@ -207,6 +197,7 @@ fn cmd_watch(args: Args, home: str) -> str needs { std.os.Libc, std.sys.Fs, std.
     }
     let rep = run_watch(WatchOptions {
         db_path: target.db,
+        shared_default: !has_flag(args, "--db"),
         repos,
         todos_dirs,
         decisions_paths,
@@ -288,7 +279,8 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         "status" => cmd_status(args, home)?,
         "watch" => cmd_watch(args, home)?,
         "mcp" => {
-            serve_mcp_stdio(mcp_startup_db(args, home)?)?
+            let (db, repo) = mcp_startup_db(args, home)?
+            serve_mcp_stdio(db, repo)?
             ""
         }
         "torture-check" => cmd_torture_check(args)?,
@@ -353,8 +345,8 @@ fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
         let out = try {
             if !args.is_empty() && args[0] == "mcp" && !wants_help(args) {
                 let home = std.sys.Env.var("HOME") ?? ""
-                let db = mcp_startup_db(parse_args(args)?, home)?
-                serve_recorded(db, is_bbrain_disabled(), home, { cmd, us, bytes, code =>
+                let (db, repo) = mcp_startup_db(parse_args(args)?, home)?
+                serve_recorded(db, repo, is_bbrain_disabled(), home, { cmd, us, bytes, code =>
                     btelemetry.record_call("bbrain", cmd, us, bytes, code)
                 })?
                 ""

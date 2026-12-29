@@ -4,7 +4,7 @@
 2. **Read repo conventions.** Follow [AGENTS.md](AGENTS.md) and the installed `blood-engineering` skill.
 3. **Use the local Blood tools on `PATH`.** Follow the indexing, output compression, hazard scan, parallel worktree and toolchain checks in [AGENTS.md](AGENTS.md).
 4. **Blood `0.0.26` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
-5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`39/39`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
+5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`44/44`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
 Keep per-repo source watermarks separate from Git history. Check `--full`, both workspace formats, deletion and `warnings` on GAP and ALREADY_BUILT in torture #17. Torture #18 covers features whose commit also touched surviving files (`REMOVED`, `PARTIAL_REMOVED`), #19 the relevance bar and cap of `warnings`.
 
@@ -15,3 +15,5 @@ Since `1.6.3`, the CLI uses the indexed checkout for `query --db` and `dupes --d
 Checks #36–#38 (`torture_v163.blood`) cover grouped integers, parenthesized lists, strong matches, absent names, production citations and refusal topics. Keep the 24-point and 60% thresholds together. Verify retirement against the named target and live backing against the checkout. Rebuild older indexes with `bbrain index --full` to add numeric aliases.
 
 Version `1.6.4` adds torture #39 (`torture_v164.blood`). A matched bug report or fix request returns `PARTIAL` with a `verify_fix` warning. Preserve ranked hits and file locations in `already_built` and `related`. For a weaker match, require a live symbol or document whose name matches the report. Classify the original clause after matching so neutral error-handling questions, missing features, refusals and retirements keep their verdicts.
+
+Version `1.6.5` adds checks #40–#44 in `torture_v165.blood`. Keep first builds private until publication. Serialize writers across renames and read counts inside the transaction. Only the default cache follows a linked checkout. Compare each selected Git head independently. Reuse the watch writer until the file changes. Keep Markdown, shebangs and Git exclusions consistent. Test secret boundaries, block comments, stale cards, MCP refresh, filter suggestions, text format and hit-only SHAs. Run `bbrain index --full` with all sources after upgrading to replace older pages that may contain unredacted text.

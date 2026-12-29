@@ -16,9 +16,23 @@ bbrain status                                # read-only index summary, stalenes
 bbrain index                                 # optional explicit refresh after changes
 ```
 
-`--repo` defaults to the repository you are in, and `--db` defaults to `~/.cache/bbrain/REPO-HASH.db` (resolving linked Git worktrees via canonical `git-common-dir` so a main checkout and all of its worktrees share one index). On the first `query` or `dupes` against a missing database, bbrain automatically runs `index` and sets `"auto_indexed": true` plus `"auto_index_ms"` in JSON. Pass `--no-auto-index` to refuse missing indexes with exit `2` and print the exact `bbrain index` command. For an existing database, `query` and `dupes` use the Git source stored in the index for freshness unless you pass `--repo`. If the index has no Git source, they use the current repository. These commands run a read-only `.git/HEAD` check and surface `"stale": true` when HEAD has moved. Starting `bbrain mcp` without `--db` runs a global MCP server that resolves per-call `repo` (or cwd) through the same worktree-aware `git-common-dir` resolver and auto-indexes on first query; explicit `--db` is always honored verbatim.
+The default index lives at `~/.cache/bbrain/REPO-HASH.db`. Linked worktrees share that file. It follows the last checkout indexed. Switching trees can rebuild the index. Use an explicit `--db` to retain multiple checkouts together.
 
-### Reading query results in 1.6.4
+On the first `query` or `dupes`, bbrain builds a missing or incomplete index and reports `auto_indexed` and `auto_index_ms`. Use `--no-auto-index` to get exit 2 and a build command instead. Readers see a complete database during rebuilds. Writers coordinate through a sibling lock file. Leave it in place.
+
+Git scans include tracked files and non-ignored untracked files. Other directories use the filesystem walk. `watch` follows code, configuration, Markdown and extensionless scripts with a supported shebang. It reuses its write connection until the index file changes.
+
+The CLI compares the stored Git heads with the indexed checkouts. `--repo-filter` scopes the check. A linked checkout can also report a different HEAD. Look for `[STALE: run bbrain index]` in text or `"stale":true` in JSON. Uncommitted edits do not move HEAD. Run `index` or use `watch` to include them.
+
+**Upgrading to 1.6.5** Run `bbrain index --full` with all your sources. Older databases may retain unredacted text in stored rows or unused pages. A complete rebuild replaces the file.
+
+### MCP
+
+Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale. Explicit database paths stay under your control. Both tools support `repo_filter` and suggest a known name for a typo. Use `"format":"text"` for a compact card. JSON is the default. Only repositories with hits contribute SHAs.
+
+`bbrain_query` accepts a question in `query`, existing capabilities in `have`, or requests in `want`. For example, `{"want":["retry with backoff"],"format":"text"}` works on its own. `bbrain_dupes` requires `title`.
+
+### Reading query results in 1.6.5
 
 A bug report such as `scanner crashes on multiline attributes` can match an existing feature. In that case, the answer is `PARTIAL`. The affected clause has state `partial`, and the first warning has kind `verify_fix`. Follow the original file and line citations in `already_built` or `related` to check whether the fix is present. A question such as `what happens when the scanner crashes?` still checks the existing behavior. No index rebuild is needed for this change.
 
@@ -100,7 +114,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`39/39` pass), `./bbrain torture-check --all` (`39/39` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, zero secret bytes in SQLite/WAL/output, Markdown sub-chunking/`repo_profile`/consts/configs/shebangs, tokenizer/disjunctions/union coverage, kill-switch polarity, sentence-level exclusions/retirements/universal claim guard, KWIC snippets, mirror-doc dedup, `bbrain status` + `stale` + `auto_index_ms` + atomic `--full`, linked Git worktree `git-common-dir` + global MCP, and bug reports versus neutral error-handling queries).
+Run `blood check`, `blood lint` and `blood test` (43 tests). Build the release and run `./bbrain torture-check --all` (44 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

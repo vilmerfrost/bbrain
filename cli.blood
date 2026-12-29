@@ -3,7 +3,7 @@ namespace bbrain
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BBRAIN_VERSION: str = "1.6.4"
+pub const BBRAIN_VERSION: str = "1.6.5"
 
 const COMMANDS: str = "index query dupes status watch mcp torture-check stress-test"
 
@@ -25,7 +25,7 @@ ${SOURCE_LINES.trim()}
 --jsonl PATH* | memory records, one JSON object per line (- for stdin)
 --max-commits N | newest N commits only (default 0: full history)
 --git-only | commits only, no source files
---full | read everything again
+--full | rebuild from tracked and non-ignored files (atomic for a complete database)
 --json | JSON report
 """
         "query" => """
@@ -88,7 +88,7 @@ fn command_intro(sub: str) -> (str, str, str) {
         "dupes" => ("Use this instead of reading the todo list before you add a todo.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
         "status" => ("Inspects an existing index without modifying it: as_of_sha, index age, stale HEAD check, repos, and item counts.", "bbrain status", ""),
         "watch" => ("Use this instead of running `bbrain index` after each save.", "bbrain watch --once", ""),
-        "mcp" => ("MCP server on stdio with the tools bbrain_query and bbrain_dupes. Without --db, resolves per-call repo or cwd via git-common-dir and auto-indexes on first query.", "bbrain mcp", ""),
+        "mcp" => ("MCP server on stdio with the tools bbrain_query and bbrain_dupes. Without --db, resolves per-call repo or cwd via git-common-dir and refreshes missing or stale indexes. Use format=text for compact cards or format=json (default).", "bbrain mcp", ""),
         "torture-check" => ("Runs bbrain's own adversarial checks in temporary repositories.", "bbrain torture-check --all", ""),
         "stress-test" => ("Measures concurrent readers and writers.", "bbrain stress-test --queries 100", ""),
         _ => ("", "", ""),
@@ -159,6 +159,7 @@ fn command_help(sub: str) -> str {
     }
     if sub == "index" || sub == "query" { out.push("\n${HELP_INDEXED.trim_start()}\n") }
     if sub == "mcp" {
+        out.push("\nQuery accepts query, have (existing features) or want (requested features). Both tools check repo_filter and return SHAs for matched repositories.\n")
         out.push("\nOff switch: BBRAIN_OFF=1 makes both tools answer {\"disabled\":true}.\n")
     }
     out.push("\n${HELP_EXIT.trim_start()}\n")
@@ -471,18 +472,18 @@ fn default_db_path(repo: str, home: str) -> str needs { std.sys.Fs } {
 /// Resolve the startup default DB for `bbrain mcp`.
 /// Explicit `--db` is honored verbatim; `--repo` uses worktree-aware `default_db_path`;
 /// omitting both enables global MCP mode (per-call `repo` or cwd resolution + auto-index).
-fn mcp_startup_db(args: Args, home: str) -> str needs { std.sys.Fs } fails { BrainError } {
+fn mcp_startup_db(args: Args, home: str) -> (str, str) needs { std.sys.Fs } fails { BrainError } {
     let db = flag_value(args, "--db")
-    if !db.is_empty() { return expand_tilde_with_home(db, home) }
+    if !db.is_empty() { return (expand_tilde_with_home(db, home), "") }
     let given = flag_value(args, "--repo")
     if !given.is_empty() {
         let repo = existing_repo(args, given, home)?
         if home.is_empty() {
             fail BrainError.Usage("mcp: HOME is not set, so there is no default index file. Add --db PATH.")
         }
-        return default_db_path(repo, home)
+        return (default_db_path(repo, home), repo)
     }
-    ""
+    ("", "")
 }
 
 /// The repository and index file that a command works on.
@@ -537,7 +538,7 @@ fn is_repo_root_dir(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 fn require_index(target: Target, home: str) needs { std.sys.Fs } fails { BrainError } {
-    if std.sys.Fs.exists(target.db) ?? false { return }
+    if index_is_complete(target.db) { return }
     fail BrainError.Usage("no index yet for ${target.repo} (${target.db}). Build it with:\n${index_command(target.repo, target.db, home)}")
 }
 
