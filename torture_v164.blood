@@ -1,0 +1,89 @@
+namespace bbrain
+
+test "v164 defect framing preserves neutral capability questions" {
+    for q in ["BUG: scanner", "regression: scanner", "broken scanner", "scanner fails when input wraps",
+        "wrong result when input wraps", "scanner still returns partial results", "dialog still shows an id",
+        "dialog keeps showing the id after refresh", "please fix the scanner", "can you fix the parser?",
+        "scanner crashes\non multiline attributes", "fix error handling that fails when input wraps",
+        "bulk invite shows raw market id instead of country name to a limited admin",
+        "limit notice bell keeps saying old amount after limit was changed or deleted"] {
+        assert reports_defect(make_clause(q))
+    }
+    for q in ["does runner fail loudly on bad flag?", "how does runner handle failures?",
+        "does runner support error handling?", "what happens when runner crashes?",
+        "does runner retry if scanner fails when parsing?", "when scanner crashes on input what happens?",
+        "error handling when scanner crashes on startup", "behavior when scanner fails when loading",
+        "does dialog show a name instead of an id?", "broken pipe handling", "broken link detection",
+        "regression tests", "bug tracking", "fixup commits", "fix mode support", "error handling on missing file",
+        "fail when the test fails", "failsafe mode", "instead of retrying it shows an error"] {
+        assert !reports_defect(make_clause(q))
+    }
+}
+
+test "v164 fix warning survives a full warning budget" {
+    let bucket: Map<i64, RankedWarning> = Map.new()
+    bucket.insert(1, RankedWarning { score: 100.0,
+        warning: Warning { kind: "trap", ref_id: "T", title: "Trap", path: "", snippet: "", status: "" } })
+    let cl = ClauseResult { clause: "broken scanner", state: "partial", top_score: 1.0, matched_ref: "scanner" }
+    let (shown, omitted) = drain_warnings(bucket, [cl.clone(), cl.clone()], 1)
+    assert shown.len() == 1 && shown[0].kind == "verify_fix" && omitted == 1
+}
+
+// #39: exercise the query engine shared by the CLI and MCP.
+fn check_defect_queries(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "symptoms")
+    let db = std.path.join(root, "symptoms.db")
+    make_fixture_dir(repo)?
+    write_fixture_file(std.path.join(repo, "demo.blood"), r#"namespace sample
+/// Bulk invite maps the raw id to the country name.
+pub fn bulk_invite() -> bool { true }
+/// Bell renders the old limit until the limit is deleted.
+pub fn limit_bell() -> bool { true }
+/// Scanner parses multiline attributes.
+pub fn scanner() -> bool { true }
+/// Exit 2 on unknown flag. Fail loudly on bad flag.
+pub fn runner_flags() -> bool { true }
+/// Runner error handling on missing file. Runner handles failures and crashes. Fail when test fails.
+pub fn runner_error_handling() -> bool { true }
+"#)?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+    let failures = ""
+    for pair in [("bulk invite shows raw id instead of country name", 3i64),
+        ("bell keeps saying old limit after limit is deleted", 5i64),
+        ("scanner crashes on multiline attributes", 7i64)] {
+        let rep = run_query(q_opts(db, pair.0))?
+        if rep.status != "PARTIAL" || !rep.summary.contains("verify the fix") || rep.summary.contains("shipped:")
+            || rep.warnings.len() != 1 || rep.warnings[0].kind != "verify_fix"
+            || !rep.warnings[0].title.contains("verify the fix") || rep.already_built.is_empty()
+            || !rep.already_built[0].path.ends_with("demo.blood") || rep.already_built[0].line != pair.1
+            || rep.clauses[0].state != "partial" || rep.clauses[0].line != pair.1 {
+            failures.push(" ${pair.0}=${rep.status}")
+        }
+    }
+    for pair in [("bulk invite shows raw market id instead of country label to a limited admin", 3i64),
+        ("limit notice bell keeps saying old amount after limit was changed or deleted", 5i64),
+        ("broken scanner", 7i64)] {
+        let rep = run_query(q_opts(db, pair.0))?
+        if rep.status != "PARTIAL" || rep.warnings.len() != 1 || rep.warnings[0].kind != "verify_fix"
+            || rep.clauses[0].line != pair.1 || !rep.gaps.is_empty()
+            || (rep.related.is_empty() && rep.already_built.is_empty()) {
+            failures.push(" ${pair.0}=${rep.status}")
+        }
+    }
+    for q in ["exit 2 on unknown flag", "does runner fail when test fails", "error handling on missing file",
+        "does runner fail loudly on bad flag?", "does runner support error handling?",
+        "how does runner handle failures?", "what happens when runner crashes?"] {
+        let rep = run_query(q_opts(db, q))?
+        if rep.status != "ALREADY_BUILT" || !rep.warnings.is_empty() {
+            failures.push(" $q=${rep.status}")
+        }
+    }
+    let missing = run_query(q_opts(db, "bug: QuasarWidget"))?
+    let mixed = run_query(q_opts(db, "exit 2 on unknown flag; scanner crashes on multiline attributes"))?
+    let ok = failures.is_empty() && missing.status == "GAP" && missing.warnings.is_empty()
+        && mixed.status == "PARTIAL" && mixed.clauses.len() == 2 && mixed.clauses[0].state == "already_built"
+        && mixed.clauses[1].state == "partial" && mixed.warnings.len() == 1
+    check_case(mut cases, "v164_defect_queries", ok,
+        "6 symptoms, 7 controls, missing=${missing.status}, mixed=${mixed.status}, failures=$failures")
+}

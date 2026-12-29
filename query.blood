@@ -95,7 +95,7 @@ pub struct QueryReport {
     pub related: Vec<QueryHit> = [],
     pub gaps: Vec<GapItem>,
     pub decisions: Vec<QueryHit>,
-    /// Relevant traps, vetoes, holds and regressions, best match first.
+    /// Fix verification first, then relevant indexed warnings by score.
     pub warnings: Vec<Warning> = [],
     /// Relevant warnings beyond the cap; raise `--max` to see them.
     pub warnings_omitted: u64 = 0,
@@ -3025,8 +3025,10 @@ fn note_warning(mut bucket: Map<i64, RankedWarning>, item: ScoredItem) {
     })
 }
 
-/// Best matches first, at most `cap`, and how many more there were.
-fn drain_warnings(bucket: Map<i64, RankedWarning>, cap: u64) -> (Vec<Warning>, u64) {
+const VERIFY_FIX_MESSAGE: str = "Related code or docs found for a reported bug. Inspect the cited files to verify the fix."
+
+/// At most `cap` warnings, including any fix advisory, and the number omitted.
+fn drain_warnings(bucket: Map<i64, RankedWarning>, clauses: Vec<ClauseResult>, cap: u64) -> (Vec<Warning>, u64) {
     let order: Vec<(f64, i64)> = Vec.with_capacity(bucket.len())
     for id in bucket.keys_view() {
         if bucket.get_view(id) is .Some(w) { order.push((w.score, id)) }
@@ -3036,11 +3038,23 @@ fn drain_warnings(bucket: Map<i64, RankedWarning>, cap: u64) -> (Vec<Warning>, u
         if by_score != .Equal { by_score } else if a.1 < b.1 { .Less } else { .Greater }
     })
     let out: Vec<Warning> = []
+    // Reserve one slot so a noisy index cannot bury the reason for PARTIAL.
+    for cl in clauses {
+        if cl.state == "partial" {
+            out.push(Warning {
+                kind: "verify_fix", status: "unverified", ref_id: cl.matched_ref.clone(),
+                path: cl.path.clone(), title: VERIFY_FIX_MESSAGE,
+                snippet: truncate_utf8(cl.clause, 220u64),
+            })
+            break
+        }
+    }
+    let total = bucket.len() + out.len()
     for o in order {
         if out.len() >= cap { break }
         if bucket.get_view(o.1) is .Some(w) { out.push(w.warning.clone()) }
     }
-    (out, bucket.len() - out.len())
+    (out, total - out.len())
 }
 
 fn parse_repo_names_from_bounds(repo_bounds: str) -> Vec<str> {
@@ -3473,6 +3487,7 @@ fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_displa
 }
 
 fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
+    let verify_fix = false
     let shipped_labels: Vec<str> = []
     let doc_labels: Vec<str> = []
     let profile_labels: Vec<str> = []
@@ -3498,6 +3513,7 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
                     shipped_labels.push(cl.clause.clone())
                 }
             }
+            "partial" => { verify_fix = true }
             "excluded" => excluded_labels.push(cl.clause.clone()),
             "contradicted" => contradicted_labels.push(cl.clause.clone()),
             "reverted" => reverted_labels.push(cl.clause.clone()),
@@ -3511,6 +3527,7 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     }
     let n = clauses.len()
     let all_negative_with_excl = !excluded_labels.is_empty()
+        && !verify_fix
         && built_cnt == 0u64
         && flight_labels.is_empty()
         && contradicted_labels.is_empty()
@@ -3531,6 +3548,9 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
         else if flight_labels.len() == n { "IN_FLIGHT" }
         else { "PARTIAL" }
     let summary_parts: Vec<str> = []
+    if verify_fix {
+        summary_parts.push(VERIFY_FIX_MESSAGE.clone())
+    }
     if !profile_labels.is_empty() {
         summary_parts.push(std.text.join(profile_labels, "; "))
     }
@@ -3758,6 +3778,18 @@ struct QueryBuckets {
     clause0_docs: Vec<ScoredItem>,
 }
 
+// A detailed symptom may share only the feature's name with the index.
+// Require a named source match, never a body-only or semantic resemblance.
+fn names_defect_target(cl: ClauseInput, item: ScoredItem) -> bool {
+    if item.line <= 0 || item.path.is_empty() || !can_back_query(item.path, item.extra, cl.tokens) {
+        return false
+    }
+    if item.kind_code != KIND_SYMBOL && item.kind_code != KIND_SPEC { return false }
+    let name = if item.kind_code == KIND_SYMBOL { item.ref_id.clone() } else { item.title.clone() }
+    let (shared, _) = partition_shared_missing_terms(cl.tokens, name)
+    shared.len() >= 2 || (shared.len() == 1 && to_lower_ascii(name) == shared[0])
+}
+
 priv fn record_gap_clause(
     mut db: bsqlite.Database,
     cl: ClauseInput,
@@ -3766,14 +3798,6 @@ priv fn record_gap_clause(
     mut b: QueryBuckets,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     let best_rel_sc: f64 = if !partial_hits.is_empty() { round_score_f64(partial_hits[0u64].score) } else { 0.0 }
-    b.clause_results.push(ClauseResult {
-        clause: cl.label.clone(),
-        state: "gap",
-        live_status: "not found",
-        top_score: 0.0,
-        best_related_score: best_rel_sc,
-        matched_ref: "",
-    })
     let gap_shared: Vec<str> = []
     let gap_missing: Vec<str> = []
     for t in cl.tokens {
@@ -3782,6 +3806,9 @@ priv fn record_gap_clause(
     let gap_reason = "no matching symbol, spec, or merged commit"
     if !partial_hits.is_empty() {
         let best = partial_hits[0u64]
+        let target = reports_defect(cl) && names_defect_target(cl, best)
+        let best_id = best.id
+        let matched = false
         let (sh, ms) = partition_union_shared_missing(cl.tokens, partial_hits)
         gap_shared = sh
         gap_missing = ms
@@ -3810,9 +3837,22 @@ priv fn record_gap_clause(
                     le = "live source files verified in current tree (${ph.path})"
                 }
             }
+            if target && ph.id == best_id && (ls == "shipped & ON" || ls == "documented (doc)") {
+                matched = true
+                b.clause_results.push(ClauseResult {
+                    clause: cl.label.clone(), state: "partial", live_status: "fix unverified",
+                    top_score: best_rel_sc, best_related_score: best_rel_sc,
+                    matched_ref: ph.ref_id.clone(), repo: ph.repo.clone(), path: ph.path.clone(), line: ph.line,
+                })
+            }
             upsert_hit_bucket(mut b.related_map, move make_query_hit_ex(ph, cl.label, ls, le, cl.tokens))
         }
+        if matched { return }
     }
+    b.clause_results.push(ClauseResult {
+        clause: cl.label.clone(), state: "gap", live_status: "not found",
+        top_score: 0.0, best_related_score: best_rel_sc, matched_ref: "",
+    })
     b.gaps.push(GapItem {
         clause: cl.label.clone(),
         reason: gap_reason,
@@ -4114,6 +4154,9 @@ priv fn finalize_clause_verdict(
             commit_sha: cl_commit_sha,
         })
     } else if has_live_built {
+        // Keep ranked hits and their original locations. They establish the
+        // underlying feature, but cannot establish a fix for a reported bug.
+        let verify_fix = reports_defect(cl)
         let cl_ls = if !st.top_is_profile && st.has_live_symbol {
             "shipped & ON"
         } else if !st.top_live_status.is_empty() {
@@ -4132,8 +4175,8 @@ priv fn finalize_clause_verdict(
         }
         b.clause_results.push(ClauseResult {
             clause: cl.label.clone(),
-            state: "already_built",
-            live_status: cl_ls,
+            state: if verify_fix { "partial" } else { "already_built" },
+            live_status: if verify_fix { "fix unverified" } else { cl_ls },
             live_evidence: cl_ev,
             top_score: round_score_f64(st.top_score),
             matched_ref: st.matched_ref.clone(),
@@ -4708,7 +4751,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let in_flight = drain_sorted_hits(buckets.flight_map, effective_max)
     let related = drain_sorted_hits(buckets.related_map, effective_max)
     let decisions = drain_sorted_hits(buckets.dec_map, effective_max)
-    let (warnings, warnings_omitted) = drain_warnings(buckets.warn_map, std.num.max(max_n, MIN_WARNING_CAP))
+    let (warnings, warnings_omitted) = drain_warnings(buckets.warn_map, buckets.clause_results, std.num.max(max_n, MIN_WARNING_CAP))
 
     let (status, summary) = summarize_clauses(buckets.clause_results)
     let elapsed_ns = std.perf.now_ns() - t0
@@ -4806,6 +4849,7 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
             } else {
                 let state_tag = match cl.state {
                     "already_built" => "BUILT / LIVE",
+                    "partial" => "PARTIAL / VERIFY FIX",
                     "excluded" => "EXCLUDED / UNSUPPORTED",
                     "contradicted" => "PARTIAL / FALLBACK",
                     "reverted" => "REVERTED",
