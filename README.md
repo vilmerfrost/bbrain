@@ -5,11 +5,23 @@
 
 bbrain tells a coding agent what is already built, what is live (vs. reverted, superseded, or behind a flag), and what is still a gap — before it builds the same thing twice. Written in [Blood](https://blood-lang.org), it indexes multi-repo code symbols (Python, Blood, TypeScript/JS, C/C++, Rust, Go), full git history, todos, specs, and past decisions into one local SQLite file with hybrid lexical BM25 + offline `pkg/blas` semantic search, live `pkg/watch` auto-refresh, and a stdio MCP server — using **zero network calls**.
 
+## Start
+
+Inside a Git repository no flag is needed:
+
+```sh
+bbrain index                                 # once per repository, and after changes
+bbrain query "http retry with backoff"       # built, in flight, or a gap?
+bbrain dupes "Add HTTP retry with backoff"   # is there a todo or commit for this?
+```
+
+`--repo` is the Git repository you are in. `--db` is `~/.cache/bbrain/REPO-HASH.db`, one file per repository. Without an index, `query` prints the exact `bbrain index` command that builds it.
+
 ## What it answers
 
 ```console
-$ bbrain query --db brain.db "http retry and circuit breaker"
-STATUS: PARTIAL (foundation "http retry" exists; "circuit breaker" not found) [0.61 ms]
+$ bbrain query "http retry and circuit breaker"
+STATUS: PARTIAL (foundation "http retry" exists; "circuit breaker" not found) [as_of_sha: b3ce870, indexed 5m ago, 0.61 ms]
 
 ALREADY BUILT (reusable):
 - b3ce870 [COMMIT] "Add HTTP retry with backoff (T12)" -> src/http_retry.py
@@ -21,7 +33,9 @@ GAP (not found in todos, commits, or code):
 - "circuit breaker" (no matching symbol, spec, or merged commit)
 ```
 
-Each part of the question gets its own answer, and every hit names a todo, a commit or a file and line.
+Each part of the question gets its own answer, and every hit names a todo, a commit or a file and line. Every answer shows how old the index is (`index_age_s` in JSON).
+
+**Indexed:** names and signatures of functions, methods, classes and types in Python, Blood, TypeScript, JavaScript, C, C++, Rust and Go; every Git commit with its changed files; feature flags that are off by default; and todos, decisions, vetoes and memory records that you name with a flag. **Not indexed:** function bodies, comments, documentation, other languages, files over 1 MiB, secret files, hidden and dependency directories. Use `grep` for those.
 
 ## Refresh and query a workspace
 
@@ -73,12 +87,12 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, or when some are gone and none of the others defines the queried name. The clause records `deleted from HEAD` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. A feature deleted from inside a file that still exists is not detected. Explicit reverts retain `REVERTED`.
 
-Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`23/23` pass), `./bbrain torture-check --all` (`19/19` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
+Verification: `blood check`, `blood lint` (`0` findings), `blood test` (`27/27` pass), `./bbrain torture-check --all` (`20/20` pass — covering `Done != Live` reverts/re-lands/flags/supersedes, compound-intent splitting, delete/rename ghost cleanup, 20 MB hostile binaries, and zero secret bytes in SQLite/WAL/output).
 
 ## Build
 
 ```sh
-blood check && blood lint && blood test   # needs Blood 0.0.23
+blood check && blood lint && blood test   # needs Blood 0.0.26
 blood build --release -o bbrain           # makes one native binary
 ```
 
@@ -88,12 +102,14 @@ Index one or more repos, keep the DB fresh automatically, query or expose via MC
 ./bbrain index --db brain.db --repo . --repo ../other-repo --todos-dir todos --decisions decisions.md
 ./bbrain query --db brain.db "is http retry built and do we have circuit breaker?"
 ./bbrain dupes --db brain.db --title "Add HTTP retry with backoff"
-./bbrain watch --db brain.db --repo .
+./bbrain watch --db brain.db --repo .        # catches up first, then follows changes
 ./bbrain mcp --db brain.db
 ./bbrain torture-check --all
 ```
 
-`--todos-dir`, `--decisions`, `--vetoes`, and `--repo-filter` are optional. Run `index` again after changes (or run `watch`); unchanged files are skipped automatically. Add `--json` to any command for scripts or agents, and set `BBRAIN_OFF=1` to disable instantly.
+`--todos-dir`, `--decisions`, `--vetoes`, and `--repo-filter` are optional. Run `index` again after changes (or run `watch`); unchanged files are skipped automatically. Add `--json` to any command for scripts or agents, and set `BBRAIN_OFF=1` to turn off the MCP tools. `bbrain COMMAND --help` lists the flags, an example and the exit codes.
+
+Exit `0` is an answer, also when the answer is `GAP`. Exit `1` means that the output could not be written. Exit `2` is a wrong flag or value, a missing path or index, or a database error; the message names the problem and the next command.
 
 [How it works](DESIGN.md) · [Plan](PLAN.md) · [What works](STATUS.md)
 

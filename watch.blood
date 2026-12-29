@@ -35,6 +35,12 @@ struct WatchedRoot {
     is_file: bool,
 }
 
+/// Wall-clock time for the age of the index.
+pub fn unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
+}
+
 fn strip_trailing_slash(p: str) -> str {
     let n = p.len()
     while n > 1u64 && p.byte(n - 1u64) == 47u8 {
@@ -207,6 +213,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
             decisions_paths: opts.decisions_paths.clone(),
             vetoes_paths: opts.vetoes_paths.clone(),
             max_commits: 0u64,
+            now_s: unix_seconds(),
         })?
         let elapsed_ns = std.perf.now_ns() - t0
         return WatchReport {
@@ -220,19 +227,6 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
             last_update_ms: stats.elapsed_ms,
             elapsed_ms: round_ms_f64(elapsed_ns),
         }
-    }
-
-    // Ensure initial DB exists before entering live watch loop
-    let db_exists = std.sys.Fs.exists(opts.db_path) ?? false
-    if !db_exists {
-        let _ = run_index(IndexOptions {
-            db_path: opts.db_path.clone(),
-            repos: opts.repos.clone(),
-            todos_dirs: opts.todos_dirs.clone(),
-            decisions_paths: opts.decisions_paths.clone(),
-            vetoes_paths: opts.vetoes_paths.clone(),
-            max_commits: 0u64,
-        })?
     }
 
     let cfg = watch.Config {
@@ -272,6 +266,18 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
         register_watched_root(mut w, mut roots, mut attached_dirs, vp, "vetoes:$vp", "veto")
     }
 
+    // Catch up with changes made while nobody watched. The roots are attached already, so an edit during
+    // this pass is seen again as an event.
+    let _ = run_index(IndexOptions {
+        db_path: opts.db_path.clone(),
+        repos: opts.repos.clone(),
+        todos_dirs: opts.todos_dirs.clone(),
+        decisions_paths: opts.decisions_paths.clone(),
+        vetoes_paths: opts.vetoes_paths.clone(),
+        max_commits: 0u64,
+        now_s: unix_seconds(),
+    })?
+
     let cycles: u64 = 0u64
     let total_files_updated: u64 = 0u64
     let total_files_removed: u64 = 0u64
@@ -302,6 +308,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
                 decisions_paths: opts.decisions_paths.clone(),
                 vetoes_paths: opts.vetoes_paths.clone(),
                 max_commits: 0u64,
+                now_s: unix_seconds(),
             })?
             cycles = cycles + 1u64
             total_files_updated = total_files_updated + st.files_indexed
@@ -314,7 +321,7 @@ pub fn run_watch(opts: WatchOptions) -> WatchReport needs { std.os.Libc, std.sys
             let (specs, dirty_git, sec_skip) = classify_watch_events(batch, roots)
             total_secrets_skipped = total_secrets_skipped + sec_skip
             if !specs.is_empty() || !dirty_git.is_empty() {
-                let delta = apply_watch_incremental_update(opts.db_path, specs, dirty_git)?
+                let delta = apply_watch_incremental_update(opts.db_path, specs, dirty_git, unix_seconds())?
                 cycles = cycles + 1u64
                 total_files_updated = total_files_updated + delta.files_updated
                 total_files_removed = total_files_removed + delta.files_removed

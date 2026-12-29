@@ -1,6 +1,7 @@
 # bbrain Status
 
-- **Toolchain:** Blood `0.0.23` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
+- **Version:** `1.5.0`
+- **Toolchain:** Blood `0.0.26` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
 - **Status:** **Slice 0 + Slice 1 + Slice 2 + Round 2 Concurrency/Torture Hardening + Mega-Repo Scale Pass Complete** — 100% offline multi-repo indexer (`bbrain index` with repeatable `--repo`, `--vetoes`, multi-language symbol extraction across Python/Blood/TS/JS/C/C++/Headers/Rust/Go, streaming chunked commits + cold deferred index build + `--reverse --no-renames` zero-copy git log streaming + O(N) hash-indexed revert tracking, centralized secret-fence redaction across all indexed items & signals, symlink-cycle & binary/20 MB guards, unlimited default `--max-commits 0` + incremental `<last_sha>..HEAD`, precomputed `meta.repo_bounds`), hybrid lexical BM25 + `pkg/blas` semantic vector search (`semantic.blood`), `<5 ms` p50 compound-intent Already-Built vs. Gap query engine with `prio` title/ref-first covering-index scans + single-seek Phase B candidate intersection + `--repo-filter <name>`, chronological revert-then-reland live-status resolution & `as_of_sha` freshness (`bbrain query`), offline duplicate detector (`bbrain dupes`), native `pkg/watch` incremental auto-refresher with delete/rename pruning & WAL `busy_timeout` + `BEGIN IMMEDIATE` + passive checkpointing (`bbrain watch`), fail-open stdio JSON-RPC 2.0 MCP server behind `BBRAIN_OFF=1` (`bbrain mcp`), concurrency & scale stress suite (`bbrain stress-test`), and 14-check adversarial torture suite (`bbrain torture-check --all`).
 
 ## Milestones
@@ -13,10 +14,27 @@
 | **Slice 2:** Live `pkg/watch` incremental refresher (`bbrain watch`) + offline stdio JSON-RPC 2.0 MCP server (`bbrain mcp` exposing `bbrain_query` & `bbrain_dupes`, NDJSON + `Content-Length`, `BBRAIN_OFF=1` kill switch) | Done | `blood check`, `blood lint` (0 findings), `blood test` (13/13 passing), `./bbrain torture-check` (8/8 PASS) |
 | **Round 2 Hardening:** Compound-intent clause breakdown + `<3 ms` `--repo-filter` + chronological revert-then-reland live status + WAL `busy_timeout`/`BEGIN IMMEDIATE`/passive checkpoints + centralized secret-fence redaction + `stress-test` + `14/14` adversarial torture suite | Done | `blood check`, `blood lint` (0 findings), `blood test` (**14/14 PASS**), `./bbrain torture-check --all` (**14/14 PASS**), `./bbrain stress-test` (**PASS**, `0` busy errors, `0` MCP crashes) |
 | **Mega-Repo Scale Pass:** C/C++/Header/Rust/Go symbol extraction + streaming chunked indexing + cold deferred index build + `--reverse --no-renames` zero-copy git log streaming + O(N) indexed revert matching + `prio` title/ref-first covering index + single-seek Phase B intersection | Done | Verified on `torvalds/linux` (**1,001,463** items / **11.49M** postings, **p50 `3.19 ms`** / **p95 `5.94 ms`**, **`12.16 MB`** query RSS) & `microsoft/vscode` (**174,335** commits + **136,136** symbols, **p50 `5.91 ms`** / **p95 `9.46 ms`**, **`1.12 ms`** warm `--git-only` refresh); `blood test` **15/15 PASS**, `torture-check --all` **14/14 PASS** |
+| **v1.5:** no flags needed inside a repository, index age in every answer, faster refresh, one help page per command | Done | `27/27` tests, `20/20` torture checks, `0` lint findings, `0` hazards in `bsynth scan` |
+
+## v1.5 Summary
+
+Median, same input, Apple Silicon macOS, the previous release compared with `1.5.0`:
+
+| Workload | Time | Peak memory |
+|---|---|---|
+| `index`, nothing changed, 2 repositories | 18.1 → 13.6 ms | 8.8 → 8.8 MiB |
+| `index`, nothing changed, 4 repositories | 28.9 → 15.3 ms | 8.8 → 8.8 MiB |
+| `index`, first run | 3.10 → 3.04 s | 73.6 → 74.1 MiB |
+| `query` | 4.6 → 4.6 ms | 10.0 → 10.1 MiB |
+| `dupes` | 3.9 → 4.0 ms | 9.0 → 9.1 MiB |
+
+- The refresh asks Git about all repositories together, up to 8 at a time. The first index and the queries did not get faster: SQLite takes most of that time, and starting the process takes about half of a query.
+- The first build creates all secondary indexes in one transaction.
+- `watch` first catches up with changes made while it was not running.
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-Self-contained, offline, public-repo-safe suite verifying **19/19 cases**:
+Self-contained, offline, public-repo-safe suite verifying **20/20 cases**:
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -41,6 +59,7 @@ Self-contained, offline, public-repo-safe suite verifying **19/19 cases**:
    - `#17 workspace_watermark_and_warnings` checks both config formats, filtered hits, warnings, changed paths and zero-work refresh.
    - `#18 multi_file_commit_feature_removed` deletes a feature whose commit also touched a surviving file and expects `REMOVED` or `PARTIAL_REMOVED`, also after `--full`; moved and unrelated features stay `ALREADY_BUILT`.
    - `#19 warning_relevance_and_cap` mixes 400 traps that share one generic word with one real match and expects only the match.
+   - `#20 cli_contract_for_agents` runs the commands without flags: default repository and index file, index age, the build command for a missing index, wrong input and help.
 
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
 
@@ -56,7 +75,7 @@ Benchmarked strictly read-only into an isolated temp DB against **9 local multi-
 | **Query Peak RSS** (`89,970`-item multi-repo DB) | **`11.09 MB`** global / **`17.94 MB`** scoped | `<30 MB` |
 | **Cold 9-Repo Full Index** (`3,128` files + `12,706` commits, `1.31M` postings) | `12,509 ms` | One-time cold build |
 | **Live `bbrain watch` Incremental Update** (WAL + `pkg/watch`, from Slice 2 baseline) | `12.19 ms` per save (`11.05 MB` idle RSS) | `<20 ms`, `<20 MB` |
-| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **23/23 PASS** · `./bbrain torture-check --all` **19/19 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
+| **Verification Suites** | `blood check` OK · `blood lint` **0 findings** · `blood test` **27/27 PASS** · `./bbrain torture-check --all` **20/20 PASS** · `./bbrain stress-test` **PASS** | Zero failures |
 | **Network Requirement** | `0` calls (no `.Net` cap anywhere; 100% offline / sandbox-safe) | 100% offline |
 
 ## Public OSS Mega-Repo Stress Benchmarks (`torvalds/linux` & `microsoft/vscode`)

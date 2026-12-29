@@ -8,6 +8,8 @@ pub struct QueryOptions {
     pub repo_filter: str = "",
     pub max_results: u64,
     pub budget_lines: u64,
+    /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
+    pub now_s: u64 = 0u64,
 }
 
 @derive(std.Json, std.Show)
@@ -75,6 +77,8 @@ pub struct QueryReport {
     pub query: str,
     pub repo_filter: str = "",
     pub as_of_sha: str = "no-git",
+    /// Seconds since the last `bbrain index` run or `bbrain watch` refresh; null when it is unknown.
+    pub index_age_s: Option<u64> = .None,
     pub clauses: Vec<ClauseResult>,
     pub already_built: Vec<QueryHit>,
     pub in_flight: Vec<QueryHit>,
@@ -95,6 +99,8 @@ pub struct DupeOptions {
     pub excludes: Vec<str>,
     pub repo_filter: str = "",
     pub max_results: u64,
+    /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
+    pub now_s: u64 = 0u64,
 }
 
 @derive(std.Json, std.Show)
@@ -124,6 +130,8 @@ pub struct DupeReport {
     pub title: str,
     pub repo_filter: str = "",
     pub as_of_sha: str = "no-git",
+    /// Seconds since the last `bbrain index` run or `bbrain watch` refresh; null when it is unknown.
+    pub index_age_s: Option<u64> = .None,
     pub exclude: Vec<str>,
     pub matches: Vec<DupeHit>,
     pub latency_ms: f64,
@@ -217,6 +225,7 @@ struct CorpusStats {
     has_v4: bool,
     has_v5: bool,
     repo_bounds: str,
+    indexed_at_s: u64,
 }
 
 struct TokenDf {
@@ -232,7 +241,7 @@ struct TruncatedToken {
 }
 
 fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds')")?
+    let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds', 'indexed_at_s')")?
     let total_docs: f64 = 1.0
     let avg_dl: f64 = 12.0
     let as_of_sha = "no-git"
@@ -240,6 +249,7 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
     let has_v4 = false
     let has_v5 = false
     let repo_bounds = ""
+    let indexed_at_s: u64 = 0u64
     for i in 0u64..rows.len() {
         let k = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
         let val = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -253,6 +263,8 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
             as_of_sha = move val
         } else if k == "repo_bounds" {
             repo_bounds = move val
+        } else if k == "indexed_at_s" {
+            indexed_at_s = std.num.parse_u64(val) ?? 0u64
         } else if k == "schema_version" {
             if val == "5" {
                 has_v3 = true
@@ -267,7 +279,24 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
         }
     }
     if avg_dl < 1.0 { avg_dl = 1.0 }
-    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds }
+    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds, indexed_at_s }
+}
+
+/// Names of the repositories in the index, for `--repo-filter`.
+fn indexed_repos(db_path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db_ro(db_path)?
+    defer db.close()
+    let names: Vec<str> = []
+    for line in read_corpus_stats(mut db)?.repo_bounds.lines() {
+        let name = line.split("\t")[0].trim()
+        if !name.is_empty() { names.push(move name) }
+    }
+    names
+}
+
+fn index_age(indexed_at_s: u64, now_s: u64) -> Option<u64> {
+    if indexed_at_s == 0u64 || now_s == 0u64 { return .None }
+    .Some(if now_s > indexed_at_s { now_s - indexed_at_s } else { 0u64 })
 }
 
 fn scope_as_of_sha(as_of_sha: str, repo_filter: str) -> str {
@@ -2062,7 +2091,7 @@ fn query_inputs(opts: QueryOptions) -> (Vec<ClauseInput>, str) {
     (clauses, query_display)
 }
 
-fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_display: str, as_of_sha: str, ms: f64) -> QueryReport {
+fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_display: str, as_of_sha: str, age_s: Option<u64>, ms: f64) -> QueryReport {
     let empty_clauses: Vec<ClauseResult> = []
     let empty_gaps: Vec<GapItem> = []
     for cl in clauses {
@@ -2085,6 +2114,7 @@ fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_displa
         query: query_display.clone(),
         repo_filter: opts.repo_filter.trim(),
         as_of_sha: as_of_sha.clone(),
+        index_age_s: age_s,
         clauses: empty_clauses,
         already_built: [],
         in_flight: [],
@@ -2367,7 +2397,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
 
     let (clauses, query_display) = query_inputs(opts)
     if repo_scope.empty_match {
-        return empty_repo_report(opts, clauses, query_display, as_of_sha, round_ms_f64(std.perf.now_ns() - t0))
+        return empty_repo_report(opts, clauses, query_display, as_of_sha, index_age(cstats.indexed_at_s, opts.now_s), round_ms_f64(std.perf.now_ns() - t0))
     }
 
     let st_df = match try db.prepare("SELECT df FROM terms WHERE term = ?") {
@@ -2741,6 +2771,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         query: query_display,
         repo_filter: opts.repo_filter.trim(),
         as_of_sha,
+        index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         clauses: clause_results,
         already_built,
         in_flight,
@@ -2813,7 +2844,7 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
     let lines: Vec<str> = []
     let ms = rep.latency_ms
     let rf_part = if rep.repo_filter.is_empty() { "" } else { ", repo=${rep.repo_filter}" }
-    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${ms} ms]")
+    lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}, ${ms} ms]")
 
     if rep.clauses.len() > 1u64 {
         lines.push("")
@@ -2948,6 +2979,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
             title: opts.title.clone(),
             repo_filter: opts.repo_filter.trim(),
             as_of_sha,
+            index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
             exclude: opts.excludes.clone(),
             matches: [],
             latency_ms: round_ms_f64(elapsed_ns),
@@ -3198,6 +3230,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         title: opts.title.clone(),
         repo_filter: opts.repo_filter.trim(),
         as_of_sha,
+        index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
         exclude: opts.excludes.clone(),
         matches: capped,
         latency_ms: round_ms_f64(elapsed_ns),
@@ -3207,10 +3240,10 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
 pub fn format_dupes_card(rep: DupeReport) -> str {
     let lines: Vec<str> = []
     if rep.matches.is_empty() {
-        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${rep.latency_ms} ms]")
+        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]")
     } else {
         let cnt = rep.matches.len()
-        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${rep.latency_ms} ms]:")
+        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]:")
         for m in rep.matches {
             let tag = match m.kind {
                 "todo_done" => "DONE",

@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Give AI agents an **instant (`<5 ms`), 100% offline, local Blood `0.0.23+` memory & "Already Built vs. Gap" radar** that indexes todos (`open`/`doing`/`done`/`dropped`), specs, git commits, code symbols, and past decisions/vetoes into one fast `pkg/bsqlite` graph — working even inside network-disabled sandboxes and returning crisp, factual **Already Built vs. Missing Gap** briefs instead of binary blockers.
+Give AI agents an **instant (`<5 ms`), 100% offline, local Blood `0.0.26+` memory & "Already Built vs. Gap" radar** that indexes todos (`open`/`doing`/`done`/`dropped`), specs, git commits, code symbols, and past decisions/vetoes into one fast `pkg/bsqlite` graph — working even inside network-disabled sandboxes and returning crisp, factual **Already Built vs. Missing Gap** briefs instead of binary blockers.
 
 ---
 

@@ -1,0 +1,124 @@
+namespace bbrain
+
+// Torture #20: the command line that agents use without flags. Default repository and index file, the
+// age of the index, and an error text that names the problem and the next command.
+
+struct CliChecks {
+    done: u64,
+    bad: Vec<str>,
+}
+
+priv fn expect(mut checks: CliChecks, name: str, ok: bool) {
+    checks.done += 1
+    if !ok { checks.bad.push(name.clone()) }
+}
+
+/// The answer or the error text of one command, with `HOME=home`.
+priv fn run_cli(args: Vec<str>, home: str) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    match try dispatch_with_home(args, home) {
+        .Ok(text) => (true, text),
+        .Err(e) => (false, brain_error_message(e)),
+    }
+}
+
+priv fn expect_refusal(mut checks: CliChecks, home: str, args: Vec<str>, wants: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let (ok, text) = run_cli(args, home)
+    let named = !ok
+    for w in wants { if !text.contains(w) { named = false } }
+    expect(mut checks, "refusal of `${std.text.join(args, " ")}` said: $text", named)
+}
+
+priv fn mcp_call(tool: str, field: str, path: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"$field\":\"http retry\",\"db\":\"$path\"}}}"
+}
+
+priv fn ask(more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["query", "http retry"]
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+fn check_cli_contract(root: str, mut cases: Vec<TortureCaseResult>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { BrainError } {
+    let checks = CliChecks { done: 0, bad: [] }
+    let home = std.path.join(root, "cli_home")
+    let raw_repo = std.path.join(root, "cli_repo")
+    let deep = std.path.join(raw_repo, "src/deep")
+    make_fixture_dir(home)?
+    make_fixture_dir(deep)?
+    run_git_cmd(raw_repo, ["init", "-q"])?
+    run_git_cmd(raw_repo, ["config", "user.email", "torture@example.com"])?
+    run_git_cmd(raw_repo, ["config", "user.name", "Torture Fixture"])?
+    commit_fixture(raw_repo, [("src/retry.py", "def retry_with_backoff(call):\n    return call()\n")], [], "Add HTTP retry with backoff (T12)")?
+    let repo = std.sys.Fs.resolve(raw_repo) ?? raw_repo.clone()
+    let db = default_db_path(repo, home)
+
+    // Default repository and default index file.
+    expect(mut checks, "git root from a subdirectory", git_root(deep) == repo)
+    expect(mut checks, "directory outside Git stays itself", git_root(home).ends_with("cli_home"))
+    let build = "bbrain index --repo $repo"
+    expect_refusal(mut checks, home, ["query", "--repo", repo.clone(), "http retry"], ["no index yet", build.clone()])
+    expect_refusal(mut checks, home, ["dupes", "--repo", repo.clone(), "http retry"], ["no index yet", build])
+    let elsewhere = std.path.join(root, "other place.db")
+    expect_refusal(mut checks, home, ["query", "--repo", repo.clone(), "--db", elsewhere.clone(), "x"], ["bbrain index --db '$elsewhere' --repo $repo"])
+    expect(mut checks, "a question must not create an index", !(std.sys.Fs.exists(db) ?? true) && !(std.sys.Fs.exists(elsewhere) ?? true))
+
+    let (built, made) = run_cli(["index", "--repo", repo.clone(), "--json"], home)
+    expect(mut checks, "index without --db: $made", built && made.contains(db) && (std.sys.Fs.exists(db) ?? false))
+    let (asked, answer) = run_cli(["query", "--repo", repo.clone(), "http retry with backoff", "--json"], home)
+    let fresh = match try std.json.decode<QueryReport>(answer.trim()) { .Ok(r) => r.status == "ALREADY_BUILT" && (r.index_age_s ?? 999u64) < 60, .Err(_) => false }
+    expect(mut checks, "query without --db: $answer", asked && fresh)
+    let (_, card) = run_cli(["query", "--repo", repo.clone(), "http", "retry"], home)
+    expect(mut checks, "age in the query card: $card", card.lines()[0].contains("indexed <1m ago"))
+    let (_, dupe_json) = run_cli(["dupes", "--repo", repo.clone(), "Add HTTP retry with backoff", "--json"], home)
+    expect(mut checks, "age in dupes JSON: $dupe_json", dupe_json.contains("\"index_age_s\":0") || dupe_json.contains("\"index_age_s\":1"))
+    let (_, dupe_card) = run_cli(["dupes", "--repo", repo.clone(), "Add HTTP retry with backoff"], home)
+    expect(mut checks, "dupes finds the commit: $dupe_card", dupe_card.contains("[COMMIT") && dupe_card.contains("indexed <1m ago"))
+
+    // The age counts from the last run, also when that run changed nothing.
+    let aged = std.path.join(root, "aged.db")
+    let t: u64 = 1_800_000_000
+    for (at, now, want) in [(t, t + 7200, 7200u64), (t + 3600, t + 7200, 3600u64), (t + 3630, t + 7200, 3600u64)] {
+        let _ = run_index(IndexOptions { db_path: aged.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], now_s: at })?
+        let q = run_query(QueryOptions { db_path: aged.clone(), query: "http retry", have_clauses: [], want_clauses: [], max_results: 5, budget_lines: 0, now_s: now })?
+        expect(mut checks, "age after a run at $at", (q.index_age_s ?? 0u64) == want)
+    }
+    let git_only = IndexOptions { db_path: aged.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], git_only: true, now_s: t + 7100 }
+    let stats = run_index(git_only)?
+    expect(mut checks, "age after an unchanged --git-only run", stats.indexed_at_s == t + 7100)
+
+    // The same rules through MCP.
+    let mcp_ok = handle_mcp_request_with_home(mcp_call("bbrain_query", "query", aged), "", false, "", t + 7160) ?? ""
+    expect(mut checks, "age through MCP: $mcp_ok", mcp_ok.contains("\\\"index_age_s\\\":60"))
+    for (tool, field) in [("bbrain_query", "query"), ("bbrain_dupes", "title")] {
+        let none = handle_mcp_request_with_home(mcp_call(tool, field, "/nonexistent/a.db"), "", false, "", t) ?? ""
+        expect(mut checks, "missing index through MCP: $none", none.contains("bbrain index --db /nonexistent/a.db") && none.contains("\"isError\":true"))
+    }
+
+    // Wrong input is named and never answered with an empty result.
+    expect_refusal(mut checks, home, ask(["--repo", repo.clone(), "--repo-filter", "cli_rep"]), ["no repository 'cli_rep'", "Did you mean cli_repo?"])
+    expect_refusal(mut checks, home, ask(["--repo", "/nonexistent/repo"]), ["--repo path not found: /nonexistent/repo"])
+    expect_refusal(mut checks, home, ask(["--bogus"]), ["unknown flag '--bogus'", "bbrain query --help"])
+    expect_refusal(mut checks, home, ask(["--max", "3", "--max", "4"]), ["--max given more than once"])
+    expect_refusal(mut checks, home, ["query"], ["bbrain query \""])
+    expect_refusal(mut checks, home, ["dupes"], ["bbrain dupes \""])
+    expect_refusal(mut checks, home, ["qurey", "x"], ["unknown command 'qurey'", "Did you mean query"])
+    for flag in ["--repo", "--todos-dir", "--decisions", "--vetoes", "--jsonl"] {
+        expect_refusal(mut checks, home, ["index", "--db", elsewhere.clone(), flag.clone(), "/nonexistent/x"], ["$flag path not found: /nonexistent/x"])
+    }
+    expect_refusal(mut checks, home, ["watch", "--once", "--repo", "/nonexistent/x"], ["--repo path not found"])
+    expect(mut checks, "a refused index leaves no file", !(std.sys.Fs.exists(elsewhere) ?? true))
+    write_fixture_file(elsewhere, "not a database, but long enough to look like one at first sight")?
+    expect_refusal(mut checks, home, ["query", "--db", elsewhere.clone(), "--repo", repo.clone(), "x"], ["cannot read the index", "Delete that file", "bbrain index --db"])
+    expect_refusal(mut checks, "", ["query", "--repo", repo.clone(), "x"], ["HOME is not set", "--db PATH"])
+
+    // Help works everywhere and for every spelling.
+    for sub in COMMANDS.split(" ") {
+        for args in [[sub.clone(), "--help"], [sub.clone(), "-h"], ["help", sub.clone()]] {
+            let (ok, text) = run_cli(args.to_vec(), home)
+            expect(mut checks, "help of $sub", ok && text.starts_with("bbrain $sub — ") && text.contains("Example:"))
+        }
+    }
+    let ok = checks.bad.is_empty()
+    let detail = if ok { "${checks.done} checks: default repository and index, index age, missing index, wrong input, help" } else { std.text.join(checks.bad, " | ") }
+    check_case(mut cases, "cli_contract_for_agents", ok, detail)
+}

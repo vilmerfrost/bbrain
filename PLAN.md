@@ -28,11 +28,11 @@
 - Incremental re-indexing: skip unchanged files by `(path, mtime, size)` so warm refreshes finish in milliseconds.
 
 ### 0.2 `<5 ms` Query, Gap Analyzer & Offline Dupe Hint (`query.blood`)
-- `bbrain query --db PATH "<text>" [--budget-lines 20] [--json]`:
+- `bbrain query [--db PATH] "<text>" [--budget-lines 20] [--json]`:
   - Tokenizes & scores all indexed sources with BM25 + exact symbol/ID boosts + status grouping (`already_built`, `in_flight`, `decisions`).
   - Clause/concept splitter: splits compound prompts (`and`, `+`, `,`, `?`, `vs`) to highlight which requested concepts matched existing foundations (`ALREADY BUILT`) vs which had no strong hits (`GAP`).
   - Prints the compact 10–15 line "Already Built vs. Gap" card + exact latency in `ms`.
-- `bbrain dupes --db PATH --title "..." [--exclude T<n>] [--max 3] [--json]`:
+- `bbrain dupes [--db PATH] --title "..." [--exclude T<n>] [--max 3] [--json]`:
   - Drop-in `<5 ms` offline duplicate & already-done detector for `todo add` (checks `open`, `doing`, AND `done` todos + merged commits!).
 
 ### 0.3 Verification & Live Benchmark

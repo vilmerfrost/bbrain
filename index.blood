@@ -25,6 +25,8 @@ pub struct IndexOptions {
     pub jsonl_stdin_text: Option<str> = .None,
     pub max_commits: u64 = 0u64,
     pub git_only: bool = false,
+    /// Unix time of this run, stored as the age of the index. 0 leaves the stored time alone.
+    pub now_s: u64 = 0u64,
 }
 
 @derive(std.Json, std.Show)
@@ -50,6 +52,8 @@ pub struct IndexStats {
     pub decisions_count: u64,
     pub jsonl_records_ingested: u64 = 0u64,
     pub jsonl_lines_malformed: u64 = 0u64,
+    /// Unix time of the last index run, to the minute when nothing changed.
+    pub indexed_at_s: u64 = 0u64,
     pub elapsed_ms: f64,
 }
 
@@ -262,7 +266,8 @@ fn ensure_signals_seq_column(mut db: bsqlite.Database) needs { std.sys.Fs } fail
 
 fn create_secondary_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_items_path ON items(path, kind_code);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
-    let _ = db.exec(idx_sql)?
+    // One transaction: each statement on its own would commit, checkpoint and sync the file.
+    let _ = db.exec("BEGIN IMMEDIATE;\n${idx_sql}COMMIT;\n")?
 }
 
 fn ensure_postings_prio_column(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -3699,6 +3704,7 @@ priv fn open_and_prepare_rw(
         }
     }
     if deferred_indexes {
+        // bsynth-ok: first build only, this connection; the index is made again from the sources if power fails
         if (try db.exec("PRAGMA synchronous=OFF;")) is .Err(_) {
             ()
         }
@@ -4064,6 +4070,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
                 set_meta(mut d, "schema_version", "5")?
+                if opts.now_s > 0u64 { set_meta(mut d, "indexed_at_s", "${opts.now_s}")? }
                 refresh_repo_bounds_meta(mut d)?
                 0u64
             })?
@@ -4079,8 +4086,21 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
         }
     } else {
         close_db_opt(move db_opt)
+        stamp_index_time(opts, mut fresh_meta)
     }
     fresh_meta
+}
+
+/// An unchanged index is fresh again, but one write per minute is enough. A failed write only leaves
+/// an age that is too high.
+priv fn stamp_index_time(opts: IndexOptions, mut meta_map: Map<str, str>) needs { std.sys.Fs } {
+    if opts.now_s < meta_u64(meta_map, "indexed_at_s") + 60u64 { return }
+    if (try open_db_rw(opts.db_path)) is .Ok(db) {
+        if (try set_meta(mut db, "indexed_at_s", "${opts.now_s}")) is .Ok(_) {
+            meta_map.insert("indexed_at_s", "${opts.now_s}")
+        }
+        db.close()
+    }
 }
 
 fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, SourceMeta>, mut meta_map: Map<str, str>,
@@ -4123,10 +4143,13 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
                     let keys: Vec<str> = []
                     if !opts.git_only {
                         let resolved_db = std.sys.Fs.resolve(opts.db_path) ?? opts.db_path.clone()
-                        for raw in opts.repos {
-                            let repo = strip_trailing_slash(raw)
+                        let repos: Vec<str> = []
+                        for raw in opts.repos { repos.push(strip_trailing_slash(raw)) }
+                        let statuses = git_statuses(repos)
+                        for at in 0u64..repos.len() {
+                            let repo = repos[at].clone()
                             let name = opts.repo_names.get(repo) ?? path_basename(repo)
-                            let plan = plan_refresh(repo, resolved_db, name, meta_map, opts.full)
+                            let plan = plan_from_status(repo, resolved_db, name, meta_map, opts.full, statuses[at])
                             if !plan.incremental { scoped = false }
                             keys.push("git:$repo")
                             for fp in plan.paths { keys.push(fp.clone()) }
@@ -4156,6 +4179,7 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
             ro_db.close()
             if probe_res is .Ok(fast_git_done) {
                 if fast_git_done && !need_schema_init {
+                    stamp_index_time(opts, mut meta_map)
                     let elapsed_ns = std.perf.now_ns() - t0
                     return .Some(IndexStats {
                         incremental: true,
@@ -4176,6 +4200,7 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
                         commits_count: meta_u64(meta_map, "count_commits"),
                         symbols_count: meta_u64(meta_map, "count_symbols"),
                         decisions_count: meta_u64(meta_map, "count_decisions"),
+                        indexed_at_s: meta_u64(meta_map, "indexed_at_s"),
                         elapsed_ms: round_ms_f64(elapsed_ns),
                     })
                 }
@@ -4597,6 +4622,7 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
         decisions_count,
         jsonl_records_ingested,
         jsonl_lines_malformed,
+        indexed_at_s: meta_u64(fresh_meta, "indexed_at_s"),
         elapsed_ms: round_ms_f64(elapsed_ns),
     }
 }
@@ -4766,6 +4792,7 @@ pub fn apply_watch_incremental_update(
     db_path: str,
     specs: Vec<WatchFileSpec>,
     dirty_git_repos: Vec<str>,
+    now_s: u64 = 0u64,
 ) -> WatchDeltaStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let updates: Vec<FileUpdate> = []
@@ -5008,6 +5035,7 @@ pub fn apply_watch_incremental_update(
             set_meta(mut d, "count_symbols", sys)?
             set_meta(mut d, "count_decisions", dcs)?
             set_meta(mut d, "schema_version", "5")?
+            if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?
             added_local
         })?

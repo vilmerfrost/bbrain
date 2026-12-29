@@ -46,7 +46,8 @@ fn mcp_tools_list_payload() -> str {
     "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"budget_lines\":{\"type\":\"integer\",\"default\":0},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"query\"]}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override\"}},\"required\":[\"title\"]}}]}"
 }
 
-/// Handle one JSON-RPC 2.0 MCP message with an optional `home_dir` for `~/` expansion.
+/// Handle one JSON-RPC 2.0 MCP message with an optional `home_dir` for `~/` expansion and the Unix time
+/// `now_s` for the index age (0: unknown).
 /// Returns `.None` for notifications (requests without `"id"`).
 /// Strictly offline (`needs { std.sys.Fs }`, zero network capability).
 pub fn handle_mcp_request_with_home(
@@ -54,6 +55,7 @@ pub fn handle_mcp_request_with_home(
     default_db: str,
     disabled: bool,
     home_dir: str,
+    now_s: u64,
 ) -> Option<str> needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -136,6 +138,10 @@ pub fn handle_mcp_request_with_home(
             if db_path.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
             }
+            if !(std.sys.Fs.exists(db_path) ?? false) {
+                let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+            }
             if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
             }
@@ -148,6 +154,7 @@ pub fn handle_mcp_request_with_home(
                 repo_filter,
                 max_results,
                 budget_lines,
+                now_s,
             }) {
                 .Ok(rep) => {
                     let encoded = std.json.encode<QueryReport>(rep)
@@ -172,6 +179,10 @@ pub fn handle_mcp_request_with_home(
             if db_path.is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
             }
+            if !(std.sys.Fs.exists(db_path) ?? false) {
+                let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+            }
             if title.trim().is_empty() {
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_dupes requires title\"}", true))
             }
@@ -182,6 +193,7 @@ pub fn handle_mcp_request_with_home(
                 excludes,
                 repo_filter,
                 max_results,
+                now_s,
             }) {
                 .Ok(rep) => {
                     let encoded = std.json.encode<DupeReport>(rep)
@@ -207,7 +219,7 @@ pub fn handle_mcp_request(
     default_db: str,
     disabled: bool,
 ) -> Option<str> needs { std.sys.Fs } {
-    handle_mcp_request_with_home(req_json, default_db, disabled, "")
+    handle_mcp_request_with_home(req_json, default_db, disabled, "", 0u64)
 }
 
 fn find_bytes_subseq(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
@@ -357,7 +369,7 @@ pub fn serve_mcp_stdio_with_flag(
     default_db: str,
     disabled: bool,
     home_dir: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
     let resolved_default = expand_tilde_with_home(default_db, home_dir)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -380,7 +392,7 @@ pub fn serve_mcp_stdio_with_flag(
                 .Some((body, cl_mode, next_pos)) => {
                     pos = next_pos
                     if !body.trim().is_empty() {
-                        if handle_mcp_request_with_home(body, resolved_default, disabled, home_dir) is .Some(resp) {
+                        if handle_mcp_request_with_home(body, resolved_default, disabled, home_dir, unix_seconds()) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             if (try std.sys.Stdio.write_out(wire)) is .Err(e) {
                                 fail BrainError.Io(e)
@@ -400,7 +412,7 @@ pub fn serve_mcp_stdio_with_flag(
 
 /// Interactive stdio JSON-RPC 2.0 MCP server (`bbrain mcp --db PATH`).
 /// Supports both NDJSON and `Content-Length` framing, zero network, honors `BBRAIN_OFF=1`.
-pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+pub fn serve_mcp_stdio(default_db: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
     let disabled = is_bbrain_disabled()
     let home = std.sys.Env.var("HOME") ?? ""
     serve_mcp_stdio_with_flag(default_db, disabled, home)?

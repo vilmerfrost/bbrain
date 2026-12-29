@@ -30,12 +30,35 @@ pub fn safe_changed_file(repo: str, rel: str) -> bool needs { std.sys.Fs } {
     !is_secret_fenced_path(path)
 }
 
-// Only a clean, attached tree can certify the contents of the next watermark.
+/// `git status` of every repository, started together. An empty text means that Git failed, and that
+/// repository is walked.
+fn git_statuses(repos: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for repo in repos {
+        let cmd = std.sys.argv_command(["git", "-C", repo.clone(), "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"])
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Null
+        cmds.push(move cmd)
+    }
+    let out: Vec<str> = []
+    match try std.sys.run_batch(cmds, 8) {
+        .Ok(answers) => {
+            for a in answers { out.push(if a.status is .Code(0) { a.stdout.clone() } else { "" }) }
+        }
+        .Err(_) => { for _ in repos { out.push("") } }
+    }
+    out
+}
+
 pub fn plan_refresh(repo: str, db: str, name: str, meta: Map<str, str>, full: bool) -> Refresh needs { std.sys.Process } {
+    plan_from_status(repo, db, name, meta, full, git_statuses([repo.clone()])[0])
+}
+
+// Only a clean, attached tree can certify the contents of the next watermark.
+fn plan_from_status(repo: str, db: str, name: str, meta: Map<str, str>, full: bool, status: str) -> Refresh needs { std.sys.Process } {
     let prior = meta.get_view("last_indexed_sha:$repo") ?? ""
     let previous_name = meta.get_view("repo_name:$repo") ?? ""
     let plan = Refresh { renamed: previous_name != "" && previous_name != name }
-    let status = git_text(["git", "-C", repo.clone(), "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"]) ?? ""
     for line in status.split("\x00") {
         if line.starts_with("# branch.oid ") {
             let oid = line[13u64..line.len()].trim()
@@ -65,4 +88,33 @@ pub fn plan_refresh(repo: str, db: str, name: str, meta: Map<str, str>, full: bo
     }
     plan.incremental = true
     plan
+}
+
+test "git status answers keep the order of the repositories, also when one fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbrain-status-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let plain = dir.join("plain")?
+        std.sys.Fs.make_dir_all(plain)?
+        let repos: Vec<str> = []
+        for i in 0u64..10 {
+            let repo = dir.join("r$i")?
+            std.sys.Fs.make_dir_all(repo)?
+            let _ = std.sys.Process.run(std.sys.argv_command(["git", "init", "-q", repo.clone()]))?
+            std.sys.write_text(std.path.join(repo, "only_$i.py"), "x = 1\n")?
+            repos.push(repo)
+            if i == 4 { repos.push(plain.clone()) }
+        }
+        let answers = git_statuses(repos)
+        assert answers.len() == 11
+        assert answers[5].is_empty()
+        for i in 0u64..10 {
+            let at = if i > 4 { i + 1 } else { i }
+            assert answers[at].contains("? only_$i.py")
+        }
+        assert git_statuses([]).is_empty()
+        // A directory without Git has no watermark, so it is walked.
+        let plan = plan_refresh(plain, "/x.db", "plain", Map.new(), false)
+        assert plan.head.is_empty() && !plan.incremental
+    }
 }
