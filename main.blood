@@ -272,21 +272,35 @@ fn telemetry_command(args: Vec<str>) -> str {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
-        let args = std.os.args()
-        let span = btelemetry.begin("bbrain", telemetry_command(args))
-        let out = std.sync.Atomic.new(0u64)
-        let code = measured_cli(args, out)
-        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
-        code
+        run_measured(std.os.args())
     }
 }
 
+priv fn run_measured(args: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, btelemetry.TelemetrySys }
+{
+    let span = btelemetry.begin("bbrain", telemetry_command(args))
+    let out = std.sync.Atomic.new(0u64)
+    let code = measured_cli(args, out)
+    if span.cmd != "mcp" || wants_help(args) {
+        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+    }
+    code
+}
+
 fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+    needs { btelemetry.TelemetrySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
 {
     provide { CountStdout(total) } {
         let out = try {
-            dispatch_cli(args)?
+            if !args.is_empty() && args[0] == "mcp" && !wants_help(args) {
+                let home = std.sys.Env.var("HOME") ?? ""
+                let db = command_target(parse_args(args)?, home)?.db
+                serve_recorded(db, is_bbrain_disabled(), home, { cmd, us, bytes, code =>
+                    btelemetry.record_call("bbrain", cmd, us, bytes, code)
+                })?
+                ""
+            } else { dispatch_cli(args)? }
         } catch {
             e => {
                 std.sys.Stdio.eprintln("bbrain: ${brain_error_message(e)}")

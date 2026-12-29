@@ -57,6 +57,22 @@ pub fn handle_mcp_request_with_home(
     home_dir: str,
     now_s: u64,
 ) -> Option<str> needs { std.sys.Fs } {
+    let info = CallInfo {}
+    handle_tracked(req_json, default_db, disabled, home_dir, now_s, mut info)
+}
+
+// An empty label means this frame is outside tools/call. Default to failure
+// so validation errors and early JSON-RPC error replies count too.
+priv struct CallInfo { cmd: str = "", code: u8 = 1 }
+
+priv fn handle_tracked(
+    req_json: str,
+    default_db: str,
+    disabled: bool,
+    home_dir: str,
+    now_s: u64,
+    mut info: CallInfo,
+) -> Option<str> needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
         .Ok(.Some(id_c)) => match try id_c.raw() {
@@ -103,6 +119,7 @@ pub fn handle_mcp_request_with_home(
     }
 
     if method == "tools/call" {
+        info.cmd = "mcp-unknown"
         let params_c = match try cur.opt_field("params") {
             .Ok(.Some(p)) => p,
             _ => return .Some(mcp_error_json(id_raw, -32602, "missing params for tools/call")),
@@ -111,7 +128,14 @@ pub fn handle_mcp_request_with_home(
             .Ok(n) => n,
             .Err(_) => return .Some(mcp_error_json(id_raw, -32602, "missing tool name")),
         }
+        info.cmd = match tool_name {
+            "bbrain_query" => "mcp-query",
+            "bbrain_dupes" => "mcp-dupes",
+            "bbrain_index" => "mcp-index",
+            _ => "mcp-unknown",
+        }
         if disabled {
+            info.code = 0
             let qtool = json_quote_str(tool_name)
             return .Some(mcp_tool_text_result(
                 id_raw,
@@ -157,6 +181,7 @@ pub fn handle_mcp_request_with_home(
                 now_s,
             }) {
                 .Ok(rep) => {
+                    info.code = 0
                     let encoded = std.json.encode<QueryReport>(rep)
                     .Some(mcp_tool_text_result(id_raw, encoded, false))
                 }
@@ -196,6 +221,7 @@ pub fn handle_mcp_request_with_home(
                 now_s,
             }) {
                 .Ok(rep) => {
+                    info.code = 0
                     let encoded = std.json.encode<DupeReport>(rep)
                     .Some(mcp_tool_text_result(id_raw, encoded, false))
                 }
@@ -370,6 +396,13 @@ pub fn serve_mcp_stdio_with_flag(
     disabled: bool,
     home_dir: str,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BrainError } {
+    serve_recorded(default_db, disabled, home_dir, { _cmd, _us, _bytes, _code => () })?
+}
+
+@inline
+fn serve_recorded(default_db: str, disabled: bool, home_dir: str, record: (str, u64, u64, u8) -> ())
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BrainError }
+{
     let resolved_default = expand_tilde_with_home(default_db, home_dir)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -392,11 +425,17 @@ pub fn serve_mcp_stdio_with_flag(
                 .Some((body, cl_mode, next_pos)) => {
                     pos = next_pos
                     if !body.trim().is_empty() {
-                        if handle_mcp_request_with_home(body, resolved_default, disabled, home_dir, unix_seconds()) is .Some(resp) {
+                        let info = CallInfo {}
+                        let start = std.sys.Clock.now()
+                        if handle_tracked(body, resolved_default, disabled, home_dir, unix_seconds(), mut info) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
-                            if (try std.sys.Stdio.write_out(wire)) is .Err(e) {
-                                fail BrainError.Io(e)
+                            let written = try std.sys.Stdio.write_out(wire)
+                            if info.cmd != "" {
+                                let us = std.sys.Clock.now().saturating_sub(start) / 1000
+                                let ok = written is .Ok(_)
+                                record(info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
                             }
+                            if written is .Err(e) { fail BrainError.Io(e) }
                         }
                     }
                 }

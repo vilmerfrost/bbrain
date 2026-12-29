@@ -120,6 +120,8 @@ name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.
 
+MCP mode records one line per tool call. Each line uses a fixed label such as `mcp-query` and counts the complete framed reply. Timing excludes idle time between requests. Handshakes, notifications and server shutdown add no lines.
+
 The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
 `~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
 choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`

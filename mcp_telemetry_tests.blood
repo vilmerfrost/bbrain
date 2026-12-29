@@ -1,0 +1,55 @@
+namespace bbrain
+
+// Isolate the CLI's actual JSONL writer from the user's log and settings.
+priv layer CallTestEnv(root: str, log: str, opt_out: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" { return .Some(root.clone()) }
+        if name == "BLOODTOOLS_TELEMETRY_FILE" { return .Some(log.clone()) }
+        if name == opt_out { return .Some(if name == "BLOODTOOLS_TELEMETRY" { "0" } else { "1" }) }
+        .None
+    }
+    ..
+}
+
+test "MCP telemetry records two framed tool replies without a session row" {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-calls-")?
+        defer tmp.close()?
+        let root = tmp.path()
+        let db = "$root/sample.db"
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/sample.blood", "namespace sample\npub fn example() {}\n")?
+        let _ = run_index(IndexOptions {
+            db_path: db.clone(), repos: ["$root/src"], todos_dirs: [], decisions_paths: [], max_commits: 0,
+        })?
+        let ping = r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#
+        let first = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bbrain_query","arguments":{"query":"sample"}}}"#
+        let last = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bbrain_dupes","arguments":{}}}"#
+        let input = "$ping\n$first\nContent-Length: ${last.len()}\r\n\r\n$last"
+        for off in ["", "BLOODTOOLS_TELEMETRY", "BLOODTOOLS_NO_TELEMETRY"] {
+            let log = "$root/calls$off.jsonl"
+            provide { CallTestEnv(root, log, off), std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text(input)
+                assert run_measured(["mcp", "--db", db.clone()]) == 0
+                let wire = std.sys.Stdio.Capture.stdout_text()?
+                let frames = wire.lines()
+                assert frames.len() == 5
+                assert frames[2].starts_with("Content-Length: ")
+                if off != "" {
+                    assert !std.sys.Fs.exists(log)?
+                    continue
+                }
+                let rows = std.sys.Fs.read_text(log)?.trim().lines()
+                assert rows.len() == 2
+                let a = std.json.decode<btelemetry.TelemetryEvent>(rows[0])?
+                let b = std.json.decode<btelemetry.TelemetryEvent>(rows[1])?
+                assert a.tool == "bbrain" && b.tool == "bbrain"
+                assert a.cmd == "mcp-query" && a.exit == 0
+                assert b.cmd == "mcp-dupes" && b.exit == 1
+                assert a.us > 0 && a.us < 5_000_000 && b.us < 5_000_000
+                assert a.out_bytes == frames[1].len() + 1
+                assert b.out_bytes == wire.len() - frames[0].len() - 1 - a.out_bytes
+            }
+        }
+    }
+}
