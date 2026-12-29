@@ -1,0 +1,317 @@
+namespace bbrain
+
+// Torture #29-#33: Comprehensive adversarial verification of all 7 accuracy & UX buckets in bbrain 1.6.1.
+// 100% synthetic, general-purpose fixtures (zero private paths or sibling tool names).
+
+fn run_v161_torture_checks(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { BrainError } {
+    check_v161_sentence_negation_and_guards(root, mut cases)?
+    check_v161_atomic_env_and_lifecycle_retire(root, mut cases)?
+    check_v161_clauses_binary_choice_and_profile(root, mut cases)?
+    check_v161_mirror_dedup_diversity_and_consensus(root, mut cases)?
+    check_v161_status_stale_auto_index_and_atomic_full(root, mut cases)?
+}
+
+priv fn q_opts(db: str, q: str) -> QueryOptions {
+    QueryOptions { db_path: db.clone(), query: q.clone(), have_clauses: [], want_clauses: [], max_results: 10u64, budget_lines: 0u64 }
+}
+
+// Torture #29: Bucket 1 — Sentence/bullet negation, non-poisoned mixed headings & validators, clean EXCLUDED contract
+priv fn check_v161_sentence_negation_and_guards(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "v161_b1_repo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "v161_b1.db")
+    make_fixture_dir(src)?
+
+    write_fixture_file(std.path.join(repo, "package.blood"), "Package {\n    name: \"vaulttool\"\n    version: \"1.2.0\"\n    deps: []\n}\n")?
+    write_fixture_file(
+        std.path.join(repo, "README.md"),
+        "# vaulttool\n\nFast local verifier with zero external LLM calls and zero Node runtime.\n\n## Enforcement and limits\n\nEnforces read-only filesystem mounts and memory limits cleanly on Linux and macOS.\n\n## Why it does not leak\n\nCredentials are redacted in memory before log output, so passwords never leak to disk.\n\n## Time scaling\n\nA dilated test pass never enters the cache; red and uncertain modules always re-run at 1x.\n\n## Reporting mode\n\nAdvisory mode always exits 0 even when findings are present.\n\n## What it cannot do\n\nFirefox and WebKit browsers are not supported.\n",
+    )?
+    write_fixture_file(
+        std.path.join(src, "guard.blood"),
+        "namespace vaulttool\n\n/// Validate incoming edits against atomic writes and stale hashes. Bad paths are refused.\npub fn check_edit(path: str, hash: str) -> bool {\n    let _ = path\n    let _ = hash\n    true\n}\n\n/// Policy struct enforcing allowed command prefixes. Invalid rules are refused.\npub struct Policy {\n    pub strict: bool,\n}\n\n/// Exception raised when a local interpreter is unavailable.\npub struct InterpreterUnavailable {\n    pub message: str,\n}\n",
+    )?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Mixed heading & positive safety guarantee must NOT be poisoned as EXCLUDED
+    let q_enf = run_query(q_opts(db, "how does vaulttool enforce read-only filesystem mounts and memory limits?"))?
+    let q_leak = run_query(q_opts(db, "how does vaulttool redact credentials without leaking passwords?"))?
+    // 2. Active validator & policy struct must NOT be poisoned by `"refused"`
+    let q_guard = run_query(q_opts(db, "how does check_edit validate edits against stale hashes?"))?
+    let q_pol = run_query(q_opts(db, "how does Policy enforce allowed command prefixes?"))?
+    // 3. Real negations & limitations MUST return EXCLUDED with 0 leaked already_built items and constraint warning
+    let q_excl = run_query(q_opts(db, "does vaulttool support Firefox or WebKit browsers and can it call an external LLM?"))?
+    let q_cache = run_query(q_opts(db, "does vaulttool cache dilated test passes?"))?
+    let q_exit = run_query(q_opts(db, "does advisory mode exit non-zero when findings are present?"))?
+
+    let ok = q_enf.status == "ALREADY_BUILT"
+        && q_leak.status == "ALREADY_BUILT"
+        && q_guard.status == "ALREADY_BUILT"
+        && q_pol.status == "ALREADY_BUILT"
+        && q_excl.status == "EXCLUDED"
+        && q_excl.already_built.is_empty()
+        && !q_excl.warnings.is_empty()
+        && q_cache.status == "EXCLUDED"
+        && q_cache.already_built.is_empty()
+        && q_exit.status == "EXCLUDED"
+        && q_exit.already_built.is_empty()
+
+    check_case(
+        mut cases,
+        "v161_sentence_negation_and_non_poisoned_guards",
+        ok,
+        "enf=${q_enf.status} leak=${q_leak.status} guard=${q_guard.status} pol=${q_pol.status} excl=${q_excl.status}(built=${q_excl.already_built.len()}) cache=${q_cache.status} exit=${q_exit.status}",
+    )
+}
+
+// Torture #30: Buckets 3 & 4 — Atomic <REPO>_OFF env vars + deleted-at-HEAD lifecycle retirement + retired constants
+priv fn check_v161_atomic_env_and_lifecycle_retire(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "acmetool")
+    let hooks = std.path.join(repo, "hooks")
+    let lib = std.path.join(repo, "lib")
+    let db = std.path.join(root, "v161_b3.db")
+    make_fixture_dir(hooks)?
+    make_fixture_dir(lib)?
+
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "torture@example.com"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    write_fixture_file(
+        std.path.join(repo, "README.md"),
+        "# acmetool\n\n## Kill switch\n\n`ACMETOOL_OFF=1` disables inspections and MCP calls while keeping torture checks working.\n",
+    )?
+    write_fixture_file(
+        std.path.join(hooks, "glob-quote.sh"),
+        "#!/bin/sh\n# Rewrites unquoted_globs before zsh executes them\necho ok\n",
+    )?
+    write_fixture_file(
+        std.path.join(lib, "providers.py"),
+        "LEGACY_RETIRED = 'Legacy driver retired: use modern drivers instead'\n\ndef is_legacy(name: str) -> bool:\n    \"\"\"True for the retired legacy provider.\"\"\"\n    return name.startswith('legacy')\n\ndef unquoted(val: str) -> str:\n    \"\"\"Strip surrounding quotes from a release header.\"\"\"\n    return val.strip('\"')\n",
+    )?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "hooks: add glob-quote helper for unquoted_globs"])?
+
+    // Now drop glob-quote in a retirement commit (while unrelated `def unquoted` stays live!)
+    run_git_cmd(repo, ["rm", "-q", "hooks/glob-quote.sh"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "Fix guard issues, drop glob-quote, speed up verify"])?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Atomic ACMETOOL_OFF must NOT be stripped by strip_repo_self_tokens
+    let q_off = run_query(q_opts(db, "is ACMETOOL_OFF an opt-out kill switch that disables inspections and MCP calls?"))?
+    // 2. Deleted-at-HEAD compound feature must resolve REMOVED (NOT overridden by unrelated `def unquoted`!)
+    let q_ret = run_query(q_opts(db, "Is glob-quote or unquoted_globs still active in the codebase at HEAD, or was it removed?"))?
+    // 3. Retired constant/guard symbol must resolve REMOVED on lifecycle question
+    let q_leg = run_query(q_opts(db, "is legacy still active or retired?"))?
+
+    let ok = q_off.status == "ALREADY_BUILT"
+        && q_ret.status == "REMOVED"
+        && q_leg.status == "REMOVED"
+
+    check_case(
+        mut cases,
+        "v161_atomic_env_var_and_lifecycle_retirement",
+        ok,
+        "off=${q_off.status} ret=${q_ret.status} leg=${q_leg.status}",
+    )
+}
+
+// Torture #31: Buckets 2, 5 & 6 — Binary stack choice, nested-manifest repo_profile, without A or B, pronoun carryover, [[tests]] exclusion
+priv fn check_v161_clauses_binary_choice_and_profile(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "stackdemo")
+    let cli_dir = std.path.join(repo, "cli")
+    let bin_dir = std.path.join(repo, "bin")
+    let cfg_dir = std.path.join(repo, "config")
+    let db = std.path.join(root, "v161_b5.db")
+    make_fixture_dir(cli_dir)?
+    make_fixture_dir(bin_dir)?
+    make_fixture_dir(cfg_dir)?
+
+    write_fixture_file(std.path.join(cli_dir, "package.blood"), "Package {\n    name: \"stackdemo\"\n    version: \"1.0.0\"\n    deps: []\n}\n")?
+    write_fixture_file(std.path.join(cli_dir, "app.blood"), "namespace stackdemo\npub fn run_app() -> bool { true }\n")?
+    write_fixture_file(std.path.join(bin_dir, "helper-cli"), "#!/usr/bin/env bash\necho hi\n")?
+    write_fixture_file(
+        std.path.join(cfg_dir, "rules.toml"),
+        "[[escalate]]\nname = \"escalate-force\"\nreason = \"force requires review\"\n\n[[tests]]\ncommand = \"git push --force\"\nexpect = \"escalate\"\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "README.md"),
+        "# stackdemo\n\n## Allowlist\n\n`.allowrc` lists reviewed public patterns to skip warnings. CRITICAL findings cannot be suppressed by `.allowrc`.\n",
+    )?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Binary choice language question answers `"Blood (not Rust)"` using nested-manifest repo_profile
+    let q_lang = run_query(q_opts(db, "what programming language is stackdemo written in, Rust or Blood?"))?
+    let lang_ok = q_lang.status == "ALREADY_BUILT"
+        && q_lang.summary.contains("Blood (not Rust)")
+        && !q_lang.already_built.is_empty()
+        && q_lang.already_built[0u64].ref_id.starts_with("repo_profile:")
+        && q_lang.already_built[0u64].snippet.contains("1 file")
+
+    // 2. `"without A or B"` must stay one negated constraint (not split into bogus 3rd clause)
+    let cls_wo = split_clauses("can stackdemo audit logs and queries without leaking passwords or running external binaries")
+    let wo_ok = cls_wo.len() <= 2u64
+
+    // 3. Pronoun carryover (`"use it"`) resolves Clause 2 negation against Clause 1's `.allowrc` doc
+    let q_ana = run_query(q_opts(db, "how does .allowrc work and can you use it to suppress CRITICAL findings?"))?
+    let ana_ok = q_ana.status == "PARTIAL"
+        && q_ana.clauses.len() == 2u64
+        && q_ana.clauses[0u64].state == "already_built"
+        && q_ana.clauses[1u64].state == "excluded"
+
+    // 4. `[[tests]]` TOML stanzas stay out of `already_built[]`
+    let q_toml = run_query(q_opts(db, "how does rules.toml escalate work?"))?
+    let no_test_toml_leak = for h in q_toml.already_built {
+        if h.title.contains("[[tests]]") { break false }
+    } else {
+        true
+    }
+
+    let ok = lang_ok && wo_ok && ana_ok && no_test_toml_leak
+    check_case(
+        mut cases,
+        "v161_clauses_binary_choice_anaphora_and_profile",
+        ok,
+        "lang=$lang_ok wo=${cls_wo.len()} ana=${q_ana.status}(${q_ana.clauses.len()}) toml_clean=$no_test_toml_leak",
+    )
+}
+
+// Torture #32: Bucket 6 — Mirror doc dedup (AGENTS.md/CLAUDE.md), per-file diversity, and multi-doc exclusion consensus over private helper
+priv fn check_v161_mirror_dedup_diversity_and_consensus(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "mirrordemo")
+    let src = std.path.join(repo, "src")
+    let db = std.path.join(root, "v161_b6.db")
+    make_fixture_dir(src)?
+
+    let mirror_body = "# Agent rules\n\n## Commit behavior\n\nUse the commit engine for native staging and merging.\n"
+    write_fixture_file(std.path.join(repo, "AGENTS.md"), mirror_body)?
+    write_fixture_file(std.path.join(repo, "CLAUDE.md"), mirror_body)?
+    write_fixture_file(
+        std.path.join(repo, "README.md"),
+        "# mirrordemo\n\nNative commit engine. It never starts git or a hook.\n\n## Commit behavior\n\nNo hook runs during commit. The answer lists skipped hooks.\n\n## Merge finish\n\nFinishes open merges cleanly.\n",
+    )?
+    write_fixture_file(
+        std.path.join(src, "writer.blood"),
+        "namespace mirrordemo\n\n/// Reports commit output and notes that no hook has run.\npub fn committed_text() -> str { \"no hook has run\" }\n\n/// Lists hooks present in .git/hooks that were skipped.\nfn hooks() -> Vec<str> { [] }\n",
+    )?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Mirror AGENTS.md + CLAUDE.md deduplicates and README.md ranks above agent-rule mirror
+    let q_how = run_query(q_opts(db, "how does commit behavior work?"))?
+    let mirror_cnt: u64 = 0u64
+    for h in q_how.already_built {
+        if h.path == "AGENTS.md" || h.path == "CLAUDE.md" {
+            mirror_cnt = mirror_cnt + 1u64
+        }
+    }
+    let readme_first = !q_how.already_built.is_empty() && q_how.already_built[0u64].path == "README.md"
+
+    // 2. Consensus of README + pub API exclusions overrides private `fn hooks` helper on `"does it run git hooks?"`
+    let q_hooks = run_query(q_opts(db, "can mirrordemo finish open merges and does it run git hooks?"))?
+    let hooks_ok = q_hooks.status == "PARTIAL"
+        && q_hooks.clauses.len() == 2u64
+        && q_hooks.clauses[0u64].state == "already_built"
+        && q_hooks.clauses[1u64].state == "excluded"
+
+    let ok = mirror_cnt <= 1u64 && readme_first && hooks_ok
+    check_case(
+        mut cases,
+        "v161_mirror_doc_dedup_and_exclusion_consensus",
+        ok,
+        "mirrors=$mirror_cnt readme_first=$readme_first hooks=${q_hooks.status}",
+    )
+}
+
+// Torture #33: Bucket 7 — `bbrain status`, `stale` detection, `auto_index_ms`, `as_of_sha`, and atomic `--full` swap
+priv fn check_v161_status_stale_auto_index_and_atomic_full(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "statusdemo")
+    let src = std.path.join(repo, "src")
+    let home = std.path.join(root, "v161_home")
+    make_fixture_dir(src)?
+    make_fixture_dir(home)?
+
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "torture@example.com"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(src, "alpha.py"), "def alpha_engine():\n    return 1\n")?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "initial alpha engine"])?
+
+    let db = std.path.join(root, "v161_status.db")
+
+    // 1. Auto-index query surfaces `auto_indexed: true` AND `auto_index_ms > 0.0` AND `stale: false`
+    let q1_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "alpha engine", "--json"], home)?
+    let q1 = match try std.json.decode<QueryReport>(q1_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 auto-index query json"),
+    }
+    let auto_ok = q1.auto_indexed && q1.auto_index_ms > 0.0 && !q1.stale && q1.status == "ALREADY_BUILT"
+
+    // 2. `bbrain status --json` reports fresh `stale: false` and `index_format: "1.6.1"`
+    let st1_raw = dispatch_with_home(["status", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let st1 = match try std.json.decode<StatusReport>(st1_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 status json"),
+    }
+    let st1_ok = !st1.stale && st1.index_format == BBRAIN_VERSION && st1.total_items > 0u64 && !st1.as_of_sha.is_empty()
+
+    // 3. Make a new commit -> `bbrain status` and `bbrain query` both report `stale: true` without blocking!
+    write_fixture_file(std.path.join(src, "beta.py"), "def beta_engine():\n    return 2\n")?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "add beta engine"])?
+
+    let st2_raw = dispatch_with_home(["status", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let st2 = match try std.json.decode<StatusReport>(st2_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 stale status json"),
+    }
+    let q2_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "alpha engine", "--json"], home)?
+    let q2 = match try std.json.decode<QueryReport>(q2_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 stale query json"),
+    }
+    let stale_ok = st2.stale && q2.stale && !q2.auto_indexed && q2.status == "ALREADY_BUILT"
+
+    // 4. Atomic `--full` rebuild updates `as_of_sha` and clears `stale`
+    let idx_raw = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone(), "--full", "--json"], home)?
+    let idx = match try std.json.decode<IndexStats>(idx_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 index full json"),
+    }
+    let st3_raw = dispatch_with_home(["status", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let st3 = match try std.json.decode<StatusReport>(st3_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode v161 rebuilt status json"),
+    }
+    let full_ok = !idx.as_of_sha.is_empty() && idx.as_of_sha != st1.as_of_sha && !st3.stale && st3.total_files >= 2u64
+
+    let ok = auto_ok && st1_ok && stale_ok && full_ok
+    check_case(
+        mut cases,
+        "v161_status_stale_auto_index_ms_and_atomic_full",
+        ok,
+        "auto=$auto_ok st1=$st1_ok(sha=${st1.as_of_sha}) stale=$stale_ok(st2=${st2.stale},q2=${q2.stale},q2a=${q2.auto_indexed},q2s=${q2.status}) full=$full_ok",
+    )
+}

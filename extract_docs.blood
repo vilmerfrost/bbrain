@@ -31,16 +31,26 @@ pub fn is_repo_doc_file(rel_path: str) -> bool {
         return false
     }
     let base = to_lower_ascii(path_basename(rel_path))
-    // Always index docs/**/*.md and */docs/**/*.md
-    if low.starts_with("docs/") || low.contains("/docs/") {
+    // Always index docs/**/*.md, */docs/**/*.md, skills, runbooks, guides
+    if low.starts_with("docs/")
+        || low.contains("/docs/")
+        || low.starts_with("skills/")
+        || low.contains("/skills/")
+        || low.starts_with("runbook/")
+        || low.contains("/runbook/")
+        || low.starts_with("guides/")
+        || low.contains("/guides/")
+    {
         return true
     }
-    // Index canonical project docs at repo root or shallow package dirs (depth <= 3)
+    // Index canonical project docs at repo root or package dirs (depth <= 6)
     let depth = rel_path.split("/").len()
-    if depth <= 4u64 {
+    if depth <= 6u64 {
         match base {
             "readme.md" | "agents.md" | "claude.md" | "design.md" | "plan.md"
-            | "status.md" | "benchmarks.md" | "architecture.md" | "security.md" => return true,
+            | "status.md" | "benchmarks.md" | "architecture.md" | "security.md"
+            | "skill.md" | "contributing.md" | "runbook.md" | "guide.md"
+            | "migration.md" | "overview.md" | "spec.md" | "parent.md" | "master.md" => return true,
             _ => (),
         }
     }
@@ -49,30 +59,139 @@ pub fn is_repo_doc_file(rel_path: str) -> bool {
 
 pub fn is_limitation_heading(heading: str) -> bool {
     let low = to_lower_ascii(heading.trim())
-    low.contains("limit")
+    // Positive safety/security guarantee headings ("Why it does not leak", "How it does not block")
+    // are NOT limitations or unsupported features!
+    if (low.starts_with("why ") || low.starts_with("how ")) && low.contains("does not ") {
+        return false
+    }
+    // Mixed headings ("Enforcement and limits", "Security and limits") contain both positive capabilities
+    // and limits — let sentence/bullet-level polarity classify individual lines instead of poisoning the whole section!
+    if low.contains(" and limit") || low.contains(" & limit") {
+        return false
+    }
+    // Verb-led headings ("Limit What an Agent May Do", "Rate limit ...") describe restriction features, not tool limitations!
+    if low.starts_with("limit ") || low.contains("rate limit") {
+        return false
+    }
+    low == "limits"
+        || low == "known limits"
+        || low == "limitations"
+        || low == "known limitations"
+        || low.ends_with(" limitations")
         || low.contains("non-goal")
         || low.contains("nongoal")
         || low.contains("different from")
         || low.contains("unsupported")
         || low.contains("not supported")
-        || low.contains("refused")
         || low.contains("out of scope")
-        || low.contains("does not")
+        || low.contains("what it does not")
         || low.contains("what it doesn")
-        || low.contains("exclusion")
-        || low.contains("deviation")
-        || low.contains("caveat")
+        || low.contains("what it cannot")
+        || low.contains("what it can't")
+        || low.contains("what is not")
+        || low.contains("cannot do")
+        || low.contains("can't do")
+        || low.contains("won't do")
+        || low.contains("does not support")
+        || low.contains("does not do")
+        || low.contains("does not cover")
+        || low.contains("does not handle")
+        || low.contains("does not index")
+        || low.contains("does not include")
         || low.contains("not indexed")
         || low.contains("not implemented")
+        || low.contains("not included")
+        || low.contains("exclusions")
+        || low.contains("restrictions")
+        || low.contains("deviation")
+        || low.contains("caveat")
+}
+
+fn strip_html_tags_from_md_line(trimmed: str) -> str {
+    // Skip pure HTML logo/badge/comment wrapper lines (`<picture>`, `<source ...>`, `<img ...>`, `<!-- ... -->`)
+    let low = to_lower_ascii(trimmed)
+    if low.starts_with("<picture")
+        || low.starts_with("</picture")
+        || low.starts_with("<source ")
+        || low.starts_with("<img ")
+        || low.starts_with("<!--")
+        || low.starts_with("-->")
+        || low == "<div"
+        || low.starts_with("<div ")
+        || low == "</div>"
+        || low.starts_with("<p ")
+        || low == "</p>"
+        || low == "<br>"
+        || low == "<br/>"
+        || low == "<br />"
+    {
+        return ""
+    }
+    if !trimmed.contains("<") || !trimmed.contains(">") {
+        return trimmed.clone()
+    }
+    // Strip inline HTML tags (`<img ...>`, `<a ...>`, `</a>`, `<sup>`, etc.) while keeping code/generics like `Vec<str>`
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if trimmed.byte(i) == 60u8 { // '<'
+            let next_ok = i + 1u64 < n && (trimmed.byte(i + 1u64) == 47u8 || trimmed.byte(i + 1u64) == 33u8 || is_ascii_alpha(trimmed.byte(i + 1u64)))
+            if next_ok {
+                let j = i + 1u64
+                while j < n && trimmed.byte(j) != 62u8 && j - i < 200u64 {
+                    j = j + 1u64
+                }
+                if j < n && trimmed.byte(j) == 62u8 {
+                    let tag_v: view str = trimmed[(i + 1u64)..j]
+                    let lt = to_lower_ascii(tag_v.trim())
+                    let is_html = lt.starts_with("picture") || lt.starts_with("/picture")
+                        || lt.starts_with("source ") || lt.starts_with("img ")
+                        || lt.starts_with("a ") || lt == "/a"
+                        || lt.starts_with("div") || lt == "/div"
+                        || lt.starts_with("span") || lt == "/span"
+                        || lt.starts_with("p ") || lt == "p" || lt == "/p"
+                        || lt.starts_with("br") || lt.starts_with("!--")
+                        || lt.starts_with("details") || lt == "/details"
+                        || lt.starts_with("summary") || lt == "/summary"
+                    if is_html {
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(trimmed.byte(i))
+        i = i + 1u64
+    }
+    (out.to_str() ?? trimmed.clone()).trim()
+}
+
+fn is_inline_negative_chunk_marker(trimmed: str) -> bool {
+    let low = to_lower_ascii(trimmed)
+    low.starts_with("**not indexed")
+        || low.starts_with("not indexed:")
+        || low.starts_with("**not supported")
+        || low.starts_with("not supported:")
+        || low.starts_with("**unsupported")
+        || low.starts_with("unsupported:")
+        || low.starts_with("**does not:")
+        || low.starts_with("does not:")
+        || low.starts_with("**never:")
+        || low.starts_with("never:")
 }
 
 fn clean_md_table_line(trimmed: str) -> str {
-    if !trimmed.starts_with("|") {
-        return trimmed.clone()
+    let no_html = strip_html_tags_from_md_line(trimmed)
+    if no_html.is_empty() {
+        return ""
+    }
+    if !no_html.starts_with("|") {
+        return no_html
     }
     // Skip pure Markdown table alignment dividers like `|---|---|`
-    let has_alnum = for i in 0u64..trimmed.len() {
-        if is_ascii_alnum(trimmed.byte(i)) {
+    let has_alnum = for i in 0u64..no_html.len() {
+        if is_ascii_alnum(no_html.byte(i)) {
             break true
         }
     } else {
@@ -81,7 +200,7 @@ fn clean_md_table_line(trimmed: str) -> str {
     if !has_alnum {
         return ""
     }
-    trimmed.replace("|", " ")
+    no_html.replace("|", " ")
 }
 
 fn heading_level(trimmed: str) -> u64 {
@@ -89,11 +208,49 @@ fn heading_level(trimmed: str) -> u64 {
     while lvl < trimmed.len() && lvl < 6u64 && trimmed.byte(lvl) == 35u8 {
         lvl = lvl + 1u64
     }
-    if lvl >= 1u64 && lvl <= 3u64 && lvl < trimmed.len() && trimmed.byte(lvl) == 32u8 {
+    if lvl >= 1u64 && lvl <= 4u64 && lvl < trimmed.len() && trimmed.byte(lvl) == 32u8 {
         lvl
     } else {
         0u64
     }
+}
+
+priv fn flush_md_chunk(
+    src: SourceFile,
+    cur_title: str,
+    chunk_line: i64,
+    cur_body: str,
+    force_lim: bool,
+    mut out: Vec<PendingItem>,
+) {
+    let body_trim = cur_body.trim()
+    if body_trim.is_empty() || out.len() >= 200u64 {
+        return
+    }
+    let is_lim = force_lim || is_limitation_heading(cur_title)
+    let st = if is_lim { "limitation" } else { "doc" }
+    let ex = if is_lim { "doc|negative_constraint" } else { "doc|spec" }
+    // Persist full sub-chunk text (up to 1200 B) in `summary` so query-time KWIC snippets,
+    // sentence-level negation checks, and union coverage never suffer blind 360-byte truncation!
+    let sum = clean_one_line(body_trim, 1200u64)
+    let ref_id = "${src.rel_path}:${chunk_line}"
+    out.push(PendingItem {
+        kind: "spec",
+        kind_code: KIND_SPEC,
+        ref_id: ref_id.clone(),
+        ref_key: to_lower_ascii(ref_id),
+        repo: src.repo_name.clone(),
+        title: cur_title.clone(),
+        summary: sum,
+        path: src.rel_path.clone(),
+        line: chunk_line,
+        status: st,
+        source_path: src.source_path.clone(),
+        extra: ex,
+        title_text: "${cur_title} ${src.rel_path}",
+        ref_text: "${src.rel_path} ${cur_title}",
+        body_text: body_trim,
+    })
 }
 
 pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
@@ -101,87 +258,135 @@ pub fn parse_repo_doc_markdown(src: SourceFile, text: str) -> Vec<PendingItem> {
     let lines = text.lines()
     let base = path_basename(src.rel_path)
     let cur_title = strip_extension(base)
-    let cur_line: i64 = 1
+    let chunk_line: i64 = 1
     let cur_body = ""
+    let cur_lines: u64 = 0u64
+    let cur_force_lim = false
     let in_code_fence = false
-    let sec_idx: u64 = 0u64
 
     for idx in 0u64..lines.len() {
         let trimmed = lines[idx].trim()
+        let line_no = (idx + 1u64).to_i64()
         if trimmed.starts_with("```") {
             in_code_fence = !in_code_fence
             continue
         }
         if !in_code_fence {
             let hlvl = heading_level(trimmed)
-            if hlvl >= 1u64 && hlvl <= 3u64 {
-                if !cur_body.trim().is_empty() && out.len() < 60u64 {
-                    sec_idx = sec_idx + 1u64
-                    let is_lim = is_limitation_heading(cur_title)
-                    let st = if is_lim { "limitation" } else { "doc" }
-                    let ex = if is_lim { "doc|negative_constraint" } else { "doc|spec" }
-                    let sum = clean_one_line(cur_body, 360u64)
-                    let ref_id = "${src.rel_path}:${cur_line}"
-                    out.push(PendingItem {
-                        kind: "spec",
-                        kind_code: KIND_SPEC,
-                        ref_id: ref_id.clone(),
-                        ref_key: to_lower_ascii(ref_id),
-                        repo: src.repo_name.clone(),
-                        title: cur_title.clone(),
-                        summary: sum,
-                        path: src.rel_path.clone(),
-                        line: cur_line,
-                        status: st,
-                        source_path: src.source_path.clone(),
-                        extra: ex,
-                        title_text: "${cur_title} ${src.rel_path}",
-                        ref_text: "${src.rel_path} ${cur_title}",
-                        body_text: cur_body.clone(),
-                    })
-                }
+            if hlvl >= 1u64 && hlvl <= 4u64 {
+                flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
                 let h_v: view str = trimmed[hlvl..trimmed.len()]
                 cur_title = clean_one_line(h_v.trim(), 140u64)
-                cur_line = (idx + 1u64).to_i64()
+                chunk_line = line_no
                 cur_body = ""
+                cur_lines = 0u64
+                cur_force_lim = false
                 continue
             }
         }
-        if trimmed.is_empty() { continue }
-        if cur_body.len() < 1500u64 {
-            let cleaned = clean_md_table_line(trimmed)
-            if !cleaned.is_empty() {
-                if !cur_body.is_empty() { cur_body.push(" ") }
-                cur_body.push(cleaned)
+        if trimmed.is_empty() {
+            // Paragraph boundary: flush if current sub-chunk is substantial (>= 10 lines or >= 650 bytes)
+            // or if it was an explicit inline negative-constraint paragraph!
+            if !cur_body.is_empty() && (cur_force_lim || cur_lines >= 10u64 || cur_body.len() >= 650u64) {
+                flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
+                cur_body = ""
+                cur_lines = 0u64
+                cur_force_lim = false
+                chunk_line = line_no + 1
             }
+            continue
+        }
+        let cleaned = clean_md_table_line(trimmed)
+        if cleaned.is_empty() { continue }
+
+        let is_inline_neg = !in_code_fence && is_inline_negative_chunk_marker(cleaned)
+        let is_bullet = !in_code_fence && (cleaned.starts_with("- ") || cleaned.starts_with("* "))
+        // Start a fresh sub-chunk on inline negative-constraint callouts or large bullet groups
+        if is_inline_neg {
+            if !cur_body.is_empty() {
+                flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
+                cur_body = ""
+                cur_lines = 0u64
+            }
+            chunk_line = line_no
+            cur_force_lim = true
+        } else if !cur_body.is_empty() && (cur_lines >= 12u64 || cur_body.len() >= 900u64 || (is_bullet && cur_body.len() >= 550u64)) {
+            flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
+            cur_body = ""
+            cur_lines = 0u64
+            cur_force_lim = false
+            chunk_line = line_no
+        }
+
+        if cur_body.is_empty() && chunk_line <= 0 {
+            chunk_line = line_no
+        } else if cur_body.is_empty() && cur_lines == 0u64 && line_no > chunk_line {
+            // Preserve exact starting line number for sub-chunks after the first paragraph of a heading
+            if !out.is_empty() && out[out.len() - 1u64].title == cur_title {
+                chunk_line = line_no
+            }
+        }
+        if cur_body.len() < 1400u64 {
+            if !cur_body.is_empty() { cur_body.push(" ") }
+            cur_body.push(cleaned)
+            cur_lines = cur_lines + 1u64
         }
     }
 
-    if !cur_body.trim().is_empty() && out.len() < 60u64 {
-        let is_lim = is_limitation_heading(cur_title)
-        let st = if is_lim { "limitation" } else { "doc" }
-        let ex = if is_lim { "doc|negative_constraint" } else { "doc|spec" }
-        let sum = clean_one_line(cur_body, 360u64)
-        let ref_id = "${src.rel_path}:${cur_line}"
-        out.push(PendingItem {
-            kind: "spec",
-            kind_code: KIND_SPEC,
-            ref_id: ref_id.clone(),
-            ref_key: to_lower_ascii(ref_id),
-            repo: src.repo_name.clone(),
-            title: cur_title.clone(),
-            summary: sum,
-            path: src.rel_path.clone(),
-            line: cur_line,
-            status: st,
-            source_path: src.source_path.clone(),
-            extra: ex,
-            title_text: "${cur_title} ${src.rel_path}",
-            ref_text: "${src.rel_path} ${cur_title}",
-            body_text: cur_body,
-        })
-    }
+    flush_md_chunk(src, cur_title, chunk_line, cur_body, cur_force_lim, mut out)
     out
+}
+
+fn is_test_config_section(sec: str) -> bool {
+    let low = to_lower_ascii(sec.trim())
+    low == "[test]"
+        || low == "[tests]"
+        || low == "[[test]]"
+        || low == "[[tests]]"
+        || low == "[fixture]"
+        || low == "[fixtures]"
+        || low == "[[fixture]]"
+        || low == "[[fixtures]]"
+        || low == "test"
+        || low == "tests"
+        || low.starts_with("[test.")
+        || low.starts_with("[tests.")
+        || low.starts_with("[[test.")
+        || low.starts_with("[[tests.")
+}
+
+priv fn push_config_stanza(
+    src: SourceFile,
+    cur_sec: str,
+    cur_line: i64,
+    cur_body: str,
+    mut out: Vec<PendingItem>,
+) {
+    if cur_sec.is_empty() || out.len() >= 200u64 {
+        return
+    }
+    let ref_id = "${src.rel_path}:${cur_line}"
+    let is_t = is_test_config_section(cur_sec) || is_test_path(src.rel_path)
+    let ex = if is_t { "test|config" } else { "doc|config" }
+    let body_safe = redact_secrets_in_text(cur_body)
+    let sum = clean_one_line("$cur_sec $body_safe", 700u64)
+    out.push(PendingItem {
+        kind: "spec",
+        kind_code: KIND_SPEC,
+        ref_id: ref_id.clone(),
+        ref_key: to_lower_ascii(ref_id),
+        repo: src.repo_name.clone(),
+        title: "$cur_sec (${src.rel_path})",
+        summary: sum,
+        path: src.rel_path.clone(),
+        line: cur_line,
+        status: "doc",
+        source_path: src.source_path.clone(),
+        extra: ex,
+        title_text: "$cur_sec ${src.rel_path}",
+        ref_text: "${src.rel_path} $cur_sec",
+        body_text: body_safe,
+    })
 }
 
 pub fn parse_config_doc(src: SourceFile, text: str) -> Vec<PendingItem> {
@@ -207,36 +412,38 @@ pub fn parse_config_doc(src: SourceFile, text: str) -> Vec<PendingItem> {
         if trimmed.starts_with("#") {
             let c_v: view str = trimmed[1u64..trimmed.len()]
             let ct = c_v.trim()
-            if idx < 20u64 && cur_sec.is_empty() && header_comments.len() < 400u64 && !ct.is_empty() {
+            if idx < 25u64 && cur_sec.is_empty() && header_comments.len() < 700u64 && !ct.is_empty() {
                 if !header_comments.is_empty() { header_comments.push(" ") }
                 header_comments.push(ct)
-            } else if !cur_sec.is_empty() && cur_body.len() < 400u64 && !ct.is_empty() {
+            } else if !cur_sec.is_empty() && cur_body.len() < 700u64 && !ct.is_empty() {
                 if !cur_body.is_empty() { cur_body.push(" ") }
                 cur_body.push(ct)
             }
             continue
         }
         if is_toml && trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 3u64 {
-            if !cur_sec.is_empty() && out.len() < 48u64 {
-                let ref_id = "${src.rel_path}:${cur_line}"
-                let sum = clean_one_line("$cur_sec $cur_body", 320u64)
+            if cur_sec.is_empty() && !header_comments.is_empty() && out.is_empty() {
+                let ref_id = "${src.rel_path}:1"
+                let hdr_safe = redact_secrets_in_text(header_comments)
                 out.push(PendingItem {
                     kind: "spec",
                     kind_code: KIND_SPEC,
                     ref_id: ref_id.clone(),
                     ref_key: to_lower_ascii(ref_id),
                     repo: src.repo_name.clone(),
-                    title: "$cur_sec (${src.rel_path})",
-                    summary: sum,
+                    title: src.rel_path.clone(),
+                    summary: clean_one_line(hdr_safe, 700u64),
                     path: src.rel_path.clone(),
-                    line: cur_line,
+                    line: 1,
                     status: "doc",
                     source_path: src.source_path.clone(),
-                    extra: "doc|config",
-                    title_text: "$cur_sec ${src.rel_path}",
-                    ref_text: "${src.rel_path} $cur_sec",
-                    body_text: "$cur_body $header_comments",
+                    extra: if is_test_path(src.rel_path) { "test|config" } else { "doc|config" },
+                    title_text: src.rel_path.clone(),
+                    ref_text: src.rel_path.clone(),
+                    body_text: hdr_safe,
                 })
+            } else {
+                push_config_stanza(src, cur_sec, cur_line, cur_body, mut out)
             }
             cur_sec = trimmed.clone()
             cur_line = (idx + 1u64).to_i64()
@@ -244,75 +451,51 @@ pub fn parse_config_doc(src: SourceFile, text: str) -> Vec<PendingItem> {
             continue
         }
         if is_yaml && line.byte(0u64) != 32u8 && line.byte(0u64) != 9u8 && trimmed.contains(":") {
-            if !cur_sec.is_empty() && out.len() < 48u64 {
-                let ref_id = "${src.rel_path}:${cur_line}"
-                let sum = clean_one_line("$cur_sec $cur_body", 320u64)
+            if cur_sec.is_empty() && !header_comments.is_empty() && out.is_empty() {
+                let ref_id = "${src.rel_path}:1"
+                let hdr_safe = redact_secrets_in_text(header_comments)
                 out.push(PendingItem {
                     kind: "spec",
                     kind_code: KIND_SPEC,
                     ref_id: ref_id.clone(),
                     ref_key: to_lower_ascii(ref_id),
                     repo: src.repo_name.clone(),
-                    title: "$cur_sec (${src.rel_path})",
-                    summary: sum,
+                    title: src.rel_path.clone(),
+                    summary: clean_one_line(hdr_safe, 700u64),
                     path: src.rel_path.clone(),
-                    line: cur_line,
+                    line: 1,
                     status: "doc",
                     source_path: src.source_path.clone(),
-                    extra: "doc|config",
-                    title_text: "$cur_sec ${src.rel_path}",
-                    ref_text: "${src.rel_path} $cur_sec",
-                    body_text: "$cur_body $header_comments",
+                    extra: if is_test_path(src.rel_path) { "test|config" } else { "doc|config" },
+                    title_text: src.rel_path.clone(),
+                    ref_text: src.rel_path.clone(),
+                    body_text: hdr_safe,
                 })
+            } else {
+                push_config_stanza(src, cur_sec, cur_line, cur_body, mut out)
             }
             let colon = match try trimmed.find(":") { .Ok(p) => p, .Err(_) => trimmed.len() }
             let key_v: view str = trimmed[0u64..colon]
             cur_sec = key_v.trim()
             cur_line = (idx + 1u64).to_i64()
-            cur_body = clean_one_line(trimmed, 160u64)
+            cur_body = clean_one_line(trimmed, 200u64)
             continue
         }
-        if !cur_sec.is_empty() && cur_body.len() < 500u64 {
-            let low_l = to_lower_ascii(trimmed)
-            if low_l.starts_with("name")
-                || low_l.starts_with("id")
-                || low_l.starts_with("rule")
-                || low_l.starts_with("reason")
-                || low_l.starts_with("action")
-                || low_l.starts_with("provider")
-                || low_l.starts_with("match")
-                || low_l.starts_with("command")
-                || low_l.starts_with("description")
-                || low_l.starts_with("tool")
-            {
+        // Index ALL non-secret `key = value` / `key: value` / list lines inside each stanza up to 700 bytes!
+        if !cur_sec.is_empty() && cur_body.len() < 700u64 {
+            let has_kv = trimmed.contains("=") || trimmed.contains(":") || trimmed.starts_with("- ")
+            if has_kv {
                 if !cur_body.is_empty() { cur_body.push("; ") }
-                cur_body.push(clean_one_line(trimmed, 120u64))
+                cur_body.push(clean_one_line(trimmed, 180u64))
             }
         }
     }
 
-    if !cur_sec.is_empty() && out.len() < 48u64 {
-        let ref_id = "${src.rel_path}:${cur_line}"
-        let sum = clean_one_line("$cur_sec $cur_body", 320u64)
-        out.push(PendingItem {
-            kind: "spec",
-            kind_code: KIND_SPEC,
-            ref_id: ref_id.clone(),
-            ref_key: to_lower_ascii(ref_id),
-            repo: src.repo_name.clone(),
-            title: "$cur_sec (${src.rel_path})",
-            summary: sum,
-            path: src.rel_path.clone(),
-            line: cur_line,
-            status: "doc",
-            source_path: src.source_path.clone(),
-            extra: "doc|config",
-            title_text: "$cur_sec ${src.rel_path}",
-            ref_text: "${src.rel_path} $cur_sec",
-            body_text: "$cur_body $header_comments",
-        })
+    if !cur_sec.is_empty() {
+        push_config_stanza(src, cur_sec, cur_line, cur_body, mut out)
     } else if out.is_empty() && !header_comments.is_empty() {
         let ref_id = "${src.rel_path}:1"
+        let hdr_safe = redact_secrets_in_text(header_comments)
         out.push(PendingItem {
             kind: "spec",
             kind_code: KIND_SPEC,
@@ -320,15 +503,15 @@ pub fn parse_config_doc(src: SourceFile, text: str) -> Vec<PendingItem> {
             ref_key: to_lower_ascii(ref_id),
             repo: src.repo_name.clone(),
             title: src.rel_path.clone(),
-            summary: clean_one_line(header_comments, 320u64),
+            summary: clean_one_line(hdr_safe, 700u64),
             path: src.rel_path.clone(),
             line: 1,
             status: "doc",
             source_path: src.source_path.clone(),
-            extra: "doc|config",
+            extra: if is_test_path(src.rel_path) { "test|config" } else { "doc|config" },
             title_text: src.rel_path.clone(),
             ref_text: src.rel_path.clone(),
-            body_text: header_comments,
+            body_text: hdr_safe,
         })
     }
     out
@@ -360,9 +543,9 @@ fn extract_quoted_value_after(line: str, key: str) -> Option<str> {
     .None
 }
 
-fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
-    // Check package.blood, Cargo.toml, pyproject.toml, package.json, go.mod
-    let pkg_blood = std.path.join(repo_dir, "package.blood")
+fn parse_single_dir_manifest(base_dir: str, rel_prefix: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
+    let pref = if rel_prefix.is_empty() { "" } else { "$rel_prefix/" }
+    let pkg_blood = std.path.join(base_dir, "package.blood")
     if read_text_bounded(pkg_blood, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
@@ -386,10 +569,15 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
                 if t == "]" { in_deps = false }
             }
         }
-        return ("package.blood", pkg_name, pkg_ver, deps)
+        return ("${pref}package.blood", pkg_name, pkg_ver, deps)
     }
 
-    let cargo = std.path.join(repo_dir, "Cargo.toml")
+    let ws_blood = std.path.join(base_dir, "workspace.blood")
+    if read_text_bounded(ws_blood, 65_536u64) is .Some(_) {
+        return ("${pref}workspace.blood", "", "", [])
+    }
+
+    let cargo = std.path.join(base_dir, "Cargo.toml")
     if read_text_bounded(cargo, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
@@ -411,10 +599,10 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
                 if !dn.is_empty() && !deps.contains(dn) && deps.len() < 32u64 { deps.push(move dn) }
             }
         }
-        return ("Cargo.toml", pkg_name, pkg_ver, deps)
+        return ("${pref}Cargo.toml", pkg_name, pkg_ver, deps)
     }
 
-    let pyproj = std.path.join(repo_dir, "pyproject.toml")
+    let pyproj = std.path.join(base_dir, "pyproject.toml")
     if read_text_bounded(pyproj, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
@@ -427,10 +615,10 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
                 if extract_quoted_value_after(t, "version") is .Some(v) { pkg_ver = move v }
             }
         }
-        return ("pyproject.toml", pkg_name, pkg_ver, deps)
+        return ("${pref}pyproject.toml", pkg_name, pkg_ver, deps)
     }
 
-    let pkg_json = std.path.join(repo_dir, "package.json")
+    let pkg_json = std.path.join(base_dir, "package.json")
     if read_text_bounded(pkg_json, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         let pkg_ver = ""
@@ -443,10 +631,10 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
                 if extract_quoted_value_after(t, "\"version\"") is .Some(v) { pkg_ver = move v }
             }
         }
-        return ("package.json", pkg_name, pkg_ver, deps)
+        return ("${pref}package.json", pkg_name, pkg_ver, deps)
     }
 
-    let gomod = std.path.join(repo_dir, "go.mod")
+    let gomod = std.path.join(base_dir, "go.mod")
     if read_text_bounded(gomod, 65_536u64) is .Some(txt) {
         let pkg_name = ""
         for ln in txt.lines() {
@@ -457,10 +645,62 @@ fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { st
                 break
             }
         }
-        return ("go.mod", pkg_name, "", [])
+        return ("${pref}go.mod", pkg_name, "", [])
     }
 
     ("", "", "", [])
+}
+
+fn parse_manifest_summary(repo_dir: str) -> (str, str, str, Vec<str>) needs { std.sys.Fs } {
+    let (m_rel, p_name, p_ver, deps) = parse_single_dir_manifest(repo_dir, "")
+    if !m_rel.is_empty() {
+        return (m_rel, p_name, p_ver, deps)
+    }
+    // Check nested manifests at depth 1 and 2 (e.g., `cli/package.blood`, `memory/pyproject.toml`, `tools/sub/workspace.blood`)
+    let entries = match try std.sys.Fs.list(repo_dir) {
+        .Ok(v) => v,
+        .Err(_) => return ("", "", "", []),
+    }
+    let best_rel = ""
+    let best_name = ""
+    let best_ver = ""
+    let all_deps: Vec<str> = []
+    for e in move entries {
+        if !(e.kind is .Dir) || is_skipped_dir(e.name) { continue }
+        let sub1 = std.path.join(repo_dir, e.name)
+        let (r1, n1, v1, d1) = parse_single_dir_manifest(sub1, e.name)
+        if !r1.is_empty() {
+            if best_rel.is_empty() {
+                best_rel = move r1
+                best_name = move n1
+                best_ver = move v1
+            }
+            for dep in move d1 {
+                if !all_deps.contains(dep) && all_deps.len() < 32u64 { all_deps.push(move dep) }
+            }
+        } else {
+            let sub_entries = match try std.sys.Fs.list(sub1) {
+                .Ok(v2) => v2,
+                .Err(_) => [],
+            }
+            for e2 in move sub_entries {
+                if !(e2.kind is .Dir) || is_skipped_dir(e2.name) { continue }
+                let sub2 = std.path.join(sub1, e2.name)
+                let (r2, n2, v2, d2) = parse_single_dir_manifest(sub2, "${e.name}/${e2.name}")
+                if !r2.is_empty() {
+                    if best_rel.is_empty() {
+                        best_rel = move r2
+                        best_name = move n2
+                        best_ver = move v2
+                    }
+                    for dep in move d2 {
+                        if !all_deps.contains(dep) && all_deps.len() < 32u64 { all_deps.push(move dep) }
+                    }
+                }
+            }
+        }
+    }
+    (best_rel, best_name, best_ver, all_deps)
 }
 
 fn lang_label_for_file(rel: str) -> str {
@@ -477,6 +717,16 @@ fn lang_label_for_file(rel: str) -> str {
     else { "" }
 }
 
+fn lang_label_for_shebang(sh_lang: str) -> str {
+    match sh_lang {
+        "py" => "Python (.py)",
+        "sh" => "Shell (.sh)",
+        "ts" => "TypeScript (.ts)",
+        "js" => "JavaScript (.js)",
+        _ => "",
+    }
+}
+
 pub fn build_repo_profile_item(
     repo_dir: str,
     repo_name: str,
@@ -487,6 +737,12 @@ pub fn build_repo_profile_item(
     let total_code: u64 = 0u64
     for fp in code_files {
         let lbl = lang_label_for_file(fp)
+        if lbl.is_empty() && !path_basename(fp).contains(".") {
+            let sh = detect_shebang_lang(fp)
+            if !sh.is_empty() {
+                lbl = lang_label_for_shebang(sh)
+            }
+        }
         if !lbl.is_empty() {
             total_code = total_code + 1u64
             let prev = counts.get_view(lbl) ?? 0u64
@@ -510,18 +766,19 @@ pub fn build_repo_profile_item(
     let lang_words: Vec<str> = []
     for p in pairs {
         let (lbl, cnt) = p
-        let pct = if total_code > 0u64 { (cnt * 100u64) / total_code } else { 0u64 }
-        parts.push("$lbl: $cnt files ($pct%)")
+        let pct = if total_code > 0u64 { (cnt * 100u64 + total_code / 2u64) / total_code } else { 0u64 }
+        let unit = if cnt == 1u64 { "file" } else { "files" }
+        parts.push("$lbl: $cnt $unit ($pct%)")
         lang_words.push(lbl.clone())
         if lbl.starts_with("Shell") { lang_words.push("bash") }
     }
-    if manifest_rel == "package.blood" && !lang_words.contains("Blood (.blood)") {
+    if (manifest_rel.ends_with("package.blood") || manifest_rel.ends_with("workspace.blood")) && !lang_words.contains("Blood (.blood)") {
         lang_words.push("Blood")
     }
 
     let primary = if !pairs.is_empty() {
         pairs[0u64].0.clone()
-    } else if manifest_rel == "package.blood" {
+    } else if manifest_rel.ends_with("package.blood") || manifest_rel.ends_with("workspace.blood") {
         "Blood"
     } else {
         "code"
@@ -541,6 +798,7 @@ pub fn build_repo_profile_item(
     let langs_joined = std.text.join(lang_words, " ")
     let ref_id = "repo_profile:$repo_name"
     let path_use = if !manifest_rel.is_empty() { manifest_rel } else { "" }
+    let line_use: i64 = if !path_use.is_empty() { 1 } else { 0 }
 
     .Some(PendingItem {
         kind: "spec",
@@ -549,15 +807,15 @@ pub fn build_repo_profile_item(
         ref_key: to_lower_ascii(ref_id),
         repo: repo_name.clone(),
         title: "$repo_name repo profile ($primary)",
-        summary: clean_one_line(summary, 360u64),
+        summary: clean_one_line(summary, 520u64),
         path: path_use,
-        line: 1,
+        line: line_use,
         status: "doc",
         source_path: "profile:$repo_dir",
         extra: "doc|repo_profile",
-        title_text: "$repo_name language written built implementation stack $langs_joined $pkg_name",
+        title_text: "$repo_name programming language written built implemented runtime codebase stack $langs_joined $pkg_name",
         ref_text: "$repo_name $pkg_name $deps_joined",
-        body_text: "$summary language languages written built stack implementation dependencies $langs_joined $deps_joined",
+        body_text: "$summary programming language languages written built implemented runtime codebase stack manifest dependencies $langs_joined $deps_joined",
     })
 }
 
@@ -565,7 +823,7 @@ pub fn is_shell_file(name: str) -> bool {
     name.ends_with(".sh") || name.ends_with(".bash") || name.ends_with(".zsh")
 }
 
-/// Detect extensionless executable scripts with a `#!` Python or POSIX/Bash shebang.
+/// Detect extensionless executable scripts with a `#!` Python, POSIX/Bash, Node/Deno/Bun, or Ruby/Perl shebang.
 pub fn detect_shebang_lang(full_path: str) -> str needs { std.sys.Fs } {
     if is_secret_fenced_path(full_path) {
         return ""
@@ -593,10 +851,18 @@ pub fn detect_shebang_lang(full_path: str) -> str needs { std.sys.Fs } {
         return ""
     }
     let first_line = to_lower_ascii(txt.lines()[0u64])
-    if first_line.contains("python") {
+    if first_line.contains("python") || first_line.contains("uv run") {
         return "py"
     }
-    if first_line.contains("/sh") || first_line.contains(" sh") || first_line.contains("bash") || first_line.contains("zsh") {
+    if first_line.contains("tsx") || first_line.contains("ts-node") || first_line.contains("deno") {
+        return "ts"
+    }
+    if first_line.contains("node") || first_line.contains("bun") {
+        return "js"
+    }
+    if first_line.contains("/sh") || first_line.contains(" sh") || first_line.contains("bash") || first_line.contains("zsh")
+        || first_line.contains("ruby") || first_line.contains("perl")
+    {
         return "sh"
     }
     ""
@@ -635,6 +901,15 @@ pub fn extract_shell_symbol(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
+fn is_py_polyglot_preamble_line(t: str) -> bool {
+    let low = to_lower_ascii(t)
+    low.starts_with("(\"\"#)")
+        || low.starts_with("''#")
+        || low.contains("exec python")
+        || low.starts_with("from __future__ ")
+        || (low.starts_with("#") && (low.contains("coding:") || low.contains("coding=") || low.contains("shell guard") || low.contains("help-standard:") || low.contains("ruff:") || low.contains("pylint:")))
+}
+
 /// Extract leading top-of-file architecture comment block or Python module docstring as a `doc|module_doc` spec.
 priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, is_sh: bool) -> Option<PendingItem> {
     if is_test_path(src.rel_path) {
@@ -644,7 +919,7 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
     let start_line: i64 = 1
     let idx: u64 = 0u64
     let n = lines.len()
-    let lim = if n < 40u64 { n } else { 40u64 }
+    let lim = if n < 64u64 { n } else { 64u64 }
 
     // Skip shebang, blank lines, and `namespace <pkg>`
     while idx < lim {
@@ -658,24 +933,43 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
     if idx >= lim {
         return .None
     }
-    start_line = (idx + 1u64).to_i64()
 
+    // For Python files, look ahead up to 25 lines past polyglot shell-guard preambles & boilerplate `#` headers
+    // to locate a triple-quoted module docstring before any `import`/`def`/`class`!
+    if is_py {
+        let scan_end = if idx + 25u64 < lim { idx + 25u64 } else { lim }
+        let k = idx
+        while k < scan_end {
+            let kt = lines[k].trim()
+            if kt.starts_with("\"\"\"") || kt.starts_with("'''") {
+                idx = k
+                break
+            }
+            if kt.is_empty() || kt.starts_with("#") || is_py_polyglot_preamble_line(kt) {
+                k = k + 1u64
+                continue
+            }
+            break
+        }
+    }
+
+    start_line = (idx + 1u64).to_i64()
     let first = lines[idx].trim()
-    // Python triple-quoted module docstring
+    // Python triple-quoted module docstring (up to 40 lines / 2 KiB body budget)
     if is_py && (first.starts_with("\"\"\"") || first.starts_with("'''")) {
         let q = if first.starts_with("\"\"\"") { "\"\"\"" } else { "'''" }
         let rest_v: view str = first[3u64..first.len()]
         let rest = rest_v.trim()
         if (try rest.find(q)) is .Ok(end_q) {
             let inner: view str = rest[0u64..end_q]
-            let clean = clean_one_line(inner.trim(), 360u64)
-            if clean.len() >= 24u64 {
+            let clean = clean_one_line(inner.trim(), 1200u64)
+            if clean.len() >= 20u64 {
                 doc_lines.push(move clean)
             }
         } else {
             if !rest.is_empty() { doc_lines.push(rest.clone()) }
             let j = idx + 1u64
-            while j < lim && doc_lines.len() < 12u64 {
+            while j < lim && doc_lines.len() < 40u64 {
                 let lt = lines[j].trim()
                 if (try lt.find(q)) is .Ok(end_q) {
                     let inner: view str = lt[0u64..end_q]
@@ -688,12 +982,12 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
         }
     } else if (is_py || is_sh) && first.starts_with("#") {
         let j = idx
-        while j < lim && doc_lines.len() < 12u64 {
+        while j < lim && doc_lines.len() < 40u64 {
             let lt = lines[j].trim()
             if !lt.starts_with("#") { break }
             let c_v: view str = lt[1u64..lt.len()]
             let ct = c_v.trim()
-            if !ct.is_empty() { doc_lines.push(move ct) }
+            if !ct.is_empty() && !is_py_polyglot_preamble_line(lt) { doc_lines.push(move ct) }
             j = j + 1u64
         }
         // Only treat as module doc if followed by a blank line (not directly attached to line `j` symbol!)
@@ -702,7 +996,7 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
         }
     } else if !is_py && !is_sh && (first.starts_with("//") && !first.starts_with("///")) {
         let j = idx
-        while j < lim && doc_lines.len() < 12u64 {
+        while j < lim && doc_lines.len() < 40u64 {
             let lt = lines[j].trim()
             if !lt.starts_with("//") || lt.starts_with("///") { break }
             let c_v: view str = lt[2u64..lt.len()]
@@ -719,10 +1013,12 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
     if doc_lines.is_empty() {
         return .None
     }
-    let joined = clean_one_line(std.text.join(doc_lines, " "), 360u64)
-    if joined.len() < 24u64 {
+    let full_text = std.text.join(doc_lines, " ")
+    let body_text = clean_one_line(full_text, 2048u64)
+    if body_text.len() < 24u64 {
         return .None
     }
+    let summary = clean_one_line(body_text, 1200u64)
     let stem = strip_extension(path_basename(src.rel_path))
     let ref_id = "${src.rel_path}:${start_line}"
     .Some(PendingItem {
@@ -732,7 +1028,7 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
         ref_key: to_lower_ascii(ref_id),
         repo: src.repo_name.clone(),
         title: "module ${src.rel_path}",
-        summary: joined.clone(),
+        summary,
         path: src.rel_path.clone(),
         line: start_line,
         status: "doc",
@@ -740,7 +1036,7 @@ priv fn extract_module_doc_item(src: SourceFile, lines: Vec<str>, is_py: bool, i
         extra: "doc|module_doc",
         title_text: "$stem ${src.rel_path}",
         ref_text: "${src.rel_path} $stem",
-        body_text: "$joined ${src.rel_path} $stem",
+        body_text: "$body_text ${src.rel_path} $stem",
     })
 }
 
@@ -898,9 +1194,64 @@ fn is_sidecar_interesting_c_ident(s: str) -> bool {
         || s == "__linux__"
 }
 
-/// Lightweight bounded single-pass scan of a function's body to extract CLI flags (`--foo`, `-k`),
-/// `UPPER_SNAKE_CASE` env vars & rule IDs, dotfiles (`.env`, `.bsapallow`), pragma markers (`*-ok:`),
-/// module calls (`btelemetry.*`, `bsafe.*`), and C POSIX/kernel macros (`SIGWINCH`, `SYS_landlock_*`).
+fn is_sidecar_all_caps_word(s: str) -> bool {
+    if s.len() < 4u64 || s.len() > 24u64 { return false }
+    for k in 0u64..s.len() {
+        if !is_ascii_upper(s.byte(k)) { return false }
+    }
+    true
+}
+
+fn is_sidecar_snake_key(s: str) -> bool {
+    if s.len() < 5u64 || s.len() > 36u64 || !s.contains("_") { return false }
+    if s.starts_with("_") || s.ends_with("_") { return false }
+    for k in 0u64..s.len() {
+        let b = s.byte(k)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != 95u8 { return false }
+    }
+    true
+}
+
+fn is_sidecar_config_filename(s: str) -> bool {
+    if s.len() < 6u64 || s.len() > 40u64 || s.contains(" ") { return false }
+    let low = to_lower_ascii(s)
+    low.ends_with(".toml") || low.ends_with(".yaml") || low.ends_with(".yml") || low.ends_with(".json")
+}
+
+fn is_sidecar_refusal_or_net_literal(s: str) -> bool {
+    if s.len() < 5u64 || s.len() > 96u64 { return false }
+    let low = to_lower_ascii(s)
+    low == "0.0.0.0"
+        || low == "127.0.0.1"
+        || low.starts_with("localhost:")
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.contains("sslmode")
+        || low.contains("not supported")
+        || low.contains("does not support")
+        || low.contains("unsupported")
+        || low.contains("not implemented")
+        || low.contains("never runs")
+        || low.contains("never executes")
+}
+
+fn is_common_module_prefix(s: str) -> bool {
+    match s {
+        "std" | "self" | "this" | "super" | "crate" | "os" | "sys" | "fs" | "io"
+        | "path" | "str" | "vec" | "map" | "set" | "json" | "num" | "math" | "text"
+        | "bytes" | "time" | "env" | "re" | "fmt" | "log" | "err" | "res" | "out"
+        | "buf" | "cmd" | "cfg" | "ctx" | "req" | "resp" | "args" | "opts" | "info"
+        | "item" | "line" | "file" | "dir" | "db" | "tx" | "row" | "col" | "key"
+        | "val" | "node" | "head" | "tail" | "root" | "base" | "list" | "dict" => true,
+        _ => false,
+    }
+}
+
+/// Generic bounded single-pass scan of a symbol's body (functions, multi-line consts, structs/enums)
+/// to extract CLI flags (`--foo`, `-k`), `UPPER_SNAKE` env vars & rule IDs, ALL-CAPS enum/severity
+/// literals (`CRITICAL`, `DENY`, etc.), `snake_case` config keys, dotfiles (`.env`, `.ssh`),
+/// config filenames (`*.toml`), pragma markers (`*-ok`), refusal/network error strings,
+/// qualified module calls (`<mod>.<fn>(`), C POSIX/kernel macros, and concise inline `//`/`#` comments.
 pub fn extract_body_sidecar_tokens(
     lines: Vec<str>,
     start_idx: u64,
@@ -910,16 +1261,45 @@ pub fn extract_body_sidecar_tokens(
     let seen: Set<str> = Set.new()
     let toks: Vec<str> = []
     let max_idx = if end_idx < lines.len() { end_idx } else { lines.len() }
-    let cap_idx = if max_idx > start_idx + 120u64 { start_idx + 120u64 } else { max_idx }
+    let cap_idx = if max_idx > start_idx + 300u64 { start_idx + 300u64 } else { max_idx }
+    let comment_lines_added: u64 = 0u64
+    let snake_keys_added: u64 = 0u64
 
     for li in start_idx..cap_idx {
-        if toks.len() >= 32u64 { break }
+        if toks.len() >= 48u64 { break }
         let line = lines[li]
         if line.len() > 512u64 { continue }
+        let trimmed = line.trim()
+
+        // Capture concise inline invariant comments inside function bodies (up to 4 lines per symbol)
+        if li > start_idx && comment_lines_added < 4u64 {
+            let ctxt = if trimmed.starts_with("//") && !trimmed.starts_with("///") {
+                let cv: view str = trimmed[2u64..trimmed.len()]
+                cv.trim()
+            } else if trimmed.starts_with("#") && !trimmed.starts_with("#!") && !trimmed.starts_with("#[") && !is_c_like {
+                let cv: view str = trimmed[1u64..trimmed.len()]
+                cv.trim()
+            } else {
+                ""
+            }
+            if ctxt.len() >= 18u64 && ctxt.len() <= 140u64 && !contains_secret_material(ctxt) {
+                let low_c = to_lower_ascii(ctxt)
+                let looks_invariant = low_c.contains("only ") || low_c.contains("never ") || low_c.contains("must ")
+                    || low_c.contains("refuse") || low_c.contains("cannot ") || low_c.contains("prevent")
+                    || low_c.contains("escape") || low_c.contains("outside") || low_c.contains("fallback")
+                    || low_c.contains("unsupported") || low_c.contains("bypass") || low_c.contains("off")
+                    || low_c.contains("lock") || low_c.contains("secret") || low_c.contains("redact")
+                if looks_invariant && seen.insert(ctxt.clone()) {
+                    toks.push(move ctxt)
+                    comment_lines_added = comment_lines_added + 1u64
+                }
+            }
+        }
+
         let n = line.len()
-        // 1. Scan quoted string literals for flags, env vars, dotfiles, pragmas, rule names
+        // 1. Scan quoted string literals for flags, env vars, dotfiles, severity/enum words, config keys, refusal literals
         let i: u64 = 0u64
-        while i < n && toks.len() < 32u64 {
+        while i < n && toks.len() < 48u64 {
             let b = line.byte(i)
             if b == 34u8 || b == 39u8 {
                 let q = b
@@ -929,30 +1309,32 @@ pub fn extract_body_sidecar_tokens(
                     if line.byte(j) == 92u8 && j + 1u64 < n { j = j + 2u64; continue }
                     j = j + 1u64
                 }
-                if j > s0 && (j - s0) <= 48u64 {
+                if j > s0 && (j - s0) <= 96u64 {
                     let lit_v: view str = line[s0..j]
                     let lit = lit_v.trim()
-                    if is_sidecar_flag_str(lit)
+                    let keep_lit = is_sidecar_flag_str(lit)
                         || is_sidecar_dotfile(lit)
                         || is_sidecar_env_or_code(lit)
+                        || is_sidecar_all_caps_word(lit)
                         || lit.ends_with("-ok:")
                         || lit.ends_with("-ok")
-                        || lit == "0.0.0.0"
-                        || lit == "allowed_roots"
-                        || lit == "bcomp"
-                        || lit == "btelemetry"
-                        || lit == "bsafe"
-                        || lit == "CRITICAL"
-                    {
+                        || is_sidecar_config_filename(lit)
+                        || is_sidecar_refusal_or_net_literal(lit)
+                    if keep_lit {
                         if !contains_secret_material(lit) && seen.insert(lit.clone()) {
                             toks.push(move lit)
+                        }
+                    } else if snake_keys_added < 8u64 && is_sidecar_snake_key(lit) {
+                        if !contains_secret_material(lit) && seen.insert(lit.clone()) {
+                            toks.push(move lit)
+                            snake_keys_added = snake_keys_added + 1u64
                         }
                     }
                 }
                 i = if j < n { j + 1u64 } else { n }
                 continue
             }
-            // 2. Scan bare identifiers for C/POSIX macros, `btelemetry.*` / `bsafe.*`, and `UPPER_SNAKE` constants
+            // 2. Scan bare identifiers for C/POSIX macros, qualified `<mod>.<fn>(` calls, and `UPPER_SNAKE` constants
             if is_ident_byte(b) {
                 let s0 = i
                 while i < n && is_ident_byte(line.byte(i)) { i = i + 1u64 }
@@ -960,16 +1342,18 @@ pub fn extract_body_sidecar_tokens(
                 if len >= 4u64 && len <= 40u64 {
                     let id_v: view str = line[s0..i]
                     let id_s = id_v.to_owned()
+                    let is_mod_call = i + 2u64 < n && line.byte(i) == 46u8 && is_ascii_alpha(line.byte(i + 1u64))
+                        && is_ascii_lower(id_s.byte(0u64))
+                        && !is_common_module_prefix(id_s)
+                        && (s0 == 0u64 || line.byte(s0 - 1u64) != 46u8)
                     let keep = (is_c_like && is_sidecar_interesting_c_ident(id_s))
-                        || id_s == "btelemetry"
-                        || id_s == "bsafe"
-                        || id_s == "bcow"
-                        || id_s == "allowed_roots"
                         || id_s == "SIGWINCH"
                         || id_s == "SIGKILL"
                         || id_s == "SIGTERM"
                         || id_s == "killpg"
+                        || id_s == "flock"
                         || (len >= 6u64 && is_sidecar_env_or_code(id_s))
+                        || is_mod_call
                     if keep && seen.insert(id_s.clone()) {
                         toks.push(move id_s)
                     }
@@ -980,6 +1364,63 @@ pub fn extract_body_sidecar_tokens(
         }
     }
     if toks.is_empty() { "" } else { std.text.join(toks, " ") }
+}
+
+/// Convert numeric constants into human unit aliases:
+/// - power-of-two byte constants (e.g. `33_554_432` -> `32 mib 32mb`)
+/// - name-qualified duration/size constants (e.g. `DEFAULT_BUDGET_S = 25.0` -> `25s 25.0s`)
+pub fn numeric_unit_aliases_for_const(const_name: str, rhs: str) -> str {
+    let base = numeric_unit_aliases(rhs)
+    let low_n = to_lower_ascii(const_name)
+    let unit_kind = if low_n.ends_with("_ms") {
+        "ms"
+    } else if low_n.ends_with("_s") || low_n.ends_with("_sec") || low_n.ends_with("_secs") || low_n.ends_with("_seconds") {
+        "s"
+    } else if low_n.ends_with("_mb") || low_n.ends_with("_mib") {
+        "mb"
+    } else if low_n.ends_with("_kb") || low_n.ends_with("_kib") {
+        "kb"
+    } else {
+        ""
+    }
+    if unit_kind.is_empty() {
+        return base
+    }
+    let start: u64 = match try rhs.find("=") {
+        .Ok(eq) => eq + 1u64,
+        .Err(_) => 0u64,
+    }
+    let num_b = std.bytes.Bytes.with_capacity(16u64)
+    let saw_dot = false
+    for i in start..rhs.len() {
+        let b = rhs.byte(i)
+        if is_ascii_digit(b) {
+            num_b.push_byte(b)
+        } else if b == 46u8 && !saw_dot && num_b.len() > 0u64 {
+            saw_dot = true
+            num_b.push_byte(b)
+        } else if b == 95u8 && num_b.len() > 0u64 {
+            continue
+        } else if num_b.len() > 0u64 {
+            break
+        }
+    }
+    let ns = num_b.to_str() ?? ""
+    if ns.is_empty() || ns.len() > 10u64 {
+        return base
+    }
+    let clean_n = if ns.ends_with(".0") {
+        let head: view str = ns[0u64..(ns.len() - 2u64)]
+        head.to_owned()
+    } else {
+        ns.clone()
+    }
+    let extra = if clean_n != ns {
+        "${clean_n}${unit_kind} ${ns}${unit_kind}"
+    } else {
+        "${clean_n}${unit_kind}"
+    }
+    if base.is_empty() { extra } else { "$base $extra" }
 }
 
 /// Convert exact power-of-two byte constants (e.g. `33_554_432`) into human unit aliases (`32 mib`).

@@ -92,7 +92,7 @@ pub fn handle_mcp_request_with_home(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Fs } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, disabled, home_dir, now_s, mut info, { _db, _repo => false })
+    handle_tracked_ex(req_json, default_db, disabled, home_dir, now_s, mut info, { _db, _repo => (false, 0.0) })
 }
 
 /// Same as `handle_mcp_request_with_home`, with worktree-aware auto-index enabled when
@@ -110,9 +110,9 @@ pub fn handle_mcp_request_auto(
     })
 }
 
-priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> (bool, f64) needs { std.sys.Fs, std.sys.Process } {
     if db_path.is_empty() || repo_root.is_empty() || !is_repo_root_dir(repo_root) {
-        return false
+        return (false, 0.0)
     }
     match try run_index(IndexOptions {
         db_path: db_path.clone(),
@@ -121,8 +121,8 @@ priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> bool ne
         decisions_paths: [],
         now_s,
     }) {
-        .Ok(_) => true,
-        .Err(_) => false,
+        .Ok(s) => (true, s.elapsed_ms),
+        .Err(_) => (false, 0.0),
     }
 }
 
@@ -138,7 +138,7 @@ priv fn handle_tracked_ex(
     home_dir: str,
     now_s: u64,
     mut info: CallInfo,
-    try_auto_index: (str, str) -> bool,
+    try_auto_index: (str, str) -> (bool, f64),
 ) -> Option<str> needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -240,9 +240,17 @@ priv fn handle_tracked_ex(
             }
 
             let did_auto = false
+            let auto_ms: f64 = 0.0
             if !(std.sys.Fs.exists(db_path) ?? false) {
-                if !explicit_db && !auto_repo.is_empty() && try_auto_index(db_path, auto_repo) {
-                    did_auto = true
+                if !explicit_db && !auto_repo.is_empty() {
+                    let (ok_a, ms_a) = try_auto_index(db_path, auto_repo)
+                    if ok_a {
+                        did_auto = true
+                        auto_ms = ms_a
+                    } else {
+                        let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                        return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                    }
                 } else {
                     let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
@@ -268,6 +276,11 @@ priv fn handle_tracked_ex(
                 }) {
                     .Ok(rep) => {
                         rep.auto_indexed = did_auto
+                        rep.auto_index_ms = auto_ms
+                        rep.elapsed_ms = round_score_f64(rep.latency_ms + auto_ms)
+                        if !did_auto && !auto_repo.is_empty() {
+                            rep.stale = is_index_stale_for_repo(auto_repo, rep.as_of_sha)
+                        }
                         info.code = 0
                         let encoded = std.json.encode<QueryReport>(rep)
                         .Some(mcp_tool_text_result(id_raw, encoded, false))
@@ -293,6 +306,11 @@ priv fn handle_tracked_ex(
             }) {
                 .Ok(rep) => {
                     rep.auto_indexed = did_auto
+                    rep.auto_index_ms = auto_ms
+                    rep.elapsed_ms = round_score_f64(rep.latency_ms + auto_ms)
+                    if !did_auto && !auto_repo.is_empty() {
+                        rep.stale = is_index_stale_for_repo(auto_repo, rep.as_of_sha)
+                    }
                     info.code = 0
                     let encoded = std.json.encode<DupeReport>(rep)
                     .Some(mcp_tool_text_result(id_raw, encoded, false))

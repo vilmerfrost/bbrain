@@ -39,7 +39,7 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
     }
 
     let stats = run_index(IndexOptions {
-        db_path: target.db,
+        db_path: target.db.clone(),
         repos,
         full: has_flag(args, "--full"),
         repo_names,
@@ -52,6 +52,11 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
         git_only: has_flag(args, "--git-only"),
         now_s: unix_seconds(),
     })?
+    if stats.elapsed_ms >= 1000.0 {
+        let fin_s = unix_seconds()
+        update_indexed_at_s(target.db, fin_s)
+        stats.indexed_at_s = fin_s
+    }
 
     if has_flag(args, "--json") { return "${std.json.encode<IndexStats>(stats)}\n" }
     let jsonl_line = if stats.jsonl_records_ingested > 0u64 || stats.jsonl_lines_malformed > 0u64 {
@@ -87,26 +92,30 @@ fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError need
     }
 }
 
-fn auto_index_if_needed(args: Args, target: Target, home: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn auto_index_if_needed(args: Args, target: Target, home: str) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     if std.sys.Fs.exists(target.db) ?? false {
-        return false
+        return (false, 0.0)
     }
     let explicit_repo = !flag_value(args, "--repo").is_empty()
     if has_flag(args, "--no-auto-index") || (!explicit_repo && !is_repo_root_dir(target.repo)) {
         require_index(target, home)?
-        return false
+        return (false, 0.0)
     }
-    let _ = run_index(IndexOptions {
+    let stats = run_index(IndexOptions {
         db_path: target.db.clone(),
         repos: [target.repo.clone()],
         todos_dirs: [],
         decisions_paths: [],
         now_s: unix_seconds(),
     })?
-    true
+    if stats.elapsed_ms >= 1000.0 {
+        update_indexed_at_s(target.db, unix_seconds())
+    }
+    (true, stats.elapsed_ms)
 }
 
 fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t_cmd = std.perf.now_ns()
     let query = std.text.join(args.words, " ")
     let have_clauses = flag_values(args, "--have")
     let want_clauses = flag_values(args, "--want")
@@ -114,7 +123,7 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         fail BrainError.Usage("query: say what to look for, for example: bbrain query \"http retry with backoff\"")
     }
     let target = command_target(args, home)?
-    let auto_indexed = auto_index_if_needed(args, target, home)?
+    let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
     let budget_lines = flag_number(args, "--budget-lines", 0)
     let report = match try run_query(QueryOptions {
         db_path: target.db.clone(),
@@ -130,12 +139,16 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         .Err(e) => fail explain_db_error(e, target, home),
     }
     report.auto_indexed = auto_indexed
+    report.auto_index_ms = auto_index_ms
+    report.stale = if auto_indexed { false } else { is_index_stale_for_repo(target.repo, report.as_of_sha) }
+    report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     require_repo_filter(args, target.db)?
     if has_flag(args, "--json") { return "${std.json.encode<QueryReport>(report)}\n" }
     format_query_card(report, budget_lines)
 }
 
 fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t_cmd = std.perf.now_ns()
     let title = flag_value(args, "--title")
     if title.is_empty() {
         title = std.text.join(args.words, " ")
@@ -146,7 +159,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         fail BrainError.Usage("dupes: give a title, for example: bbrain dupes \"Add HTTP retry with backoff\"")
     }
     let target = command_target(args, home)?
-    let auto_indexed = auto_index_if_needed(args, target, home)?
+    let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
     let report = match try run_dupes(DupeOptions {
         db_path: target.db.clone(),
         title,
@@ -159,9 +172,23 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         .Err(e) => fail explain_db_error(e, target, home),
     }
     report.auto_indexed = auto_indexed
+    report.auto_index_ms = auto_index_ms
+    report.stale = if auto_indexed { false } else { is_index_stale_for_repo(target.repo, report.as_of_sha) }
+    report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     require_repo_filter(args, target.db)?
     if has_flag(args, "--json") { return "${std.json.encode<DupeReport>(report)}\n" }
     format_dupes_card(report)
+}
+
+fn cmd_status(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let target = command_target(args, home)?
+    require_index(target, home)?
+    let rep = match try run_status(target.db, target.repo, unix_seconds()) {
+        .Ok(r) => r,
+        .Err(e) => fail explain_db_error(e, target, home),
+    }
+    if has_flag(args, "--json") { return "${std.json.encode<StatusReport>(rep)}\n" }
+    format_status_card(rep)
 }
 
 fn cmd_watch(args: Args, home: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
@@ -239,16 +266,22 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         }
         _ => (),
     }
+    let raw_use = raw.clone()
+    if sub == "stats" {
+        sub = "status"
+        raw_use[0] = "status"
+    }
     let commands = COMMANDS.split(" ")
     if !commands.contains(sub) {
         fail BrainError.Usage("unknown command '$sub'.${did_you_mean(sub, commands)} Commands: ${std.text.join(commands, ", ")}. Run `bbrain --help`.")
     }
-    if raw[0] == "help" || wants_help(raw) { return command_help(sub) }
-    let args = parse_args(raw)?
+    if raw_use[0] == "help" || wants_help(raw_use) { return command_help(sub) }
+    let args = parse_args(raw_use)?
     match sub {
         "index" => cmd_index(args, home)?,
         "query" => cmd_query(args, home)?,
         "dupes" => cmd_dupes(args, home)?,
+        "status" => cmd_status(args, home)?,
         "watch" => cmd_watch(args, home)?,
         "mcp" => {
             serve_mcp_stdio(mcp_startup_db(args, home)?)?
