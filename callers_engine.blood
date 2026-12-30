@@ -1,0 +1,829 @@
+namespace bbrain
+
+// F43: Paginated complete callers with V14 opaque read-revalidated cursors (`bsafe.handle`),
+// rich edge-evidence classification, and structured `can-delete` safety verdicts — powered by V06 `bsafe.index`.
+
+pub const EDGE_DIRECT: str = "direct"
+pub const EDGE_METHOD: str = "method"
+pub const EDGE_WRAPPER_AS_VALUE: str = "wrapper_as_value"
+pub const EDGE_STRING_DISPATCH: str = "string_dispatch"
+pub const EDGE_FIXTURE: str = "fixture"
+pub const EDGE_EXCEPTION: str = "exception"
+pub const EDGE_CLEANUP: str = "cleanup"
+pub const EDGE_WRITER: str = "writer"
+pub const EDGE_READER: str = "reader"
+pub const EDGE_SUBPROCESS: str = "subprocess"
+
+pub const DELETE_SAFE: str = "SAFE_TO_DELETE"
+pub const DELETE_HAS_CALLERS: str = "HAS_CALLERS"
+pub const DELETE_DYNAMIC_RISK: str = "DYNAMIC_DISPATCH_RISK"
+pub const DELETE_TEST_ONLY: str = "TEST_ONLY_REFS"
+
+@derive(std.Json, std.Show)
+pub struct CallerEdgeInfo {
+    pub caller_symbol: str,
+    pub callee_symbol: str,
+    pub file_path: str,
+    pub line: u64,
+    pub lang: str,
+    pub depth: u64,
+    @std.Json(omit_empty) pub via: str = "",
+    pub edge_evidence: str,
+    pub is_test: bool,
+    pub snippet: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct EdgeEvidenceCount {
+    pub kind: str,
+    pub count: u64,
+}
+
+pub struct CallersOptions {
+    pub repo: str,
+    pub db_path: str = "",
+    pub symbol: str,
+    pub lang_filter: str = "",
+    pub path_filter: str = "",
+    pub depth: u64 = 1u64,
+    pub limit: u64 = 50u64,
+    pub cursor: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct CallersReport {
+    pub symbol: str,
+    pub depth: u64,
+    @std.Json(omit_empty) pub lang_filter: str = "",
+    @std.Json(omit_empty) pub path_filter: str = "",
+    pub callers: Vec<CallerEdgeInfo> = [],
+    pub returned: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub offset: u64 = 0u64,
+    pub limit: u64 = 50u64,
+    pub truncated: bool = false,
+    pub next_cursor: Option<str> = .None,
+    pub edge_evidence_counts: Vec<EdgeEvidenceCount> = [],
+    pub tree_fingerprint: str = "",
+    pub index_source: str = "",
+    pub latency_ms: f64 = 0.0,
+}
+
+@derive(std.Json, std.Show)
+pub struct SymbolDefInfo {
+    pub name: str,
+    pub qualified_name: str,
+    pub kind: str,
+    pub file_path: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub lang: str,
+    pub is_pub: bool,
+    pub is_test: bool,
+}
+
+@derive(std.Json, std.Show)
+pub struct CanDeleteReport {
+    pub symbol: str,
+    pub verdict: str,
+    pub safe_to_delete: bool,
+    pub reason: str,
+    pub is_exported: bool,
+    @std.Json(omit_empty) pub export_note: str = "",
+    pub definitions: Vec<SymbolDefInfo> = [],
+    pub production_callers: Vec<CallerEdgeInfo> = [],
+    pub test_only_callers: Vec<CallerEdgeInfo> = [],
+    pub dynamic_dispatch_hits: Vec<CallerEdgeInfo> = [],
+    pub production_count: u64 = 0u64,
+    pub test_only_count: u64 = 0u64,
+    pub dynamic_dispatch_count: u64 = 0u64,
+    pub index_source: str = "",
+    pub latency_ms: f64 = 0.0,
+}
+
+pub fn index_lang_name(lang: bsafe.index.IndexLang) -> str {
+    match lang {
+        .Blood => "blood",
+        .Python => "python",
+        .TypeScript => "typescript",
+        .JavaScript => "javascript",
+        .Vue => "vue",
+        .Sql => "sql",
+        .Shell => "shell",
+        .Markdown => "markdown",
+        .Other => "other",
+    }
+}
+
+pub fn index_symbol_kind_name(kind: bsafe.index.SymbolKind) -> str {
+    match kind {
+        .Fn => "fn",
+        .Method => "method",
+        .Class => "class",
+        .Struct => "struct",
+        .Enum => "enum",
+        .Trait => "trait",
+        .Const => "const",
+        .Test => "test",
+        .Route => "route",
+        .Table => "table",
+        .Heading => "heading",
+        .Other => "other",
+    }
+}
+
+pub fn normalize_lang_filter(raw: str) -> str {
+    match to_lower_ascii(raw.trim()) {
+        "" => "",
+        "py" | "python" => "python",
+        "ts" | "tsx" | "typescript" => "typescript",
+        "js" | "jsx" | "javascript" => "javascript",
+        "vue" => "vue",
+        "blood" => "blood",
+        "sql" => "sql",
+        "sh" | "bash" | "zsh" | "shell" => "shell",
+        "md" | "markdown" => "markdown",
+        other => other,
+    }
+}
+
+priv fn glob_match_inner(pat: [u8], pi: u64, text: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    while p < pat.len {
+        if pat[p] == '*' {
+            while p < pat.len && pat[p] == '*' { p += 1u64 }
+            if p == pat.len { return true }
+            let k = t
+            while k <= text.len {
+                if glob_match_inner(pat, p, text, k) { return true }
+                k += 1u64
+            }
+            return false
+        }
+        if t >= text.len { return false }
+        if pat[p] == '?' || pat[p] == text[t] {
+            p += 1u64
+            t += 1u64
+        } else {
+            return false
+        }
+    }
+    t == text.len
+}
+
+pub fn matches_path_filter(rel_path: str, filter: str) -> bool {
+    let f = filter.trim()
+    if f.is_empty() { return true }
+    if f.contains("*") || f.contains("?") {
+        return glob_match_inner(std.bytes.of_str(f).view_of(), 0u64, std.bytes.of_str(rel_path).view_of(), 0u64)
+    }
+    let clean = strip_trailing_slash(f)
+    rel_path == clean || rel_path.starts_with("$clean/") || rel_path.starts_with(f)
+}
+
+priv fn enclosing_bidx_symbol(view: bsafe.index.MergedIndexView, rel_path: str, line: u64) -> str {
+    let syms = view.file_symbols(rel_path)
+    let best = ""
+    let best_span: u64 = std.u64.MAX
+    for s in syms {
+        if s.start_line <= line && line <= s.end_line {
+            let span = s.end_line - s.start_line
+            if span <= best_span {
+                best_span = span
+                best = s.qualified_name.clone()
+            }
+        }
+    }
+    if best.is_empty() { "(top-level)" } else { best }
+}
+
+priv fn is_import_only_line(trimmed: str) -> bool {
+    trimmed.starts_with("import ") || trimmed.starts_with("from ") || trimmed.starts_with("use ")
+        || trimmed.starts_with("export {") || trimmed.starts_with("__all__")
+}
+
+priv fn is_def_line_for(trimmed: str, sym: str) -> bool {
+    let prefixes: Vec<str> = [
+        "def $sym(", "async def $sym(", "class $sym(", "class $sym:",
+        "fn $sym(", "pub fn $sym(", "priv fn $sym(", "fn $sym<", "pub fn $sym<",
+        "function $sym(", "export function $sym(", "export async function $sym(", "async function $sym(",
+        "const $sym =", "pub const $sym:", "struct $sym ", "pub struct $sym ", "enum $sym ", "pub enum $sym ",
+        "$sym() {", "function $sym {",
+    ]
+    for pref in prefixes {
+        if trimmed.starts_with(pref) { return true }
+    }
+    false
+}
+
+priv fn find_ident_pos(line: str, word: str, from: u64) -> Option<u64> {
+    let pos = from
+    while (try line.find_from(word, pos)) is .Ok(at) {
+        let before_ok = at == 0u64 || !is_ident_byte(line.byte(at - 1u64))
+        let after_idx = at + word.len()
+        let after_ok = after_idx >= line.len() || !is_ident_byte(line.byte(after_idx))
+        if before_ok && after_ok { return .Some(at) }
+        pos = at + 1u64
+    }
+    .None
+}
+
+priv fn is_in_quotes(line: str, pos: u64) -> bool {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < pos && i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '"' && !in_sq { in_dq = !in_dq }
+        i += 1u64
+    }
+    in_sq || in_dq
+}
+
+priv fn is_comment_before(line: str, pos: u64, lang: bsafe.index.IndexLang) -> bool {
+    let hash_lang = lang == .Python || lang == .Shell
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < pos && i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '"' && !in_sq { in_dq = !in_dq }
+        if !in_sq && !in_dq {
+            if hash_lang && b == '#' { return true }
+            if !hash_lang && b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn line_mentions_subprocess(low: str, lang: bsafe.index.IndexLang) -> bool {
+    if lang == .Shell { return true }
+    low.contains("subprocess.") || low.contains("os.system(") || low.contains("os.popen(")
+        || low.contains("popen(") || low.contains("argv_command(") || low.contains("std.sys.command(")
+        || low.contains("child_process") || low.contains("execsync(") || low.contains("spawnsync(")
+        || low.contains("spawn(") || low.contains("sh -c") || low.contains("bash -c")
+}
+
+priv fn line_mentions_cleanup(trimmed: str, caller_sym: str, in_finally: bool) -> bool {
+    let low = to_lower_ascii(trimmed)
+    let caller_low = to_lower_ascii(caller_sym)
+    in_finally
+        || low.contains("atexit.register")
+        || low.contains("addcleanup")
+        || low.contains("addclasscleanup")
+        || low.starts_with("defer ")
+        || low.starts_with("errdefer ")
+        || low.contains("onunmounted(")
+        || low.contains("beforeunmount(")
+        || low.contains("aftereach(")
+        || low.contains("afterall(")
+        || caller_low.contains("teardown")
+        || caller_low.ends_with(".cleanup")
+        || caller_low == "cleanup"
+}
+
+priv fn line_mentions_fixture(trimmed: str, sym: str, is_test: bool) -> bool {
+    if trimmed.contains("usefixtures") && (trimmed.contains("\"$sym\"") || trimmed.contains("'$sym'")) { return true }
+    if trimmed.contains("getfixturevalue") && (trimmed.contains("\"$sym\"") || trimmed.contains("'$sym'")) { return true }
+    if !is_test { return false }
+    if (trimmed.starts_with("def test_") || trimmed.starts_with("async def test_")) && trimmed.contains("(") {
+        let lp = trimmed.find("(") ?? trimmed.len()
+        let rp = trimmed.find_from(")", lp) ?? trimmed.len()
+        if lp < rp {
+            let params = trimmed[(lp + 1u64)..rp].clone()
+            if find_ident_pos(params, sym, 0u64).is_some() { return true }
+        }
+    }
+    false
+}
+
+priv fn line_mentions_exception(trimmed: str, sym: str) -> bool {
+    let low = to_lower_ascii(trimmed)
+    (low.starts_with("raise ") || low.contains(" raise ")
+        || low.starts_with("except ") || low.contains(" except ")
+        || low.starts_with("throw ") || low.contains(" throw ")
+        || low.contains("catch (") || low.contains("catch(") || low.contains("catch {")
+        || low.starts_with("fail ") || low.contains(" fail ")
+        || low.contains("pytest.raises(") || low.contains("assertraises("))
+        && find_ident_pos(trimmed, sym, 0u64).is_some()
+}
+
+priv fn line_is_writer(line: str, pos: u64, sym_len: u64, trimmed: str) -> bool {
+    let low = to_lower_ascii(trimmed)
+    if low.contains("setattr(") { return true }
+    let after = pos + sym_len
+    while after < line.len() && line.byte(after) == ' ' { after += 1u64 }
+    if after >= line.len() { return false }
+    let b = line.byte(after)
+    let next = if after + 1u64 < line.len() { line.byte(after + 1u64) } else { 0u8 }
+    if (b == '+' || b == '-' || b == '*' || b == '/') && next == '=' { return true }
+    if b == '=' && next != '=' {
+        // Distinguish assignment `obj.field = val` / `field = val` from keyword argument `fn(field=val)`
+        let before = line[0u64..pos].trim()
+        if before.is_empty() || before.ends_with(".") { return true }
+    }
+    false
+}
+
+/// Classify a single source line referencing `target_sym` into an explicit F43 edge-evidence label.
+priv fn classify_line_evidence(
+    line: str,
+    target_sym: str,
+    lang: bsafe.index.IndexLang,
+    caller_sym: str,
+    is_test: bool,
+    target_is_callable: bool,
+    in_finally: bool,
+    hint_edge: Option<bsafe.index.EdgeKind>,
+) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || is_import_only_line(trimmed) || is_def_line_for(trimmed, target_sym) {
+        return .None
+    }
+    let low = to_lower_ascii(trimmed)
+
+    // 1. Fixture injection in test signatures / markers
+    if line_mentions_fixture(trimmed, target_sym, is_test) { return .Some(EDGE_FIXTURE) }
+
+    // 2. Cleanup hooks (`atexit`, `finally:`, `tearDown`, `defer`, `errdefer`)
+    if line_mentions_cleanup(trimmed, caller_sym, in_finally) { return .Some(EDGE_CLEANUP) }
+
+    // 3. Exception raise/catch/fail
+    if line_mentions_exception(trimmed, target_sym) { return .Some(EDGE_EXCEPTION) }
+
+    // 4. Subprocess / CLI invocation
+    if line_mentions_subprocess(low, lang) {
+        if find_ident_pos(trimmed, target_sym, 0u64).is_some() { return .Some(EDGE_SUBPROCESS) }
+    }
+
+    // 5. Inspect exact token position on line
+    let search_from: u64 = 0u64
+    while find_ident_pos(line, target_sym, search_from) is .Some(pos) {
+        search_from = pos + target_sym.len()
+        if is_comment_before(line, pos, lang) { continue }
+        let quoted = is_in_quotes(line, pos)
+        if quoted {
+            if hint_edge is .Some(.StringDispatch)
+                || low.contains("getattr(") || low.contains("hasattr(") || low.contains("globals()")
+                || low.contains("locals()") || low.contains("dispatch") || low.contains("emit(")
+                || low.contains("registry") || low.contains("handler") || low.contains("importlib")
+                || low.contains(".on(") || low.contains("eval(") || low.contains("[") {
+                return .Some(EDGE_STRING_DISPATCH)
+            }
+            continue
+        }
+        let after = pos + target_sym.len()
+        while after < line.len() && line.byte(after) == ' ' { after += 1u64 }
+        let next = if after < line.len() { line.byte(after) } else { 0u8 }
+        let dotted = pos > 0u64 && (line.byte(pos - 1u64) == '.' || (pos > 1u64 && line.byte(pos - 1u64) == ':' && line.byte(pos - 2u64) == ':'))
+
+        if line_is_writer(line, pos, target_sym.len(), trimmed) {
+            return .Some(EDGE_WRITER)
+        }
+        if next == '(' || (next == '<' && line[after..line.len()].contains(">(")) {
+            if dotted || (hint_edge is .Some(.Method)) { return .Some(EDGE_METHOD) }
+            return .Some(EDGE_DIRECT)
+        }
+        // Uncalled identifier reference: callback/decorator/dict value vs field/const read
+        if target_is_callable || trimmed.starts_with("@") {
+            return .Some(EDGE_WRAPPER_AS_VALUE)
+        }
+        return .Some(EDGE_READER)
+    }
+
+    match hint_edge {
+        .Some(.StringDispatch) => .Some(EDGE_STRING_DISPATCH),
+        .Some(.Method) => .Some(EDGE_METHOD),
+        .Some(.Direct) => .Some(EDGE_DIRECT),
+        _ => .None,
+    }
+}
+
+priv fn load_file_lines_cached(repo_root: str, rel_path: str, mut cache: Map<str, Vec<str>>) -> Vec<str> needs { std.sys.Fs } {
+    if cache.get_view_str(rel_path) is .Some(lines) {
+        let copy: Vec<str> = []
+        for l in lines { copy.push(l.clone()) }
+        return copy
+    }
+    let full = std.path.join(repo_root, rel_path)
+    let lines: Vec<str> = match read_text_bounded(full, 1_048_576u64) {
+        .Some(txt) => txt.lines(),
+        .None => [],
+    }
+    cache.insert(rel_path.clone(), lines.clone())
+    lines
+}
+
+priv fn is_in_finally_block(lines: Vec<str>, line_1: u64, lang: bsafe.index.IndexLang) -> bool {
+    if line_1 <= 1u64 || line_1 > lines.len() { return false }
+    let idx = line_1 - 1u64
+    let cur_indent = indent_of(lines[idx])
+    let k = idx
+    while k > 0u64 {
+        k -= 1u64
+        let t = lines[k].trim()
+        if t.is_empty() { continue }
+        if lang == .Python {
+            let ind = indent_of(lines[k])
+            if ind < cur_indent {
+                return t.starts_with("finally:")
+            }
+        } else {
+            if t.starts_with("finally") || t.contains("} finally {") { return true }
+            if t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("function ") { return false }
+        }
+        if idx - k > 25u64 { break }
+    }
+    false
+}
+
+priv fn target_is_callable_in_view(view: bsafe.index.MergedIndexView, symbol: str) -> bool {
+    let short = short_symbol_name(symbol)
+    let defs = view.find_symbols(short)
+    if defs.is_empty() { return false }
+    for d in defs {
+        if d.name == short || d.qualified_name == symbol {
+            match d.kind {
+                .Fn | .Method | .Class | .Test | .Route => return true,
+                .Const | .Struct | .Enum | .Trait | .Table | .Heading | .Other => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_level_callers(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    target_sym: str,
+    depth: u64,
+    via: str,
+    lang_filter: str,
+    path_filter: str,
+    scan_all_files: bool,
+    mut line_cache: Map<str, Vec<str>>,
+    mut seen_edges: Set<str>,
+    mut out: Vec<CallerEdgeInfo>,
+) needs { std.sys.Fs } {
+    let short = short_symbol_name(target_sym)
+    if short.is_empty() { return }
+    let callable = target_is_callable_in_view(view, target_sym)
+
+    // Pass 1: O(log N) lookup in `bsafe.index` call graph
+    let bidx_edges = view.find_callers(target_sym)
+    let indexed_lines: Set<str> = Set.new()
+    for ce in bidx_edges {
+        let rel = ce.file_path.clone()
+        let file_lang = bsafe.index.language_of(rel)
+        let lang_str = index_lang_name(file_lang)
+        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
+        if !matches_path_filter(rel, path_filter) { continue }
+        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
+        let ln = ce.line
+        let raw_line = if ln >= 1u64 && ln <= lines.len() { lines[ln - 1u64].clone() } else { ce.callee_name.clone() }
+        let caller_name = if ce.caller_sym.is_empty() { enclosing_bidx_symbol(view, rel, ln) } else { ce.caller_sym.clone() }
+        let is_test = bsafe.index.is_test_path(rel) || to_lower_ascii(caller_name).contains("test_")
+        let in_fin = is_in_finally_block(lines, ln, file_lang)
+        let ev = classify_line_evidence(raw_line, short, file_lang, caller_name, is_test, callable, in_fin, .Some(ce.edge_kind))
+            ?? match ce.edge_kind {
+                .Method => EDGE_METHOD,
+                .StringDispatch => EDGE_STRING_DISPATCH,
+                _ => EDGE_DIRECT,
+            }
+        indexed_lines.insert("$rel:$ln")
+        let key = "$rel:$ln:$caller_name:$short"
+        if !seen_edges.insert(key) { continue }
+        out.push(CallerEdgeInfo {
+            caller_symbol: caller_name,
+            callee_symbol: target_sym.clone(),
+            file_path: rel,
+            line: ln,
+            lang: lang_str,
+            depth,
+            via: via.clone(),
+            edge_evidence: ev,
+            is_test,
+            snippet: bsafe.redact.redact(clean_one_line(raw_line.trim(), 160u64)),
+        })
+    }
+
+    // Pass 2: Supplement non-call references (wrapper_as_value, fixture, exception, cleanup, writer, reader, subprocess, string_dispatch)
+    if !scan_all_files { return }
+    let files = view.files()
+    for f in files {
+        let rel = f.rel_path.clone()
+        let file_lang = f.lang
+        if file_lang == .Markdown || file_lang == .Other { continue }
+        let lang_str = index_lang_name(file_lang)
+        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
+        if !matches_path_filter(rel, path_filter) { continue }
+        let full = std.path.join(repo_root, rel)
+        let txt = match read_text_bounded(full, 1_048_576u64) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        // Fast byte pre-filter skips non-matching files in microseconds!
+        if !txt.contains(short) { continue }
+        let lines = txt.lines()
+        line_cache.insert(rel.clone(), lines.clone())
+        let file_is_test = f.is_test
+        for idx in 0u64..lines.len() {
+            let ln = idx + 1u64
+            if indexed_lines.contains("$rel:$ln") { continue }
+            let raw_line = lines[idx]
+            if !raw_line.contains(short) { continue }
+            let caller_name = enclosing_bidx_symbol(view, rel, ln)
+            let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
+            let in_fin = is_in_finally_block(lines, ln, file_lang)
+            let ev_opt = classify_line_evidence(raw_line, short, file_lang, caller_name, is_test, callable, in_fin, .None)
+            if ev_opt is .Some(ev) {
+                let key = "$rel:$ln:$caller_name:$short"
+                if !seen_edges.insert(key) { continue }
+                out.push(CallerEdgeInfo {
+                    caller_symbol: caller_name,
+                    callee_symbol: target_sym.clone(),
+                    file_path: rel.clone(),
+                    line: ln,
+                    lang: lang_str.clone(),
+                    depth,
+                    via: via.clone(),
+                    edge_evidence: ev,
+                    is_test,
+                    snippet: bsafe.redact.redact(clean_one_line(raw_line.trim(), 160u64)),
+                })
+            }
+        }
+    }
+}
+
+priv fn cmp_caller_edge(a: CallerEdgeInfo, b: CallerEdgeInfo) -> std.Ordering {
+    if a.depth != b.depth { return a.depth.cmp(b.depth) }
+    let c = std.text.cmp(a.file_path, b.file_path)
+    if c != .Equal { return c }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    let c = std.text.cmp(a.caller_symbol, b.caller_symbol)
+    if c != .Equal { return c }
+    std.text.cmp(a.edge_evidence, b.edge_evidence)
+}
+
+priv fn count_edge_evidence(edges: Vec<CallerEdgeInfo>) -> Vec<EdgeEvidenceCount> {
+    let counts: Map<str, u64> = Map.new()
+    for e in edges {
+        let cur = counts.get_view_str(e.edge_evidence) ?? 0u64
+        counts.insert(e.edge_evidence.clone(), cur + 1u64)
+    }
+    let out: Vec<EdgeEvidenceCount> = []
+    for k in counts.keys_view() {
+        out.push(EdgeEvidenceCount { kind: k.clone(), count: counts.get_view_str(k) ?? 0u64 })
+    }
+    out.sort_by(|a, b| std.text.cmp(a.kind, b.kind))
+    out
+}
+
+/// F43: Complete paginated callers with V14 opaque read-revalidated cursors and rich edge evidence.
+pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let sym = opts.symbol.trim().replace("()", "").replace("::", ".")
+    if sym.is_empty() { fail BrainError.Usage("callers: specify a symbol name, for example: bbrain callers parse_header") }
+    if opts.depth == 0u64 || opts.depth > 5u64 {
+        fail BrainError.Usage("callers: --depth must be between 1 and 5, got ${opts.depth}")
+    }
+    if opts.limit == 0u64 || opts.limit > 500u64 {
+        fail BrainError.Usage("callers: --limit must be between 1 and 500, got ${opts.limit}")
+    }
+
+    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let lang_f = normalize_lang_filter(opts.lang_filter)
+    let path_f = opts.path_filter.trim()
+    let scope = bsafe.handle.scope_hash([
+        "bbrain.callers",
+        sym.clone(),
+        lang_f.clone(),
+        path_f.clone(),
+        "${opts.depth}",
+    ])
+    let tree_fp = compute_live_tree_fingerprint(loaded.repo_root, loaded.view)
+
+    let offset: u64 = 0u64
+    let page_limit = opts.limit
+    if !opts.cursor.trim().is_empty() {
+        match bsafe.handle.decode_and_revalidate_cursor(opts.cursor.trim(), scope, tree_fp) {
+            .Ok(tok) => {
+                offset = tok.offset
+                if opts.limit == 50u64 && tok.limit > 0u64 { page_limit = tok.limit }
+            }
+            .Err(err) => {
+                let tag = match err {
+                    .StaleTree => "StaleTree",
+                    .ScopeMismatch => "ScopeMismatch",
+                    .UnsupportedVersion => "UnsupportedVersion",
+                    .Malformed => "Malformed",
+                }
+                fail BrainError.Usage("callers: invalid cursor ($tag): ${err.message()}")
+            }
+        }
+    }
+
+    let all_edges: Vec<CallerEdgeInfo> = []
+    let seen_edges: Set<str> = Set.new()
+    let visited_syms: Set<str> = Set.new()
+    let line_cache: Map<str, Vec<str>> = Map.new()
+
+    visited_syms.insert(short_symbol_name(sym))
+    let frontier: Vec<(str, str)> = [(sym.clone(), "")]
+    for d in 1u64..(opts.depth + 1u64) {
+        let level_start = all_edges.len()
+        for (target, via) in frontier {
+            collect_level_callers(
+                loaded.repo_root,
+                loaded.view,
+                target,
+                d,
+                via,
+                lang_f,
+                path_f,
+                d == 1u64,
+                mut line_cache,
+                mut seen_edges,
+                mut all_edges,
+            )
+        }
+        if d >= opts.depth { break }
+        let next_frontier: Vec<(str, str)> = []
+        for idx in level_start..all_edges.len() {
+            let cs = all_edges[idx].caller_symbol.clone()
+            if cs == "(top-level)" || cs.is_empty() { continue }
+            let short_cs = short_symbol_name(cs)
+            if visited_syms.insert(short_cs.clone()) {
+                next_frontier.push((short_cs, all_edges[idx].callee_symbol.clone()))
+            }
+        }
+        if next_frontier.is_empty() { break }
+        frontier = move next_frontier
+    }
+
+    all_edges.sort_by(cmp_caller_edge)
+    let total = all_edges.len()
+    let evidence_counts = count_edge_evidence(all_edges)
+    let start = std.num.min(offset, total)
+    let end = std.num.min(start + page_limit, total)
+    let page = all_edges.slice(start, end)
+    let returned = page.len()
+    let truncated = end < total
+    let next_cursor: Option<str> = if truncated {
+        let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end, page_limit, short_symbol_name(sym))
+        .Some(bsafe.handle.encode_cursor(tok))
+    } else {
+        .None
+    }
+
+    CallersReport {
+        symbol: sym,
+        depth: opts.depth,
+        lang_filter: lang_f,
+        path_filter: path_f,
+        callers: page,
+        returned,
+        total,
+        offset: start,
+        limit: page_limit,
+        truncated,
+        next_cursor,
+        edge_evidence_counts: evidence_counts,
+        tree_fingerprint: tree_fp,
+        index_source: loaded.source,
+        latency_ms: round_ms_f64(std.perf.now_ns() - t0),
+    }
+}
+
+priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>, sym: str) -> bool needs { std.sys.Fs } {
+    for d in defs {
+        if d.is_pub { return true }
+        let full = std.path.join(repo_root, d.file_path)
+        if read_text_bounded(full, 524_288u64) is .Some(txt) {
+            if txt.contains("__all__") && (txt.contains("\"$sym\"") || txt.contains("'$sym'")) { return true }
+            if txt.contains("export {") && txt.contains(sym) { return true }
+            if txt.contains("export default $sym") { return true }
+        }
+    }
+    false
+}
+
+/// F43: Safe deletion analysis classifying production callers, test-only refs, dynamic dispatch, and export visibility.
+pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let sym = raw_symbol.trim().replace("()", "").replace("::", ".")
+    if sym.is_empty() { fail BrainError.Usage("can-delete: specify a symbol name, for example: bbrain can-delete legacy_helper") }
+
+    let loaded = load_bidx_view(repo, db_path)?
+    let short = short_symbol_name(sym)
+    let defs: Vec<SymbolDefInfo> = []
+    for s in loaded.view.find_symbols(short) {
+        if s.name == short || s.qualified_name == sym {
+            defs.push(SymbolDefInfo {
+                name: s.name.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: index_symbol_kind_name(s.kind),
+                file_path: s.file_path.clone(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+                lang: index_lang_name(bsafe.index.language_of(s.file_path.clone())),
+                is_pub: s.is_pub,
+                is_test: s.is_test,
+            })
+        }
+    }
+
+    let all_edges: Vec<CallerEdgeInfo> = []
+    let seen_edges: Set<str> = Set.new()
+    let line_cache: Map<str, Vec<str>> = Map.new()
+    collect_level_callers(loaded.repo_root, loaded.view, sym, 1u64, "", "", "", true, mut line_cache, mut seen_edges, mut all_edges)
+    all_edges.sort_by(cmp_caller_edge)
+
+    let prod: Vec<CallerEdgeInfo> = []
+    let test_only: Vec<CallerEdgeInfo> = []
+    let dynamic_hits: Vec<CallerEdgeInfo> = []
+    for e in move all_edges {
+        if e.edge_evidence == EDGE_STRING_DISPATCH {
+            dynamic_hits.push(move e)
+        } else if e.is_test || e.edge_evidence == EDGE_FIXTURE {
+            test_only.push(move e)
+        } else {
+            prod.push(move e)
+        }
+    }
+
+    let is_exported = check_symbol_exported_in_files(loaded.repo_root, defs, short)
+    let export_note = if is_exported { "symbol is public/exported; confirm no external package depends on it" } else { "" }
+
+    let (verdict, reason) = if !prod.is_empty() {
+        (DELETE_HAS_CALLERS, "${prod.len()} production caller(s) reference '$sym'")
+    } else if !dynamic_hits.is_empty() {
+        (DELETE_DYNAMIC_RISK, "${dynamic_hits.len()} string/dynamic dispatch reference(s) to '$sym' found")
+    } else if !test_only.is_empty() {
+        (DELETE_TEST_ONLY, "0 production callers; ${test_only.len()} test-only reference(s) remain")
+    } else {
+        (DELETE_SAFE, "0 callers, 0 dynamic dispatch hits, and 0 test references found for '$sym'")
+    }
+
+    CanDeleteReport {
+        symbol: sym,
+        verdict: verdict.clone(),
+        safe_to_delete: verdict == DELETE_SAFE,
+        reason,
+        is_exported,
+        export_note,
+        definitions: defs,
+        production_count: prod.len(),
+        test_only_count: test_only.len(),
+        dynamic_dispatch_count: dynamic_hits.len(),
+        production_callers: prod,
+        test_only_callers: test_only,
+        dynamic_dispatch_hits: dynamic_hits,
+        index_source: loaded.source,
+        latency_ms: round_ms_f64(std.perf.now_ns() - t0),
+    }
+}
+
+pub fn format_callers_text(rep: CallersReport) -> str {
+    let lines: Vec<str> = [
+        "CALLERS ${rep.symbol} (returned=${rep.returned} of total=${rep.total}, depth=${rep.depth}, ${rep.latency_ms} ms, source=${rep.index_source})",
+    ]
+    if rep.callers.is_empty() {
+        lines.push("  (no callers found)")
+    } else {
+        for c in rep.callers {
+            let test_tag = if c.is_test { " [test]" } else { "" }
+            let via_tag = if c.via.is_empty() { "" } else { " via ${c.via}" }
+            lines.push("  - [${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} (d=${c.depth}$via_tag)$test_tag — ${c.snippet}")
+        }
+    }
+    if rep.next_cursor is .Some(cur) {
+        lines.push("NEXT_CURSOR $cur")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn format_can_delete_text(rep: CanDeleteReport) -> str {
+    let lines: Vec<str> = [
+        "CAN-DELETE ${rep.symbol}: ${rep.verdict} — ${rep.reason} [${rep.latency_ms} ms]",
+        "  production=${rep.production_count}  test_only=${rep.test_only_count}  dynamic_dispatch=${rep.dynamic_dispatch_count}  exported=${rep.is_exported}",
+    ]
+    if !rep.export_note.is_empty() { lines.push("  note: ${rep.export_note}") }
+    for c in rep.production_callers {
+        lines.push("  [prod/${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} — ${c.snippet}")
+    }
+    for c in rep.dynamic_dispatch_hits {
+        lines.push("  [dynamic/${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} — ${c.snippet}")
+    }
+    for c in rep.test_only_callers {
+        lines.push("  [test/${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} — ${c.snippet}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

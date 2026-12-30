@@ -1,0 +1,460 @@
+namespace bbrain
+
+// Torture checks #61-#63 for bbrain v2.0.0:
+//   #61: V06 shared `.bidx` snapshot + dirty overlay sync across two worktrees + <100 ms warm latency
+//   #62: F43 paginated `callers` with V14 opaque cursors (stale-tree & scope rejection, zero drops),
+//        edge evidence (wrappers, string dispatch, fixtures, exceptions, cleanup, writers/readers, subprocess),
+//        and `can-delete` verdicts
+//   #63: F46 / V10 realistic 6-layer full-stack fixture (Vue -> TS API client -> FastAPI route -> Python
+//        service with loop DB write -> SQL migration -> queue consumer -> pytest test + mock + snapshot)
+//        proving bidirectional `trace` + loop cardinality + storage effects + `impact` + CLI/MCP contract
+
+priv fn check_v200_bidx_worktree_sync_and_latency(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-bidx-main")?
+    make_fixture_dir("$repo/src")?
+    commit_fixture(repo, [
+        ("src/shared_mod.py", "def shared_target(x):\n    return x * 2\n"),
+        ("src/worker.py", "from src.shared_mod import shared_target\n\ndef run_worker(v):\n    return shared_target(v)\n"),
+    ], [], "feat: seed shared_target")?
+
+    let wt_a = "$root/v200-wt-a"
+    let wt_b = "$root/v200-wt-b"
+    run_git_cmd(repo, ["worktree", "add", "-q", "-b", "branch-a", wt_a.clone()])?
+    run_git_cmd(repo, ["worktree", "add", "-q", "-b", "branch-b", wt_b.clone()])?
+
+    let home = "$root/v200-home"
+    make_fixture_dir(home)?
+    let shared_db = default_db_path(wt_a, home)
+
+    // Index main/wt_a -> populates shared `<git-common-dir>/blood-index/v1/snapshot.bidx` + wt_a overlay
+    let _ = run_index(IndexOptions {
+        db_path: shared_db.clone(),
+        shared_default: true,
+        repos: [wt_a.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s: 1_800_000_000u64,
+    })?
+
+    let bidx_dir = bidx_dir_for(wt_a, shared_db)
+    let snap_file = bsafe.index.snapshot_path(bidx_dir)
+    let snap_exists = std.sys.Fs.exists(snap_file) ?? false
+    let snap_reads = (try bsafe.index.read_snapshot(bidx_dir)) is .Ok(_)
+
+    // Mutate wt_a: delete `src/shared_mod.py`, add untracked `src/wt_a_only.py`, edit `src/worker.py`
+    remove_file_if_exists_quiet("$wt_a/src/shared_mod.py")
+    write_fixture_file("$wt_a/src/wt_a_only.py", "def only_in_wt_a():\n    return shared_target(99)\n")?
+    write_fixture_file("$wt_a/src/worker.py", "def run_worker_v2(v):\n    return v + 1\n")?
+
+    let _ = run_index(IndexOptions {
+        db_path: shared_db.clone(),
+        shared_default: true,
+        repos: [wt_a.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s: 1_800_000_010u64,
+    })?
+
+    // Sync wt_b (clean) so wt_b has its own clean overlay beside wt_a's dirty overlay
+    let _ = run_index(IndexOptions {
+        db_path: shared_db.clone(),
+        shared_default: true,
+        repos: [wt_b.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s: 1_800_000_015u64,
+    })?
+
+    // Verify worktree A view vs worktree B view isolation
+    let loaded_a = load_bidx_view(wt_a, shared_db)?
+    let loaded_b = load_bidx_view(wt_b, shared_db)?
+    let a_has_shared_mod = loaded_a.view.file("src/shared_mod.py").is_some()
+    let a_has_only_a = loaded_a.view.file("src/wt_a_only.py").is_some()
+    let b_has_shared_mod = loaded_b.view.file("src/shared_mod.py").is_some()
+    let b_has_only_a = loaded_b.view.file("src/wt_a_only.py").is_some()
+
+    // Warm latency proof (< 100 ms) reading shared `.bidx` snapshot + overlay
+    let t0 = std.perf.now_ns()
+    let c_b = run_callers(CallersOptions { repo: wt_b.clone(), db_path: shared_db.clone(), symbol: "shared_target" })?
+    let warm_ms = round_ms_f64(std.perf.now_ns() - t0)
+    let b_sees_worker = for edge in c_b.callers {
+        if edge.file_path == "src/worker.py" { break true }
+    } else { false }
+    let b_sees_wt_a_only = for edge in c_b.callers {
+        if edge.file_path == "src/wt_a_only.py" { break true }
+    } else { false }
+
+    let ok = snap_exists && snap_reads
+        && !a_has_shared_mod && a_has_only_a
+        && b_has_shared_mod && !b_has_only_a
+        && (c_b.index_source == "bidx_snapshot_overlay" || c_b.index_source == "bidx_snapshot")
+        && b_sees_worker && !b_sees_wt_a_only
+        && warm_ms < 100.0
+    check_case(mut cases, "v200_bidx_shared_snapshot_worktree_and_latency", ok,
+        "snap=$snap_exists/$snap_reads a_del=${!a_has_shared_mod} a_add=$a_has_only_a b_intact=$b_has_shared_mod b_clean=${!b_has_only_a} src=${c_b.index_source} warm_ms=$warm_ms")
+}
+
+priv fn check_v200_callers_cursors_evidence_and_can_delete(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-callers")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/tests")?
+    let db = "$root/v200-callers.db"
+
+    commit_fixture(repo, [
+        ("src/core.py", """
+retry_budget = 3
+
+class PaymentDeclined(Exception):
+    pass
+
+def process_event(ev):
+    return ev
+
+def unused_orphan():
+    return 0
+
+def prod_used_fn():
+    return 1
+
+def dyn_only_fn():
+    return 2
+
+def test_only_fn():
+    return 3
+
+def cycle_a(n):
+    if n <= 0:
+        return process_event(n)
+    return cycle_b(n - 1)
+
+def cycle_b(n):
+    return cycle_a(n - 1)
+"""),
+        ("src/wiring.py", """
+import atexit
+import subprocess
+from src.core import process_event, PaymentDeclined, retry_budget, prod_used_fn, dyn_only_fn
+
+HANDLERS = {"ev": process_event}
+
+def register_callback(fn):
+    return fn
+
+def wire_direct(x):
+    return process_event(x)
+
+def wire_method(svc, x):
+    return svc.process_event(x)
+
+def wire_wrapper():
+    return register_callback(process_event)
+
+def wire_string_dispatch(svc):
+    fn = getattr(svc, "process_event")
+    return fn(1)
+
+def wire_cleanup(x):
+    atexit.register(process_event)
+    try:
+        return prod_used_fn()
+    finally:
+        process_event(x)
+
+def wire_subprocess():
+    return subprocess.run(["process_event", "--run"])
+
+def wire_exceptions(flag):
+    if flag:
+        raise PaymentDeclined("no funds")
+    try:
+        return 1
+    except PaymentDeclined:
+        return 0
+
+def wire_budget_rw(obj):
+    obj.retry_budget = 5
+    return obj.retry_budget
+
+def wire_dyn_only(mod):
+    return getattr(mod, "dyn_only_fn")()
+
+def depth_two_caller(x):
+    return wire_direct(x)
+"""),
+        ("tests/test_core.py", """
+import pytest
+from src.core import test_only_fn
+
+@pytest.fixture
+def db_session():
+    return {}
+
+def test_checkout(db_session):
+    assert test_only_fn() == 3
+"""),
+    ], [], "feat: callers and edge evidence fixture")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Paginate ALL callers of `process_event` with limit=2 and verify zero drops + zero duplicates
+    let collected: Vec<CallerEdgeInfo> = []
+    let seen_keys: Set<str> = Set.new()
+    let cursor = ""
+    let expected_total: u64 = 0u64
+    let pages: u64 = 0u64
+    let first_cursor = ""
+    let dup_found = false
+    while pages < 30u64 {
+        let rep = run_callers(CallersOptions {
+            repo: repo.clone(), db_path: db.clone(), symbol: "process_event", limit: 2u64, cursor: cursor.clone(),
+        })?
+        if pages == 0u64 {
+            expected_total = rep.total
+            if rep.next_cursor is .Some(fc) { first_cursor = fc.clone() }
+        }
+        pages += 1u64
+        for c in rep.callers {
+            let k = "${c.file_path}:${c.line}:${c.caller_symbol}:${c.edge_evidence}"
+            if !seen_keys.insert(k) { dup_found = true }
+            collected.push(c.clone())
+        }
+        match rep.next_cursor {
+            .Some(nc) => {
+                if !nc.starts_with("bcur_v1_") { dup_found = true; break }
+                cursor = nc.clone()
+            }
+            .None => break,
+        }
+    }
+    let pagination_ok = expected_total >= 6u64 && collected.len() == expected_total && !dup_found && pages >= 3u64 && !first_cursor.is_empty()
+
+    // 2. Verify edge evidence coverage across direct, method, wrapper_as_value, string_dispatch, cleanup, subprocess
+    let evs: Set<str> = Set.new()
+    for c in collected { evs.insert(c.edge_evidence.clone()) }
+    let fix_rep = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "db_session" })?
+    let has_fixture = for c in fix_rep.callers { if c.edge_evidence == EDGE_FIXTURE { break true } } else { false }
+    let exc_rep = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "PaymentDeclined" })?
+    let has_exception = for c in exc_rep.callers { if c.edge_evidence == EDGE_EXCEPTION { break true } } else { false }
+    let rw_rep = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "retry_budget" })?
+    let has_writer = for c in rw_rep.callers { if c.edge_evidence == EDGE_WRITER { break true } } else { false }
+    let has_reader = for c in rw_rep.callers { if c.edge_evidence == EDGE_READER { break true } } else { false }
+
+    let evidence_ok = evs.contains(EDGE_DIRECT) && evs.contains(EDGE_METHOD)
+        && evs.contains(EDGE_WRAPPER_AS_VALUE) && evs.contains(EDGE_STRING_DISPATCH)
+        && evs.contains(EDGE_CLEANUP) && evs.contains(EDGE_SUBPROCESS)
+        && has_fixture && has_exception && has_writer && has_reader
+
+    // 3. Transitive depth=3 with cycle (`cycle_a` <-> `cycle_b`) + path/lang filters
+    let deep = run_callers(CallersOptions {
+        repo: repo.clone(), db_path: db.clone(), symbol: "process_event", lang_filter: "python", path_filter: "src/*.py", depth: 3u64, limit: 50u64,
+    })?
+    let has_depth2 = for c in deep.callers { if c.depth >= 2u64 && c.caller_symbol.contains("depth_two_caller") { break true } } else { false }
+
+    // 4. Cursor ScopeMismatch rejection (different path filter with page-1 cursor)
+    let scope_rejected = match try run_callers(CallersOptions {
+        repo: repo.clone(), db_path: db.clone(), symbol: "process_event", path_filter: "tests/*", limit: 2u64, cursor: first_cursor.clone(),
+    }) {
+        .Ok(_) => false,
+        .Err(e) => brain_error_message(e).contains("ScopeMismatch"),
+    }
+
+    // 5. Cursor StaleTree rejection after modifying a file on disk!
+    write_fixture_file("$repo/src/wiring.py", "def modified_after_cursor():\n    return 0\n")?
+    let stale_rejected = match try run_callers(CallersOptions {
+        repo: repo.clone(), db_path: db.clone(), symbol: "process_event", limit: 2u64, cursor: first_cursor.clone(),
+    }) {
+        .Ok(_) => false,
+        .Err(e) => brain_error_message(e).contains("StaleTree"),
+    }
+    run_git_cmd(repo, ["checkout", "-q", "--", "src/wiring.py"])?
+
+    // 6. All 4 `can-delete` verdicts + MCP `bbrain_callers` / `bbrain_can_delete`
+    let cd_safe = run_can_delete(repo, db, "unused_orphan")?
+    let cd_prod = run_can_delete(repo, db, "prod_used_fn")?
+    let cd_dyn = run_can_delete(repo, db, "dyn_only_fn")?
+    let cd_test = run_can_delete(repo, db, "test_only_fn")?
+    let can_del_ok = cd_safe.verdict == DELETE_SAFE && cd_safe.safe_to_delete
+        && cd_prod.verdict == DELETE_HAS_CALLERS && !cd_prod.safe_to_delete && cd_prod.production_count >= 1u64
+        && cd_dyn.verdict == DELETE_DYNAMIC_RISK && cd_dyn.dynamic_dispatch_count >= 1u64
+        && cd_test.verdict == DELETE_TEST_ONLY && cd_test.test_only_count >= 1u64
+
+    let mcp_cd = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_can_delete\",\"arguments\":{\"symbol\":\"dyn_only_fn\",\"repo\":${json_quote_str(repo)}}}}",
+        "", false, root, 1_800_000_020u64,
+    ) ?? ""
+    let mcp_ok = mcp_cd.contains("DYNAMIC_DISPATCH_RISK") && !mcp_cd.contains("\"isError\":true")
+
+    let ok = pagination_ok && evidence_ok && has_depth2 && scope_rejected && stale_rejected && can_del_ok && mcp_ok
+    check_case(mut cases, "v200_callers_v14_cursors_edge_evidence_and_can_delete", ok,
+        "page=$pagination_ok(${collected.len()}/$expected_total) ev=$evidence_ok d2=$has_depth2 scope=$scope_rejected stale=$stale_rejected del=$can_del_ok mcp=$mcp_ok")
+}
+
+priv fn check_v200_cross_stack_trace_and_impact(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-fullstack")?
+    make_fixture_dir("$repo/web/components")?
+    make_fixture_dir("$repo/web/api")?
+    make_fixture_dir("$repo/api/routes")?
+    make_fixture_dir("$repo/services")?
+    make_fixture_dir("$repo/migrations")?
+    make_fixture_dir("$repo/workers")?
+    make_fixture_dir("$repo/tests")?
+    let db = "$root/v200-fullstack.db"
+
+    commit_fixture(repo, [
+        ("web/components/CheckoutForm.vue", """
+<template>
+  <input v-model="discountCents" />
+</template>
+<script setup lang="ts">
+import { createOrder } from "../api/ordersClient";
+const props = defineProps<{ discountCents: number }>();
+export function submitCheckout() {
+  return createOrder(props.discountCents);
+}
+</script>
+"""),
+        ("web/api/ordersClient.ts", """
+export async function createOrder(discountCents: number) {
+  return fetch("/api/orders", {
+    method: "POST",
+    body: JSON.stringify({ discount_cents: discountCents }),
+  });
+}
+"""),
+        ("api/routes/orders.py", """
+from services.order_service import save_order_batch
+
+@router.post("/api/orders")
+def post_order(payload):
+    return save_order_batch(payload["items"])
+"""),
+        ("services/order_service.py", """
+def save_order_batch(items):
+    total = 0
+    for item in items:
+        cursor.execute("INSERT INTO orders (id, discount_cents) VALUES (%s, %s)", (item["id"], item["discount_cents"]))
+        total += item["discount_cents"]
+    publish("order.created", {"discount_cents": total})
+    return {"status": "ok", "discount_cents": total}
+"""),
+        ("migrations/001_orders.sql", """
+CREATE TABLE orders (
+    id INT PRIMARY KEY,
+    discount_cents INT NOT NULL
+);
+"""),
+        ("workers/order_consumer.py", """
+@queue.consumer("order.created")
+def on_order_created(msg):
+    return cursor.execute("SELECT discount_cents FROM orders WHERE id = %s", (msg["id"],))
+"""),
+        ("tests/test_orders.py", """
+from unittest.mock import patch
+from api.routes.orders import post_order
+
+@patch("services.order_service.publish")
+def test_post_order(mock_pub):
+    response = post_order({"items": [{"id": 1, "discount_cents": 100}]})
+    assert response.json() == {"status": "ok", "discount_cents": 100}
+"""),
+    ], [], "feat: 6-layer full-stack orders flow")?
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // 1. Bidirectional trace from field `discount_cents` across all 6 layers!
+    let tr = run_cross_trace(CrossTraceOptions {
+        repo: repo.clone(), db_path: db.clone(), target: "discount_cents", direction: "both", depth: 6u64,
+    })?
+    let has_ui = tr.layers_touched.contains(LAYER_UI)
+    let has_api = tr.layers_touched.contains(LAYER_API_ROUTE)
+    let has_svc = tr.layers_touched.contains(LAYER_SERVICE)
+    let has_sql = tr.layers_touched.contains(LAYER_SQL)
+    let has_queue = tr.layers_touched.contains(LAYER_QUEUE)
+    let has_test = tr.layers_touched.contains(LAYER_TEST)
+    let has_both_dirs = !tr.upstream_hops.is_empty() && !tr.downstream_hops.is_empty()
+    let has_loop_n1 = for lh in tr.loop_hazards {
+        if lh.hint.contains("potential_n_plus_1") && lh.file_path == "services/order_service.py" { break true }
+    } else { false }
+    let has_mig = for se in tr.storage_effects { if se.effect == "schema_migration" { break true } } else { false }
+    let has_write = for se in tr.storage_effects { if se.effect == "write" { break true } } else { false }
+    let has_read = for se in tr.storage_effects { if se.effect == "read" { break true } } else { false }
+    let has_mock = !tr.mocked_boundaries.is_empty()
+    let has_whole = !tr.whole_output_assertions.is_empty()
+    let has_reaching_test = for rt in tr.reaching_tests {
+        if rt.test_name.contains("test_post_order") && rt.whole_output_assertion { break true }
+    } else { false }
+
+    // 2. V10 Changed-symbol impact (`bbrain impact --base HEAD~1`) after editing `save_order_batch`
+    commit_fixture(repo, [
+        ("services/order_service.py", """
+def save_order_batch(items):
+    total = 0
+    for item in items:
+        cursor.execute("INSERT INTO orders (id, discount_cents) VALUES (%s, %s)", (item["id"], item["discount_cents"]))
+        total += item["discount_cents"] + 1
+    publish("order.created", {"discount_cents": total})
+    return {"status": "ok", "discount_cents": total}
+"""),
+    ], [], "fix: adjust discount_cents calculation")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let imp = run_changed_impact(ImpactOptions {
+        repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 2u64,
+    })?
+    let imp_changed_svc = for cs in imp.changed_symbols {
+        if cs.symbol.contains("save_order_batch") { break true }
+    } else { false }
+    let imp_has_test = for rt in imp.reaching_tests {
+        if rt.name.contains("test_post_order") { break true }
+    } else { false }
+    let imp_has_cross = !imp.cross_stack_surfaces.is_empty()
+    let imp_paginates = imp.total > 2u64 && imp.next_cursor.is_some()
+
+    // 3. MCP tools/list & CLI help contract for v2.0.0
+    let mcp_list = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", db, false) ?? ""
+    let mcp_tr = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"discount_cents\",\"repo\":${json_quote_str(repo)}}}}",
+        "", false, root, 1_800_000_030u64,
+    ) ?? ""
+    let mcp_imp = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_impact\",\"arguments\":{\"base\":\"HEAD~1\",\"repo\":${json_quote_str(repo)}}}}",
+        "", false, root, 1_800_000_030u64,
+    ) ?? ""
+    let contract_ok = mcp_list.contains("bbrain_callers") && mcp_list.contains("bbrain_trace")
+        && mcp_list.contains("bbrain_impact") && mcp_list.contains("bbrain_can_delete")
+        && mcp_tr.contains("potential_n_plus_1") && !mcp_tr.contains("\"isError\":true")
+        && mcp_imp.contains("save_order_batch") && !mcp_imp.contains("\"isError\":true")
+        && command_help("callers").contains("--cursor")
+        && command_help("can-delete").contains("SAFE_TO_DELETE")
+        && command_help("trace").contains("--direction")
+        && command_help("impact").contains("--base")
+
+    let ok = has_ui && has_api && has_svc && has_sql && has_queue && has_test
+        && has_both_dirs && has_loop_n1 && has_mig && has_write && has_read
+        && has_mock && has_whole && has_reaching_test
+        && imp_changed_svc && imp_has_test && imp_has_cross && imp_paginates && contract_ok
+    check_case(mut cases, "v200_cross_stack_trace_loop_sql_queue_and_impact", ok,
+        "layers=[${std.text.join(tr.layers_touched, ",")}] dirs=$has_both_dirs loop=$has_loop_n1 sql=$has_mig/$has_write/$has_read mock=$has_mock whole=$has_whole test=$has_reaching_test imp=$imp_changed_svc/$imp_has_test/$imp_has_cross/$imp_paginates contract=$contract_ok")
+}
+
+pub fn run_v200_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    check_v200_bidx_worktree_sync_and_latency(root, mut cases)?
+    check_v200_callers_cursors_evidence_and_can_delete(root, mut cases)?
+    check_v200_cross_stack_trace_and_impact(root, mut cases)?
+}
+
+test "v200_field_variants_and_path_glob_filters" {
+    let v1 = field_variants("discount_cents")
+    assert v1.contains("discount_cents") && v1.contains("discountCents")
+    let v2 = field_variants("orderTotalCents")
+    assert v2.contains("orderTotalCents") && v2.contains("order_total_cents")
+    assert matches_path_filter("src/api/orders.py", "src/api")
+    assert matches_path_filter("src/api/orders.py", "src/*.py")
+    assert !matches_path_filter("tests/test_orders.py", "src/api")
+    assert normalize_lang_filter("py") == "python"
+    assert normalize_lang_filter("TSX") == "typescript"
+}

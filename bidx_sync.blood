@@ -1,0 +1,378 @@
+namespace bbrain
+
+// V06 Shared Pure-Blood Codebase Index Sync (`bsafe.index`).
+// Writes `<git-common-dir>/blood-index/v1/snapshot.bidx` (committed HEAD) and per-worktree
+// `wt-<hash>.overlay.bidx` (dirty/untracked/deleted edits) atomically with zero locks,
+// and loads the merged `bsafe.index.MergedIndexView` in < 5 ms for callers/trace/impact/can-delete.
+
+/// Resolve `<git-common-dir>` for `repo` (works for both main checkouts and linked Git worktrees).
+/// Returns `.None` outside Git repositories.
+pub fn git_common_dir_of(repo: str) -> Option<str> needs { std.sys.Fs } {
+    let root = git_root(repo)
+    let dot_git = std.path.join(root, ".git")
+    match try std.sys.Fs.stat(dot_git) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                return .Some(std.sys.Fs.resolve(dot_git) ?? dot_git)
+            }
+            if st.kind is .File {
+                if resolve_linked_worktree_common_dir(root, dot_git) is .Some(pair) {
+                    return .Some(pair.1)
+                }
+            }
+            .None
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Canonical directory for shared `.bidx` snapshot and per-worktree overlays:
+/// `<git-common-dir>/blood-index/v1/` inside a Git repo, or beside `--db` outside Git.
+pub fn bidx_dir_for(repo: str, db_path: str) -> str needs { std.sys.Fs } {
+    if git_common_dir_of(repo) is .Some(common_dir) {
+        return std.path.join(std.path.join(common_dir, "blood-index"), "v1")
+    }
+    if !db_path.is_empty() && db_path != ":memory:" {
+        let parent = std.path.parent(db_path) ?? "."
+        return std.path.join(std.path.join(parent, "blood-index"), "v1")
+    }
+    std.path.join(std.path.join(repo, ".blood-index"), "v1")
+}
+
+priv fn bidx_is_internal_artifact(rel: str, repo: str, db_path: str) -> bool {
+    if rel.contains(".overlay.db") || rel.contains(".blobs.db") || rel.ends_with(".bidx") { return true }
+    if !db_path.is_empty() {
+        let full = std.path.join(repo, rel)
+        if full == db_path || full == "$db_path-wal" || full == "$db_path-shm" || full == "$db_path-journal" { return true }
+    }
+    false
+}
+
+priv fn bidx_read_disk_file(full_path: str) -> Option<(std.bytes.Bytes, i64)> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(full_path) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !(st.kind is .File) || st.len > bsafe.index.MAX_SCAN_BYTES { return .None }
+    match try std.sys.Fs.read_regular_bounded_nofollow(full_path, bsafe.index.MAX_SCAN_BYTES) {
+        .Ok(bytes) => .Some((move bytes, st.modified.ns)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn bidx_walk_nogit(root: str, rel_dir: str, depth: u64, mut facts: Vec<bsafe.index.FileFacts>) needs { std.sys.Fs } {
+    if depth > 24u64 || facts.len() >= 12000u64 { return }
+    let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = match try std.sys.Fs.list(full_dir) {
+        .Ok(xs) => xs,
+        .Err(_) => return,
+    }
+    for e in entries {
+        let name = e.name.clone()
+        if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let full = std.path.join(full_dir, name)
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind is .Symlink { continue }
+        if st.kind is .Dir {
+            bidx_walk_nogit(root, rel, depth + 1u64, mut facts)
+            continue
+        }
+        if !(st.kind is .File) || !bsafe.index.is_indexable(rel) { continue }
+        if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
+            let sz = bytes.len()
+            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+                facts.push(move ff)
+            }
+        }
+    }
+}
+
+priv fn build_nogit_snapshot(repo: str, now_ms: u64) -> bsafe.index.CodeSnapshot needs { std.sys.Fs } {
+    let facts: Vec<bsafe.index.FileFacts> = []
+    bidx_walk_nogit(repo, "", 0u64, mut facts)
+    let h = std.crypto.Sha256.new()
+    h.update("bbrain.nogit.tree")
+    for ff in facts {
+        h.update("\0${ff.file.rel_path}\0${ff.file.content_hash}")
+    }
+    let tree_hash = std.enc.hex_str(h.finish()[0u64..16u64])
+    bsafe.index.CodeSnapshot.from_facts("nogit", tree_hash, now_ms, move facts)
+}
+
+priv struct BidxCommitCtx {
+    repo: str,
+    db_path: str,
+    head: str,
+    tree_hash: str,
+    now_ms: u64,
+}
+
+priv fn write_snapshot_quiet(dir: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
+    try {
+        bsafe.index.write_snapshot(dir, snap)?
+        true
+    } catch {
+        bsafe.index.IndexErr.Missing
+        | bsafe.index.IndexErr.Corrupt
+        | bsafe.index.IndexErr.UnsupportedVersion { .. }
+        | bsafe.index.IndexErr.StaleOverlay
+        | bsafe.index.IndexErr.BadWorktreeHash
+        | bsafe.index.IndexErr.Invalid { .. }
+        | bsafe.index.IndexErr.Io { .. } => false,
+    }
+}
+
+priv fn write_overlay_quiet(dir: str, ov: bsafe.index.WorktreeOverlay) -> bool needs { std.sys.Fs } {
+    try {
+        bsafe.index.write_overlay(dir, ov)?
+        true
+    } catch {
+        bsafe.index.IndexErr.Missing
+        | bsafe.index.IndexErr.Corrupt
+        | bsafe.index.IndexErr.UnsupportedVersion { .. }
+        | bsafe.index.IndexErr.StaleOverlay
+        | bsafe.index.IndexErr.BadWorktreeHash
+        | bsafe.index.IndexErr.Invalid { .. }
+        | bsafe.index.IndexErr.Io { .. } => false,
+    }
+}
+
+priv fn build_committed_bidx_snapshot(
+    ctx: BidxCommitCtx,
+    wt: WorktreeStatus,
+) -> bsafe.index.CodeSnapshot needs { std.sys.Fs, std.sys.Process } {
+    let dirty_set: Set<str> = Set.new()
+    for p in wt.dirty_paths { dirty_set.insert(p.clone()) }
+    for p in wt.deleted_paths { dirty_set.insert(p.clone()) }
+
+    let listed = git_text(["git", "-C", ctx.repo.clone(), "ls-tree", "-r", "--name-only", "-z", "HEAD"]) ?? ""
+    let facts: Vec<bsafe.index.FileFacts> = []
+    for rel in listed.split("\x00") {
+        if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, ctx.repo, ctx.db_path) { continue }
+        if dirty_set.contains(rel) {
+            // Read the exact committed version from Git so dirty/deleted edits stay isolated to this worktree's overlay!
+            if git_text(["git", "-C", ctx.repo.clone(), "show", "HEAD:$rel"]) is .Some(txt) {
+                let bytes = std.bytes.of_str(txt)
+                if bytes.len() <= bsafe.index.MAX_SCAN_BYTES {
+                    if bsafe.index.extract_file_facts(rel, bytes.view_of(), bytes.len(), 0i64) is .Some(ff) {
+                        facts.push(move ff)
+                    }
+                }
+            }
+            continue
+        }
+        let full = std.path.join(ctx.repo, rel)
+        if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
+            let sz = bytes.len()
+            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+                facts.push(move ff)
+            }
+        }
+    }
+    bsafe.index.CodeSnapshot.from_facts(ctx.head, ctx.tree_hash, ctx.now_ms, move facts)
+}
+
+priv fn build_bidx_overlay(
+    repo: str,
+    db_path: str,
+    wt_hash: str,
+    snap: bsafe.index.CodeSnapshot,
+    wt: WorktreeStatus,
+    now_ms: u64,
+) -> bsafe.index.WorktreeOverlay needs { std.sys.Fs } {
+    if wt.dirty_paths.is_empty() && wt.deleted_paths.is_empty() {
+        return bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
+    }
+    let snap_paths: Set<str> = Set.new()
+    for f in snap.files { snap_paths.insert(f.rel_path.clone()) }
+
+    let added: Vec<bsafe.index.FileFacts> = []
+    let modified: Vec<bsafe.index.FileFacts> = []
+    let deleted: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    for rel in wt.dirty_paths {
+        if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
+        if !seen.insert(rel.clone()) { continue }
+        let full = std.path.join(repo, rel)
+        if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
+            let sz = bytes.len()
+            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+                if snap_paths.contains(rel) { modified.push(move ff) } else { added.push(move ff) }
+            }
+        } else if snap_paths.contains(rel) {
+            deleted.push(rel.clone())
+        }
+    }
+    for rel in wt.deleted_paths {
+        if rel.is_empty() || !seen.insert(rel.clone()) { continue }
+        if bsafe.index.is_indexable(rel) { deleted.push(rel.clone()) }
+    }
+    bsafe.index.WorktreeOverlay.from_facts(wt_hash, snap.commit_sha, now_ms, move added, move modified, move deleted)
+}
+
+/// Sync the shared V06 `.bidx` snapshot + per-worktree overlay for `repo`.
+/// Reuses an existing `snapshot.bidx` whenever `HEAD` matches, so linked worktrees only write their own overlay!
+pub fn sync_bidx_for_repo(repo: str, db_path: str, now_s: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if repo.is_empty() || !(std.sys.Fs.exists(repo) ?? false) { return }
+    let resolved = std.sys.Fs.resolve(repo) ?? repo.clone()
+    let dir = bidx_dir_for(resolved, db_path)
+    let wt_hash = bsafe.index.worktree_hash(resolved)
+    let ts_ms = if now_s > 0u64 { now_s * 1000u64 } else { unix_seconds() * 1000u64 }
+
+    let raw_status = git_statuses([resolved.clone()])[0u64]
+    let wt = parse_worktree_status(resolved, db_path, raw_status)
+    if wt.is_git && !wt.head.is_empty() {
+        let snap = match try bsafe.index.read_snapshot(dir) {
+            .Ok(existing) => {
+                if existing.commit_sha == wt.head {
+                    existing
+                } else {
+                    let tree_hash = (git_text(["git", "-C", resolved.clone(), "rev-parse", "HEAD^{tree}"]) ?? "").trim()
+                    let fresh = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
+                    let _ = write_snapshot_quiet(dir, fresh)
+                    fresh
+                }
+            }
+            .Err(_) => {
+                let tree_hash = (git_text(["git", "-C", resolved.clone(), "rev-parse", "HEAD^{tree}"]) ?? "").trim()
+                let fresh = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
+                let _ = write_snapshot_quiet(dir, fresh)
+                fresh
+            }
+        }
+        let ov = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
+        let _ = write_overlay_quiet(dir, ov)
+        return
+    }
+
+    let snap = build_nogit_snapshot(resolved, ts_ms)
+    let ov = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
+    let _ = write_snapshot_quiet(dir, snap)
+    let _ = write_overlay_quiet(dir, ov)
+}
+
+pub fn sync_bidx_for_repos(repos: Vec<str>, db_path: str, now_s: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    for r in repos {
+        sync_bidx_for_repo(r, db_path, now_s)
+    }
+}
+
+pub struct LoadedBidx {
+    pub view: bsafe.index.MergedIndexView,
+    pub repo_root: str,
+    pub bidx_dir: str,
+    pub source: str,
+}
+
+/// Fast warm loader (< 5 ms, zero subprocesses on warm hit) for `callers`, `trace`, `impact`, and `can-delete`.
+/// Reads `<dir>/snapshot.bidx` + `<dir>/wt-<hash>.overlay.bidx` via `bsafe.index.merge_snapshot_and_overlay`.
+/// Falls back cleanly to building an in-memory snapshot + overlay when no `.bidx` snapshot exists yet.
+pub fn load_bidx_view(repo: str, db_path: str) -> LoadedBidx needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let resolved = std.sys.Fs.resolve(repo) ?? repo.clone()
+    let dir = bidx_dir_for(resolved, db_path)
+    let wt_hash = bsafe.index.worktree_hash(resolved)
+
+    if (try bsafe.index.read_snapshot(dir)) is .Ok(snap) {
+        let ov_res = try bsafe.index.read_overlay(dir, wt_hash)
+        match move ov_res {
+            .Ok(ov) => {
+                if ov.base_commit_sha == snap.commit_sha {
+                    if (try bsafe.index.merge_snapshot_and_overlay(move snap, move ov)) is .Ok(view) {
+                        return LoadedBidx { view, repo_root: resolved, bidx_dir: dir, source: "bidx_snapshot_overlay" }
+                    }
+                } else {
+                    let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
+                    if (try bsafe.index.merge_snapshot_and_overlay(move snap, move empty)) is .Ok(view) {
+                        return LoadedBidx { view, repo_root: resolved, bidx_dir: dir, source: "bidx_snapshot" }
+                    }
+                }
+            }
+            .Err(_) => {
+                let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
+                if (try bsafe.index.merge_snapshot_and_overlay(move snap, move empty)) is .Ok(view) {
+                    return LoadedBidx { view, repo_root: resolved, bidx_dir: dir, source: "bidx_snapshot" }
+                }
+            }
+        }
+    }
+
+    // Fallback: build in-memory on the fly (and best-effort write to disk so the next query is warm < 5 ms!).
+    let ts_ms = unix_seconds() * 1000u64
+    let raw_status = git_statuses([resolved.clone()])[0u64]
+    let wt = parse_worktree_status(resolved, db_path, raw_status)
+    let (snap, ov) = if wt.is_git && !wt.head.is_empty() {
+        let tree_hash = (git_text(["git", "-C", resolved.clone(), "rev-parse", "HEAD^{tree}"]) ?? "").trim()
+        let s = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
+        let o = build_bidx_overlay(resolved, db_path, wt_hash, s, wt, ts_ms)
+        (move s, move o)
+    } else {
+        let s = build_nogit_snapshot(resolved, ts_ms)
+        let o = bsafe.index.WorktreeOverlay.empty(wt_hash, s.commit_sha)
+        (move s, move o)
+    }
+    let _ = write_snapshot_quiet(dir, snap)
+    let _ = write_overlay_quiet(dir, ov)
+    match try bsafe.index.merge_snapshot_and_overlay(move snap, move ov) {
+        .Ok(view) => LoadedBidx { view, repo_root: resolved, bidx_dir: dir, source: "bidx_in_memory" },
+        .Err(e) => fail BrainError.Usage("failed to merge bidx index: ${e.message()}"),
+    }
+}
+
+/// Fast, zero-subprocess live tree fingerprint for V14 cursor revalidation (`StaleTree`).
+/// Detects commits, file edits (including same-length/same-ms edits on coarse filesystems),
+/// file deletions, and newly added files inside indexed directories.
+pub fn compute_live_tree_fingerprint(repo_root: str, view: bsafe.index.MergedIndexView) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = [
+        view.commit_sha().to_owned(),
+        view.tree_hash().to_owned(),
+        view.worktree_hash().to_owned(),
+    ]
+    let head_line = read_git_meta_line(std.path.join(repo_root, ".git/HEAD")) ?? ""
+    if !head_line.is_empty() { parts.push("HEAD:$head_line") }
+
+    let files = view.files()
+    let hash_contents = files.len() <= 400u64
+    let bytes_hashed: u64 = 0u64
+    let dirs: Set<str> = Set.new()
+    dirs.insert("")
+
+    for f in files {
+        let full = std.path.join(repo_root, f.rel_path)
+        let parent = std.path.parent(f.rel_path) ?? ""
+        if parent != "." && dirs.len() < 64u64 { dirs.insert(parent) }
+        match try std.sys.Fs.lstat(full) {
+            .Ok(st) => {
+                if hash_contents && bytes_hashed + st.len <= 4_194_304u64 && st.kind is .File {
+                    let digest_u64 = match try std.sys.Fs.read_regular_bounded_nofollow(full, 1_048_576u64) {
+                        .Ok(b) => {
+                            bytes_hashed += b.len()
+                            std.hash.xxh64(b.view_of(), 0u64)
+                        }
+                        .Err(_) => 0u64,
+                    }
+                    parts.push("${f.rel_path}:${st.len}:${st.modified.ns}:$digest_u64")
+                } else {
+                    parts.push("${f.rel_path}:${st.len}:${st.modified.ns}")
+                }
+            }
+            .Err(_) => parts.push("${f.rel_path}:MISSING"),
+        }
+    }
+    for d in dirs.items_view() {
+        let dpath = if d.is_empty() { "$repo_root" } else { std.path.join(repo_root, d) }
+        if (try std.sys.Fs.list(dpath)) is .Ok(entries) {
+            let names: Vec<str> = []
+            for e in entries {
+                if !e.name.starts_with(".") && !is_skipped_dir(e.name) { names.push(e.name.clone()) }
+            }
+            names.sort()
+            parts.push("dir:$d=${names.len()}:${std.hash.xxh64(std.bytes.of_str(std.text.join(names, "\n")).view_of(), 0u64)}")
+        }
+    }
+    bsafe.handle.tree_fingerprint(parts.view_of())
+}

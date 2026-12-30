@@ -4,7 +4,7 @@
 2. **Read repo conventions.** Follow [AGENTS.md](AGENTS.md) and the installed `blood-engineering` skill.
 3. **Use the local Blood tools on `PATH`.** Follow the indexing, output compression, hazard scan, parallel worktree and toolchain checks in [AGENTS.md](AGENTS.md).
 4. **Blood `0.0.28` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
-5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`60/60`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
+5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`63/63`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
 Keep per-repo source watermarks separate from Git history. Check `--full`, both workspace formats, deletion and `warnings` on GAP and ALREADY_BUILT in torture #17. Torture #18 covers features whose commit also touched surviving files (`REMOVED`, `PARTIAL_REMOVED`), #19 the relevance bar and cap of `warnings`.
 
@@ -27,3 +27,5 @@ Version `1.7.0` adds checks #45–#51 in `torture_v170.blood`:
 - A locked database waits with `Clock.sleep` and jitter. Never spin.
 
 Version `1.8.0` adds checks #52–#60 in `torture_v180.blood`: lock-free warm reads (`0` SQLite locks under 8-way readers+refresh), shared immutable `<db>.blobs.db` + per-worktree `<db>.wt-<hash>.overlay.db` dirty overlays, `--no-refresh` instant snapshots, external `--todos-dir` YAML frontmatter/heading cards (`open`/`done`/`superseded`/`missing`, `tags`, `supersedes`, workspace `todos_dirs`), exact symbol/module-stem ranking (`test_foo`, `foo.py`, `FooService`), provenance (`index_sources`, `omissions`, `head_rev`, `index_age_ms`, `lock_state`, `bsafe.coverage`), proof-backed verdicts (`VERIFIED_PRESENT`, `PARTIAL_OR_UNPROVEN`, `CONTRADICTORY`, `NOT_FOUND`, `dynamic_dispatch_caveat`), explicit `--base REF`, language-scoped `trace`/`impact`/`investigate` (`--cross-language` opt-in), and `bbrain check` alias for `verify`.
+
+Version `2.0.0` adds checks #61–#63 in `torture_v200.blood`: V06 shared Pure-Blood `.bidx` snapshot + per-worktree dirty overlay sync (`bidx_sync.blood`, `<git-common-dir>/blood-index/v1/`), F43 paginated `bbrain callers` with V14 read-revalidated `bsafe.handle` cursors and 10 edge-evidence labels + `bbrain can-delete` (`callers_engine.blood`), F46 bidirectional 6-layer cross-stack `bbrain trace` with loop N+1 cardinality hints, storage effects, mock boundaries, and whole-output assertions + V10 `bbrain impact --base <ref>` (`cross_trace.blood`), and MCP tools `bbrain_callers`, `bbrain_trace`, `bbrain_impact`, and `bbrain_can_delete`.

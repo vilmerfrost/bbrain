@@ -1,0 +1,1491 @@
+namespace bbrain
+
+// F46 & V10: Bidirectional Cross-Stack Tracing (`bbrain trace`) and Changed-Symbol Impact (`bbrain impact --base <ref>`).
+// Powered by the V06 shared Pure-Blood `bsafe.index` merged view and V14 `bsafe.handle` opaque cursors.
+
+pub const LAYER_UI: str = "ui"
+pub const LAYER_API_ROUTE: str = "api_route"
+pub const LAYER_SERVICE: str = "service"
+pub const LAYER_SQL: str = "sql"
+pub const LAYER_QUEUE: str = "queue"
+pub const LAYER_TEST: str = "test"
+
+pub struct CrossTraceOptions {
+    pub repo: str,
+    pub db_path: str = "",
+    pub target: str,
+    pub direction: str = "both",
+    pub depth: u64 = 4u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct TraceSeed {
+    pub name: str,
+    pub layer: str,
+    pub kind: str,
+    pub file_path: str,
+    pub line: u64,
+}
+
+@derive(std.Json, std.Show)
+pub struct TraceHop {
+    pub direction: str,
+    pub depth: u64,
+    pub link_kind: str,
+    pub from_symbol: str,
+    pub from_layer: str,
+    pub from_path: str,
+    pub from_line: u64,
+    pub to_symbol: str,
+    pub to_layer: str,
+    pub to_path: str,
+    pub to_line: u64,
+    pub evidence: str,
+    pub in_loop: bool = false,
+    @std.Json(omit_empty) pub loop_cardinality_hint: str = "",
+    @std.Json(omit_empty) pub storage_effect: str = "",
+    pub mocked: bool = false,
+    pub whole_output_assertion: bool = false,
+}
+
+@derive(std.Json, std.Show)
+pub struct LoopHazard {
+    pub symbol: str,
+    pub file_path: str,
+    pub line: u64,
+    pub operation: str,
+    pub hint: str,
+    pub evidence: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct StorageEffectInfo {
+    pub symbol: str,
+    pub file_path: str,
+    pub line: u64,
+    pub table_or_target: str,
+    pub effect: str,
+    pub evidence: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct MockBoundaryInfo {
+    pub test_name: str,
+    pub file_path: str,
+    pub line: u64,
+    pub mocked_target: str,
+    pub evidence: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct WholeOutputAssertionInfo {
+    pub test_name: str,
+    pub file_path: str,
+    pub line: u64,
+    pub evidence: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct TestReachInfo {
+    pub test_name: str,
+    pub file_path: str,
+    pub line: u64,
+    pub mocked_boundaries: Vec<str> = [],
+    pub whole_output_assertion: bool = false,
+    pub recent_commits: Vec<str> = [],
+}
+
+@derive(std.Json, std.Show)
+pub struct CrossTraceReport {
+    pub target: str,
+    pub direction: str,
+    pub depth: u64,
+    pub layers_touched: Vec<str> = [],
+    pub seeds: Vec<TraceSeed> = [],
+    pub upstream_hops: Vec<TraceHop> = [],
+    pub downstream_hops: Vec<TraceHop> = [],
+    pub hops: Vec<TraceHop> = [],
+    pub loop_hazards: Vec<LoopHazard> = [],
+    pub storage_effects: Vec<StorageEffectInfo> = [],
+    pub reaching_tests: Vec<TestReachInfo> = [],
+    pub mocked_boundaries: Vec<MockBoundaryInfo> = [],
+    pub whole_output_assertions: Vec<WholeOutputAssertionInfo> = [],
+    pub index_source: str = "",
+    pub latency_ms: f64 = 0.0,
+}
+
+pub struct ImpactOptions {
+    pub repo: str,
+    pub db_path: str = "",
+    pub base_ref: str = "",
+    pub limit: u64 = 50u64,
+    pub cursor: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct ChangedSymbolInfo {
+    pub symbol: str,
+    pub kind: str,
+    pub layer: str,
+    pub file_path: str,
+    pub line: u64,
+    pub tested: bool,
+}
+
+@derive(std.Json, std.Show)
+pub struct ImpactedSurface {
+    pub name: str,
+    pub layer: str,
+    pub relation: str,
+    pub file_path: str,
+    pub line: u64,
+    pub depth: u64,
+    pub via: str,
+    pub is_test: bool,
+    pub evidence: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct ImpactReport {
+    pub base_ref: str,
+    pub changed_files: Vec<str> = [],
+    pub changed_symbols: Vec<ChangedSymbolInfo> = [],
+    pub untested_symbols: Vec<str> = [],
+    pub impacted: Vec<ImpactedSurface> = [],
+    pub reaching_tests: Vec<ImpactedSurface> = [],
+    pub cross_stack_surfaces: Vec<ImpactedSurface> = [],
+    pub returned: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub offset: u64 = 0u64,
+    pub limit: u64 = 50u64,
+    pub truncated: bool = false,
+    pub next_cursor: Option<str> = .None,
+    pub tree_fingerprint: str = "",
+    pub index_source: str = "",
+    pub latency_ms: f64 = 0.0,
+}
+
+// ============================================================================
+// Helpers: snake_case <-> camelCase, routes, SQL, queues, loops, mocks
+// ============================================================================
+
+pub fn field_variants(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    let out: Vec<str> = [t.clone()]
+    // snake_case -> camelCase
+    if t.contains("_") {
+        let camel = std.bytes.Bytes.with_capacity(t.len())
+        let up_next = false
+        for b in std.bytes.of_str(t).view_of() {
+            if b == '_' {
+                up_next = true
+            } else if up_next && b >= 'a' && b <= 'z' {
+                camel.push_byte(b - 32u8)
+                up_next = false
+            } else {
+                camel.push_byte(b)
+                up_next = false
+            }
+        }
+        let c = camel.to_str() ?? ""
+        if !c.is_empty() && !out.contains(c) { out.push(c) }
+    }
+    // camelCase -> snake_case
+    let has_upper = for i in 1u64..t.len() {
+        if is_ascii_upper(t.byte(i)) { break true }
+    } else { false }
+    if has_upper {
+        let snake = std.bytes.Bytes.with_capacity(t.len() + 8u64)
+        for i in 0u64..t.len() {
+            let b = t.byte(i)
+            if is_ascii_upper(b) {
+                if i > 0u64 && t.byte(i - 1u64) != '_' { snake.push_byte('_') }
+                snake.push_byte(b + 32u8)
+            } else {
+                snake.push_byte(b)
+            }
+        }
+        let s = snake.to_str() ?? ""
+        if !s.is_empty() && !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn infer_layer_from_path(rel_path: str, lang: bsafe.index.IndexLang, is_test: bool) -> str {
+    if is_test || bsafe.index.is_test_path(rel_path) { return LAYER_TEST }
+    if lang == .Sql { return LAYER_SQL }
+    if lang == .Vue { return LAYER_UI }
+    let low = to_lower_ascii(rel_path)
+    if low.ends_with(".tsx") || low.ends_with(".jsx")
+        || low.contains("/ui/") || low.starts_with("ui/")
+        || low.contains("/web/") || low.starts_with("web/")
+        || low.contains("/frontend/") || low.starts_with("frontend/")
+        || low.contains("/components/") || low.contains("/pages/")
+        || low.contains("client.") || low.contains("api_client") || low.contains("apiclient") {
+        return LAYER_UI
+    }
+    if low.contains("/routes/") || low.starts_with("routes/") || low.contains("router") || low.contains("endpoint") || low.contains("/api/") || low.starts_with("api/") {
+        return LAYER_API_ROUTE
+    }
+    if low.contains("queue") || low.contains("worker") || low.contains("consumer") || low.contains("jobs/") || low.starts_with("jobs/") || low.contains("events/") {
+        return LAYER_QUEUE
+    }
+    if low.contains("migration") || low.contains("schema") {
+        return LAYER_SQL
+    }
+    LAYER_SERVICE
+}
+
+priv fn extract_quoted_string_after(line: str, from: u64) -> Option<str> {
+    let i = from
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            let start = i + 1u64
+            let j = start
+            while j < line.len() && line.byte(j) != q {
+                if line.byte(j) == '\\' { j += 2u64; continue }
+                j += 1u64
+            }
+            if j > start && j <= line.len() {
+                return .Some(line[start..j].clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn normalize_route_url(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    // Strip scheme + host if present (`http://localhost:8000/api/orders` -> `/api/orders`)
+    if (try s.find("://")) is .Ok(at) {
+        let rest = s[(at + 3u64)..s.len()].clone()
+        if (try rest.find("/")) is .Ok(slash) {
+            s = rest[slash..rest.len()].clone()
+        }
+    }
+    if (try s.find("?")) is .Ok(q) { s = s[0u64..q].clone() }
+    if s.len() > 1u64 && s.ends_with("/") { s = s[0u64..(s.len() - 1u64)].clone() }
+    s
+}
+
+priv fn route_paths_match(a: str, b: str) -> bool {
+    let na = normalize_route_url(a)
+    let nb = normalize_route_url(b)
+    if na.is_empty() || nb.is_empty() { return false }
+    if na == nb { return true }
+    let pa = na.split("/")
+    let pb = nb.split("/")
+    if pa.len() != pb.len() { return false }
+    for i in 0u64..pa.len() {
+        let sa = pa[i]
+        let sb = pb[i]
+        if sa == sb { continue }
+        let param_a = sa.starts_with("{") || sa.starts_with(":") || sa.starts_with("$") || sa.starts_with("<")
+        let param_b = sb.starts_with("{") || sb.starts_with(":") || sb.starts_with("$") || sb.starts_with("<")
+        if !param_a && !param_b { return false }
+    }
+    true
+}
+
+priv fn detect_route_decorator_url(trimmed: str) -> Option<str> {
+    let low = to_lower_ascii(trimmed)
+    let markers: Vec<str> = [
+        "@app.get(", "@app.post(", "@app.put(", "@app.delete(", "@app.patch(", "@app.route(",
+        "@router.get(", "@router.post(", "@router.put(", "@router.delete(", "@router.patch(", "@router.route(",
+        "app.get(", "app.post(", "app.put(", "app.delete(", "app.patch(",
+        "router.get(", "router.post(", "router.put(", "router.delete(", "router.patch(",
+    ]
+    for m in markers {
+        if (try low.find(m)) is .Ok(at) {
+            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(url) {
+                let norm = normalize_route_url(url)
+                if norm.starts_with("/") { return .Some(norm) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_http_client_url(trimmed: str) -> Option<str> {
+    let low = to_lower_ascii(trimmed)
+    let markers: Vec<str> = [
+        "fetch(", "axios.get(", "axios.post(", "axios.put(", "axios.delete(", "axios.patch(",
+        "http.get(", "http.post(", "client.get(", "client.post(", "client.put(", "client.delete(",
+        "api.get(", "api.post(", "api.put(", "api.delete(", "$$fetch(", "usefetch(",
+    ]
+    for m in markers {
+        if (try low.find(m)) is .Ok(at) {
+            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(url) {
+                let norm = normalize_route_url(url)
+                if norm.starts_with("/") { return .Some(norm) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_sql_word_after(line: str, kw: str) -> Option<str> {
+    let low = to_lower_ascii(line)
+    let at = low.find(kw) ?? line.len()
+    if at >= line.len() { return .None }
+    let i = at + kw.len()
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '"' || line.byte(i) == '`') {
+        i += 1u64
+    }
+    // Skip `IF NOT EXISTS` or `IF EXISTS`
+    let rest_low = to_lower_ascii(line[i..line.len()].clone())
+    if rest_low.starts_with("if not exists ") { i += 14u64 }
+    else if rest_low.starts_with("if exists ") { i += 10u64 }
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '"' || line.byte(i) == '`') {
+        i += 1u64
+    }
+    let start = i
+    while i < line.len() && (is_ident_byte(line.byte(i)) || line.byte(i) == '.') { i += 1u64 }
+    if i > start { .Some(line[start..i].clone()) } else { .None }
+}
+
+/// Detect SQL storage effect (`schema_migration`, `read`, `write`, `delete`) + table name on a line.
+priv fn detect_sql_effect(trimmed: str) -> Option<(str, str)> {
+    let low = to_lower_ascii(trimmed)
+    if low.contains("create table ") {
+        let tbl = extract_sql_word_after(trimmed, "create table ") ?? "sql_table"
+        return .Some(("schema_migration", tbl))
+    }
+    if low.contains("alter table ") {
+        let tbl = extract_sql_word_after(trimmed, "alter table ") ?? "sql_table"
+        return .Some(("schema_migration", tbl))
+    }
+    if low.contains("drop table ") {
+        let tbl = extract_sql_word_after(trimmed, "drop table ") ?? "sql_table"
+        return .Some(("schema_migration", tbl))
+    }
+    if low.contains("insert into ") {
+        let tbl = extract_sql_word_after(trimmed, "insert into ") ?? "sql_table"
+        return .Some(("write", tbl))
+    }
+    if low.contains("update ") && (low.contains(" set ") || low.ends_with(" set")) {
+        let tbl = extract_sql_word_after(trimmed, "update ") ?? "sql_table"
+        return .Some(("write", tbl))
+    }
+    if low.contains("delete from ") {
+        let tbl = extract_sql_word_after(trimmed, "delete from ") ?? "sql_table"
+        return .Some(("delete", tbl))
+    }
+    if low.contains("select ") && low.contains(" from ") {
+        let tbl = extract_sql_word_after(trimmed, " from ") ?? "sql_table"
+        return .Some(("read", tbl))
+    }
+    .None
+}
+
+/// Detect queue/event publish or consume topic on a line: returns `.Some((is_consumer, topic))`.
+priv fn detect_queue_op(trimmed: str) -> Option<(bool, str)> {
+    let low = to_lower_ascii(trimmed)
+    let consumer_markers: Vec<str> = [
+        "@queue.consumer(", "@consumer(", "@subscribe(", "@celery.task(", "@task(",
+        "@on_event(", "subscribe(", "consume(", ".on(", "register_consumer(",
+    ]
+    for m in consumer_markers {
+        if (try low.find(m)) is .Ok(at) {
+            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(topic) {
+                return .Some((true, topic))
+            }
+        }
+    }
+    let producer_markers: Vec<str> = [
+        "publish(", "enqueue(", "send_task(", "apply_async(", "emit(", "produce(", "queue.send(", "broker.send(",
+    ]
+    for m in producer_markers {
+        if (try low.find(m)) is .Ok(at) {
+            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(topic) {
+                return .Some((false, topic))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_inside_loop_at(lines: [str], line_1: u64, lang: bsafe.index.IndexLang) -> bool {
+    if line_1 <= 1u64 || line_1 > lines.len() { return false }
+    let idx = line_1 - 1u64
+    let cur_indent = indent_of(lines[idx])
+    let k = idx
+    let brace_balance: i64 = 0i64
+    while k > 0u64 {
+        k -= 1u64
+        let t = lines[k].trim()
+        if t.is_empty() { continue }
+        if lang == .Python {
+            let ind = indent_of(lines[k])
+            if ind < cur_indent {
+                if t.starts_with("for ") || t.starts_with("async for ") || t.starts_with("while ") { return true }
+                if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ") { return false }
+                cur_indent = ind
+            }
+        } else {
+            for b in std.bytes.of_str(t).view_of() {
+                if b == '}' { brace_balance += 1i64 }
+                else if b == '{' { brace_balance -= 1i64 }
+            }
+            if brace_balance < 0i64 {
+                if t.starts_with("for ") || t.starts_with("for(") || t.starts_with("while ") || t.starts_with("while(")
+                    || t.contains(".forEach(") || t.contains(".map(") {
+                    return true
+                }
+                if t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("function ") { return false }
+                brace_balance = 0i64
+            }
+        }
+        if idx - k > 40u64 { break }
+    }
+    false
+}
+
+priv fn detect_mock_boundary(trimmed: str) -> Option<str> {
+    let low = to_lower_ascii(trimmed)
+    let markers: Vec<str> = [
+        "@patch(", "patch(", "monkeypatch.setattr(", "vi.mock(", "jest.mock(", "sinon.stub(", "mocker.patch(",
+    ]
+    for m in markers {
+        if (try low.find(m)) is .Ok(at) {
+            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(target) {
+                return .Some(target)
+            }
+            return .Some(clean_one_line(trimmed, 80u64))
+        }
+    }
+    if low.contains("magicmock(") || low.contains("asyncmock(") || low.contains("mock(") {
+        return .Some(clean_one_line(trimmed, 80u64))
+    }
+    .None
+}
+
+priv fn is_whole_output_assertion(trimmed: str) -> bool {
+    let low = to_lower_ascii(trimmed)
+    low.contains("tomatchsnapshot(")
+        || low.contains("tomatchinlinesnapshot(")
+        || low.contains("snapshot.assert_match(")
+        || (low.contains("assert ") && (low.contains(".json() ==") || low.contains("== {") || low.contains("response == ") || low.contains("result == ")))
+        || low.contains("assertequal(")
+}
+
+// ============================================================================
+// Lightweight Cross-Stack Graph Construction & Bidirectional BFS
+// ============================================================================
+
+priv struct CsNode {
+    id: str,
+    name: str,
+    layer: str,
+    kind: str,
+    file_path: str,
+    line: u64,
+}
+
+priv struct CsEdge {
+    from_id: str,
+    to_id: str,
+    link_kind: str,
+    line: u64,
+    evidence: str,
+    in_loop: bool,
+    loop_hint: str,
+    storage_effect: str,
+    mocked: bool,
+    whole_output: bool,
+}
+
+priv struct CsGraph {
+    nodes: Map<str, CsNode>,
+    down: Map<str, Vec<CsEdge>>,
+    up: Map<str, Vec<CsEdge>>,
+    routes_by_url: Map<str, Vec<str>>,
+    queue_nodes: Map<str, str>,
+    sql_tables: Map<str, str>,
+    sql_columns: Map<str, Vec<str>>,
+    sym_ids_by_short: Map<str, Vec<str>>,
+}
+
+priv fn cs_add_node(mut g: CsGraph, node: CsNode) {
+    if !g.nodes.contains(node.id) {
+        let short = short_symbol_name(node.name)
+        let list = g.sym_ids_by_short.remove(short) ?? []
+        if !list.contains(node.id) { list.push(node.id.clone()) }
+        g.sym_ids_by_short.insert(short, move list)
+        g.nodes.insert(node.id.clone(), node.clone())
+    }
+}
+
+priv fn cs_add_edge(mut g: CsGraph, edge: CsEdge) {
+    if edge.from_id == edge.to_id { return }
+    let dlist = g.down.remove(edge.from_id) ?? []
+    let dup = for existing in dlist {
+        if existing.to_id == edge.to_id && existing.link_kind == edge.link_kind && existing.line == edge.line { break true }
+    } else { false }
+    if dup {
+        g.down.insert(edge.from_id.clone(), move dlist)
+        return
+    }
+    let rev = CsEdge {
+        from_id: edge.from_id.clone(),
+        to_id: edge.to_id.clone(),
+        link_kind: edge.link_kind.clone(),
+        line: edge.line,
+        evidence: edge.evidence.clone(),
+        in_loop: edge.in_loop,
+        loop_hint: edge.loop_hint.clone(),
+        storage_effect: edge.storage_effect.clone(),
+        mocked: edge.mocked,
+        whole_output: edge.whole_output,
+    }
+    dlist.push(edge.clone())
+    g.down.insert(rev.from_id.clone(), move dlist)
+    let ulist = g.up.remove(rev.to_id) ?? []
+    ulist.push(move rev)
+    g.up.insert(edge_to_id_of(ulist), move ulist)
+}
+
+priv fn edge_to_id_of(ulist: Vec<CsEdge>) -> str {
+    if ulist.is_empty() { "" } else { ulist[ulist.len() - 1u64].to_id.clone() }
+}
+
+priv fn next_symbol_after_line(view: bsafe.index.MergedIndexView, rel_path: str, line: u64) -> Option<CsNode> {
+    let syms = view.file_symbols(rel_path)
+    for s in syms {
+        if s.start_line >= line && s.start_line <= line + 6u64 && (s.kind == .Fn || s.kind == .Method) {
+            return .Some(CsNode {
+                id: "sym:$rel_path:${s.qualified_name}",
+                name: s.qualified_name.clone(),
+                layer: LAYER_API_ROUTE,
+                kind: index_symbol_kind_name(s.kind),
+                file_path: rel_path.clone(),
+                line: s.start_line,
+            })
+        }
+    }
+    .None
+}
+
+priv fn ensure_caller_node(
+    mut g: CsGraph,
+    view: bsafe.index.MergedIndexView,
+    rel: str,
+    ln: u64,
+    lang: bsafe.index.IndexLang,
+    is_test: bool,
+) -> (str, str) {
+    let caller = enclosing_bidx_symbol(view, rel, ln)
+    let caller_id = if caller == "(top-level)" {
+        let fid = "file:$rel"
+        cs_add_node(mut g, CsNode { id: fid.clone(), name: rel.clone(), layer: infer_layer_from_path(rel, lang, is_test), kind: "file", file_path: rel.clone(), line: 1u64 })
+        fid
+    } else {
+        "sym:$rel:$caller"
+    }
+    if !g.nodes.contains(caller_id) {
+        cs_add_node(mut g, CsNode { id: caller_id.clone(), name: caller.clone(), layer: infer_layer_from_path(rel, lang, is_test), kind: "fn", file_path: rel.clone(), line: ln })
+    }
+    (caller, caller_id)
+}
+
+priv fn line_might_have_sql(trimmed: str) -> bool {
+    trimmed.contains("TABLE ") || trimmed.contains("table ")
+        || trimmed.contains("SELECT ") || trimmed.contains("select ")
+        || trimmed.contains("INSERT ") || trimmed.contains("insert ")
+        || trimmed.contains("UPDATE ") || trimmed.contains("update ")
+        || trimmed.contains("DELETE ") || trimmed.contains("delete ")
+}
+
+priv fn build_cross_stack_graph(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    mut file_texts: Map<str, Vec<str>>,
+    mut storage_all: Vec<StorageEffectInfo>,
+    mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
+    mut whole_asserts: Vec<WholeOutputAssertionInfo>,
+) -> CsGraph needs { std.sys.Fs } {
+    let g = CsGraph {
+        nodes: Map.new(),
+        down: Map.new(),
+        up: Map.new(),
+        routes_by_url: Map.new(),
+        queue_nodes: Map.new(),
+        sql_tables: Map.new(),
+        sql_columns: Map.new(),
+        sym_ids_by_short: Map.new(),
+    }
+
+    // 1. Seed all symbols from `bsafe.index`
+    for s in view.symbols() {
+        let lang = bsafe.index.language_of(s.file_path)
+        let layer = match s.kind {
+            .Route => LAYER_API_ROUTE,
+            .Table => LAYER_SQL,
+            .Test => LAYER_TEST,
+            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+        }
+        let nid = "sym:${s.file_path}:${s.qualified_name}"
+        cs_add_node(mut g, CsNode {
+            id: nid.clone(),
+            name: s.qualified_name.clone(),
+            layer,
+            kind: index_symbol_kind_name(s.kind),
+            file_path: s.file_path.clone(),
+            line: s.start_line,
+        })
+        if s.kind == .Table {
+            g.sql_tables.insert(to_lower_ascii(s.name), nid)
+        }
+    }
+
+    // 2. Scan files for routes, HTTP clients, SQL ops/columns, queues, loops, mocks, whole-output assertions
+    let pending_http_calls: Vec<(str, str, u64, str, bool)> = []
+    let pending_queue_ops: Vec<(bool, str, str, u64, str, bool)> = []
+    let pending_sql_ops: Vec<(str, str, str, u64, str, bool)> = []
+
+    for f in view.files() {
+        if f.lang == .Markdown || f.lang == .Other { continue }
+        let rel = f.rel_path.clone()
+        let full = std.path.join(repo_root, rel)
+        let txt = match read_text_bounded(full, 1_048_576u64) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let lines = txt.lines()
+        file_texts.insert(rel.clone(), lines.clone())
+        let active_sql_table = ""
+
+        for idx in 0u64..lines.len() {
+            let ln = idx + 1u64
+            let raw = lines[idx]
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { continue }
+            let has_paren_slash = trimmed.contains("(") && trimmed.contains("/")
+            let has_paren_quote = trimmed.contains("(") && (trimmed.contains("\"") || trimmed.contains("'"))
+
+            // Route decorator -> link route URL to handler symbol
+            if has_paren_slash {
+                if detect_route_decorator_url(trimmed) is .Some(url) {
+                    let route_id = "route:$url"
+                    cs_add_node(mut g, CsNode { id: route_id.clone(), name: url.clone(), layer: LAYER_API_ROUTE, kind: "route", file_path: rel.clone(), line: ln })
+                    let rlist = g.routes_by_url.remove(url) ?? []
+                    if !rlist.contains(route_id) { rlist.push(route_id.clone()) }
+                    g.routes_by_url.insert(url.clone(), move rlist)
+                    if next_symbol_after_line(view, rel, ln) is .Some(handler) {
+                        if g.nodes.remove(handler.id) is .Some(existing) {
+                            let promoted = existing
+                            promoted.layer = LAYER_API_ROUTE
+                            g.nodes.insert(promoted.id.clone(), move promoted)
+                        } else {
+                            cs_add_node(mut g, handler)
+                        }
+                        cs_add_edge(mut g, CsEdge {
+                            from_id: route_id,
+                            to_id: handler.id,
+                            link_kind: "api_to_service",
+                            line: ln,
+                            evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                            in_loop: false,
+                            loop_hint: "",
+                            storage_effect: "",
+                            mocked: false,
+                            whole_output: false,
+                        })
+                    }
+                }
+                if detect_http_client_url(trimmed) is .Some(url) {
+                    let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
+                    let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    pending_http_calls.push((caller_id, url, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                }
+            }
+
+            // SQL migration & query ops
+            if line_might_have_sql(trimmed) {
+                if detect_sql_effect(trimmed) is .Some((effect, tbl)) {
+                    let (caller, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
+                    let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    let tbl_low = to_lower_ascii(tbl)
+                    let sql_id = match g.sql_tables.get_view_str(tbl_low) {
+                        .Some(v) => v.to_owned(),
+                        .None => "sql:$tbl_low",
+                    }
+                    if !g.nodes.contains(sql_id) {
+                        cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
+                        g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
+                    }
+                    if effect == "schema_migration" { active_sql_table = sql_id.clone() }
+                    storage_all.push(StorageEffectInfo {
+                        symbol: caller,
+                        file_path: rel.clone(),
+                        line: ln,
+                        table_or_target: tbl.clone(),
+                        effect: effect.clone(),
+                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                    })
+                    if f.lang != .Sql {
+                        pending_sql_ops.push((caller_id, sql_id, effect, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                    }
+                }
+            } else if f.lang == .Sql && !active_sql_table.is_empty() {
+                let low_t = to_lower_ascii(trimmed)
+                if trimmed.starts_with(")") || trimmed.starts_with(";") {
+                    active_sql_table = ""
+                } else {
+                    let col_src = if (try low_t.find("add column ")) is .Ok(ac) {
+                        trimmed[(ac + 11u64)..trimmed.len()].trim()
+                    } else {
+                        trimmed.clone()
+                    }
+                    let ci: u64 = 0u64
+                    while ci < col_src.len() && is_ident_byte(col_src.byte(ci)) { ci += 1u64 }
+                    if ci >= 2u64 {
+                        let col = to_lower_ascii(col_src[0u64..ci].clone())
+                        if col != "primary" && col != "foreign" && col != "constraint" && col != "unique" && col != "index" && col != "create" && col != "alter" {
+                            let col_list = g.sql_columns.remove(col) ?? []
+                            if !col_list.contains(active_sql_table) { col_list.push(active_sql_table.clone()) }
+                            g.sql_columns.insert(col, move col_list)
+                        }
+                    }
+                }
+            }
+
+            // Queue / event producer & consumer
+            if has_paren_quote {
+                if detect_queue_op(trimmed) is .Some((is_consumer, topic)) {
+                    let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
+                    let in_loop = !is_consumer && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    let qid = "queue:$topic"
+                    if !g.nodes.contains(qid) {
+                        cs_add_node(mut g, CsNode { id: qid.clone(), name: topic.clone(), layer: LAYER_QUEUE, kind: "queue", file_path: rel.clone(), line: ln })
+                        g.queue_nodes.insert(topic.clone(), qid.clone())
+                    }
+                    let target_sym_id = if is_consumer {
+                        match next_symbol_after_line(view, rel, ln) {
+                            .Some(h) => {
+                                if !g.nodes.contains(h.id) { cs_add_node(mut g, CsNode { id: h.id.clone(), name: h.name.clone(), layer: LAYER_QUEUE, kind: h.kind, file_path: h.file_path, line: h.line }) }
+                                h.id
+                            }
+                            .None => caller_id.clone(),
+                        }
+                    } else {
+                        caller_id.clone()
+                    }
+                    pending_queue_ops.push((is_consumer, target_sym_id, qid, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                }
+            }
+
+            // Mock boundaries & whole-output assertions inside tests
+            if f.is_test {
+                if detect_mock_boundary(trimmed) is .Some(mtarget) {
+                    let (caller, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
+                    let mlist = mocks_by_test.remove(caller_id) ?? []
+                    mlist.push(MockBoundaryInfo {
+                        test_name: caller,
+                        file_path: rel.clone(),
+                        line: ln,
+                        mocked_target: mtarget,
+                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                    })
+                    mocks_by_test.insert(caller_id, move mlist)
+                }
+                if is_whole_output_assertion(trimmed) {
+                    let (caller, _) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
+                    whole_asserts.push(WholeOutputAssertionInfo {
+                        test_name: caller,
+                        file_path: rel.clone(),
+                        line: ln,
+                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Wire deferred HTTP, SQL, Queue edges
+    for (caller_id, url, ln, ev, in_loop) in pending_http_calls {
+        for rurl in g.routes_by_url.keys_view() {
+            if route_paths_match(url, rurl) {
+                for rid in g.routes_by_url.get_view_str(rurl) ?? [] {
+                    cs_add_edge(mut g, CsEdge {
+                        from_id: caller_id.clone(),
+                        to_id: rid.clone(),
+                        link_kind: "ui_to_api",
+                        line: ln,
+                        evidence: ev.clone(),
+                        in_loop,
+                        loop_hint: if in_loop { "potential_n_plus_1: HTTP/API call inside loop" } else { "" },
+                        storage_effect: "",
+                        mocked: false,
+                        whole_output: false,
+                    })
+                }
+            }
+        }
+    }
+    for (caller_id, sql_id, effect, ln, ev, in_loop) in move pending_sql_ops {
+        cs_add_edge(mut g, CsEdge {
+            from_id: caller_id,
+            to_id: sql_id,
+            link_kind: "service_to_sql",
+            line: ln,
+            evidence: ev,
+            in_loop,
+            loop_hint: if in_loop { "potential_n_plus_1: SQL $effect inside loop" } else { "" },
+            storage_effect: effect,
+            mocked: false,
+            whole_output: false,
+        })
+    }
+    for (is_consumer, sym_id, qid, ln, ev, in_loop) in move pending_queue_ops {
+        if is_consumer {
+            cs_add_edge(mut g, CsEdge {
+                from_id: qid,
+                to_id: sym_id,
+                link_kind: "queue_to_consumer",
+                line: ln,
+                evidence: ev,
+                in_loop: false,
+                loop_hint: "",
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        } else {
+            cs_add_edge(mut g, CsEdge {
+                from_id: sym_id,
+                to_id: qid,
+                link_kind: "service_to_queue",
+                line: ln,
+                evidence: ev,
+                in_loop,
+                loop_hint: if in_loop { "potential_n_plus_1: queue publish inside loop" } else { "" },
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
+    }
+
+    // 4. Wire call edges from `bsafe.index`
+    for ce in view.calls() {
+        let rel = ce.file_path.clone()
+        let caller = if ce.caller_sym.is_empty() { enclosing_bidx_symbol(view, rel, ce.line) } else { ce.caller_sym.clone() }
+        let from_id = if caller == "(top-level)" { "file:$rel" } else { "sym:$rel:$caller" }
+        if !g.nodes.contains(from_id) {
+            let lang = bsafe.index.language_of(rel)
+            cs_add_node(mut g, CsNode { id: from_id.clone(), name: caller.clone(), layer: infer_layer_from_path(rel, lang, bsafe.index.is_test_path(rel)), kind: "fn", file_path: rel.clone(), line: ce.line })
+        }
+        let callee_short = short_symbol_name(ce.callee_name)
+        let targets = g.sym_ids_by_short.get_view_str(callee_short) ?? []
+        if targets.is_empty() || targets.len() > 6u64 { continue }
+        let lines = file_texts.get_view_str(rel) ?? []
+        let raw_line = if ce.line >= 1u64 && ce.line <= lines.len() { lines[ce.line - 1u64].trim() } else { ce.callee_name.clone() }
+        let flang = bsafe.index.language_of(rel)
+        let from_is_test = bsafe.index.is_test_path(rel)
+        let callee_low = to_lower_ascii(callee_short)
+        let maybe_io_helper = callee_low.contains("db") || callee_low.contains("query") || callee_low.contains("fetch") || callee_low.contains("save") || callee_low.contains("insert")
+        for tid in targets {
+            if tid == from_id { continue }
+            let tnode = match g.nodes.get_view_str(tid) {
+                .Some(n) => n,
+                .None => continue,
+            }
+            let lk = if from_is_test { "test_reaches" } else { "call" }
+            let want_loop_check = tnode.layer == LAYER_SQL || tnode.layer == LAYER_API_ROUTE || maybe_io_helper
+            let in_loop = if want_loop_check && !lines.is_empty() { is_inside_loop_at(lines.view_of(), ce.line, flang) } else { false }
+            let loop_hint = if in_loop {
+                "potential_n_plus_1: DB/API helper '$callee_short' called inside loop"
+            } else { "" }
+            cs_add_edge(mut g, CsEdge {
+                from_id: from_id.clone(),
+                to_id: tid.clone(),
+                link_kind: lk,
+                line: ce.line,
+                evidence: bsafe.redact.redact(clean_one_line(raw_line, 140u64)),
+                in_loop: !loop_hint.is_empty(),
+                loop_hint,
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
+    }
+    g
+}
+
+priv fn find_cross_trace_seeds(
+    g: CsGraph,
+    view: bsafe.index.MergedIndexView,
+    file_texts: Map<str, Vec<str>>,
+    target: str,
+) -> Vec<str> {
+    let seeds: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let variants = field_variants(target)
+    let low_vars: Vec<str> = [to_lower_ascii(v) for v in variants]
+
+    // 1. Direct symbol name / route / queue / SQL table / SQL column match
+    for v in variants {
+        if g.sym_ids_by_short.get_view_str(short_symbol_name(v)) is .Some(ids) {
+            for id in ids { if seen.insert(id.clone()) { seeds.push(id.clone()) } }
+        }
+        let norm_url = normalize_route_url(v)
+        if norm_url.starts_with("/") {
+            for rurl in g.routes_by_url.keys_view() {
+                if route_paths_match(norm_url, rurl) {
+                    for rid in g.routes_by_url.get_view_str(rurl) ?? [] {
+                        if seen.insert(rid.clone()) { seeds.push(rid.clone()) }
+                    }
+                }
+            }
+        }
+        if g.queue_nodes.get_view_str(v) is .Some(qid) {
+            let qid_s = qid.to_owned()
+            if seen.insert(qid_s.clone()) { seeds.push(qid_s) }
+        }
+    }
+    for lv in low_vars {
+        if g.sql_tables.get_view_str(lv) is .Some(sid) {
+            let sid_s = sid.to_owned()
+            if seen.insert(sid_s.clone()) { seeds.push(sid_s) }
+        }
+        if g.sql_columns.get_view_str(lv) is .Some(tids) {
+            for tid in tids { if seen.insert(tid.clone()) { seeds.push(tid.clone()) } }
+        }
+    }
+
+    // 2. Field/column reference scan across all layers (links UI props, DTOs, services, SQL, queues, tests!)
+    for f in view.files() {
+        let rel = f.rel_path.clone()
+        let lines = match file_texts.get_view_str(rel) {
+            .Some(ls) => ls,
+            .None => continue,
+        }
+        for idx in 0u64..lines.len() {
+            let raw = lines[idx]
+            let hit = for v in variants {
+                if raw.contains(v) && find_ident_pos(raw, v, 0u64).is_some() { break true }
+            } else { false }
+            if !hit { continue }
+            let ln = idx + 1u64
+            let enc = enclosing_bidx_symbol(view, rel, ln)
+            let nid = if enc == "(top-level)" { "file:$rel" } else { "sym:$rel:$enc" }
+            if g.nodes.contains(nid) && seen.insert(nid.clone()) {
+                seeds.push(nid)
+            }
+        }
+    }
+    seeds
+}
+
+priv fn walk_cs_direction(
+    g: CsGraph,
+    seed_ids: Vec<str>,
+    direction: str,
+    max_depth: u64,
+    mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
+    whole_asserts: Vec<WholeOutputAssertionInfo>,
+) -> Vec<TraceHop> {
+    let hops: Vec<TraceHop> = []
+    let visited: Set<str> = Set.new()
+    for s in seed_ids { visited.insert(s.clone()) }
+    let frontier = seed_ids.clone()
+    let is_up = direction == "up"
+
+    let whole_test_keys: Set<str> = Set.new()
+    for wa in whole_asserts { whole_test_keys.insert("${wa.file_path}:${wa.test_name}") }
+
+    for d in 1u64..(max_depth + 1u64) {
+        let next: Vec<str> = []
+        for cur in frontier {
+            let edges = if is_up { g.up.get_view_str(cur) ?? [] } else { g.down.get_view_str(cur) ?? [] }
+            for e in edges {
+                let peer = if is_up { e.from_id.clone() } else { e.to_id.clone() }
+                let from_n = match g.nodes.get_view_str(e.from_id) { .Some(n) => n, .None => continue }
+                let to_n = match g.nodes.get_view_str(e.to_id) { .Some(n) => n, .None => continue }
+                let mocked = mocks_by_test.contains(e.from_id) || mocks_by_test.contains(e.to_id)
+                let whole_out = whole_test_keys.contains("${from_n.file_path}:${from_n.name}")
+                    || whole_test_keys.contains("${to_n.file_path}:${to_n.name}")
+                hops.push(TraceHop {
+                    direction: direction.clone(),
+                    depth: d,
+                    link_kind: e.link_kind.clone(),
+                    from_symbol: from_n.name.clone(),
+                    from_layer: from_n.layer.clone(),
+                    from_path: from_n.file_path.clone(),
+                    from_line: if e.line > 0u64 { e.line } else { from_n.line },
+                    to_symbol: to_n.name.clone(),
+                    to_layer: to_n.layer.clone(),
+                    to_path: to_n.file_path.clone(),
+                    to_line: to_n.line,
+                    evidence: e.evidence.clone(),
+                    in_loop: e.in_loop,
+                    loop_cardinality_hint: e.loop_hint.clone(),
+                    storage_effect: e.storage_effect.clone(),
+                    mocked,
+                    whole_output_assertion: whole_out,
+                })
+                if hops.len() >= 200u64 { return hops }
+                if visited.insert(peer.clone()) {
+                    next.push(peer)
+                }
+            }
+        }
+        if next.is_empty() { break }
+        frontier = move next
+    }
+    hops
+}
+
+/// F46: Bidirectional cross-stack tracer linking UI <-> API routes <-> service <-> SQL <-> queues <-> tests/mocks.
+pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let target = opts.target.trim()
+    if target.is_empty() { fail BrainError.Usage("trace: specify a field, route, table, queue, or symbol to trace") }
+    let dir = to_lower_ascii(opts.direction.trim())
+    if dir.is_empty() { dir = "both" }
+    if dir != "both" && dir != "up" && dir != "down" {
+        fail BrainError.Usage("trace: --direction must be both, up, or down, got '${opts.direction}'")
+    }
+    if opts.depth == 0u64 || opts.depth > 8u64 {
+        fail BrainError.Usage("trace: --depth must be between 1 and 8, got ${opts.depth}")
+    }
+
+    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let file_texts: Map<str, Vec<str>> = Map.new()
+    let storage_all: Vec<StorageEffectInfo> = []
+    let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
+    let whole_asserts: Vec<WholeOutputAssertionInfo> = []
+
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+    let seed_ids = find_cross_trace_seeds(g, loaded.view, file_texts, target)
+
+    let seeds: Vec<TraceSeed> = []
+    let touched_node_ids: Set<str> = Set.new()
+    let layers_set: Set<str> = Set.new()
+    for sid in seed_ids {
+        touched_node_ids.insert(sid.clone())
+        if g.nodes.get_view_str(sid) is .Some(n) {
+            layers_set.insert(n.layer.clone())
+            seeds.push(TraceSeed {
+                name: n.name.clone(),
+                layer: n.layer.clone(),
+                kind: n.kind.clone(),
+                file_path: n.file_path.clone(),
+                line: n.line,
+            })
+        }
+    }
+
+    let up_hops: Vec<TraceHop> = if dir == "up" || dir == "both" {
+        walk_cs_direction(g, seed_ids, "up", opts.depth, mocks_by_test, whole_asserts)
+    } else { [] }
+    let down_hops: Vec<TraceHop> = if dir == "down" || dir == "both" {
+        walk_cs_direction(g, seed_ids, "down", opts.depth, mocks_by_test, whole_asserts)
+    } else { [] }
+
+    let combined: Vec<TraceHop> = []
+    let loop_hazards: Vec<LoopHazard> = []
+    let touched_files: Set<str> = Set.new()
+    for s in seeds { touched_files.insert(s.file_path.clone()) }
+    for h in up_hops {
+        layers_set.insert(h.from_layer.clone())
+        layers_set.insert(h.to_layer.clone())
+        touched_files.insert(h.from_path.clone())
+        touched_files.insert(h.to_path.clone())
+        if h.in_loop {
+            loop_hazards.push(LoopHazard { symbol: h.from_symbol.clone(), file_path: h.from_path.clone(), line: h.from_line, operation: h.to_symbol.clone(), hint: h.loop_cardinality_hint.clone(), evidence: h.evidence.clone() })
+        }
+        combined.push(h.clone())
+    }
+    for h in down_hops {
+        layers_set.insert(h.from_layer.clone())
+        layers_set.insert(h.to_layer.clone())
+        touched_files.insert(h.from_path.clone())
+        touched_files.insert(h.to_path.clone())
+        if h.in_loop {
+            loop_hazards.push(LoopHazard { symbol: h.from_symbol.clone(), file_path: h.from_path.clone(), line: h.from_line, operation: h.to_symbol.clone(), hint: h.loop_cardinality_hint.clone(), evidence: h.evidence.clone() })
+        }
+        combined.push(h.clone())
+    }
+
+    // Filter storage effects, mocks, reaching tests, and whole-output assertions to the traced graph
+    let storage_out: Vec<StorageEffectInfo> = []
+    for se in storage_all {
+        if touched_files.contains(se.file_path) {
+            storage_out.push(se.clone())
+        }
+    }
+
+    let test_nodes: Vec<CsNode> = []
+    let seen_tests: Set<str> = Set.new()
+    for sid in seed_ids {
+        if g.nodes.get_view_str(sid) is .Some(n) && n.layer == LAYER_TEST && seen_tests.insert(n.id.clone()) {
+            test_nodes.push(CsNode { id: n.id.clone(), name: n.name.clone(), layer: n.layer.clone(), kind: n.kind.clone(), file_path: n.file_path.clone(), line: n.line })
+        }
+    }
+    for h in combined {
+        if h.from_layer == LAYER_TEST {
+            let tid = "sym:${h.from_path}:${h.from_symbol}"
+            if seen_tests.insert(tid.clone()) {
+                test_nodes.push(CsNode { id: tid, name: h.from_symbol.clone(), layer: LAYER_TEST, kind: "test", file_path: h.from_path.clone(), line: h.from_line })
+            }
+        }
+        if h.to_layer == LAYER_TEST {
+            let tid = "sym:${h.to_path}:${h.to_symbol}"
+            if seen_tests.insert(tid.clone()) {
+                test_nodes.push(CsNode { id: tid, name: h.to_symbol.clone(), layer: LAYER_TEST, kind: "test", file_path: h.to_path.clone(), line: h.to_line })
+            }
+        }
+    }
+
+    let reaching_tests: Vec<TestReachInfo> = []
+    let mocked_boundaries: Vec<MockBoundaryInfo> = []
+    let whole_out_list: Vec<WholeOutputAssertionInfo> = []
+
+    for tn in test_nodes {
+        let mb_names: Vec<str> = []
+        if mocks_by_test.get_view_str(tn.id) is .Some(mlist) {
+            for m in mlist {
+                mb_names.push(m.mocked_target.clone())
+                mocked_boundaries.push(m.clone())
+            }
+        }
+        let has_whole = false
+        for wa in whole_asserts {
+            if wa.file_path == tn.file_path && (wa.test_name == tn.name || tn.name == tn.file_path) {
+                has_whole = true
+                whole_out_list.push(wa.clone())
+            }
+        }
+        let commits: Vec<str> = []
+        if !opts.db_path.is_empty() && (std.sys.Fs.exists(opts.db_path) ?? false) {
+            if (try open_db_ro(opts.db_path)) is .Ok(db) {
+                let repo_name = resolve_repo_identity(loaded.repo_root).0
+                if (try file_history(mut db, repo_name, tn.file_path, 3u64)) is .Ok(hist) {
+                    for fc in hist { commits.push("${fc.sha} ${fc.title}") }
+                }
+                db.close()
+            }
+        }
+        reaching_tests.push(TestReachInfo {
+            test_name: tn.name.clone(),
+            file_path: tn.file_path.clone(),
+            line: tn.line,
+            mocked_boundaries: mb_names,
+            whole_output_assertion: has_whole,
+            recent_commits: commits,
+        })
+    }
+
+    let layers_touched: Vec<str> = []
+    for want_layer in [LAYER_UI, LAYER_API_ROUTE, LAYER_SERVICE, LAYER_SQL, LAYER_QUEUE, LAYER_TEST] {
+        if layers_set.contains(want_layer) { layers_touched.push(want_layer.clone()) }
+    }
+
+    CrossTraceReport {
+        target: target.clone(),
+        direction: dir,
+        depth: opts.depth,
+        layers_touched,
+        seeds,
+        upstream_hops: up_hops,
+        downstream_hops: down_hops,
+        hops: combined,
+        loop_hazards,
+        storage_effects: storage_out,
+        reaching_tests,
+        mocked_boundaries,
+        whole_output_assertions: whole_out_list,
+        index_source: loaded.source,
+        latency_ms: round_ms_f64(std.perf.now_ns() - t0),
+    }
+}
+
+// ============================================================================
+// V10: Changed-Symbol Impact (`bbrain impact --base <ref>`)
+// ============================================================================
+
+priv fn cmp_impacted_surface(a: ImpactedSurface, b: ImpactedSurface) -> std.Ordering {
+    if a.depth != b.depth { return a.depth.cmp(b.depth) }
+    let c = std.text.cmp(a.layer, b.layer)
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.file_path, b.file_path)
+    if c != .Equal { return c }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    std.text.cmp(a.name, b.name)
+}
+
+/// V10: Maps changed files/symbols since `--base <ref>` (or dirty worktree) to impacted callers,
+/// cross-stack UI/API/SQL/queue surfaces, and reaching tests — powered by `bsafe.index` + V14 cursors.
+pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    if opts.limit == 0u64 || opts.limit > 500u64 {
+        fail BrainError.Usage("impact: --limit must be between 1 and 500, got ${opts.limit}")
+    }
+    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let base_trimmed = opts.base_ref.trim()
+    let resolved_base = if !base_trimmed.is_empty() {
+        resolve_explicit_base_ref(loaded.repo_root, base_trimmed)?.0
+    } else {
+        (git_text(["git", "-C", loaded.repo_root.clone(), "rev-parse", "HEAD"]) ?? "").trim()
+    }
+    let base_label = if !base_trimmed.is_empty() { "$base_trimmed (${truncate_utf8(resolved_base, 12u64)})" } else { "HEAD (${truncate_utf8(resolved_base, 12u64)})" }
+
+    let scope = bsafe.handle.scope_hash(["bbrain.impact", base_trimmed.clone(), resolved_base.clone()])
+    let tree_fp = compute_live_tree_fingerprint(loaded.repo_root, loaded.view)
+
+    let offset: u64 = 0u64
+    let page_limit = opts.limit
+    if !opts.cursor.trim().is_empty() {
+        match bsafe.handle.decode_and_revalidate_cursor(opts.cursor.trim(), scope, tree_fp) {
+            .Ok(tok) => {
+                offset = tok.offset
+                if opts.limit == 50u64 && tok.limit > 0u64 { page_limit = tok.limit }
+            }
+            .Err(err) => {
+                let tag = match err {
+                    .StaleTree => "StaleTree",
+                    .ScopeMismatch => "ScopeMismatch",
+                    .UnsupportedVersion => "UnsupportedVersion",
+                    .Malformed => "Malformed",
+                }
+                fail BrainError.Usage("impact: invalid cursor ($tag): ${err.message()}")
+            }
+        }
+    }
+
+    let diff_text = if !resolved_base.is_empty() {
+        git_text(["git", "-C", loaded.repo_root.clone(), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", resolved_base.clone(), "--"]) ?? ""
+    } else { "" }
+    let hunks = parse_hunks(diff_text)
+    for uf in (git_text(["git", "-C", loaded.repo_root.clone(), "ls-files", "--others", "--exclude-standard", "-z"]) ?? "").split("\x00") {
+        if !uf.is_empty() && bsafe.index.is_indexable(uf) && !bidx_is_internal_artifact(uf, loaded.repo_root, opts.db_path) {
+            hunks.push((uf.clone(), 1u64, std.u64.MAX))
+        }
+    }
+
+    let changed_files: Vec<str> = []
+    let changed_file_set: Set<str> = Set.new()
+    let changed_syms: Vec<ChangedSymbolInfo> = []
+    let seen_changed_sym: Set<str> = Set.new()
+
+    for (rel, first, last) in hunks {
+        if !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, loaded.repo_root, opts.db_path) { continue }
+        if changed_file_set.insert(rel.clone()) { changed_files.push(rel.clone()) }
+        let syms = loaded.view.file_symbols(rel)
+        let lang = bsafe.index.language_of(rel)
+        for s in syms {
+            if s.start_line > last || s.end_line < first { continue }
+            let key = "$rel:${s.qualified_name}"
+            if !seen_changed_sym.insert(key) { continue }
+            changed_syms.push(ChangedSymbolInfo {
+                symbol: s.qualified_name.clone(),
+                kind: index_symbol_kind_name(s.kind),
+                layer: infer_layer_from_path(rel, lang, s.is_test),
+                file_path: rel.clone(),
+                line: s.start_line,
+                tested: s.is_test,
+            })
+        }
+    }
+    changed_files.sort()
+
+    // Build cross-stack graph once and walk upstream & downstream from every changed symbol/file!
+    let file_texts: Map<str, Vec<str>> = Map.new()
+    let storage_all: Vec<StorageEffectInfo> = []
+    let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
+    let whole_asserts: Vec<WholeOutputAssertionInfo> = []
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+
+    let seed_ids: Vec<str> = []
+    for cs in changed_syms {
+        let sid = "sym:${cs.file_path}:${cs.symbol}"
+        if g.nodes.contains(sid) && !seed_ids.contains(sid) { seed_ids.push(sid) }
+    }
+    for rel in changed_files {
+        let fid = "file:$rel"
+        if g.nodes.contains(fid) && !seed_ids.contains(fid) { seed_ids.push(fid) }
+        // Include any SQL table/route defined in changed files
+        for nid in g.nodes.keys_view() {
+            if g.nodes.get_view_str(nid) is .Some(n) && n.file_path == rel && !seed_ids.contains(nid) {
+                seed_ids.push(nid.clone())
+            }
+        }
+    }
+
+    let up_hops = walk_cs_direction(g, seed_ids, "up", 4u64, mocks_by_test, whole_asserts)
+    let down_hops = walk_cs_direction(g, seed_ids, "down", 4u64, mocks_by_test, whole_asserts)
+
+    let all_impacted: Vec<ImpactedSurface> = []
+    let seen_imp: Set<str> = Set.new()
+    let reaching_tests: Vec<ImpactedSurface> = []
+    let cross_stack_surfaces: Vec<ImpactedSurface> = []
+
+    for h in up_hops {
+        let key = "up:${h.from_path}:${h.from_symbol}:${h.from_line}"
+        if !seen_imp.insert(key) { continue }
+        let surf = ImpactedSurface {
+            name: h.from_symbol.clone(),
+            layer: h.from_layer.clone(),
+            relation: "caller(${h.link_kind})",
+            file_path: h.from_path.clone(),
+            line: h.from_line,
+            depth: h.depth,
+            via: h.to_symbol.clone(),
+            is_test: h.from_layer == LAYER_TEST,
+            evidence: h.evidence.clone(),
+        }
+        if surf.is_test { reaching_tests.push(surf.clone()) }
+        if surf.layer == LAYER_UI || surf.layer == LAYER_API_ROUTE || surf.layer == LAYER_SQL || surf.layer == LAYER_QUEUE {
+            cross_stack_surfaces.push(surf.clone())
+        }
+        all_impacted.push(move surf)
+    }
+    for h in down_hops {
+        let key = "down:${h.to_path}:${h.to_symbol}:${h.to_line}"
+        if !seen_imp.insert(key) { continue }
+        let surf = ImpactedSurface {
+            name: h.to_symbol.clone(),
+            layer: h.to_layer.clone(),
+            relation: "downstream(${h.link_kind})",
+            file_path: h.to_path.clone(),
+            line: h.to_line,
+            depth: h.depth,
+            via: h.from_symbol.clone(),
+            is_test: h.to_layer == LAYER_TEST,
+            evidence: h.evidence.clone(),
+        }
+        if surf.is_test { reaching_tests.push(surf.clone()) }
+        if surf.layer == LAYER_UI || surf.layer == LAYER_API_ROUTE || surf.layer == LAYER_SQL || surf.layer == LAYER_QUEUE {
+            cross_stack_surfaces.push(surf.clone())
+        }
+        all_impacted.push(move surf)
+    }
+
+    // Mark changed symbols reached by any test
+    let untested: Vec<str> = []
+    for idx in 0u64..changed_syms.len() {
+        if changed_syms[idx].tested { continue }
+        let sid = "sym:${changed_syms[idx].file_path}:${changed_syms[idx].symbol}"
+        let per_up = walk_cs_direction(g, [sid], "up", 4u64, mocks_by_test, whole_asserts)
+        let reached = for h in per_up { if h.from_layer == LAYER_TEST { break true } } else { false }
+        if reached {
+            changed_syms[idx].tested = true
+        } else {
+            untested.push("${changed_syms[idx].symbol} (${changed_syms[idx].file_path}:${changed_syms[idx].line})")
+        }
+    }
+
+    all_impacted.sort_by(cmp_impacted_surface)
+    let total = all_impacted.len()
+    let start = std.num.min(offset, total)
+    let end = std.num.min(start + page_limit, total)
+    let page = all_impacted.slice(start, end)
+    let returned = page.len()
+    let truncated = end < total
+    let next_cursor: Option<str> = if truncated {
+        let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end, page_limit, if base_trimmed.is_empty() { "HEAD" } else { base_trimmed })
+        .Some(bsafe.handle.encode_cursor(tok))
+    } else {
+        .None
+    }
+
+    ImpactReport {
+        base_ref: base_label,
+        changed_files,
+        changed_symbols: changed_syms,
+        untested_symbols: untested,
+        impacted: page,
+        reaching_tests,
+        cross_stack_surfaces,
+        returned,
+        total,
+        offset: start,
+        limit: page_limit,
+        truncated,
+        next_cursor,
+        tree_fingerprint: tree_fp,
+        index_source: loaded.source,
+        latency_ms: round_ms_f64(std.perf.now_ns() - t0),
+    }
+}
+
+pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
+    let layers = if rep.layers_touched.is_empty() { "(none)" } else { std.text.join(rep.layers_touched, " -> ") }
+    let lines: Vec<str> = [
+        "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source})",
+    ]
+    if !rep.seeds.is_empty() {
+        lines.push("SEEDS (${rep.seeds.len()})")
+        for s in rep.seeds {
+            lines.push("  - [${s.layer}/${s.kind}] ${s.name} ${s.file_path}:${s.line}")
+        }
+    }
+    if !rep.upstream_hops.is_empty() {
+        lines.push("UPSTREAM (${rep.upstream_hops.len()})")
+        for h in rep.upstream_hops {
+            let extra = if h.in_loop { " [LOOP: ${h.loop_cardinality_hint}]" } else { "" }
+            lines.push("  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra")
+        }
+    }
+    if !rep.downstream_hops.is_empty() {
+        lines.push("DOWNSTREAM (${rep.downstream_hops.len()})")
+        for h in rep.downstream_hops {
+            let extra = if h.in_loop { " [LOOP: ${h.loop_cardinality_hint}]" } else if !h.storage_effect.is_empty() { " [sql:${h.storage_effect}]" } else { "" }
+            lines.push("  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra")
+        }
+    }
+    if !rep.loop_hazards.is_empty() {
+        lines.push("LOOP HAZARDS (${rep.loop_hazards.len()})")
+        for lh in rep.loop_hazards {
+            lines.push("  - ${lh.symbol} ${lh.file_path}:${lh.line} — ${lh.hint}")
+        }
+    }
+    if !rep.storage_effects.is_empty() {
+        lines.push("STORAGE EFFECTS (${rep.storage_effects.len()})")
+        for se in rep.storage_effects {
+            lines.push("  - [${se.effect}] ${se.table_or_target} in ${se.symbol} ${se.file_path}:${se.line}")
+        }
+    }
+    if !rep.reaching_tests.is_empty() {
+        lines.push("REACHING TESTS (${rep.reaching_tests.len()})")
+        for rt in rep.reaching_tests {
+            let flags = ""
+            if !rt.mocked_boundaries.is_empty() { flags.push(" [mocks: ${std.text.join(rt.mocked_boundaries, ", ")}]") }
+            if rt.whole_output_assertion { flags.push(" [whole-output-assertion]") }
+            lines.push("  - ${rt.test_name} ${rt.file_path}:${rt.line}$flags")
+        }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn format_impact_text(rep: ImpactReport) -> str {
+    let lines: Vec<str> = [
+        "IMPACT since ${rep.base_ref} (changed_files=${rep.changed_files.len()}, changed_symbols=${rep.changed_symbols.len()}, impacted=${rep.returned}/${rep.total}, ${rep.latency_ms} ms, source=${rep.index_source})",
+    ]
+    if !rep.changed_symbols.is_empty() {
+        lines.push("CHANGED SYMBOLS")
+        for cs in rep.changed_symbols {
+            let t = if cs.tested { "tested" } else { "untested" }
+            lines.push("  - [${cs.layer}/${t}] ${cs.symbol} ${cs.file_path}:${cs.line}")
+        }
+    }
+    if !rep.impacted.is_empty() {
+        lines.push("IMPACTED (${rep.returned} of ${rep.total})")
+        for s in rep.impacted {
+            lines.push("  - d=${s.depth} [${s.layer}/${s.relation}] ${s.name} ${s.file_path}:${s.line} (via ${s.via})")
+        }
+    }
+    if rep.next_cursor is .Some(cur) {
+        lines.push("NEXT_CURSOR $cur")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

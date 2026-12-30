@@ -50,7 +50,11 @@ fn mcp_tools_list_payload() -> str {
     let query = r#"{"name":"bbrain_query","description":"Lock-free offline search over code symbols, todos/specs (--todos-dir), commits and vetoes. Returns provenance (index_sources, head_rev, index_age_ms, lock_state) and proof-backed verdicts (VERIFIED_PRESENT, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic_dispatch_caveat.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Feature or question"},"have":{"type":"array","items":{"type":"string"},"description":"Existing capabilities"},"want":{"type":"array","items":{"type":"string"},"description":"Requested capabilities, also without query"},"todos_dirs":{"type":"array","items":{"type":"string"},"description":"Optional external todo/spec directories to include when auto-indexing"},"max_results":{"type":"integer","default":5},"#
     let dupes = r#"{"name":"bbrain_dupes","description":"Check for duplicate todos/commits/symbols with proof-backed verdicts (VERIFIED_PRESENT requires concrete symbol + reaching test; PARTIAL_OR_UNPROVEN flags dynamic-dispatch uncertainty; CONTRADICTORY; NOT_FOUND).","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"exclude":{"type":"array","items":{"type":"string"},"description":"Todo IDs to leave out"},"todos_dirs":{"type":"array","items":{"type":"string"},"description":"Optional external todo/spec directories to include when auto-indexing"},"max_results":{"type":"integer","default":3},"#
     let brief = r#"{"name":"bbrain_investigate","description":"One brief instead of many searches. investigate: code, language-scoped callers, failures, tests and docs. impact: language-scoped callers and tests. trace: language-scoped call tree. verify: proof tier against optional base ref.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["investigate","impact","trace","verify"]},"target":{"type":"string","description":"Ticket, topic or symbol"},"exceptions":{"type":"boolean","description":"trace: who handles its failures"},"diff":{"type":"boolean","description":"verify: compare with working tree against base ref"},"cross_language":{"type":"boolean","default":false,"description":"Allow cross-language call-graph edges (default: language-scoped)"},"format":{"type":"string","enum":["text","json"],"default":"text"},"#
-    "{\"tools\":[$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}}]}"
+    let callers = r#"{"name":"bbrain_callers","description":"Complete paginated callers with V14 opaque read-revalidated cursors and explicit edge evidence (direct, method, wrapper_as_value, string_dispatch, fixture, exception, cleanup, writer, reader, subprocess) powered by V06 bsafe.index.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to find callers for"},"lang":{"type":"string","description":"Optional language filter"},"path":{"type":"string","description":"Optional path prefix or glob filter"},"depth":{"type":"integer","default":1,"description":"Transitive caller depth (1..5)"},"limit":{"type":"integer","default":50,"description":"Page size (1..500)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
+    let trace = r#"{"name":"bbrain_trace","description":"Bidirectional cross-stack tracer linking Vue/TS UI <-> API routes <-> Python/TS/Blood services <-> SQL/migrations <-> queues <-> tests/mocks with loop cardinality hints and storage effects.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Field, column, route, queue, or symbol to trace"},"direction":{"type":"string","enum":["both","up","down"],"default":"both"},"depth":{"type":"integer","default":4,"description":"Traversal depth (1..8)"},"#
+    let impact = r#"{"name":"bbrain_impact","description":"V10 changed-symbol cross-stack impact since base ref (or dirty worktree), returning impacted callers, UI/API/SQL/queue surfaces, reaching tests, and V14 pagination cursors.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","default":50,"description":"Page size (1..500)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
+    let can_del = r#"{"name":"bbrain_can_delete","description":"Safe deletion analysis reporting SAFE_TO_DELETE, HAS_CALLERS, DYNAMIC_DISPATCH_RISK, or TEST_ONLY_REFS with production callers, test-only refs, dynamic dispatch hits, and export visibility.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to evaluate for deletion"},"#
+    "{\"tools\":[$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}},$callers$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$trace$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"target\"]}},$impact$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$can_del$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}}]}"
 }
 
 /// Resolve `(db_path, auto_index_repo, explicit_db)` for one MCP tool call.
@@ -88,6 +92,65 @@ priv fn resolve_mcp_call_db(
     (default_db_path(cwd_root, home_dir), cwd_root, false, "")
 }
 
+priv fn mcp_exec_v200_tool(
+    tool_name: str,
+    args_c: std.json.Cursor,
+    db_path: str,
+    repo_root: str,
+    format: str,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let effective_repo = if !repo_root.is_empty() { repo_root.clone() } else { git_root(".") }
+    if tool_name == "bbrain_callers" {
+        let sym = (args_c.str_or("symbol", "") ?? "").trim()
+        if sym.is_empty() { return ("{\"error\":\"bbrain_callers requires symbol\"}", true) }
+        return match try run_callers(CallersOptions {
+            repo: effective_repo,
+            db_path: db_path.clone(),
+            symbol: sym,
+            lang_filter: (args_c.str_or("lang", "") ?? "").trim(),
+            path_filter: (args_c.str_or("path", "") ?? "").trim(),
+            depth: args_c.u64_or("depth", 1u64) ?? 1u64,
+            limit: args_c.u64_or("limit", 50u64) ?? 50u64,
+            cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+        }) {
+            .Ok(rep) => (if format == "text" { format_callers_text(rep) } else { std.json.encode<CallersReport>(rep) }, false),
+            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        }
+    }
+    if tool_name == "bbrain_can_delete" {
+        let sym = (args_c.str_or("symbol", "") ?? "").trim()
+        if sym.is_empty() { return ("{\"error\":\"bbrain_can_delete requires symbol\"}", true) }
+        return match try run_can_delete(effective_repo, db_path, sym) {
+            .Ok(rep) => (if format == "text" { format_can_delete_text(rep) } else { std.json.encode<CanDeleteReport>(rep) }, false),
+            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        }
+    }
+    if tool_name == "bbrain_trace" {
+        let tgt = (args_c.str_or("target", "") ?? "").trim()
+        if tgt.is_empty() { return ("{\"error\":\"bbrain_trace requires target\"}", true) }
+        return match try run_cross_trace(CrossTraceOptions {
+            repo: effective_repo,
+            db_path: db_path.clone(),
+            target: tgt,
+            direction: (args_c.str_or("direction", "both") ?? "both").trim(),
+            depth: args_c.u64_or("depth", 4u64) ?? 4u64,
+        }) {
+            .Ok(rep) => (if format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false),
+            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        }
+    }
+    match try run_changed_impact(ImpactOptions {
+        repo: effective_repo,
+        db_path: db_path.clone(),
+        base_ref: (args_c.str_or("base", "") ?? "").trim(),
+        limit: args_c.u64_or("limit", 50u64) ?? 50u64,
+        cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+    }) {
+        .Ok(rep) => (if format == "text" { format_impact_text(rep) } else { std.json.encode<ImpactReport>(rep) }, false),
+        .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+    }
+}
+
 /// Handle one JSON-RPC 2.0 MCP message with an optional `home_dir` for `~/` expansion and the Unix time
 /// `now_s` for the index age (0: unknown).
 /// Returns `.None` for notifications (requests without `"id"`).
@@ -104,6 +167,7 @@ pub fn handle_mcp_request_with_home(
         { _db, _repo, _todos => (false, 0.0) },
         { _root, _base => WorkDiff { problem: "Git is not available in this mode" } },
         { _db, _repo, base => if base.is_empty() { "" } else { "--base '$base' requires Git process access" } },
+        { tool, _args, _db, _repo, _fmt => ("{\"error\":\"$tool requires process access\"}", true) },
     )
 }
 
@@ -121,6 +185,7 @@ pub fn handle_mcp_request_auto(
         { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
+        { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, db, repo, fmt) },
     )
 }
 
@@ -191,6 +256,7 @@ priv fn handle_tracked_ex(
     try_auto_index: (str, str, Vec<str>) -> (bool, f64),
     read_diff: (str, str) -> WorkDiff,
     validate_base: (str, str, str) -> str,
+    exec_v200: (str, std.json.Cursor, str, str, str) -> (str, bool),
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -252,6 +318,10 @@ priv fn handle_tracked_ex(
             "bbrain_dupes" => "mcp-dupes",
             "bbrain_index" => "mcp-index",
             "bbrain_investigate" => "mcp-investigate",
+            "bbrain_callers" => "mcp-callers",
+            "bbrain_trace" => "mcp-trace",
+            "bbrain_impact" => "mcp-impact",
+            "bbrain_can_delete" => "mcp-can-delete",
             _ => "mcp-unknown",
         }
         if disabled {
@@ -266,6 +336,21 @@ priv fn handle_tracked_ex(
         let args_c = match try params_c.opt_field("arguments") {
             .Ok(.Some(a)) => a,
             _ => std.json.Cursor.new("{}"),
+        }
+
+        if tool_name == "bbrain_callers" || tool_name == "bbrain_trace" || tool_name == "bbrain_impact" || tool_name == "bbrain_can_delete" {
+            let (db_path, auto_repo, _, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
+            if !db_err.is_empty() {
+                let msg = json_quote_str(db_err)
+                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+            }
+            let format = args_c.str_or("format", "json") ?? "json"
+            if format != "json" && format != "text" {
+                return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
+            }
+            let (payload, is_err) = exec_v200(tool_name, args_c, db_path, auto_repo, format)
+            if !is_err { info.code = 0 }
+            return .Some(mcp_tool_text_result(id_raw, payload, is_err))
         }
 
         if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" || tool_name == "bbrain_investigate" {
@@ -640,6 +725,7 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                             { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
                             { root, base => read_work_diff(root, base) },
                             { db, repo, base => mcp_validate_base_ref(db, repo, base) },
+                            { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, db, repo, fmt) },
                         ) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)

@@ -13,8 +13,12 @@ Inside a Git or Blood repository no setup or flag is needed:
 bbrain query "http retry with backoff"                 # auto-indexes on first query, lock-free warm reads
 bbrain query --no-refresh "http retry with backoff"    # instant read-only snapshot (<50 ms)
 bbrain dupes "Add HTTP retry with backoff"             # proof-backed verdict (not blind ALREADY_BUILT)
+bbrain callers parse_header --depth 2 --limit 25 --json # complete paginated callers + V14 cursor + edge evidence
+bbrain can-delete legacy_helper --json                 # safe deletion verdict (production, test-only, dynamic risk)
+bbrain trace discount_cents --direction both --json    # bidirectional cross-stack UI <-> API <-> service <-> SQL <-> queue <-> test trace
+bbrain impact --base main --json                       # V10 changed-symbol cross-stack impact + reaching tests
 bbrain investigate "retry backoff"                     # one brief: code, language-scoped callers, failures, tests, docs, gaps
-bbrain trace parse_header --exceptions                 # language-scoped call tree (add --cross-language to cross languages)
+bbrain trace parse_header --exceptions                 # language-scoped call tree + failure paths
 bbrain verify T42 --diff --base main                   # explicit --base REF (alias: `bbrain check`)
 bbrain web                                             # the same as a page on 127.0.0.1
 bbrain status                                          # read-only index summary, provenance, staleness & counts
@@ -25,13 +29,19 @@ The default index lives at `~/.cache/bbrain/REPO-HASH.db`. Linked worktrees shar
 
 On the first `query` or `dupes`, bbrain builds a missing or incomplete index and reports `auto_indexed` and `auto_index_ms` (`lock_state: "refreshed"`). Pass `--no-refresh` for a guaranteed instant read-only snapshot (`lock_state: "snapshot"`, reporting `head_rev`, `index_age_ms`, `dirty_files_present`, `index_sources`, and `omissions`), or `--no-auto-index` to get exit 2 and a build command instead. Readers retry transient contention with jittered sleeps and never block on concurrent WAL writers.
 
-**Upgrading to 1.8.0** Lock-free warm reads with shared immutable blob caches and per-worktree overlays work in place on schema 6 indexes. JSON answers now include proof-backed verdicts (`verdict`, `verdict_evidence`, `dynamic_dispatch_caveat`) and provenance (`index_sources`, `omissions`, `omitted`, `head_rev`, `index_age_ms`, `lock_state`, `dirty_files_present`, `coverage`). `trace` / `impact` / `investigate` scope callers to the symbol's language family by default (pass `--cross-language` to opt in). External `--todos-dir` cards support YAML frontmatter (`id`, `title`, `status`, `tags`, `supersedes`) and preserve `open`, `doing`, `done`, `superseded`, `dropped`, and `missing` statuses.
+**Upgrading to 2.0.0** `bbrain 2.0.0` syncs the V06 shared Pure-Blood codebase index (`bsafe.index` committed `snapshot.bidx` + per-worktree `wt-<hash>.overlay.bidx` under `<git-common-dir>/blood-index/v1/`, or beside `--db` outside Git) on every `index` / `refresh` so `bbrain`, `bcode`, `bedit`, `bsynth`, `blint`, and `btest` share the exact same sub-50 ms lock-free snapshot while keeping linked worktree edits isolated. New commands: `bbrain callers` (F43 complete paginated callers with V14 read-revalidated `bsafe.handle` cursors and explicit edge evidence: `direct`, `method`, `wrapper_as_value`, `string_dispatch`, `fixture`, `exception`, `cleanup`, `writer`, `reader`, `subprocess`), `bbrain can-delete` (`SAFE_TO_DELETE` / `HAS_CALLERS` / `DYNAMIC_DISPATCH_RISK` / `TEST_ONLY_REFS`), bidirectional cross-stack `bbrain trace` (F46 linking Vue/TS UI ↔ API routes ↔ Python/TS/Blood services ↔ SQL/migrations ↔ queues ↔ mocks/tests with loop cardinality hints, storage effects, and whole-output assertions), and `bbrain impact --base <ref>` (V10 changed-symbol impact).
 
 ### MCP
 
-Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale unless `"no_refresh": true` is passed. Explicit database paths stay under your control. All three tools support `repo_filter` (suggesting a known name on typo), `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
+Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale unless `"no_refresh": true` is passed. Explicit database paths stay under your control. Tools support `repo_filter`, `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
 
-`bbrain_query` accepts `query`, `have`, `want`, `todos_dirs`, `no_refresh`, `base`, and `max_results`. `bbrain_dupes` requires `title` and accepts `exclude`, `todos_dirs`, `no_refresh`, `base`, and `max_results`. `bbrain_investigate` takes `target` and `action` (`investigate`, `impact`, `trace` with `exceptions`, or `verify` with `diff`/`base`), plus optional `cross_language` (default `false`) and `no_refresh`.
+- `bbrain_query`: `query`, `have`, `want`, `todos_dirs`, `no_refresh`, `base`, `max_results`.
+- `bbrain_dupes`: `title` (required), `exclude`, `todos_dirs`, `no_refresh`, `base`, `max_results`.
+- `bbrain_investigate`: `action` (`investigate`, `impact`, `trace`, `verify`), `target`, `exceptions`, `diff`, `base`, `cross_language`, `no_refresh`.
+- `bbrain_callers`: `symbol` (required), `lang`, `path`, `depth` (1–5), `limit` (1–500), `cursor` (`bcur_v1_...`).
+- `bbrain_can_delete`: `symbol` (required).
+- `bbrain_trace`: `target` (required), `direction` (`both`, `up`, `down`), `depth` (1–8).
+- `bbrain_impact`: `base`, `limit` (1–500), `cursor` (`bcur_v1_...`).
 
 ### Proof-backed verdicts & dynamic-dispatch caveat
 
