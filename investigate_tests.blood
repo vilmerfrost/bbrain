@@ -1,0 +1,42 @@
+namespace bbrain
+
+/// Builds the graph from texts that are already in memory.
+fn graph_of(files: Vec<(SourceFile, str)>) -> CodeGraph {
+    let g = empty_graph()
+    let uses: Vec<RawUse> = []
+    for (src, text) in files { add_file(mut g, mut uses, src, text, "") }
+    link_uses(mut g, uses)
+    g
+}
+
+fn fixture_source(path: str) -> SourceFile { SourceFile { repo_name: "demo", rel_path: path.clone(), source_path: path.clone() } }
+
+test "masking keeps positions and code inside interpolations" {
+    let text = "let a = \"x $${call_me(1)} y\" // hidden()\nlet b = r#\"fake(\"q\")\"#\nlet c = '\\''; real()\n"
+    let m = mask_code(text, .Blood)
+    assert m.len() == text.len() && m.lines().len() == text.lines().len()
+    assert m.contains("call_me(1)") && m.contains("real()")
+    assert !m.contains("hidden") && !m.contains("fake")
+    let py = mask_code("def f():\n    '''doc g()'''\n    return h('g()')  # g()\n", .Python)
+    assert !py.contains("g()") && py.contains("return h(")
+    assert mask_code("fn f<'a>(x: &'a str) { g(x) }", .Rust).contains("g(x)")
+}
+
+test "the graph follows calls through bodies, tests and interpolations" {
+    let lib = "namespace demo\npub fn load(p: str) -> str needs { std.sys.Fs } fails { Bad } {\n    if p.is_empty() { fail Bad {} }\n    parse(read(p)?)\n}\nfn parse(s: str) -> str {\n    \"$${trim_all(s)}\"\n}\nfn trim_all(s: str) -> str { s.trim() }\nfn unused() {}\ntest \"loads\" {\n    assert load(\"x\") == \"\"\n}\n"
+    let py = "import lib\n\ndef outer(\n    a,\n):\n    try:\n        return inner(a)\n    except ValueError:\n        return None\n\ndef inner(a):\n    raise ValueError(a)\n"
+    let g = graph_of([(fixture_source("lib.blood"), lib), (fixture_source("app.py"), py)])
+    let trim_all = find_definitions(g, "trim_all")[0]
+    let up = walk_graph(g, [trim_all], true, 5, 20)
+    let names: Vec<str> = []
+    for r in up { names.push(g.syms[r.sym].name.clone()) }
+    assert names == ["parse", "load", "test \"loads\""]
+    assert g.syms[up[2].sym].is_test && up[2].depth == 3
+    let load = g.syms[find_definitions(g, "load()")[0]]
+    assert load.line == 2 && load.end == 5 && load.is_public
+    let kinds: Vec<str> = []
+    for f in g.failures { kinds.push("${g.syms[f.sym].name}:${f.kind}") }
+    assert kinds == ["load:raise", "load:propagate", "outer:handle", "inner:raise"]
+    let outer = find_definitions(g, "outer")[0]
+    assert g.syms[outer].end == 9 && g.calls[outer].len() == 1 && g.callers[find_definitions(g, "unused")[0]].is_empty()
+}

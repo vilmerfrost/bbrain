@@ -264,6 +264,7 @@ struct CorpusStats {
     has_v3: bool,
     has_v4: bool,
     has_v5: bool,
+    has_v6: bool,
     repo_bounds: str,
     indexed_at_s: u64,
     specs_count: u64,
@@ -289,6 +290,7 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
     let has_v3 = false
     let has_v4 = false
     let has_v5 = false
+    let has_v6 = false
     let repo_bounds = ""
     let indexed_at_s: u64 = 0u64
     let specs_count: u64 = 0u64
@@ -310,7 +312,8 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
         } else if k == "count_specs" {
             specs_count = std.num.parse_u64(val) ?? 0u64
         } else if k == "schema_version" {
-            if val == "5" {
+            if val == "6" || val == "5" {
+                has_v6 = val == "6"
                 has_v3 = true
                 has_v4 = true
                 has_v5 = true
@@ -323,11 +326,11 @@ fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs
         }
     }
     if avg_dl < 1.0 { avg_dl = 1.0 }
-    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, repo_bounds, indexed_at_s, specs_count }
+    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, has_v6, repo_bounds, indexed_at_s, specs_count }
 }
 
 /// Names of the repositories in the index, for `--repo-filter`.
-fn indexed_repos(db_path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn indexed_repos(db_path: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db_ro(db_path)?
     defer db.close()
     let names: Vec<str> = []
@@ -384,7 +387,7 @@ fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool n
     false
 }
 
-pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Fs } fails { BrainError } {
+pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(db_path) {
         .Ok(d) => d,
@@ -1354,20 +1357,39 @@ fn cmp_f64_desc(a: f64, b: f64) -> std.Ordering {
     }
 }
 
+/// How the posting index of this file can be read. A read-only query never migrates, so an index of an older
+/// release keeps the loop that fits the column order it has.
+@derive(Copy, Eq, std.Show)
+pub enum PostingSeek {
+    /// Schema 4 and older: no `prio` column.
+    Unranked,
+    /// (term, kind_code, prio, ...) of schema 5, or a repository scope: one seek per kind.
+    PerKind,
+    /// (term, prio, kind_code, ...) of schema 6: one range over all kinds.
+    KindRange,
+}
+
+fn posting_seek(cs: CorpusStats, scope: RepoScope) -> PostingSeek {
+    if !cs.has_v5 { return .Unranked }
+    // `item_id` follows `kind_code` in the index. Behind a range of kinds its bounds would no longer
+    // seek, and a small repository in a large index would read every posting of the term.
+    if cs.has_v6 && !scope.active { .KindRange } else { .PerKind }
+}
+
 fn bind_post_scope_params(
     mut st_post: bsqlite.Statement,
     tok: str,
     min_kind: i64,
     max_kind: i64,
     prio: i64,
-    has_v5: bool,
+    seek: PostingSeek,
     repo_scope: RepoScope,
 ) fails { bsqlite.Error } {
     st_post.bind(1u32, bsqlite.OwnedVal.text(tok))?
     st_post.bind(2u32, bsqlite.OwnedVal.Int(min_kind))?
     st_post.bind(3u32, bsqlite.OwnedVal.Int(max_kind))?
     let next_idx: u32 = 4u32
-    if has_v5 {
+    if seek != .Unranked {
         st_post.bind(next_idx, bsqlite.OwnedVal.Int(prio))?
         next_idx = next_idx + 1u32
     }
@@ -1387,9 +1409,12 @@ fn bind_post_scope_params(
 fn prepare_scoped_postings_stmt(
     mut db: bsqlite.Database,
     repo_scope: RepoScope,
-    has_v5: bool,
+    seek: PostingSeek,
 ) -> bsqlite.Statement needs { std.sys.Fs } fails { bsqlite.Error } {
-    if has_v5 {
+    if seek == .KindRange {
+        return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code >= ? AND kind_code <= ? AND prio = ?")?
+    }
+    if seek == .PerKind {
         if !repo_scope.active {
             return db.prepare("SELECT item_id, tf, field_mask, doc_len, kind_code FROM postings WHERE term = ? AND kind_code = ? AND kind_code <= ? AND prio = ?")?
         }
@@ -1492,7 +1517,7 @@ priv fn scan_postings_single_prio(
     min_kind: i64,
     max_kind: i64,
     prio: i64,
-    has_v5: bool,
+    seek: PostingSeek,
     max_rows: u64,
     idf: f64,
     avg_dl: f64,
@@ -1501,8 +1526,8 @@ priv fn scan_postings_single_prio(
     let scanned: u64 = 0u64
     let kind = min_kind
     while kind <= max_kind && scanned < max_rows {
-        let last = if has_v5 { kind } else { max_kind }
-        bind_post_scope_params(mut st_post, tok, kind, last, prio, has_v5, repo_scope)?
+        let last = if seek == .PerKind { kind } else { max_kind }
+        bind_post_scope_params(mut st_post, tok, kind, last, prio, seek, repo_scope)?
         while scanned < max_rows && st_post.step(mut db)? is .Row {
             scanned = scanned + 1u64
             let item_id = st_post.column(0u32)?.as_i64() ?? 0
@@ -1530,23 +1555,23 @@ priv fn scan_postings_range(
     tok: str,
     min_kind: i64,
     max_kind: i64,
-    has_v5: bool,
+    seek: PostingSeek,
     max_rows: u64,
     idf: f64,
     avg_dl: f64,
     repo_scope: RepoScope,
 ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !has_v5 {
+    if seek == .Unranked {
         let sc = scan_postings_single_prio(
             mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-            tok, min_kind, max_kind, 0, false, max_rows, idf, avg_dl, repo_scope,
+            tok, min_kind, max_kind, 0, seek, max_rows, idf, avg_dl, repo_scope,
         )?
         return sc >= max_rows
     }
     // Schema v5: scan `prio = 0` (title/ref hits!) FIRST, then fill any remaining budget from `prio = 1` (body hits).
     let sc0 = scan_postings_single_prio(
         mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-        tok, min_kind, max_kind, 0, true, max_rows, idf, avg_dl, repo_scope,
+        tok, min_kind, max_kind, 0, seek, max_rows, idf, avg_dl, repo_scope,
     )?
     if sc0 >= max_rows {
         return true
@@ -1554,7 +1579,7 @@ priv fn scan_postings_range(
     let rem = max_rows - sc0
     let sc1 = scan_postings_single_prio(
         mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-        tok, min_kind, max_kind, 1, true, rem, idf, avg_dl, repo_scope,
+        tok, min_kind, max_kind, 1, seek, rem, idf, avg_dl, repo_scope,
     )?
     sc1 >= rem
 }
@@ -1597,7 +1622,7 @@ fn scan_semantic_postings_ids(
     min_kind: i64,
     max_kind: i64,
     prio: i64,
-    has_v5: bool,
+    seek: PostingSeek,
     max_rows: u64,
     weight_inc: u64,
     repo_scope: RepoScope,
@@ -1605,8 +1630,8 @@ fn scan_semantic_postings_ids(
     let scanned: u64 = 0u64
     let kind = min_kind
     while kind <= max_kind && scanned < max_rows {
-        let last = if has_v5 { kind } else { max_kind }
-        bind_post_scope_params(mut st_post, term_key, kind, last, prio, has_v5, repo_scope)?
+        let last = if seek == .PerKind { kind } else { max_kind }
+        bind_post_scope_params(mut st_post, term_key, kind, last, prio, seek, repo_scope)?
         while scanned < max_rows && st_post.step(mut db)? is .Row {
             scanned = scanned + 1u64
             let item_id = st_post.column(0u32)?.as_i64() ?? 0
@@ -1632,7 +1657,7 @@ priv fn add_boost_postings(
     total_docs: f64,
     avg_dl: f64,
     max_kind_code: i64,
-    has_v5: bool,
+    seek: PostingSeek,
     repo_scope: RepoScope,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     for tok in terms {
@@ -1646,7 +1671,7 @@ priv fn add_boost_postings(
         let local_cands: Map<i64, CandAcc> = Map.new()
         let _ = scan_postings_range(
             mut db, mut st_post, mut local_cands, mut seen_dummy, false,
-            tok, 0, max_kind_code, has_v5, 160u64, idf, avg_dl, repo_scope,
+            tok, 0, max_kind_code, seek, 160u64, idf, avg_dl, repo_scope,
         )?
         for cid in local_cands.keys_view() {
             if local_cands.get_view(cid) is .Some(la) {
@@ -1930,7 +1955,7 @@ priv fn score_tokens_against_db(
     mut st_item: bsqlite.Statement,
     mut st_vec: bsqlite.Statement,
     has_v3: bool,
-    has_v5: bool,
+    seek: PostingSeek,
     repo_scope: RepoScope,
     clause_text: str,
     tokens: Vec<str>,
@@ -2000,6 +2025,7 @@ priv fn score_tokens_against_db(
         mut db, mut st_df, clause_text, tokens, disjunctive_pairs, total_docs, !is_stack_query,
     )?
     if intent == "check" && named_absent && cands.is_empty() { return ([], missing_tokens, 0u64, 0u64, feature_terms) }
+    let has_v5 = seek != .Unranked
     let can_probe = has_v5 && tok_dfs.len() >= 2u64 && (!repo_scope.active || repo_scope.disjoint)
     let truncated_toks: Vec<TruncatedToken> = []
     for ti in 0u64..tok_dfs.len() {
@@ -2016,24 +2042,24 @@ priv fn score_tokens_against_db(
         let hi_todos = if max_kind_code < KIND_SPEC { max_kind_code } else { KIND_SPEC }
         let t0 = scan_postings_range(
             mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-            td.tok, 0, hi_todos, has_v5, doc_cap, td.idf, avg_dl, repo_scope,
+            td.tok, 0, hi_todos, seek, doc_cap, td.idf, avg_dl, repo_scope,
         )?
         let t1 = if max_kind_code >= KIND_COMMIT {
             scan_postings_range(
                 mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-                td.tok, KIND_COMMIT, KIND_COMMIT, has_v5, com_cap, td.idf, avg_dl, repo_scope,
+                td.tok, KIND_COMMIT, KIND_COMMIT, seek, com_cap, td.idf, avg_dl, repo_scope,
             )?
         } else { false }
         let t2 = if max_kind_code >= KIND_SYMBOL {
             scan_postings_range(
                 mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-                td.tok, KIND_SYMBOL, KIND_SYMBOL, has_v5, sym_cap, td.idf, avg_dl, repo_scope,
+                td.tok, KIND_SYMBOL, KIND_SYMBOL, seek, sym_cap, td.idf, avg_dl, repo_scope,
             )?
         } else { false }
         let t3 = if max_kind_code >= KIND_DECISION {
             scan_postings_range(
                 mut db, mut st_post, mut cands, mut seen_tok, record_seen,
-                td.tok, KIND_DECISION, KIND_DECISION, has_v5, std.u64.MAX, td.idf, avg_dl, repo_scope,
+                td.tok, KIND_DECISION, KIND_DECISION, seek, std.u64.MAX, td.idf, avg_dl, repo_scope,
             )?
         } else { false }
 
@@ -2085,13 +2111,13 @@ priv fn score_tokens_against_db(
 
     // 2D. Score compound boost tokens (`snake_case`, `--flags`), synonym bridges, and anaphoric context tokens!
     if !boost_tokens.is_empty() {
-        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, boost_tokens, 1.35, false, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, boost_tokens, 1.35, false, total_docs, avg_dl, max_kind_code, seek, repo_scope)?
     }
     if !syn_terms_to_scan.is_empty() {
-        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, syn_terms_to_scan, 0.65, true, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, syn_terms_to_scan, 0.65, true, total_docs, avg_dl, max_kind_code, seek, repo_scope)?
     }
     if !context_tokens.is_empty() {
-        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, context_tokens, 0.45, false, total_docs, avg_dl, max_kind_code, has_v5, repo_scope)?
+        add_boost_postings(mut db, mut st_df, mut st_post, mut cands, context_tokens, 0.45, false, total_docs, avg_dl, max_kind_code, seek, repo_scope)?
     }
 
     // 3. Offline hybrid semantic candidate recall (`~c:<concept>` postings + bridge fallback on legacy v2 DBs)
@@ -2128,18 +2154,18 @@ priv fn score_tokens_against_db(
                     let w_inc: u64 = if ci == 0u64 { 3u64 } else { 2u64 }
                     // Concept postings are always indexed with prio=1 (`FIELD_BODY`)
                     concept_rows_found = concept_rows_found
-                        + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, 0, hi_todos, 1, has_v5, 60u64, w_inc, repo_scope)?
+                        + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, 0, hi_todos, 1, seek, 60u64, w_inc, repo_scope)?
                     if max_kind_code >= KIND_COMMIT {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_COMMIT, KIND_COMMIT, 1, has_v5, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_COMMIT, KIND_COMMIT, 1, seek, 30u64, w_inc, repo_scope)?
                     }
                     if max_kind_code >= KIND_SYMBOL {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_SYMBOL, KIND_SYMBOL, 1, has_v5, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_SYMBOL, KIND_SYMBOL, 1, seek, 30u64, w_inc, repo_scope)?
                     }
                     if max_kind_code >= KIND_DECISION {
                         concept_rows_found = concept_rows_found
-                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_DECISION, KIND_DECISION, 1, has_v5, 30u64, w_inc, repo_scope)?
+                            + scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, ckey, KIND_DECISION, KIND_DECISION, 1, seek, 30u64, w_inc, repo_scope)?
                     }
                 }
             }
@@ -2153,7 +2179,7 @@ priv fn score_tokens_against_db(
                 if tokens.contains(bt) { continue }
                 let bdf = lookup_df(mut db, mut st_df, bt)?
                 if bdf == 0u64 { continue }
-                let _ = scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, bt, 0, max_kind_code, 0, has_v5, 35u64, 2u64, repo_scope)?
+                let _ = scan_semantic_postings_ids(mut db, mut st_post, mut sem_only_ids, cands, bt, 0, max_kind_code, 0, seek, 35u64, 2u64, repo_scope)?
             }
         }
     }
@@ -3513,6 +3539,9 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     let flag_off_labels: Vec<str> = []
     let flight_labels: Vec<str> = []
     let gap_labels: Vec<str> = []
+    let symbol_labels: Vec<str> = []
+    let code_labels: Vec<str> = []
+    let mention_labels: Vec<str> = []
     let built_cnt: u64 = 0u64
     for cl in clauses {
         match cl.state {
@@ -3526,6 +3555,9 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
                     shipped_labels.push(cl.clause.clone())
                 }
             }
+            "symbols_found" => symbol_labels.push(cl.clause.clone()),
+            "code_found" => code_labels.push(cl.clause.clone()),
+            "mentioned" => mention_labels.push(cl.clause.clone()),
             "partial" => { verify_fix = true }
             "excluded" => excluded_labels.push(cl.clause.clone()),
             "contradicted" => contradicted_labels.push(cl.clause.clone()),
@@ -3542,6 +3574,9 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     let all_negative_with_excl = !excluded_labels.is_empty()
         && !verify_fix
         && built_cnt == 0u64
+        && symbol_labels.is_empty()
+        && code_labels.is_empty()
+        && mention_labels.is_empty()
         && flight_labels.is_empty()
         && contradicted_labels.is_empty()
         && reverted_labels.is_empty()
@@ -3551,6 +3586,10 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
         && superseded_labels.is_empty()
     let status = if n == 0 || gap_labels.len() == n { "GAP" }
         else if built_cnt == n { "ALREADY_BUILT" }
+        // Everything was found: the answer is as strong as its weakest clause.
+        else if built_cnt + symbol_labels.len() + code_labels.len() == n {
+            if code_labels.is_empty() { "SYMBOLS_FOUND" } else { "CODE_FOUND" }
+        }
         else if excluded_labels.len() == n || all_negative_with_excl { "EXCLUDED" }
         else if contradicted_labels.len() == n { "CONTRADICTED" }
         else if reverted_labels.len() == n { "REVERTED" }
@@ -3569,6 +3608,15 @@ fn summarize_clauses(clauses: Vec<ClauseResult>) -> (str, str) {
     }
     if !shipped_labels.is_empty() {
         summary_parts.push("shipped: ${format_quoted_clauses(shipped_labels)}")
+    }
+    if !symbol_labels.is_empty() {
+        summary_parts.push("symbols found, behavior not verified: ${format_quoted_clauses(symbol_labels)}")
+    }
+    if !code_labels.is_empty() {
+        summary_parts.push("code found, status not proven: ${format_quoted_clauses(code_labels)}")
+    }
+    if !mention_labels.is_empty() {
+        summary_parts.push("only mentioned, no code or record: ${format_quoted_clauses(mention_labels)}")
     }
     if !doc_labels.is_empty() {
         summary_parts.push("documented: ${format_quoted_clauses(doc_labels)}")
@@ -3953,6 +4001,7 @@ struct ClauseVerdictState {
     best_commit_files: Vec<str>,
     clause_built_ids: Vec<i64>,
     clause_only_built_ids: Vec<i64>,
+    proof: StatusProof,
 }
 
 priv fn finalize_clause_verdict(
@@ -4170,7 +4219,10 @@ priv fn finalize_clause_verdict(
         // Keep ranked hits and their original locations. They establish the
         // underlying feature, but cannot establish a fix for a reported bug.
         let verify_fix = reports_defect(cl)
-        let cl_ls = if !st.top_is_profile && st.has_live_symbol {
+        // Prose matched, and the only code near it is named after something else: the text stands alone.
+        let text_only = st.top_live_status == "documented (doc)" && st.has_direct_live_symbol && !st.proof.code_shares_word
+        if text_only { cl_backed_path = ""; cl_backed_line = 0 }
+        let cl_ls = if !st.top_is_profile && st.has_live_symbol && !text_only {
             "shipped & ON"
         } else if !st.top_live_status.is_empty() {
             st.top_live_status.clone()
@@ -4186,10 +4238,13 @@ priv fn finalize_clause_verdict(
         } else {
             st.top_live_evidence.clone()
         }
+        let claim = claim_for(cl, st.proof, st.top_kind_code, cl_ls, st.has_live_symbol)
+        if claim.live_status != cl_ls { relabel_hits(mut b.built_map, cl.label, claim.live_status); relabel_hits(mut b.related_map, cl.label, claim.live_status) }
+        if !claim.note.is_empty() { cl_ev = if cl_ev.is_empty() { claim.note.clone() } else { "${claim.note} ($cl_ev)" } }
         b.clause_results.push(ClauseResult {
             clause: cl.label.clone(),
-            state: if verify_fix { "partial" } else { "already_built" },
-            live_status: if verify_fix { "fix unverified" } else { cl_ls },
+            state: if verify_fix { "partial" } else { claim.state },
+            live_status: if verify_fix { "fix unverified" } else { claim.live_status },
             live_evidence: cl_ev,
             top_score: round_score_f64(st.top_score),
             matched_ref: st.matched_ref.clone(),
@@ -4321,6 +4376,7 @@ priv fn evaluate_query_clause(
         best_commit_files: [],
         clause_built_ids: [],
         clause_only_built_ids: [],
+        proof: StatusProof {},
     }
     let top_is_prod = false
     let partial_hits: Vec<ScoredItem> = []
@@ -4512,6 +4568,7 @@ priv fn evaluate_query_clause(
                 st.saw_add_commit = true
             }
         }
+        note_status_proof(mut st.proof, item, ls, has_live_symbol, cl)
         let bp = ""
         let bl: i64 = 0
         if item.kind_code == KIND_COMMIT && ls == "shipped & ON" && !st.best_sym_path.is_empty() && st.best_sym_line > 0 {
@@ -4587,7 +4644,7 @@ priv fn evaluate_query_clause(
     finalize_clause_verdict(mut db, cl, st, move partial_hits, move single_term_docs, sigs, mut b)?
 }
 
-pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails { BrainError } {
+pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
@@ -4604,12 +4661,12 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
     let raw_as_of_sha = cstats.as_of_sha
     let has_v3 = cstats.has_v3
     let has_v4 = cstats.has_v4
-    let has_v5 = cstats.has_v5
     let repo_bounds = cstats.repo_bounds
     let repo_scope = match try resolve_repo_scope(mut db, opts.repo_filter, repo_bounds) {
         .Ok(rs) => rs,
         .Err(e) => fail BrainError.Db(e),
     }
+    let seek = posting_seek(cstats, repo_scope)
     let as_of_sha = scope_as_of_sha(raw_as_of_sha, opts.repo_filter)
 
     let (clauses, query_display) = query_inputs(opts)
@@ -4621,7 +4678,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
         .Ok(s) => s,
         .Err(e) => fail BrainError.Db(e),
     }
-    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, has_v5) {
+    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, seek) {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_df, mut db)
@@ -4709,7 +4766,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Fs } fails {
                 mut st_item,
                 mut st_vec,
                 has_v3,
-                has_v5,
+                seek,
                 repo_scope,
                 cl.label,
                 cl.tokens,
@@ -4856,13 +4913,16 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
 
     if rep.clauses.len() > 1u64 {
         lines.push("")
-        lines.push("CLAUSE BREAKDOWN (BUILT / LIVE vs. GAP / UNBUILT):")
+        lines.push("CLAUSE BREAKDOWN (BUILT / LIVE vs. FOUND vs. GAP / UNBUILT):")
         for cl in rep.clauses {
             if cl.state == "gap" {
                 lines.push("- [GAP / UNBUILT] \"${cl.clause}\" (not found)")
             } else {
                 let state_tag = match cl.state {
                     "already_built" => "BUILT / LIVE",
+                    "symbols_found" => "SYMBOLS FOUND",
+                    "code_found" => "CODE FOUND",
+                    "mentioned" => "ONLY MENTIONED",
                     "partial" => "PARTIAL / VERIFY FIX",
                     "excluded" => "EXCLUDED / UNSUPPORTED",
                     "contradicted" => "PARTIAL / FALLBACK",
@@ -4959,7 +5019,7 @@ fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
     if denom == 0u64 { 0.0 } else { shared.to_f64() / denom.to_f64() }
 }
 
-pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { BrainError } {
+pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
@@ -4976,12 +5036,12 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
     let raw_as_of_sha = cstats.as_of_sha
     let has_v3 = cstats.has_v3
     let has_v4 = cstats.has_v4
-    let has_v5 = cstats.has_v5
     let repo_bounds = cstats.repo_bounds
     let repo_scope = match try resolve_repo_scope(mut db, opts.repo_filter, repo_bounds) {
         .Ok(rs) => rs,
         .Err(e) => fail BrainError.Db(e),
     }
+    let seek = posting_seek(cstats, repo_scope)
     let as_of_sha = scope_as_of_sha(raw_as_of_sha, opts.repo_filter)
 
     if repo_scope.empty_match {
@@ -5018,7 +5078,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         .Ok(s) => s,
         .Err(e) => fail BrainError.Db(e),
     }
-    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, has_v5) {
+    let st_post = match try prepare_scoped_postings_stmt(mut db, repo_scope, seek) {
         .Ok(s) => s,
         .Err(e) => {
             close_stmt(move st_df, mut db)
@@ -5076,7 +5136,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Fs } fails { B
         mut st_item,
         mut st_vec,
         has_v3,
-        has_v5,
+        seek,
         repo_scope,
         opts.title,
         q_toks,

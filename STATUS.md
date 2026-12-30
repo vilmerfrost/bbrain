@@ -1,8 +1,16 @@
 # bbrain Status
 
-- **Version** `1.6.5`
-- **Toolchain:** Blood `0.0.26` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
-- **Verification** 43 unit tests and 44 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
+- **Version** `1.7.0`
+- **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
+- **Verification** 50 unit tests and 51 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
+
+## 1.7.0
+
+- **Schema 6** reads all kinds of a term in one index range. On 7,733 items from 8 repositories, 21 of 21 queries gave the same answer as 1.6.5, on the old file and on the upgraded one. The upgrade took 3.9 s on a Linux VM. Query times at this size did not change measurably.
+- **Locks:** a busy database now waits with short random sleeps. Before, it used a full CPU core.
+- **Honest statuses:** `SYMBOLS_FOUND` and `CODE_FOUND` replace `ALREADY_BUILT` where only a name or a ticket matched.
+- **New commands:** `investigate`, `impact`, `trace`, `verify`, `web` and `export-site`, and the MCP tool `bbrain_investigate`.
+- **Limits:** the call graph is static and matches names. A brief over 8 repositories took about 0.3 s, because it reads the sources each time.
 
 ## 1.6.5
 
@@ -45,7 +53,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-The offline suite covers 44 cases.
+The offline suite covers 51 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -79,6 +87,12 @@ The offline suite covers 44 cases.
    - #42 checks watched Markdown, scripts, running commit totals, filtered freshness and stale cards. The CLI suite advances Git just before full, incremental and live watch history reads. It compares unique commit rows and stored counts with Git at each recorded SHA, then checks catch-up and no-op passes.
    - #43 checks MCP filter errors, compact cards and matching repository SHAs.
    - #44 checks ignored files, redaction, searchable words and block comments.
+   - #45 and #46 check queries on a schema 5 file and its upgrade without duplicate rows.
+   - #47 checks that names and tickets alone are never called shipped.
+   - #48 checks the four briefs by CLI and MCP, and an untested change in `verify --diff`.
+   - #49 sends 23 requests to the page: every endpoint, foreign hosts and origins, bad input and read-only mode. The CLI suite also starts and stops the real program.
+   - #50 checks notes, and that a verification expires when the code changes.
+   - #51 checks that an export holds committed code only, and no private paths, addresses, secrets or cards.
 
 ## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
@@ -94,7 +108,7 @@ Benchmarked strictly read-only into an isolated temp DB against **9 local multi-
 | **Multi-Repo `bbrain dupes`** (`9` repos, `89,970` items, hybrid semantic) | **p50 `1.25 ms`** / **p95 `1.56 ms`** | `<5 ms` p50 |
 | **Query Peak RSS** (`89,970`-item multi-repo DB) | **`11.09 MB`** global / **`17.94 MB`** scoped | `<30 MB` |
 | **Cold 9-Repo Full Index** (`3,128` files + `12,706` commits, `1.31M` postings) | `12,509 ms` | One-time cold build |
-| **Network Requirement** | `0` calls (no `.Net` cap anywhere; 100% offline / sandbox-safe) | 100% offline |
+| **Network Requirement** | `0` outgoing calls (only `bbrain web` opens a port, on `127.0.0.1`) | 100% offline |
 
 ## Public OSS Mega-Repo Stress Benchmarks (`torvalds/linux` & `microsoft/vscode`)
 

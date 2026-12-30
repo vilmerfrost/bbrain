@@ -1,0 +1,370 @@
+namespace bbrain
+
+// `bbrain web`: the index as a page on 127.0.0.1. One poll loop serves every connection. The page loads nothing
+// from elsewhere, and no code leaves this machine.
+
+const WEB_MAX_HEAD: u64 = 16_384
+const WEB_MAX_BODY: u64 = 16_384
+const WEB_MAX_CONNS: u64 = 64
+const WEB_IDLE_NS: u64 = 15_000_000_000
+const WEB_DIFF_BYTES: u64 = 200_000
+const WEB_LISTENER: u64 = 1
+const WEB_SIGNALS: u64 = 2
+const WEB_FIRST_CONN: u64 = 16
+
+pub struct WebState {
+    pub db_path: str,
+    /// Checkout to compare for `stale`, or "" with an explicit --db.
+    pub repo: str = "",
+    pub readonly: bool = false,
+    pub port: u16 = 0,
+}
+
+pub struct WebRequest {
+    pub method: str,
+    pub path: str,
+    pub query: Map<str, str>,
+    /// Names in lower case.
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+pub struct WebAnswer {
+    pub status: u64 = 200,
+    pub kind: str = "application/json",
+    pub body: str,
+}
+
+enum WebParse { More, Bad(u64, str), Ready(WebRequest) }
+
+@derive(std.Json)
+struct WebProblem { error: str }
+
+fn web_problem(status: u64, message: str) -> WebAnswer { WebAnswer { status, body: std.json.encode<WebProblem>(WebProblem { error: message.clone() }) } }
+
+fn url_text(raw: str) -> str {
+    let out = ""
+    let done = try { std.url.decode_component(raw.replace("+", " "), mut out)? }
+    if done.is_err() { "" } else { out }
+}
+
+fn parse_web_request(raw: [u8]) -> WebParse {
+    let end = match find_bytes_subseq(raw, b"\r\n\r\n", 0) {
+        .Some(p) => p,
+        .None => return if raw.len() > WEB_MAX_HEAD { .Bad(431, "the request head is too long") } else { .More },
+    }
+    if end > WEB_MAX_HEAD { return .Bad(431, "the request head is too long") }
+    let head = std.text.from_utf8_slice(raw[0..end]) ?? ""
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad(400, "not an HTTP/1.1 request") }
+    let headers: Map<str, str> = Map.new()
+    for i in 1u64..lines.len() {
+        let at_colon = lines[i].find(":") ?? 0
+        if at_colon == 0 { return .Bad(400, "bad header") }
+        let name = to_lower_ascii(lines[i][0..at_colon].clone())
+        if headers.contains(name) && (name == "host" || name == "content-length" || name == "origin") { return .Bad(400, "repeated header") }
+        headers.insert(name, lines[i][(at_colon + 1)..lines[i].len()].trim().clone())
+    }
+    if headers.contains("transfer-encoding") { return .Bad(501, "send a Content-Length") }
+    let want = if headers.get_view("content-length") is .Some(v) {
+        let n: Option<u64> = try std.num.parse_u64(v)
+        match n { .Some(x) => x, .None => return .Bad(400, "bad Content-Length") }
+    } else { 0 }
+    if want > WEB_MAX_BODY { return .Bad(413, "the body is too long") }
+    if raw.len() < end + 4 + want { return .More }
+    let body = std.text.from_utf8_slice(raw[(end + 4)..(end + 4 + want)]) ?? ""
+    let parts = first[1].split("?")
+    let query: Map<str, str> = Map.new()
+    if parts.len() > 1 {
+        for pair in parts[1].split("&") {
+            let eq = pair.find("=") ?? pair.len()
+            query.insert(url_text(pair[0..eq].clone()), if eq < pair.len() { url_text(pair[(eq + 1)..pair.len()].clone()) } else { "" })
+        }
+    }
+    .Ready(WebRequest { method: first[0].clone(), path: parts[0].clone(), query, headers, body })
+}
+
+/// Refuses what a page of another site can send: a foreign Host (DNS rebinding) and cross-site requests.
+fn web_refusal(st: WebState, r: WebRequest) -> Option<WebAnswer> {
+    let host = r.headers.get("host") ?? ""
+    if host != "127.0.0.1:${st.port}" && host != "localhost:${st.port}" { return .Some(web_problem(403, "open http://127.0.0.1:${st.port}/")) }
+    if r.headers.get_view("origin") is .Some(o) && o != "http://$host" { return .Some(web_problem(403, "cross-site request")) }
+    if r.headers.get_view("sec-fetch-site") is .Some(s) && s != "same-origin" && s != "none" && r.path.starts_with("/api/") { return .Some(web_problem(403, "cross-site request")) }
+    if r.method == "GET" { return .None }
+    if r.method != "POST" { return .Some(web_problem(405, "use GET or POST")) }
+    if st.readonly { return .Some(web_problem(403, "this copy is read-only")) }
+    // A form of another site cannot send this type without asking the browser first.
+    if !(r.headers.get("content-type") ?? "").starts_with("application/json") { return .Some(web_problem(415, "send application/json")) }
+    .None
+}
+
+@derive(std.Json)
+struct WebMeta {
+    version: str,
+    readonly: bool,
+    r#static: bool = false,
+    as_of_sha: str,
+    index_age_s: Option<u64> = .None,
+    stale: bool,
+    repos: Vec<str>,
+    files: u64,
+    symbols: u64,
+    commits: u64,
+    todos: u64,
+    documents: u64,
+}
+
+@derive(std.Json)
+struct WebBrief { brief: Brief, text: str }
+
+@derive(std.Json)
+struct WebNoteRequest { target: str = "", kind: str = "correction", body: str = "", id: i64 = 0, repo: str = "" }
+
+@derive(Copy, std.Json)
+struct WebSaved { id: i64 }
+
+fn web_error(e: BrainError) -> WebAnswer { web_problem(if e is .Usage(_) { 400 } else { 500 }, brain_error_message(e)) }
+
+fn web_repo_root(st: WebState, repo: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let found = try {
+        let db = open_db_ro(st.db_path)?
+        defer db.close()
+        let roots = repo_roots(mut db, repo)?
+        if roots.len() == 1 { roots[0].1.clone() } else { "" }
+    }
+    match found { .Ok(r) => r, .Err(e) => fail BrainError.Db(e) }
+}
+
+fn is_commit_id(s: str) -> bool {
+    if s.len() < 7 || s.len() > 40 { return false }
+    for i in 0u64..s.len() { let b = lower_byte(s.byte(i)); if !is_ascii_digit(b) && (b < 'a' || b > 'f') { return false } }
+    true
+}
+
+/// One file of one commit. The path is data for Git, never a pattern or an option.
+fn web_diff(st: WebState, repo: str, sha: str, path: str) -> WebAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if !is_commit_id(sha) || path.is_empty() || path.split("/").contains("..") || path.starts_with("/") { return web_problem(400, "give a commit and a file of the repository") }
+    if is_secret_fenced_path(path) { return web_problem(403, "this file may hold secrets") }
+    let root = web_repo_root(st, repo)?
+    if root.is_empty() { return web_problem(404, "no such repository in the index") }
+    let text = git_text(["git", "--literal-pathspecs", "-C", root, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", "-U3", sha.clone(), "--", path.clone()]) ?? ""
+    let cut = text.len() > WEB_DIFF_BYTES
+    WebAnswer { kind: "text/plain; charset=utf-8", body: "${redact_secrets_in_text(truncate_utf8(text, WEB_DIFF_BYTES))}${if cut { "\n[cut]\n" } else { "" }}" }
+}
+
+fn web_meta(st: WebState) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let s = run_status(st.db_path, st.repo, unix_seconds())?
+    std.json.encode<WebMeta>(WebMeta {
+        version: version(), readonly: st.readonly, as_of_sha: s.as_of_sha.clone(), index_age_s: s.index_age_s, stale: s.stale, repos: s.repos.clone(),
+        files: s.total_files, symbols: s.symbols_count, commits: s.commits_count, todos: s.todos_count, documents: s.specs_count,
+    })
+}
+
+fn web_brief(st: WebState, r: WebRequest) -> Draft needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    draft_brief(BriefOptions {
+        db_path: st.db_path.clone(), action: r.query.get("action") ?? "investigate", target: truncate_utf8(r.query.get("target") ?? "", 400),
+        repo_filter: r.query.get("repo") ?? "", fallback_repo: st.repo.clone(), exceptions: true, with_graph: true, now_s: unix_seconds(),
+    })?
+}
+
+fn web_save_note(st: WebState, r: WebRequest) -> WebAnswer needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let ask = match try std.json.decode<WebNoteRequest>(r.body) { .Ok(a) => a, .Err(e) => fail BrainError.Json(e) }
+    if r.path == "/api/notes/delete" {
+        delete_note(st.db_path, ask.id)?
+        return WebAnswer { body: std.json.encode<WebSaved>(WebSaved { id: ask.id }) }
+    }
+    let note = Note { target: ask.target.clone(), kind: ask.kind.clone(), body: ask.body.clone(), created_s: unix_seconds() }
+    if note.kind == "verified" {
+        // Bind the verification to the code it is about.
+        let d = draft_brief(BriefOptions { db_path: st.db_path.clone(), action: "verify", target: ask.target.clone(), repo_filter: ask.repo.clone(), fallback_repo: st.repo.clone() })?
+        note.prints = prints_for(d)
+        if note.prints.is_empty() { return web_problem(400, "no code matches '${ask.target.trim()}', so there is nothing to verify") }
+    }
+    WebAnswer { body: std.json.encode<WebSaved>(WebSaved { id: add_note(st.db_path, note)? }) }
+}
+
+fn web_api(st: WebState, r: WebRequest) -> WebAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if r.method == "POST" {
+        if r.path == "/api/notes" || r.path == "/api/notes/delete" { return web_save_note(st, r)? }
+        return web_problem(404, "no such page")
+    }
+    match r.path {
+        "/api/meta" => WebAnswer { body: web_meta(st)? },
+        "/api/search" => {
+            let q = truncate_utf8(r.query.get("q") ?? "", 400)
+            if q.trim().is_empty() { return web_problem(400, "type something to search for") }
+            let rep = run_query(QueryOptions {
+                db_path: st.db_path.clone(), query: q, have_clauses: [], want_clauses: [], repo_filter: r.query.get("repo") ?? "", max_results: 12, budget_lines: 0,
+                fallback_repo: st.repo.clone(), now_s: unix_seconds(),
+            })?
+            WebAnswer { body: std.json.encode<QueryReport>(rep) }
+        }
+        "/api/brief" => {
+            let d = web_brief(st, r)?
+            let work: Option<WorkDiff> = if (r.query.get("action") ?? "") == "verify" { .Some(read_work_diff(d.root)) } else { .None }
+            let b = finish_brief(move d, work)
+            let text = format_brief(b)
+            WebAnswer { body: std.json.encode<WebBrief>(WebBrief { brief: b, text }) }
+        }
+        "/api/timeline" => {
+            let rows = try {
+                let db = open_db_ro(st.db_path)?
+                defer db.close()
+                file_history(mut db, r.query.get("repo") ?? "", r.query.get("path") ?? "", 40)?
+            }
+            match rows { .Ok(v) => WebAnswer { body: std.json.encode<Vec<FileCommit>>(v) }, .Err(e) => fail BrainError.Db(e) }
+        }
+        "/api/diff" => web_diff(st, r.query.get("repo") ?? "", r.query.get("sha") ?? "", r.query.get("path") ?? "")?,
+        "/api/notes" => match try read_notes(st.db_path, r.query.get("target") ?? "") {
+            .Ok(v) => WebAnswer { body: std.json.encode<Vec<Note>>(v) },
+            .Err(e) => fail BrainError.Db(e),
+        },
+        _ => web_problem(404, "no such page"),
+    }
+}
+
+/// Answers one request. Needs no socket, so that the checks can call it directly.
+pub fn answer_web(st: WebState, r: WebRequest) -> WebAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if web_refusal(st, r) is .Some(no) { return no }
+    match r.path {
+        "/" | "/index.html" => return WebAnswer { kind: "text/html; charset=utf-8", body: WEB_HTML.clone() },
+        "/app.css" => return WebAnswer { kind: "text/css; charset=utf-8", body: WEB_CSS.clone() },
+        "/app.js" => return WebAnswer { kind: "text/javascript; charset=utf-8", body: WEB_JS.clone() },
+        "/favicon.ico" => return WebAnswer { status: 204, body: "" },
+        _ => (),
+    }
+    match try web_api(st, r) { .Ok(a) => a, .Err(e) => web_error(e) }
+}
+
+fn web_reason(status: u64) -> str {
+    match status { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large", 415 => "Unsupported Media Type", 431 => "Request Header Fields Too Large", 501 => "Not Implemented", _ => "Error" }
+}
+
+fn encode_web_answer(a: WebAnswer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.body.len() + 600)
+    out.push_str("HTTP/1.1 ${a.status} ${web_reason(a.status)}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n")
+    out.push_str("Content-Security-Policy: $WEB_CSP; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n")
+    out.push_str(a.body)
+    out
+}
+
+/// A connection between two turns of the loop. `raw` is owned here and closed exactly once, by `drop_conn`.
+struct WebConn { raw: i32, token: u64, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, since: u64 }
+
+fn drop_conn(mut poller: std.sys.Poller, c: WebConn) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(c.raw)
+    if (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) is .Err(_) { () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reads, answers and writes as far as the socket allows. Returns `false` when the connection is finished.
+fn serve_conn(st: WebState, mut poller: std.sys.Poller, mut c: WebConn) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process }
+{
+    let fd = std.os.from_raw(c.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    if c.tx.is_empty() {
+        match try std.sys.Net.recv_upto(fd, mut c.rx, 65_536) {
+            .Ok(0) => return false,
+            .Ok(_) => (),
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+        let answer = match parse_web_request(c.rx.view_of()) {
+            .More => return true,
+            .Bad(status, why) => web_problem(status, why),
+            .Ready(r) => answer_web(st, r),
+        }
+        c.tx = encode_web_answer(answer)
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: c.token }, std.sys.Interest.of(.Writable))) is .Err(_) { return false }
+    }
+    while c.sent < c.tx.len() {
+        match try std.sys.Net.send_from(fd, c.tx, c.sent) {
+            .Ok(0) => return false,
+            .Ok(n) => { c.sent += n },
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+    }
+    false
+}
+
+fn accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<WebConn>, mut next_token: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while true {
+        let got = try std.sys.Net.accept(listener)
+        let .Ok(fd) = move got else { return }
+        let ready = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: next_token }, std.sys.Interest.of(.Readable))?
+        }
+        if ready.is_err() || conns.len() >= WEB_MAX_CONNS { std.sys.Net.close_quiet(move fd); continue }
+        conns.push(WebConn { raw: std.os.into_raw(move fd), token: next_token, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since: std.sys.Clock.now() })
+        next_token += 1
+    }
+}
+
+/// Serves until a signal arrives, or until `rounds` connections have ended when it is above 0.
+pub fn serve_web(st: WebState, listener: std.os.Fd, signals: Option<view std.sys.SignalWatcher>, rounds: u64 = 0)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { if (try std.sys.Poll.close(mut poller)) is .Err(_) { () } }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: WEB_LISTENER }, std.sys.Interest.of(.Readable))?
+    if signals is .Some(w) && std.sys.Signals.poll_fd(w) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: WEB_SIGNALS }, std.sys.Interest.of(.Readable))?
+    }
+    let conns: Vec<WebConn> = []
+    let next_token = WEB_FIRST_CONN
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32)
+    let answered = 0u64
+    while rounds == 0 || answered < rounds {
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))) is .Err(_) { events.clear() }
+        if signals is .Some(w) && (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) { break }
+        let ready: Set<u64> = Set.new()
+        for e in events { ready.insert(e.token.raw) }
+        if ready.contains(WEB_LISTENER) { accept_conns(listener, mut poller, mut conns, mut next_token) }
+        let now = std.sys.Clock.now()
+        let kept: Vec<WebConn> = []
+        for c in move conns {
+            let alive = if ready.contains(c.token) { serve_conn(st, mut poller, mut c) } else { now < c.since + WEB_IDLE_NS }
+            if alive { kept.push(move c); continue }
+            answered += 1
+            drop_conn(mut poller, c)
+        }
+        conns = move kept
+    }
+    for c in conns { drop_conn(mut poller, c) }
+}
+
+/// Opens the port on 127.0.0.1. No option widens the address.
+fn listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { BrainError } {
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})) {
+        .Ok(fd) => fd,
+        .Err(e) => fail BrainError.Usage("web: cannot listen on 127.0.0.1:$port ($e). Try --port 0 for a free port."),
+    }
+}
+
+fn cmd_web(args: Args, home: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let port = flag_number(args, "--port", 0)
+    if port > 65_535 { fail BrainError.Usage("web: --port needs a number from 0 to 65535") }
+    let target = command_target(args, home)?
+    // A read-only copy must not build or change the index either.
+    if has_flag(args, "--readonly") { require_index(target, home)? } else { let _ = auto_index_if_needed(args, target, home)? }
+    let st = WebState {
+        db_path: target.db.clone(), repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() }, readonly: has_flag(args, "--readonly"),
+    }
+    let done = try {
+        // Watch for signals first: a Ctrl-C right after the line below must still end the loop in order.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { if (try std.sys.Signals.close(move signals)) is .Err(_) { () } }
+        let listener = listen_local(port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        st.port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("bbrain web: http://127.0.0.1:${st.port}/${if st.readonly { " (read-only)" } else { "" }}\nStop with Ctrl-C.\n")?
+        serve_web(st, listener, .Some(signals))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BrainError.Usage("web: the server stopped: $kind"),
+        e => fail e,
+    }
+    done
+}

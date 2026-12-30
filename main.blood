@@ -64,7 +64,7 @@ fn cmd_index(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, s
 }
 
 /// A wrong repository name must not look like "nothing was built".
-fn require_repo_filter(sub: str, db_path: str, filter: str) needs { std.sys.Fs } fails { BrainError } {
+fn require_repo_filter(sub: str, db_path: str, filter: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let want = filter.trim()
     if want.is_empty() { return }
     let known = match try indexed_repos(db_path) {
@@ -174,6 +174,27 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     format_dupes_card(report)
 }
 
+fn cmd_brief(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let words = std.text.join(args.words, " ")
+    if words.trim().is_empty() { fail BrainError.Usage("${args.sub}: name a ticket, a topic or a symbol, for example: ${command_intro(args.sub).1}") }
+    let target = command_target(args, home)?
+    let _ = auto_index_if_needed(args, target, home)?
+    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
+    let draft = match move (try draft_brief(BriefOptions {
+        db_path: target.db.clone(), action: args.sub.clone(), target: words,
+        repo_filter: flag_value(args, "--repo-filter"),
+        fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
+        exceptions: has_flag(args, "--exceptions"), now_s: unix_seconds(),
+    })) {
+        .Ok(d) => d,
+        .Err(e) => fail explain_db_error(e, target, home),
+    }
+    let work: Option<WorkDiff> = if has_flag(args, "--diff") { .Some(read_work_diff(draft.root)) } else { .None }
+    let brief = finish_brief(move draft, work)
+    if has_flag(args, "--json") { return "${std.json.encode<Brief>(brief)}\n" }
+    format_brief(brief)
+}
+
 fn cmd_status(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let target = command_target(args, home)?
     require_index(target, home)?
@@ -210,7 +231,7 @@ fn cmd_watch(args: Args, home: str) -> str needs { std.os.Libc, std.sys.Fs, std.
     format_watch_report(rep)
 }
 
-fn cmd_torture_check(args: Args) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { BrainError } {
+fn cmd_torture_check(args: Args) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
     let rep = run_torture_check()?
     if has_flag(args, "--json") {
         let j = std.json.encode<TortureReport>(rep)
@@ -222,7 +243,7 @@ fn cmd_torture_check(args: Args) -> str needs { std.os.Libc, std.sys.Env, std.sy
     txt
 }
 
-fn cmd_stress_test(args: Args, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn cmd_stress_test(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let bin = flag_value(args, "--bin")
     let rep = run_stress_test(StressOptions {
         bin_path: if bin.is_empty() { "" } else { existing_path(args, "--bin", bin, home)? },
@@ -244,12 +265,12 @@ fn cmd_stress_test(args: Args, home: str) -> str needs { std.sys.Env, std.sys.Fs
     txt
 }
 
-pub fn dispatch_cli(args: Vec<str>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { BrainError } {
+pub fn dispatch_cli(args: Vec<str>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     dispatch_with_home(args, std.sys.Env.var("HOME") ?? "")?
 }
 
 /// `dispatch_cli` with an explicit home directory, which holds the default index files.
-fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { BrainError } {
+fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     if raw.is_empty() { return usage_text() }
     let sub = raw[0].clone()
     match sub {
@@ -277,10 +298,16 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         "query" => cmd_query(args, home)?,
         "dupes" => cmd_dupes(args, home)?,
         "status" => cmd_status(args, home)?,
+        "investigate" | "impact" | "trace" | "verify" => cmd_brief(args, home)?,
         "watch" => cmd_watch(args, home)?,
         "mcp" => {
             let (db, repo) = mcp_startup_db(args, home)?
             serve_mcp_stdio(db, repo)?
+            ""
+        }
+        "export-site" => cmd_export_site(args, home)?,
+        "web" => {
+            cmd_web(args, home)?
             ""
         }
         "torture-check" => cmd_torture_check(args)?,
@@ -327,7 +354,7 @@ pub fn main() -> u8 {
 }
 
 priv fn run_measured(args: Vec<str>) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, btelemetry.TelemetrySys }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process, btelemetry.TelemetrySys }
 {
     let span = btelemetry.begin("bbrain", telemetry_command(args))
     let out = std.sync.Atomic.new(0u64)
@@ -339,7 +366,7 @@ priv fn run_measured(args: Vec<str>) -> u8
 }
 
 fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { btelemetry.TelemetrySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+    needs { btelemetry.TelemetrySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process }
 {
     provide { CountStdout(total) } {
         let out = try {

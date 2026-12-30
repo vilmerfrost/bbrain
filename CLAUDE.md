@@ -3,8 +3,8 @@
 1. **Rule #1 (`blood guide` first):** Run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide ffi`, and `blood guide list` BEFORE writing Blood code. Never guess Rust or Zig syntax.
 2. **Read repo conventions.** Follow [AGENTS.md](AGENTS.md) and the installed `blood-engineering` skill.
 3. **Use the local Blood tools on `PATH`.** Follow the indexing, output compression, hazard scan, parallel worktree and toolchain checks in [AGENTS.md](AGENTS.md).
-4. **Blood `0.0.26` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
-5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`44/44`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
+4. **Blood `0.0.28` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
+5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bbrain torture-check --all --json` (`51/51`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
 Keep per-repo source watermarks separate from Git history. Check `--full`, both workspace formats, deletion and `warnings` on GAP and ALREADY_BUILT in torture #17. Torture #18 covers features whose commit also touched surviving files (`REMOVED`, `PARTIAL_REMOVED`), #19 the relevance bar and cap of `warnings`.
 
@@ -17,3 +17,11 @@ Checks #36–#38 (`torture_v163.blood`) cover grouped integers, parenthesized li
 Version `1.6.4` adds torture #39 (`torture_v164.blood`). A matched bug report or fix request returns `PARTIAL` with a `verify_fix` warning. Preserve ranked hits and file locations in `already_built` and `related`. For a weaker match, require a live symbol or document whose name matches the report. Classify the original clause after matching so neutral error-handling questions, missing features, refusals and retirements keep their verdicts.
 
 Version `1.6.5` adds checks #40–#44 in `torture_v165.blood`. Keep first builds private until publication. Serialize writers across renames and read counts inside the transaction. Only the default cache follows a linked checkout. Compare each selected Git head independently. Reuse the watch writer until the file changes. Keep Markdown, shebangs and Git exclusions consistent. Test secret boundaries, block comments, stale cards, MCP refresh, filter suggestions, text format and hit-only SHAs. Run `bbrain index --full` with all sources after upgrading to replace older pages that may contain unredacted text.
+
+Version `1.7.0` adds checks #45–#51 in `torture_v170.blood`:
+- **Schema 6** (`index.blood`): `prio` stands before `kind_code` in `idx_postings_term`. An upgrade must drop the old index first, write the version last, and run before the refresh is planned, or every row is indexed twice. Read-only queries must keep working on a schema 5 file.
+- **Tiers** (`confidence.blood`): a name or a ticket alone never returns `ALREADY_BUILT` or `shipped & ON` without a record. Do not weaken this to make a test pass.
+- **Briefs** (`codegraph.blood`, `investigate.blood`, `brief_text.blood`): keep a brief under 4 KB. `VERIFIED` needs a person's note and unchanged function bodies.
+- **Page** (`web.blood`, `web_assets.blood`): bind to `127.0.0.1` only, check `Host` and `Origin`, load nothing from another host, and set text with `textContent`. `--readonly` never writes. Check a change of the page in a browser on a desktop and a phone width.
+- **Export** (`export_site.blood`): only committed, unchanged files. New data in the export needs a check that it is public.
+- A locked database waits with `Clock.sleep` and jitter. Never spin.

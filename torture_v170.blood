@@ -1,0 +1,350 @@
+namespace bbrain
+
+// Checks #45 to #51: schema 6, honest tiers, briefs, notes, the local page and the public export.
+
+const V170_CODE: str = r#"namespace shop
+
+pub error BadPrice { text: str }
+
+pub fn parse_price(text: str) -> u64 fails { BadPrice } {
+    if text.is_empty() { fail BadPrice { text: text.clone() } }
+    text.len()
+}
+
+pub fn order_total(lines: Vec<str>) -> u64 fails { BadPrice } {
+    let sum = 0u64
+    for l in lines { sum += parse_price(l)? }
+    sum
+}
+
+pub fn checkout(lines: Vec<str>) -> str {
+    match try order_total(lines) { .Ok(n) => "$n", .Err(_) => "refused" }
+}
+
+pub fn parse_discount(text: str) -> u64 fails { BadPrice } {
+    if text.is_empty() { fail BadPrice { text: text.clone() } }
+    text.len()
+}
+
+test "order_total adds prices" { assert order_total(["a"])? == 1 }
+"#
+
+/// A repository with one ticket of each kind, and code whose behavior no record describes.
+priv fn shop_fixture(root: str, name: str) -> (str, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, name)?
+    let db = "$root/$name.db"
+    commit_fixture(repo, [("shop.blood", V170_CODE), ("README.md", "# Shop\n\nCall `phantom_helper` from your code.\n")], [], "Initial")?
+    commit_fixture(repo, [("shop.blood", "${V170_CODE}\npub fn refund_order(id: str) -> str { id.clone() }\n")], [], "Refund a paid order (T7)")?
+    let todos = "$root/$name-todos"
+    make_fixture_dir(todos)?
+    write_fixture_file("$todos/todo.md", "# Todo\n\n- [ ] T9 checkout prints a receipt\n")?
+    write_fixture_file("$todos/done.md", "# Done\n\n- [x] T8 parse_price refuses an empty text\n")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [todos], decisions_paths: [] })?
+    (repo, db)
+}
+
+/// The first cell of a query as text.
+priv fn db_text(db: str, sql: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let got = try {
+        let d = open_db_ro(db)?
+        defer d.close()
+        let rows = d.query(sql)?
+        let text = cell_text(rows, 0, 0)
+        if text.is_empty() { "${cell_int(rows, 0, 0)}" } else { text }
+    }
+    match got { .Ok(t) => t, .Err(_) => "error" }
+}
+
+/// Turns a schema 6 file into what bbrain 1.6 wrote.
+priv fn make_v5(db: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let done = try {
+        let d = open_db_rw(db)?
+        defer d.close()
+        let _ = d.exec("DROP INDEX idx_postings_term")?
+        let _ = d.exec("CREATE INDEX idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len)")?
+        let _ = d.exec("UPDATE meta SET v = '5' WHERE k = 'schema_version'")?
+    }
+    if done is .Err(e) { fail BrainError.Db(e) }
+}
+
+const V170_VERSION_SQL: str = "SELECT v FROM meta WHERE k = 'schema_version'"
+const V170_COUNT_SQL: str = "SELECT (SELECT COUNT(*) FROM items) || ' ' || (SELECT COUNT(*) FROM postings) || ' ' || (SELECT COUNT(DISTINCT kind || ref_id || path || line) FROM items)"
+
+priv fn schema_answers(db: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let out: Vec<str> = []
+    for q in ["parse_price", "refund a paid order", "checkout receipt", "T7", "price discount"] {
+        let r = run_query(fixture_query(db, q))?
+        out.push("$q ${r.status}")
+        for h in r.already_built { out.push("${h.ref_id} ${h.score}") }
+    }
+    out
+}
+
+priv fn check_v170_schema(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let (repo, db) = shop_fixture(root, "shop-schema")?
+    let fresh = schema_answers(db)?
+    let counts = db_text(db, V170_COUNT_SQL)
+    make_v5(db)?
+    let old = schema_answers(db)?
+    let untouched = db_text(db, V170_VERSION_SQL)
+    check_case(mut cases, "v170_read_only_queries_on_schema_5", fresh.len() > 5 && fresh == old && untouched == "5",
+        "lines=${fresh.len()} same=${fresh == old} version=$untouched")
+
+    // An ordinary refresh upgrades the file. It must not index everything a second time beside the old rows.
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo], todos_dirs: ["$root/shop-schema-todos"], decisions_paths: [] })?
+    let after = db_text(db, V170_COUNT_SQL)
+    let version_now = db_text(db, V170_VERSION_SQL)
+    let columns = db_text(db, "SELECT sql FROM sqlite_master WHERE name = 'idx_postings_term'")
+    let healthy = db_text(db, "PRAGMA integrity_check")
+    check_case(mut cases, "v170_schema_5_to_6_upgrade",
+        after == counts && version_now == "6" && columns.contains("(term, prio, kind_code,") && healthy == "ok",
+        "rows=$counts/$after version=$version_now integrity=$healthy index=$columns")
+}
+
+priv fn check_v170_tiers(db: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let bad: Vec<str> = []
+    for (q, want) in [
+        ("parse_discount", "SYMBOLS_FOUND"), ("what is parse_discount", "SYMBOLS_FOUND"), ("T7", "CODE_FOUND"), ("is T9 done", "IN_FLIGHT"),
+        ("T8", "ALREADY_BUILT"), ("refund a paid order", "ALREADY_BUILT"), ("phantom_helper", "PARTIAL"), ("quantum_teleporter", "GAP"),
+    ] {
+        let r = run_query(fixture_query(db, q))?
+        if r.status != want { bad.push("$q: ${r.status}, not $want") }
+        if want == "ALREADY_BUILT" { continue }
+        // No line of the answer may say more than its headline.
+        if format_query_card(r, 0).contains(LIVE_ON) || std.json.encode<QueryReport>(r).contains(LIVE_ON) { bad.push("$q: claims '$LIVE_ON'") }
+    }
+    check_case(mut cases, "v170_symbols_and_tickets_are_not_shipped", bad.is_empty(), if bad.is_empty() { "8 questions" } else { std.text.join(bad, "; ") })
+}
+
+priv fn check_v170_briefs(root: str, repo: str, db: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError }
+{
+    let bad: Vec<str> = []
+    let asks: Vec<(str, str, str, Vec<str>)> = [
+        ("impact", "parse_price", "", ["order_total", "checkout", "order_total adds prices"]),
+        ("trace", "checkout", "--exceptions", ["order_total", "parse_price", "raise", "BadPrice", "handle"]),
+        ("investigate", "refund a paid order", "", ["refund_order", "no test reaches refund_order", "IMPLEMENTED"]),
+        ("investigate", "T9", "", ["GAP", "the ticket is still open", "T9 in flight"]),
+        ("verify", "parse_price", "--diff", ["parse_price", "TESTED"]),
+        ("impact", "parse_prise", "", ["GAP", "Did you mean parse_price"]),
+    ]
+    for (action, target, flag, wants) in asks {
+        let argv: Vec<str> = [action.clone(), target.clone(), "--db", db.clone()]
+        if !flag.is_empty() { argv.push(flag.clone()) }
+        let text = dispatch_with_home(argv, root)?
+        if text.len() > 4096 { bad.push("$action $target: ${text.len()} bytes") }
+        let reply = fixture_call((root.clone(), db.clone()), "bbrain_investigate",
+            "\"action\":\"$action\",\"target\":${json_quote_str(target)},\"exceptions\":${action == "trace"},\"diff\":${action == "verify"}")
+        for w in wants {
+            if !text.contains(w) { bad.push("$action $target lacks '$w': $text") }
+            if !reply.contains(w) { bad.push("MCP $action $target lacks '$w'") }
+        }
+    }
+    // An uncommitted change of a function that no test reaches.
+    write_fixture_file("$repo/shop.blood", "${V170_CODE}\npub fn refund_order(id: str) -> str { \"refunded $$id\" }\n")?
+    let raw = dispatch_with_home(["verify", "refund a paid order", "--diff", "--json", "--db", db.clone()], root)?
+    let untested = match try std.json.decode<Brief>(raw.trim()) {
+        .Ok(b) => if b.diff is .Some(d) { d.files == ["shop.blood"] && d.untested.len() == 1 && d.untested[0].name == "refund_order" } else { false },
+        .Err(_) => false,
+    }
+    if !untested { bad.push("verify --diff misses the untested change: ${truncate_utf8(raw, 600)}") }
+    run_git_cmd(repo, ["checkout", "-q", "--", "shop.blood"])?
+    check_case(mut cases, "v170_investigate_impact_trace_verify", bad.is_empty(), if bad.is_empty() { "6 briefs by CLI and MCP" } else { std.text.join(bad, "; ") })
+}
+
+/// Sends `raw` to the page and returns the whole answer. The kernel holds both sides, so one thread is enough.
+priv fn web_talk(st: WebState, listener: std.os.Fd, raw: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals }
+{
+    let got = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(st.port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str(raw))?
+        serve_web(st, listener, .None, 1)?
+        let into = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut into, 65_536)? > 0 {}
+        std.text.from_utf8_slice(into.view_of()) ?? ""
+    }
+    match got { .Ok(t) => t, .Err(e) => "no answer: $e" }
+}
+
+priv fn web_get(st: WebState, listener: std.os.Fd, path: str, extra: str = "") -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals }
+{
+    web_talk(st, listener, "GET $path HTTP/1.1\r\nHost: 127.0.0.1:${st.port}\r\n$extra\r\n")
+}
+
+priv fn web_post(st: WebState, listener: std.os.Fd, path: str, body: str, kind: str = "application/json") -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals }
+{
+    let host = "127.0.0.1:${st.port}"
+    web_talk(st, listener, "POST $path HTTP/1.1\r\nHost: $host\r\nOrigin: http://$host\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn expect_web(mut bad: Vec<str>, what: str, answer: str, status: u64, holds: str) {
+    if !answer.starts_with("HTTP/1.1 $status ") || !answer.contains(holds) { bad.push("$what: ${truncate_utf8(answer.replace("\r\n", " "), 160)}") }
+}
+
+priv fn check_v170_web(root: str, repo: str, st: WebState, listener: std.os.Fd, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { BrainError }
+{
+    let bad: Vec<str> = []
+    let sha = (git_text(["git", "-C", repo.clone(), "rev-parse", "HEAD"]) ?? "").trim()
+    let gets: Vec<(str, str, u64, str)> = [
+        ("page", "/", 200, "frame-ancestors 'none'"),
+        ("script", "/app.js", 200, "text/javascript"),
+        ("style", "/app.css", 200, "text/css"),
+        ("meta", "/api/meta", 200, "\"readonly\":false"),
+        ("search", "/api/search?q=parse_price", 200, "\"status\":"),
+        ("empty search", "/api/search?q=", 400, "error"),
+        ("trace", "/api/brief?action=trace&target=order_total", 200, "\"nodes\":["),
+        ("verify", "/api/brief?action=verify&target=refund+a%20paid+order", 200, "\"diff\":{"),
+        ("unknown action", "/api/brief?action=destroy&target=x", 400, "error"),
+        ("timeline", "/api/timeline?repo=shop&path=shop.blood", 200, "Refund a paid order"),
+        ("diff", "/api/diff?repo=shop&sha=$sha&path=shop.blood", 200, "+pub fn refund_order"),
+        ("option as commit", "/api/diff?repo=shop&sha=--output=x&path=shop.blood", 400, "error"),
+        ("path outside", "/api/diff?repo=shop&sha=$sha&path=../shop.db", 400, "error"),
+        ("secret file", "/api/diff?repo=shop&sha=$sha&path=.env", 403, "error"),
+        ("unknown page", "/other/file", 404, "error"),
+    ]
+    for (what, path, status, holds) in gets { expect_web(mut bad, what, web_get(st, listener, path), status, holds) }
+    expect_web(mut bad, "foreign host", web_talk(st, listener, "GET /api/meta HTTP/1.1\r\nHost: evil.example\r\n\r\n"), 403, "error")
+    expect_web(mut bad, "foreign origin", web_get(st, listener, "/api/meta", "Origin: http://evil.example\r\n"), 403, "error")
+    expect_web(mut bad, "foreign fetch", web_get(st, listener, "/api/meta", "Sec-Fetch-Site: cross-site\r\n"), 403, "error")
+    expect_web(mut bad, "form post", web_post(st, listener, "/api/notes", "target=a", "text/plain"), 415, "error")
+    expect_web(mut bad, "garbage", web_talk(st, listener, "hello\r\n\r\n"), 400, "error")
+    expect_web(mut bad, "huge body", web_talk(st, listener, "POST /api/notes HTTP/1.1\r\nHost: 127.0.0.1:${st.port}\r\nContent-Length: 99999999\r\n\r\n"), 413, "error")
+    let locked = WebState { db_path: st.db_path.clone(), port: st.port, readonly: true }
+    expect_web(mut bad, "read-only meta", web_get(locked, listener, "/api/meta"), 200, "\"readonly\":true")
+    expect_web(mut bad, "read-only note", web_post(locked, listener, "/api/notes", "{\"target\":\"x\",\"body\":\"y\"}"), 403, "read-only")
+    if std.sys.Fs.exists(notes_path(st.db_path)) ?? true { bad.push("the read-only page wrote a notes file") }
+
+    // The program itself: it prints the address, and a signal ends it with exit code 0.
+    if std.os.args().contains("torture-check") {
+        let bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(e) => fail BrainError.Io(e) }
+        let script = "\"$$0\" web --db \"$$1\" --readonly > \"$$2\" & p=$$!; i=0; while [ $$i -lt 200 ] && ! grep -q Ctrl-C \"$$2\"; do sleep 0.02; i=$$((i+1)); done; kill -TERM $$p; wait $$p; echo \"exit $$?\"; cat \"$$2\""
+        let out = git_text(["sh", "-c", script, bin, st.db_path.clone(), "$root/web.out"]) ?? "did not run"
+        if !out.contains("exit 0") || !out.contains("http://127.0.0.1:") || !out.contains("(read-only)") { bad.push("program: $out") }
+    }
+    check_case(mut cases, "v170_web_loopback_endpoints", bad.is_empty(), if bad.is_empty() { "23 requests" } else { std.text.join(bad, "; ") })
+}
+
+priv fn check_v170_notes(root: str, repo: str, st: WebState, listener: std.os.Fd, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { BrainError }
+{
+    let bad: Vec<str> = []
+    let posts: Vec<(str, str, u64, str)> = [
+        ("verified", "{\"target\":\"parse_price()\",\"kind\":\"verified\",\"body\":\"ran it with an empty text\"}", 200, "\"id\":1"),
+        ("correction", "{\"target\":\"parse_price\",\"kind\":\"correction\",\"body\":\"counts bytes, not money\"}", 200, "\"id\":2"),
+        ("unknown kind", "{\"target\":\"parse_price\",\"kind\":\"shipped\",\"body\":\"x\"}", 400, "correction, verified or context"),
+        ("nothing to verify", "{\"target\":\"quantum_teleporter\",\"kind\":\"verified\",\"body\":\"x\"}", 400, "nothing to verify"),
+    ]
+    for (what, body, status, holds) in posts { expect_web(mut bad, what, web_post(st, listener, "/api/notes", body), status, holds) }
+    let ask = BriefOptions { db_path: st.db_path.clone(), action: "verify", target: "parse_price refuses an empty text" }
+    // The done card and the tests carry the claim up to TESTED; the note about the same words lifts it to VERIFIED.
+    let tested = draft_brief(ask)?
+    if tested.brief.tier != TIER_TESTED { bad.push("${tested.brief.tier} before the verification: ${tested.brief.tier_reason}") }
+    expect_web(mut bad, "verified topic", web_post(st, listener, "/api/notes", "{\"target\":\"parse_price refuses an empty text\",\"kind\":\"verified\",\"body\":\"ran it\"}"), 200, "\"id\":3")
+    let verified = draft_brief(ask)?
+    if verified.brief.tier != TIER_VERIFIED { bad.push("${verified.brief.tier} after the verification: ${verified.brief.tier_reason}") }
+    // The code changes: the verification no longer counts, although the index has not seen the change.
+    write_fixture_file("$repo/shop.blood", V170_CODE.replace("fail BadPrice { text: text.clone() }", "fail BadPrice { text: \"empty\" }"))?
+    let outdated = draft_brief(ask)?
+    if outdated.brief.tier == TIER_VERIFIED { bad.push("an old verification still counts") }
+    run_git_cmd(repo, ["checkout", "-q", "--", "shop.blood"])?
+    // A rebuild of the index keeps what people wrote.
+    let _ = run_index(IndexOptions { db_path: st.db_path.clone(), repos: [repo.clone()], todos_dirs: ["$root/shop-todos"], decisions_paths: [], full: true })?
+    expect_web(mut bad, "delete", web_post(st, listener, "/api/notes/delete", "{\"id\":2}"), 200, "\"id\":2")
+    let left = match try read_notes(st.db_path, "") { .Ok(v) => v.len(), .Err(_) => 99 }
+    if left != 2 { bad.push("$left notes left, not 2") }
+    check_case(mut cases, "v170_notes_and_expiring_verification", bad.is_empty(), if bad.is_empty() { "tested, verified, then outdated" } else { std.text.join(bad, "; ") })
+}
+
+priv fn check_v170_export(root: str, repo: str, db: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    // Made up, and joined here so that no scanner takes this file for a leak.
+    let token = "ghp_"
+    token.push("0123456789abcdefghijABCDEFGHIJ012345")
+    let place = "/Users/"
+    place.push("somebody/private-notes")
+    commit_fixture(repo, [
+        ("extra.blood", "namespace shop\npub fn open_vault(path: str = \"$place\", key: str = \"$token\") -> str { path.clone() }\n"),
+        ("GUIDE.md", "# Guide\n\nAsk owner.person@mail.example or look in $place.\n"),
+    ], [], "Vault of owner.person@mail.example")?
+    write_fixture_file("$repo/secret_plan.blood", "namespace shop\npub fn unreleased_feature() {}\n")?
+    write_fixture_file("$repo/README.md", "# Unfinished headline\n")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: ["$root/shop-todos"], decisions_paths: [] })?
+    let out = "$root/site"
+    let rep = export_site(db, [], "", out)?
+    let all = ""
+    for f in ["index.html", "app.css", "app.js", "data/site.json", "data/${rep.packs[0].file}"] { all.push(read_text_bounded("$out/$f", 4_000_000) ?? "MISSING $f") }
+    // The name of the SVG standard is no request.
+    all = all.replace("http://www.w3.org/2000/svg", "")
+    let bad: Vec<str> = []
+    for w in ["MISSING", "somebody", "0123456789abcdefghij", "owner.person", root.clone(), "unreleased_feature", "Unfinished headline", "prints a receipt", "http://", "https://"] {
+        if all.contains(w) { bad.push("holds '$w'") }
+    }
+    for w in ["parse_price", "open_vault", "Refund a paid order", "data-mode=\"static\"", "Content-Security-Policy", "\"Guide\""] { if !all.contains(w) { bad.push("lacks '$w'") } }
+    // A second export clears a repository that is no longer in it, and never touches other people's files.
+    write_fixture_file("$out/data/old-repo.json", "{}")?
+    let _ = export_site(db, ["shop"], "", out)?
+    if std.sys.Fs.exists("$out/data/old-repo.json") ?? true { bad.push("keeps the data of an earlier export") }
+    if (try export_site(db, [], "", "$root/shop-todos")) is .Ok(_) { bad.push("writes into a directory with other files") }
+    if (try export_site(db, ["shpo"], "", out)) is .Ok(_) { bad.push("accepts an unknown repository") }
+    check_case(mut cases, "v170_export_site_publishes_committed_code_only", bad.is_empty(), if bad.is_empty() { "${rep.bytes} bytes" } else { std.text.join(bad, "; ") })
+}
+
+pub fn run_v170_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError }
+{
+    check_v170_schema(root, mut cases)?
+    let (repo, db) = shop_fixture(root, "shop")?
+    check_v170_tiers(db, mut cases)?
+    check_v170_briefs(root, repo, db, mut cases)?
+    let listener = listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let st = WebState { db_path: db.clone(), port: std.sys.Net.local_port(listener) ?? 0 }
+    check_v170_web(root, repo, st, listener, mut cases)?
+    check_v170_notes(root, repo, st, listener, mut cases)?
+    check_v170_export(root, repo, db, mut cases)?
+}
+
+test "v170 schema, tiers, briefs, page and export" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brain-v170-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cases: Vec<TortureCaseResult> = []
+        run_v170_torture_checks(tmp.path(), mut cases)?
+        for c in cases { if !c.passed { std.sys.Stdio.eprintln("${c.name}: ${c.detail}") } }
+        assert cases.len() == 7
+        for c in cases { assert c.passed }
+    }
+}
+
+priv fn parse_status(raw: str) -> u64 {
+    match parse_web_request(std.bytes.of_str(raw)) { .More => 0, .Bad(n, _) => n, .Ready(_) => 200 }
+}
+
+test "v170 HTTP parsing refuses what it does not understand" {
+    assert parse_status("GET / HTTP/1.1\r\nHost: a") == 0
+    assert parse_status("GET / HTTP/1.1\r\nHost: a\r\n\r\n") == 200
+    assert parse_status("GET http://x/ HTTP/1.1\r\n\r\n") == 400
+    assert parse_status("GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n") == 400
+    assert parse_status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+    assert parse_status("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+    assert parse_status("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc") == 0
+    let long = "GET /"
+    while long.len() < 20_000 { long.push("aaaaaaaaaaaaaaaaaaaa") }
+    assert parse_status(long) == 431
+    if parse_web_request(std.bytes.of_str("GET /api?q=a%20b+c&x&y=%zz HTTP/1.1\r\n\r\n")) is .Ready(r) {
+        assert r.path == "/api" && (r.query.get("q") ?? "") == "a b c" && r.query.contains("x")
+    } else {
+        assert false
+    }
+}
+
+test "v170 public text names nobody" {
+    let home = "/home/"
+    assert public_text("see ${home}ada/x and ${home}bob.b/y") == "see ~/x and ~/y"
+    assert public_text("${home}$$user stays, $home too") == "${home}$$user stays, $home too"
+    assert public_text("by a.b@c.example, @derive(Copy) and x@y") == "by [email], @derive(Copy) and x@y"
+}

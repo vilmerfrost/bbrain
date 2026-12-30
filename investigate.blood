@@ -1,0 +1,619 @@
+namespace bbrain
+
+// `investigate`, `impact`, `trace` and `verify`: one brief that joins the index (what was planned, merged and
+// decided) with the call graph of the sources (what the code does now).
+
+const BRIEF_LIST: u64 = 20
+const WALK_LIMIT: u64 = 400
+const WALK_DEPTH: u64 = 3
+const BRIEF_ACTIONS: str = "investigate impact trace verify"
+
+pub const TIER_GAP: str = "GAP"
+pub const TIER_FOUND: str = "SYMBOLS_FOUND"
+pub const TIER_IMPLEMENTED: str = "IMPLEMENTED"
+pub const TIER_TESTED: str = "TESTED"
+pub const TIER_VERIFIED: str = "VERIFIED"
+
+pub struct BriefOptions {
+    pub db_path: str,
+    pub action: str,
+    pub target: str,
+    pub repo_filter: str = "",
+    pub fallback_repo: str = "",
+    pub exceptions: bool = false,
+    /// Add nodes and edges for a drawing.
+    pub with_graph: bool = false,
+    pub now_s: u64 = 0,
+}
+
+/// A place in the sources, with what makes it relevant.
+@derive(std.Json, std.Show)
+pub struct Place {
+    pub name: str,
+    pub repo: str = "",
+    pub path: str = "",
+    pub line: u64 = 0,
+    @std.Json(omit_empty) pub note: str = "",
+    /// Calls between this place and the subject.
+    pub depth: u64 = 0,
+    /// The place it was reached from.
+    @std.Json(omit_empty) pub via: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct FailureStep {
+    pub kind: str,
+    pub name: str,
+    pub path: str,
+    pub line: u64,
+    pub text: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct GraphNode { pub id: u64, pub name: str, pub path: str, pub line: u64, pub role: str, pub depth: u64 }
+
+@derive(Copy, std.Json, std.Show)
+pub struct GraphLink { pub source: u64, pub target: u64 }
+
+/// How the working tree differs from its base, and whether the change stays inside the subject.
+@derive(std.Json, std.Show)
+pub struct DiffReport {
+    pub base: str,
+    pub files: Vec<str> = [],
+    pub files_total: u64 = 0,
+    pub changed: Vec<Place> = [],
+    pub changed_total: u64 = 0,
+    /// Changed functions that no test reaches.
+    pub untested: Vec<Place> = [],
+    /// Changed files outside the subject, its callers, callees and tests.
+    pub outside: Vec<str> = [],
+    @std.Json(omit_empty) pub problem: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct Brief {
+    pub action: str,
+    pub target: str,
+    pub tier: str,
+    pub tier_reason: str,
+    /// Answer of `bbrain query` for the same target.
+    pub query_status: str,
+    pub query_summary: str,
+    pub as_of_sha: str,
+    pub index_age_s: Option<u64> = .None,
+    pub stale: bool = false,
+    pub symbols: Vec<Place> = [],
+    pub files: Vec<str> = [],
+    pub callers: Vec<Place> = [],
+    pub callers_total: u64 = 0,
+    pub callees: Vec<Place> = [],
+    pub callees_total: u64 = 0,
+    pub failures: Vec<FailureStep> = [],
+    pub failures_total: u64 = 0,
+    /// Callers that handle a failure, nearest first.
+    pub handlers: Vec<Place> = [],
+    pub similar: Vec<Place> = [],
+    pub tests: Vec<Place> = [],
+    pub tests_total: u64 = 0,
+    pub docs: Vec<Place> = [],
+    /// Refusals, limits, vetoes and traps that speak against the target.
+    pub contradictions: Vec<Place> = [],
+    pub history: Vec<Place> = [],
+    pub notes: Vec<Note> = [],
+    /// What this brief could not find or confirm.
+    pub missing: Vec<str> = [],
+    pub next: str = "",
+    @std.Json(omit_empty) pub diff: Option<DiffReport> = .None,
+    @std.Json(omit_empty) pub nodes: Vec<GraphNode> = [],
+    @std.Json(omit_empty) pub links: Vec<GraphLink> = [],
+    pub files_scanned: u64 = 0,
+    pub scan_truncated: bool = false,
+    pub latency_ms: f64 = 0.0,
+}
+
+/// A brief whose diff is still open: the caller decides whether Git may run.
+pub struct Draft {
+    pub brief: Brief,
+    /// Checkout of the subject, for `git diff`.
+    pub root: str,
+    repo: str,
+    graph: CodeGraph,
+    anchors: Vec<u64>,
+    up: Vec<Reached>,
+    down: Vec<Reached>,
+    started: u64,
+}
+
+fn place_of(g: CodeGraph, sym: u64, note: str, depth: u64 = 0, via: str = "") -> Place {
+    let s = g.syms[sym]
+    Place { name: s.name.clone(), repo: s.repo.clone(), path: s.path.clone(), line: s.line, note: note.clone(), depth, via: via.clone() }
+}
+
+/// Lower-case words of a name: `parseHTTPHeader`, `parse_header`.
+fn name_words(name: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let word = ""
+    for i in 0u64..(name.len() + 1) {
+        let b = at(name, i)
+        let edge = !is_ascii_alnum(b) || (is_ascii_upper(b) && i > 0 && is_ascii_lower(name.byte(i - 1)))
+        if edge {
+            if word.len() > 2 && !is_stopword(word) { out.insert(normalize_token(word)) }
+            word = ""
+        }
+        if is_ascii_alnum(b) { word.push(to_lower_ascii_span(name, i, i + 1)) }
+    }
+    out
+}
+
+fn shared_words(a: Set<str>, b: Set<str>) -> u64 {
+    let n = 0u64
+    for w in a.items_view() { if b.contains(w) { n += 1 } }
+    n
+}
+
+/// (name, root) of every indexed repository, limited to `filter`.
+fn repo_roots(mut db: bsqlite.Database, filter: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let meta = load_meta_map(mut db)?
+    let rows = db.query("SELECT DISTINCT root FROM sources WHERE kind = 'code'")?
+    let out: Vec<(str, str)> = []
+    for i in 0u64..rows.len() {
+        let key = cell_text(rows, i, 0)
+        if !key.starts_with("repo:") { continue }
+        let root = key[5..key.len()].clone()
+        let name = meta.get("repo_name:$root") ?? path_basename(root)
+        if !filter.trim().is_empty() && to_lower_ascii(name) != to_lower_ascii(filter.trim()) { continue }
+        out.push((name, root))
+    }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    out
+}
+
+/// Files of the commits behind the hits, with the words of their subjects.
+fn commit_scope(mut db: bsqlite.Database, hits: Vec<QueryHit>, mut words: Set<str>) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let files: Set<str> = Set.new()
+    let used = 0u64
+    for h in hits {
+        if h.kind != "commit" || used >= 4 || h.live_status.contains("reverted") { continue }
+        used += 1
+        let rows = db.query_params("SELECT path, summary FROM items WHERE id = ?", [bsqlite.OwnedVal.Int(h.id)])?
+        let list = extract_commit_files_list(cell_text(rows, 0, 0), cell_text(rows, 0, 1))
+        // A commit over the whole tree says nothing about one subject.
+        if list.len() > 25 { continue }
+        for f in move list { files.insert(f) }
+        for w in name_words(h.title).items_view() { words.insert(w.clone()) }
+    }
+    files
+}
+
+fn graph_symbol_at(g: CodeGraph, repo: str, path: str, name: str, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let gap = std.u64.MAX
+    for i in 0u64..g.syms.len() {
+        let s = g.syms[i]
+        if s.path != path || s.name != name || s.repo != repo { continue }
+        let d = if s.line > line { s.line - line } else { line - s.line }
+        if d < gap { gap = d; best = .Some(i) }
+    }
+    best
+}
+
+/// The functions and types a topic or ticket is about: ranked symbol hits first, then the symbols in the files of
+/// its commits whose names share its words.
+fn topic_anchors(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, target: str) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<u64> = []
+    let hits: Vec<QueryHit> = []
+    for h in rep.already_built { hits.push(h.clone()) }
+    for h in rep.related { hits.push(h.clone()) }
+    let top = 0.0
+    for h in hits { if h.kind == "symbol" && !h.is_test && h.score > top { top = h.score } }
+    for h in hits {
+        if h.kind != "symbol" || h.is_test || h.score < top * 0.5 || out.len() >= 5 { continue }
+        if graph_symbol_at(g, h.repo, h.path, h.ref_id, h.line.to_u64()) is .Some(i) && !out.contains(i) { out.push(i) }
+    }
+    let words = name_words(target)
+    for h in hits { if h.kind.starts_with("todo") { for w in name_words(h.title).items_view() { words.insert(w.clone()) } } }
+    for h in rep.in_flight { for w in name_words(h.title).items_view() { words.insert(w.clone()) } }
+    let files = commit_scope(mut db, hits, mut words)?
+    let more: Vec<(u64, u64)> = []
+    for i in 0u64..g.syms.len() {
+        let s = g.syms[i]
+        if s.is_test || s.kind == "file" || out.contains(i) || !files.contains(s.path) { continue }
+        let n = shared_words(name_words(s.name), words)
+        if n >= 2 || (n == 1 && name_words(s.name).len() == 1) { more.push((n, i)) }
+    }
+    more.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    for (_, i) in more { if out.len() < 6 { out.push(i) } }
+    out
+}
+
+/// Other functions that look like the first anchor: shared words in the name, or the same functions called.
+fn similar_to(g: CodeGraph, anchors: Vec<u64>) -> Vec<Place> {
+    if anchors.is_empty() || !is_callable_kind(g.syms[anchors[0]].kind) { return [] }
+    let a = anchors[0]
+    let words = name_words(g.syms[a].name)
+    let calls: Set<u64> = Set.new()
+    for e in g.calls[a] { calls.insert(e.peer) }
+    let found: Vec<(u64, u64, str)> = []
+    for i in 0u64..g.syms.len() {
+        let s = g.syms[i]
+        if s.is_test || anchors.contains(i) || !is_callable_kind(s.kind) || s.kind == "file" { continue }
+        let w = shared_words(name_words(s.name), words)
+        let c = 0u64
+        for e in g.calls[i] { if calls.contains(e.peer) { c += 1 } }
+        let same_calls = c >= 3 && c * 2 >= calls.len()
+        if !same_calls && (w < 2 || w * 2 < words.len()) { continue }
+        let why: Vec<str> = []
+        if w >= 2 { why.push("$w shared name words") }
+        if c > 0 { why.push("$c shared callees") }
+        found.push((w * 2 + c * 3, i, std.text.join(why, ", ")))
+    }
+    found.sort_by(|x, y| if x.0 != y.0 { y.0.cmp(x.0) } else { x.1.cmp(y.1) })
+    let out: Vec<Place> = []
+    for (_, i, why) in found { if out.len() < 5 { out.push(place_of(g, i, why)) } }
+    out
+}
+
+fn is_against(live_status: str) -> bool {
+    live_status.starts_with("explicitly excluded") || live_status.contains("limitation") || live_status.starts_with("retired")
+        || live_status == "reverted" || live_status == "superseded" || live_status == "flag OFF"
+}
+
+fn hit_place(h: QueryHit, note: str) -> Place {
+    Place { name: truncate_utf8(h.title, 90), repo: h.repo.clone(), path: h.path.clone(), line: if h.line > 0 { h.line.to_u64() } else { 0 }, note: note.clone() }
+}
+
+fn add_documents(mut b: Brief, rep: QueryReport) {
+    for list in [rep.already_built.clone(), rep.in_flight.clone(), rep.related.clone()] {
+        for h in list {
+            let refused = is_against(h.live_status)
+            if refused { b.contradictions.push(hit_place(h, "${h.live_status}: ${truncate_utf8(h.live_evidence, 120)}")) }
+            else if h.kind == "spec" && b.docs.len() < 6 { b.docs.push(hit_place(h, truncate_utf8(h.snippet, 120))) }
+            else if h.kind.starts_with("todo") && b.docs.len() < 6 { b.docs.push(hit_place(h, "${h.ref_id} ${h.live_status}")) }
+        }
+    }
+    for w in rep.warnings {
+        if w.kind != "verify_fix" { b.contradictions.push(Place { name: truncate_utf8(w.title, 90), path: w.path.clone(), note: "${w.kind}: ${truncate_utf8(w.snippet, 120)}" }) }
+    }
+    for h in rep.decisions { b.contradictions.push(hit_place(h, h.live_status)) }
+    if b.contradictions.len() > 6 { b.contradictions = b.contradictions.slice(0, 6) }
+}
+
+/// The newest commits that touched the files of the subject.
+fn recent_history(mut db: bsqlite.Database, paths: Vec<str>, repo: str) -> Vec<Place> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Place> = []
+    let seen: Set<str> = Set.new()
+    for p in paths {
+        if seen.len() >= 8 { break }
+        for c in file_history(mut db, repo, p, 4)? {
+            if seen.insert(c.sha.clone()) { out.push(Place { name: "${c.sha} ${truncate_utf8(c.title, 80)}", repo: repo.clone(), path: p.clone(), note: c.date.clone() }) }
+        }
+    }
+    if out.len() > 6 { out.slice(0, 6) } else { out }
+}
+
+@derive(std.Json, std.Show)
+pub struct FileCommit { pub sha: str, pub date: str, pub title: str }
+
+fn file_history(mut db: bsqlite.Database, repo: str, path: str, limit: u64) -> Vec<FileCommit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ref_id, extra, title, path, summary FROM items WHERE repo = ? AND kind_code = 5 AND (path = ? OR summary LIKE ?) ORDER BY id DESC LIMIT 200",
+        [bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text("%$path%")])?
+    let out: Vec<FileCommit> = []
+    for i in 0u64..rows.len() {
+        if out.len() >= limit { break }
+        // LIKE also finds `lib/a.py` for `a.py`.
+        if !extract_commit_files_list(cell_text(rows, i, 3), cell_text(rows, i, 4)).contains(path) { continue }
+        out.push(FileCommit { sha: cell_text(rows, i, 0), date: extract_date_from_extra(cell_text(rows, i, 1)), title: cell_text(rows, i, 2) })
+    }
+    out
+}
+
+fn push_failures(mut b: Brief, g: CodeGraph, scope: Vec<u64>) {
+    let member: Set<u64> = Set.new()
+    for s in scope { member.insert(s) }
+    // Raises first: they are what the callers must expect.
+    for want in ["raise", "abort", "handle", "propagate"] {
+        for f in g.failures {
+            if f.kind != want || !member.contains(f.sym) { continue }
+            b.failures_total += 1
+            if b.failures.len() < BRIEF_LIST {
+                b.failures.push(FailureStep { kind: f.kind.clone(), name: g.syms[f.sym].name.clone(), path: g.syms[f.sym].path.clone(), line: f.line, text: f.text.clone() })
+            }
+        }
+    }
+}
+
+fn push_handlers(mut b: Brief, g: CodeGraph, up: Vec<Reached>) {
+    let handling: Set<u64> = Set.new()
+    for f in g.failures { if f.kind == "handle" { handling.insert(f.sym) } }
+    for r in up {
+        if b.handlers.len() < 6 && handling.contains(r.sym) && !g.syms[r.sym].is_test { b.handlers.push(place_of(g, r.sym, "", r.depth, g.syms[r.via].name)) }
+    }
+}
+
+fn has_failure(g: CodeGraph, syms: Vec<u64>, kind: str) -> bool {
+    for f in g.failures { if f.kind == kind && syms.contains(f.sym) { return true } }
+    false
+}
+
+fn body_prints(g: CodeGraph, anchors: Vec<u64>) -> str {
+    let lines: Vec<str> = []
+    for a in anchors { lines.push("${g.syms[a].path}#${g.syms[a].name}=${g.prints[a]}") }
+    std.text.join(lines, "\n")
+}
+
+/// A verification counts while every function body that it covered is unchanged.
+fn is_current(g: CodeGraph, prints: str) -> bool {
+    if prints.trim().is_empty() { return false }
+    let now: Set<str> = Set.new()
+    for i in 0u64..g.syms.len() { now.insert("${g.syms[i].path}#${g.syms[i].name}=${g.prints[i]}") }
+    for l in prints.lines() { if !l.trim().is_empty() && !now.contains(l) { return false } }
+    true
+}
+
+/// (tier, reason, what would raise it)
+fn judge_tier(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>) -> (str, str, str) {
+    if anchors.is_empty() {
+        if b.action == "impact" || b.action == "trace" { return (TIER_GAP, "no function or type has this name", "Use an exact name, or `investigate` for words that describe a behavior.") }
+        let hint = if b.docs.is_empty() { "Try other words, or run `bbrain index` first." } else { "Read the listed documents; no code matches them yet." }
+        return (TIER_GAP, if rep.status == "IN_FLIGHT" { "the ticket is still open, and no code matches it" } else { "no matching code in the working tree" }, hint)
+    }
+    let state = rep.status
+    if state == "REVERTED" || state == "REMOVED" || state == "PARTIAL_REMOVED" || state == "SUPERSEDED" || state == "FLAG_OFF" || state == "EXCLUDED" || state == "CONTRADICTED" {
+        return (TIER_FOUND, "code matches, but the records say $state", "Resolve the contradiction before you reuse this code.")
+    }
+    let proven = state == "ALREADY_BUILT" && {
+        for c in rep.clauses { if c.live_status == LS_DONE_ONLY || c.live_status.contains("adoption unknown") { break false } } else { true }
+    }
+    if !proven {
+        let why = match state {
+            "IN_FLIGHT" => "the ticket is still open",
+            "GAP" | "PARTIAL" => "only part of the request matches",
+            _ => "matching code exists; no done card, merged commit or document confirms the behavior",
+        }
+        return (TIER_FOUND, why, "Read the symbols and compare them with the request. Do not report this as shipped.")
+    }
+    if b.tests_total == 0 { return (TIER_IMPLEMENTED, "the records and the code agree; no test reaches it", "Add a test that calls ${g.syms[anchors[0]].name}.") }
+    let outdated = false
+    for n in b.notes {
+        if n.kind != "verified" { continue }
+        if !b.stale && is_current(g, n.prints) { return (TIER_VERIFIED, "a person confirmed it, and the code has not changed since: ${truncate_utf8(n.body, 100)}", "") }
+        outdated = true
+    }
+    if outdated { return (TIER_TESTED, "tests reach it; the recorded verification is older than the code", "Verify it again and record the result in `bbrain web`.") }
+    (TIER_TESTED, "tests reach it by static calls; bbrain did not run them", "Run the listed tests, then record a verification in `bbrain web`.")
+}
+
+fn missing_hints(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>, up: Vec<Reached>) -> Vec<str> {
+    let out: Vec<str> = []
+    for gap in rep.gaps { out.push("not found: \"${gap.clause}\" (${gap.reason})") }
+    let tested: Set<u64> = Set.new()
+    for a in anchors {
+        for r in walk_graph(g, [a], true, WALK_DEPTH, WALK_LIMIT) { if g.syms[r.sym].is_test { tested.insert(a); break } }
+        if !tested.contains(a) && is_callable_kind(g.syms[a].kind) { out.push("no test reaches ${g.syms[a].name} within $WALK_DEPTH calls") }
+    }
+    let above: Vec<u64> = []
+    for r in up { if !g.syms[r.sym].is_test { above.push(r.sym) } }
+    if has_failure(g, anchors, "raise") && !has_failure(g, anchors, "handle") && !above.is_empty() && !has_failure(g, above, "handle") {
+        out.push("it raises, and none of its ${above.len()} callers handles a failure")
+    }
+    if b.docs.is_empty() && !anchors.is_empty() { out.push("no document or card mentions it") }
+    if b.stale { out.push("the index is older than HEAD: run `bbrain index`") }
+    if g.truncated { out.push("the source scan stopped at its limit: missing callers prove nothing") }
+    if out.len() > 8 { out.slice(0, 8) } else { out }
+}
+
+fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: BriefOptions, mut b: Brief) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let named = opts.action == "impact" || opts.action == "trace"
+    let defs = find_definitions(g, opts.target)
+    // `verify parse_header` asks about the function, not about texts that share a word with it.
+    let single = !opts.target.trim().contains(" ") && extract_todo_ids(opts.target).is_empty()
+    if named || (single && !defs.is_empty()) {
+        if defs.is_empty() {
+            let near: Vec<str> = []
+            for s in g.syms { if s.kind != "file" && s.kind != "test" && !near.contains(s.short) { near.push(s.short.clone()) } }
+            b.missing.push("no function or type is named '${opts.target.trim()}'.${did_you_mean(short_symbol_name(opts.target.trim()), near)}")
+            return []
+        }
+        if defs.len() > 1 {
+            let where_else: Vec<str> = []
+            for d in defs.slice(1, std.num.min(defs.len(), 5)) { where_else.push("${g.syms[d].path}:${g.syms[d].line}") }
+            b.missing.push("${defs.len()} definitions share this name; this brief follows the first. Others: ${std.text.join(where_else, ", ")}")
+        }
+        return [defs[0]]
+    }
+    if single && is_code_name(opts.target.trim()) { b.missing.push("nothing is named exactly '${opts.target.trim()}'; this brief shows the nearest matches") }
+    topic_anchors(mut db, g, rep, opts.target)?
+}
+
+fn fill_paths(mut b: Brief, g: CodeGraph, up: Vec<Reached>, down: Vec<Reached>) {
+    let files: Set<str> = Set.new()
+    for p in b.symbols { files.insert(p.path.clone()) }
+    let test_seen: Set<str> = Set.new()
+    for r in up {
+        let s = g.syms[r.sym]
+        let how = if r.call { "" } else { "named, not called" }
+        if s.is_test {
+            if test_seen.insert(s.path.clone()) {
+                b.tests_total += 1
+                if b.tests.len() < BRIEF_LIST { b.tests.push(place_of(g, r.sym, how, r.depth, g.syms[r.via].name)) }
+            }
+            continue
+        }
+        b.callers_total += 1
+        if b.callers.len() < BRIEF_LIST {
+            let p = place_of(g, r.sym, how, r.depth, g.syms[r.via].name)
+            p.line = r.line
+            b.callers.push(p)
+        }
+        if r.depth == 1 { files.insert(s.path.clone()) }
+    }
+    for r in down {
+        b.callees_total += 1
+        if b.callees.len() < BRIEF_LIST { b.callees.push(place_of(g, r.sym, if r.call { "" } else { "named, not called" }, r.depth, g.syms[r.via].name)) }
+    }
+    for f in files.items_view() { b.files.push(f.clone()) }
+}
+
+fn fill_graph(mut b: Brief, g: CodeGraph, anchors: Vec<u64>, up: Vec<Reached>, down: Vec<Reached>) {
+    let ids: Set<u64> = Set.new()
+    for a in anchors {
+        ids.insert(a)
+        b.nodes.push(GraphNode { id: a, name: g.syms[a].name.clone(), path: g.syms[a].path.clone(), line: g.syms[a].line, role: "subject", depth: 0 })
+    }
+    for list in [up.clone(), down.clone()] {
+        for r in list {
+            if b.nodes.len() >= 80 { break }
+            if !ids.insert(r.sym) { continue }
+            let s = g.syms[r.sym]
+            let role = if s.is_test { "test" } else if g.callers[r.via].is_empty() || !{ for e in g.callers[r.via] { if e.peer == r.sym { break true } } else { false } } { "callee" } else { "caller" }
+            b.nodes.push(GraphNode { id: r.sym, name: s.name.clone(), path: s.path.clone(), line: s.line, role, depth: r.depth })
+        }
+    }
+    for i in ids.items_view() { for e in g.calls[i] { if ids.contains(e.peer) { b.links.push(GraphLink { source: i, target: e.peer }) } } }
+}
+
+/// Collects everything except the Git diff.
+pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let started = std.perf.now_ns()
+    if !BRIEF_ACTIONS.split(" ").contains(opts.action) { fail BrainError.Usage("unknown action '${opts.action}'. Use one of: $BRIEF_ACTIONS") }
+    if opts.target.trim().is_empty() { fail BrainError.Usage("${opts.action}: name a ticket, a topic or a symbol") }
+    let rep = run_query(QueryOptions {
+        db_path: opts.db_path.clone(), query: opts.target.clone(), have_clauses: [], want_clauses: [], repo_filter: opts.repo_filter.clone(),
+        max_results: 8, budget_lines: 0, fallback_repo: opts.fallback_repo.clone(), now_s: opts.now_s,
+    })?
+    let b = Brief {
+        action: opts.action.clone(), target: opts.target.trim(), tier: TIER_GAP, tier_reason: "", query_status: rep.status.clone(),
+        query_summary: rep.summary.clone(), as_of_sha: rep.as_of_sha.clone(), index_age_s: rep.index_age_s, stale: rep.stale,
+    }
+    let made = try {
+        let db = open_db_ro(opts.db_path)?
+        defer db.close()
+        let roots = repo_roots(mut db, opts.repo_filter)?
+        let hit_repo = for list in [rep.already_built.clone(), rep.related.clone()] { if !list.is_empty() { break list[0].repo.clone() } } else { "" }
+        let g = load_graph(mut db, roots, hit_repo)?
+        let anchors = pick_targets(mut db, g, rep, opts, mut b)?
+        let repo = if anchors.is_empty() { hit_repo } else { g.syms[anchors[0]].repo.clone() }
+        let paths: Vec<str> = []
+        for a in anchors { if !paths.contains(g.syms[a].path) { paths.push(g.syms[a].path.clone()) } }
+        b.history = recent_history(mut db, paths, repo)?
+        b.notes = read_notes(opts.db_path, opts.target)?
+        let root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
+        (g, anchors, repo, root)
+    }
+    let (g, anchors, repo, root) = match move made { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }
+    let up = walk_graph(g, anchors, true, WALK_DEPTH, WALK_LIMIT)
+    let down = walk_graph(g, anchors, false, if opts.action == "trace" { WALK_DEPTH } else { 1 }, WALK_LIMIT)
+    for a in anchors { b.symbols.push(place_of(g, a, g.syms[a].sig)) }
+    fill_paths(mut b, g, up, down)
+    let scope = anchors.clone()
+    if opts.exceptions || opts.action == "investigate" { for r in down { scope.push(r.sym) } }
+    push_failures(mut b, g, scope)
+    if opts.exceptions { push_handlers(mut b, g, up) }
+    b.similar = similar_to(g, anchors)
+    add_documents(mut b, rep)
+    b.missing = { let all = b.missing.clone(); for h in move missing_hints(b, rep, g, anchors, up) { all.push(h) }; all }
+    let (tier, reason, next) = judge_tier(b, rep, g, anchors)
+    b.tier = tier
+    b.tier_reason = reason
+    b.next = if anchors.is_empty() || opts.action != "impact" { next } else {
+        "Change it together with its callers${if b.tests.is_empty() { "; no test will catch a mistake" } else { ", then run the listed tests" }}."
+    }
+    if opts.with_graph { fill_graph(mut b, g, anchors, up, down) }
+    b.files_scanned = g.files
+    b.scan_truncated = g.truncated
+    b.latency_ms = round_ms_f64(std.perf.now_ns() - started)
+    Draft { brief: move b, root, repo, graph: move g, anchors, up, down, started }
+}
+
+/// The text of `git diff -U0` as (path, first line, last line) of the new side.
+fn parse_hunks(diff: str) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let path = ""
+    for l in diff.lines() {
+        if l.starts_with("+++ ") { path = if l.starts_with("+++ b/") { l[6..l.len()].trim() } else { "" }; continue }
+        if !l.starts_with("@@ ") || path.is_empty() { continue }
+        let plus = l.find("+") ?? l.len()
+        let end = l.find_from(" ", plus) ?? l.len()
+        if plus >= end { continue }
+        let nums = l[(plus + 1)..end].clone().split(",")
+        let first = std.num.parse_u64(nums[0]) ?? 0
+        let count = if nums.len() > 1 { std.num.parse_u64(nums[1]) ?? 1 } else { 1 }
+        out.push((path.clone(), first, if count == 0 { first } else { first + count - 1 }))
+    }
+    out
+}
+
+pub struct WorkDiff {
+    pub base: str = "",
+    pub text: str = "",
+    pub untracked: Vec<str> = [],
+    pub problem: str = "",
+}
+
+/// The change since the branch left its main branch, committed or not, and the files Git does not know yet.
+pub fn read_work_diff(root: str) -> WorkDiff needs { std.sys.Process } {
+    if root.is_empty() { return WorkDiff { problem: "no checkout to compare" } }
+    let head = (git_text(["git", "-C", root.clone(), "rev-parse", "HEAD"]) ?? "").trim()
+    if head.is_empty() { return WorkDiff { problem: "Git cannot read this checkout" } }
+    let base = head.clone()
+    for main in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        let common = (git_text(["git", "-C", root.clone(), "merge-base", "HEAD", main.clone()]) ?? "").trim()
+        if !common.is_empty() { base = common; break }
+    }
+    let out = WorkDiff { base: truncate_utf8(base, 12) }
+    match git_text(["git", "-C", root.clone(), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", base, "--"]) {
+        .Some(t) => { out.text = t },
+        .None => { out.problem = "git diff failed" },
+    }
+    for f in (git_text(["git", "-C", root.clone(), "ls-files", "--others", "--exclude-standard", "-z"]) ?? "").split("\x00") {
+        if !f.is_empty() { out.untracked.push(f.clone()) }
+    }
+    out
+}
+
+pub fn finish_brief(move d: Draft, work: Option<WorkDiff>) -> Brief {
+    let Draft { brief: b, root: _, repo, graph: g, anchors, up, down, started } = move d
+    if work is .Some(w) {
+        let r = DiffReport { base: w.base.clone(), problem: w.problem.clone() }
+        let known: Set<str> = Set.new()
+        for list in [up.clone(), down.clone()] { for x in list { known.insert(g.syms[x.sym].path.clone()) } }
+        for a in anchors { known.insert(g.syms[a].path.clone()) }
+        let files: Vec<str> = []
+        let changed: Vec<u64> = []
+        let hunks = parse_hunks(w.text)
+        for f in w.untracked { hunks.push((f.clone(), 1, std.u64.MAX)) }
+        for (path, first, last) in hunks {
+            if is_secret_fenced_path(path) { continue }
+            if !files.contains(path) { files.push(path.clone()) }
+            for i in 0u64..g.syms.len() {
+                let s = g.syms[i]
+                if s.repo != repo || s.path != path || s.kind == "file" || s.is_test || s.line > last || s.end < first || changed.contains(i) { continue }
+                changed.push(i)
+            }
+        }
+        r.files_total = files.len()
+        r.changed_total = changed.len()
+        for f in files {
+            if r.files.len() < BRIEF_LIST { r.files.push(f.clone()) }
+            let base = path_basename(f)
+            if is_code_file(base) && !is_test_path(f) && !known.contains(f) && !anchors.is_empty() && r.outside.len() < BRIEF_LIST { r.outside.push(f.clone()) }
+        }
+        for c in changed {
+            if r.changed.len() < BRIEF_LIST { r.changed.push(place_of(g, c, if anchors.contains(c) { "subject" } else { "" })) }
+            if !is_callable_kind(g.syms[c].kind) { continue }
+            let reached = for x in walk_graph(g, [c], true, WALK_DEPTH, WALK_LIMIT) { if g.syms[x.sym].is_test { break true } } else { false }
+            if !reached && r.untested.len() < BRIEF_LIST { r.untested.push(place_of(g, c, "")) }
+        }
+        if r.problem.is_empty() && files.is_empty() { r.problem = "the working tree equals its base" }
+        b.diff = .Some(r)
+        // An unfinished or untested change must not carry the tier of the code that it replaces.
+        if !changed.is_empty() && b.tier == TIER_VERIFIED {
+            for c in changed { if anchors.contains(c) { b.tier = TIER_TESTED; b.tier_reason = "the subject changed in this diff after it was verified"; break } }
+        }
+    }
+    b.latency_ms = round_ms_f64(std.perf.now_ns() - started)
+    b
+}
+
+/// Hashes of the bodies a verification covers; the index of `opts` decides which functions those are.
+pub fn prints_for(d: Draft) -> str { body_prints(d.graph, d.anchors) }

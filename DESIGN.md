@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Give AI agents an **instant (`<5 ms`), 100% offline, local Blood `0.0.26+` memory & "Already Built vs. Gap" radar** that indexes todos (`open`/`doing`/`done`/`dropped`), specs, git commits, code symbols, and past decisions/vetoes into one fast `pkg/bsqlite` graph — working even inside network-disabled sandboxes and returning crisp, factual **Already Built vs. Missing Gap** briefs instead of binary blockers.
+Give AI agents an **instant (`<5 ms`), 100% offline, local Blood `0.0.28+` memory & "Already Built vs. Gap" radar** that indexes todos (`open`/`doing`/`done`/`dropped`), specs, git commits, code symbols, and past decisions/vetoes into one fast `pkg/bsqlite` graph — working even inside network-disabled sandboxes and returning crisp, factual **Already Built vs. Missing Gap** briefs instead of binary blockers.
 
 ---
 
@@ -50,8 +50,12 @@ PAST DECISIONS / VETOES:
    - Git scans use tracked and non-ignored files. Writers serialize across atomic cold builds and commit warm updates with their counts. `watch` reuses a connection until the file changes.
 2. **Sub-5ms Query & Gap Engine (`query.blood`, `text.blood`, `clause_nlp.blood`, `semantic.blood`):**
    - Context-preserving clause splitting (preserving noun/flag lists, handling `"A or B"` disjunctions and `"it"` subject propagation), protected technical tokenization (`SQLite`, `HTTP/2`, `.env`, `-A`/`-B`/`-C`, non-inflating `snake_case`/`--flag` boosts), multi-symbol union coverage, production-first test down-weighting, calibrated concept-density semantic vectors, and round-robin per-clause quotas.
-   - Truthful status classification: `ALREADY_BUILT`, `PARTIAL`, `IN_FLIGHT`, `GAP`, `REVERTED`, `REMOVED`, `PARTIAL_REMOVED`, `SUPERSEDED`, `FLAG_OFF`, `EXCLUDED`, and `CONTRADICTED` (universal/no-fallback claims qualified by scoping/fallback cues).
+   - Truthful status classification: `ALREADY_BUILT`, `CODE_FOUND`, `SYMBOLS_FOUND`, `PARTIAL`, `IN_FLIGHT`, `GAP`, `REVERTED`, `REMOVED`, `PARTIAL_REMOVED`, `SUPERSEDED`, `FLAG_OFF`, `EXCLUDED`, and `CONTRADICTED` (universal/no-fallback claims qualified by scoping/fallback cues).
    - Returns concise human-readable evidence card with word-boundary query-centered snippets OR strict `--json` schema (`status`, `already_built`, `in_flight`, `related`, `gaps`, `decisions`, `warnings`, `auto_indexed`, `is_test`, `symbol_kind`, `backed_by_path`, `backed_by_line`, `best_related_score`, `latency_ms`).
 3. **Zero-Friction Integration:**
    - CLI: `bbrain query` / `bbrain dupes` (auto-indexing on first run inside any repo or linked Git worktree, sharing one `~/.cache/bbrain/<main>-<hash12(git-common-dir)>.db`), `bbrain index`, `bbrain watch`, `bbrain mcp`, `bbrain torture-check --all`.
    - Thin MCP / stdio tool contract (`bbrain mcp` with per-call `repo` / cwd `git-common-dir` resolution and refresh on missing or stale default indexes, compact text or JSON cards, explicit `--db` honored verbatim, and `BBRAIN_OFF=1` fail-open switch).
+4. **Investigation (`codegraph.blood`, `investigate.blood`, `brief_text.blood`, `confidence.blood`, `notes.blood`):**
+   - Builds a call graph from the current files for each question, joins it with the ranked records, and writes one brief with a tier. A claim never exceeds its evidence, and a person's verification expires when the function bodies change.
+5. **Local page and public copy (`web.blood`, `web_assets.blood`, `export_site.blood`):**
+   - One poll loop serves the page on `127.0.0.1`. It refuses foreign `Host` and `Origin` headers and loads nothing from another host. `export-site` writes the same page with JSON files made from committed files only.

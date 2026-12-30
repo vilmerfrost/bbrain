@@ -1,0 +1,82 @@
+namespace bbrain
+
+// What people know and the index cannot see. Notes live in their own small SQLite file beside the index:
+// `bbrain index --full` replaces the index file, and a damaged index is deleted and built again.
+
+const NOTE_MAX_BYTES: u64 = 4000
+const NOTES_PER_TARGET: u64 = 50
+
+@derive(std.Json, std.Show)
+pub struct Note {
+    pub id: i64 = 0,
+    /// The ticket, topic or symbol, in lower case.
+    pub target: str,
+    /// correction, verified or context.
+    pub kind: str,
+    pub body: str,
+    pub created_s: u64 = 0,
+    /// For `verified`: the function bodies that were current, as `path#name=hash` lines.
+    pub prints: str = "",
+}
+
+pub fn notes_path(db_path: str) -> str { "$db_path.notes.db" }
+
+pub fn note_target(raw: str) -> str { to_lower_ascii(clean_one_line(raw.trim().replace("()", ""), 200)) }
+
+fn open_notes(db_path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db_rw(notes_path(db_path))?
+    errdefer db.close()
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  target TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  body TEXT NOT NULL,\n  created_s INTEGER NOT NULL,\n  prints TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_notes_target ON notes(target);\n")?
+    db
+}
+
+fn cell_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str { if rows.cell(row, col) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn cell_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { if rows.cell(row, col) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+/// Notes about one target, or the newest of all targets when it is empty. No file means no notes.
+pub fn read_notes(db_path: str, target: str) -> Vec<Note> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !(std.sys.Fs.exists(notes_path(db_path)) ?? false) { return [] }
+    let db = open_db_ro(notes_path(db_path))?
+    defer db.close()
+    let cols = "SELECT id, target, kind, body, created_s, prints FROM notes"
+    let key = note_target(target)
+    let rows = if key.is_empty() { db.query("$cols ORDER BY id DESC LIMIT $NOTES_PER_TARGET")? } else {
+        db.query_params("$cols WHERE target = ? ORDER BY id DESC LIMIT $NOTES_PER_TARGET", [bsqlite.OwnedVal.text(key)])?
+    }
+    let out: Vec<Note> = []
+    for i in 0u64..rows.len() {
+        out.push(Note {
+            id: cell_int(rows, i, 0), target: cell_text(rows, i, 1), kind: cell_text(rows, i, 2),
+            body: cell_text(rows, i, 3), created_s: cell_int(rows, i, 4).to_u64(), prints: cell_text(rows, i, 5),
+        })
+    }
+    out
+}
+
+pub fn add_note(db_path: str, note: Note) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let target = note_target(note.target)
+    let body = note.body.trim()
+    if target.is_empty() || body.is_empty() { fail BrainError.Usage("a note needs a target and a text") }
+    if body.len() > NOTE_MAX_BYTES { fail BrainError.Usage("a note holds at most $NOTE_MAX_BYTES bytes") }
+    match note.kind { "correction" | "verified" | "context" => (), _ => fail BrainError.Usage("the kind of a note is correction, verified or context") }
+    let saved = try {
+        let db = open_notes(db_path)?
+        defer db.close()
+        let _ = db.exec_params("INSERT INTO notes (target, kind, body, created_s, prints) VALUES (?, ?, ?, ?, ?)", [
+            bsqlite.OwnedVal.text(target), bsqlite.OwnedVal.text(note.kind), bsqlite.OwnedVal.text(redact_secrets_in_text(body)),
+            bsqlite.OwnedVal.Int(note.created_s.to_i64()), bsqlite.OwnedVal.text(note.prints),
+        ])?
+        db.last_insert_rowid()
+    }
+    match saved { .Ok(id) => id, .Err(e) => fail BrainError.Db(e) }
+}
+
+pub fn delete_note(db_path: str, id: i64) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let gone = try {
+        let db = open_notes(db_path)?
+        defer db.close()
+        let _ = db.exec_params("DELETE FROM notes WHERE id = ?", [bsqlite.OwnedVal.Int(id)])?
+    }
+    if gone is .Err(e) { fail BrainError.Db(e) }
+}

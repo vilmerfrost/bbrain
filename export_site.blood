@@ -1,0 +1,265 @@
+namespace bbrain
+
+// `bbrain export-site`: the page of `bbrain web` with its data as files, for any static web host.
+// Everything comes from committed files and commits of HEAD. Cards, decisions, vetoes, memory records and notes
+// stay out, and so does a file with uncommitted changes.
+
+const SITE_MARK: str = "<meta name=\"generator\" content=\"bbrain\">"
+const SITE_COMMITS: u64 = 1500
+const SITE_DOCS: u64 = 3000
+
+@derive(std.Json, std.Show)
+pub struct SitePack { pub repo: str, pub file: str, pub sha: str, pub files: u64, pub symbols: u64, pub commits: u64, pub documents: u64, pub skipped: u64 }
+
+@derive(std.Json, std.Show)
+pub struct SiteReport { pub out: str, pub packs: Vec<SitePack>, pub bytes: u64 }
+
+@derive(std.Json)
+struct SiteMeta { version: str, readonly: bool, repos: Vec<str>, packs: Vec<SitePack> }
+
+fn is_name_byte(b: u8) -> bool { is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' }
+
+/// Text that anybody may read: no secrets, no home directory, no e-mail address.
+fn public_text(raw: str) -> str {
+    let text = redact_secrets_in_text(raw)
+    for home in ["/Users/", "/home/", "\\Users\\"] {
+        let from = 0u64
+        while (try text.find_from(home, from)) is .Ok(p) {
+            let end = p + home.len()
+            while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+            // `/home/` alone, or a placeholder such as `/home/$user`, names nobody.
+            if end == p + home.len() { from = end; continue }
+            text = "${text[0..p]}~${text[end..text.len()]}"
+            from = p + 1
+        }
+    }
+    let from = 0u64
+    while (try text.find_from("@", from)) is .Ok(p) {
+        let a = p
+        while a > 0 && is_name_byte(text.byte(a - 1)) { a -= 1 }
+        let z = p + 1
+        while z < text.len() && is_name_byte(text.byte(z)) { z += 1 }
+        if a == p || !text[(p + 1)..z].clone().contains(".") { from = p + 1; continue }
+        text = "${text[0..a]}[email]${text[z..text.len()]}"
+        from = a + 7
+    }
+    text
+}
+
+fn js(text: str) -> str { std.json.encode<str>(public_text(text)) }
+
+/// The files that this commit holds unchanged, and how many are left out.
+fn committed_files(root: str) -> Option<(Set<str>, u64)> needs { std.sys.Process } {
+    let listed = git_text(["git", "-C", root.clone(), "ls-tree", "-r", "-z", "--name-only", "HEAD"])
+    let changed = git_text(["git", "-C", root.clone(), "status", "--porcelain=v1", "-z", "--untracked-files=no"])
+    let (.Some(all), .Some(dirty)) = (listed, changed) else { return .None }
+    let skip: Set<str> = Set.new()
+    for entry in dirty.split("\0") {
+        // `XY path`, and after a rename the old path alone.
+        if entry.len() > 3 && entry.byte(2) == ' ' { skip.insert(entry[3..entry.len()].clone()) }
+        skip.insert(entry.clone())
+    }
+    let out: Set<str> = Set.new()
+    let left_out = 0u64
+    for p in all.split("\0") {
+        if p.is_empty() { continue }
+        if skip.contains(p) || is_secret_fenced_path(p) { left_out += 1 } else { out.insert(p.clone()) }
+    }
+    .Some((out, left_out))
+}
+
+/// Numbers instead of repeated paths.
+struct PathTable { ids: Map<str, u64>, rows: Vec<str> }
+
+fn path_id(mut t: PathTable, path: str) -> u64 {
+    if (try t.ids.get(path)) is .Ok(i) { return i }
+    let i = t.rows.len()
+    t.ids.insert(path.clone(), i)
+    t.rows.push(js(path))
+    i
+}
+
+/// Each heading of a Markdown file, with the first line of text below it.
+fn doc_rows(text: str, path: u64, mut out: Vec<str>) {
+    let title = ""
+    let line = 0u64
+    let fenced = false
+    let n = 0u64
+    for l in text.lines() {
+        n += 1
+        let t = l.trim()
+        if t.starts_with("```") { fenced = !fenced; continue }
+        if fenced || t.is_empty() { continue }
+        if t.starts_with("#") {
+            if !title.is_empty() { out.push("[${js(title)},$path,$line,\"\"]") }
+            let at_text = 0u64
+            while at(t, at_text) == '#' { at_text += 1 }
+            title = t[at_text..t.len()].trim()
+            line = n
+        } else if !title.is_empty() {
+            out.push("[${js(title)},$path,$line,${js(truncate_utf8(t, 200))}]")
+            title = ""
+        }
+    }
+    if !title.is_empty() { out.push("[${js(title)},$path,$line,\"\"]") }
+}
+
+fn commit_rows(root: str, files: Set<str>, mut paths: PathTable) -> Vec<str> needs { std.sys.Process } {
+    let log = git_text(["git", "-c", "core.quotepath=off", "-C", root.clone(), "log", "-n", "$SITE_COMMITS", "--no-renames", "--name-only", "--format=%x1e%h%x1f%cs%x1f%s", "HEAD"]) ?? ""
+    let out: Vec<str> = []
+    for entry in log.split("\u{1e}") {
+        let lines = entry.lines()
+        if lines.is_empty() { continue }
+        let head = lines[0].split("\u{1f}")
+        if head.len() < 3 { continue }
+        let touched: Vec<str> = []
+        for i in 1u64..lines.len() { if files.contains(lines[i]) && touched.len() < 60 { touched.push("${path_id(mut paths, lines[i])}") } }
+        out.push("[${js(head[0])},${js(head[1])},${js(head[2])},[${std.text.join(touched, ",")}]]")
+    }
+    out
+}
+
+fn comma(rows: Vec<str>) -> str { std.text.join(rows, ",") }
+
+/// One repository as JSON, and its numbers. Symbols are rows, and calls name them by position.
+fn site_pack(mut db: bsqlite.Database, repo: str, root: str) -> (SitePack, str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let (files, skipped) = match move committed_files(root) {
+        .Some(f) => f,
+        .None => fail BrainError.Usage("export-site: '$repo' is not a Git checkout with a commit; only committed files are published"),
+    }
+    let sha = (git_text(["git", "-C", root.clone(), "rev-parse", "--short=12", "HEAD"]) ?? "").trim()
+    let g = match move (try load_graph(mut db, [(repo.clone(), root.clone())], repo)) { .Ok(x) => x, .Err(e) => fail BrainError.Db(e) }
+    let paths = PathTable { ids: Map.new(), rows: [] }
+    let ids: Map<u64, u64> = Map.new()
+    let syms: Vec<str> = []
+    for i in 0u64..g.syms.len() {
+        let y = g.syms[i]
+        if !files.contains(y.path) { continue }
+        ids.insert(i, syms.len())
+        syms.push("[${js(y.name)},${js(y.kind)},${path_id(mut paths, y.path)},${y.line},${if y.is_test { 1u64 } else { 0 }},${js(y.sig)}]")
+    }
+    let edges: Vec<str> = []
+    let named = 0u64
+    for i in 0u64..g.syms.len() {
+        let .Ok(a) = (try ids.get(i)) else { continue }
+        if g.syms[i].kind != "file" { named += 1 }
+        for e in g.calls[i] { if (try ids.get(e.peer)) is .Ok(b) { edges.push("[$a,$b,${e.line},${if e.call { 1u64 } else { 0 }}]") } }
+    }
+    let fails_rows: Vec<str> = []
+    for f in g.failures { if (try ids.get(f.sym)) is .Ok(a) { fails_rows.push("[$a,${js(f.kind)},${f.line},${js(f.text)}]") } }
+    let commits = commit_rows(root, files, mut paths)
+    let docs: Vec<str> = []
+    let sorted: Vec<str> = []
+    for p in files.items_view() { if p.ends_with(".md") { sorted.push(p.clone()) } }
+    sorted.sort()
+    for p in sorted {
+        if docs.len() >= SITE_DOCS { break }
+        // A link may lead out of the repository.
+        if !safe_changed_file(root, p) { continue }
+        if read_text_bounded(std.path.join(root, p), 1_048_576) is .Some(text) { doc_rows(text, path_id(mut paths, p), mut docs) }
+    }
+    let shown = public_text(repo)
+    let info = SitePack { repo: shown.clone(), file: "", sha: sha.clone(), files: g.files, symbols: named, commits: commits.len(), documents: docs.len(), skipped }
+    (info, "{\"repo\":${std.json.encode<str>(shown)},\"sha\":${js(sha)},\"paths\":[${comma(paths.rows)}],\"syms\":[${comma(syms)}],\"edges\":[${comma(edges)}],\"fails\":[${comma(fails_rows)}],\"commits\":[${comma(commits)}],\"docs\":[${comma(docs)}]}")
+}
+
+/// `my repo` -> `my-repo.json`, never a path.
+fn pack_file(repo: str, taken: Vec<str>) -> str {
+    let slug = ""
+    for i in 0u64..repo.len() { let b = lower_byte(repo.byte(i)); slug.push(if is_ascii_alnum(b) || b == '_' { repo[i..(i + 1)].clone().lower() } else { "-" }) }
+    let name = "$slug.json"
+    let n = 2u64
+    while taken.contains(name) { name = "${slug}-$n.json"; n += 1 }
+    name
+}
+
+/// Refuses a directory with files of somebody else, and clears the data of an earlier export.
+fn claim_site_dir(out: str) needs { std.sys.Fs } fails { BrainError } {
+    let done = try {
+        if std.sys.Fs.exists(out)? {
+            if !std.sys.Fs.list(out)?.is_empty() {
+                let index = std.path.join(out, "index.html")
+                if !std.sys.Fs.exists(index)? || !std.sys.Fs.read_text(index)?.contains(SITE_MARK) {
+                    fail BrainError.Usage("export-site: $out holds other files. Give an empty or a new directory.")
+                }
+                // A repository that is no longer exported must not stay public.
+                let data = std.path.join(out, "data")
+                if std.sys.Fs.exists(data)? {
+                    for e in std.sys.Fs.list(data)? { if e.name.ends_with(".json") { std.sys.Fs.remove(std.path.join(data, e.name))? } }
+                }
+            }
+        }
+        std.sys.Fs.make_dir_all(std.path.join(out, "data"))?
+    } catch {
+        std.Malformed { .. } => fail BrainError.Usage("export-site: $out holds other files. Give an empty or a new directory."),
+        std.sys.IoError { kind, .. } => fail BrainError.Usage("export-site: cannot use $out: $kind"),
+        e => fail e,
+    }
+    done
+}
+
+/// Reads every chosen repository. The caller writes only when all of them worked.
+fn read_packs(mut db: bsqlite.Database, wanted: Vec<str>, only_root: str) -> Vec<(SitePack, str)> needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let roots = match try repo_roots(mut db, "") { .Ok(r) => r, .Err(e) => fail BrainError.Db(e) }
+    let names: Vec<str> = []
+    for (name, _) in roots { names.push(name.clone()) }
+    for w in wanted {
+        if { for n in names { if to_lower_ascii(n) == to_lower_ascii(w.trim()) { break false } } else { true } } {
+            fail BrainError.Usage("export-site: no repository '$w' in this index.${did_you_mean(w, names)} Indexed: ${std.text.join(names, ", ")}")
+        }
+    }
+    let out: Vec<(SitePack, str)> = []
+    let taken: Vec<str> = []
+    for (name, root) in roots {
+        let asked = for w in wanted { if to_lower_ascii(w.trim()) == to_lower_ascii(name) { break true } } else { wanted.is_empty() }
+        if !asked || (!only_root.is_empty() && root != only_root) { continue }
+        let (info, text) = site_pack(mut db, name, root)?
+        info.file = pack_file(info.repo, taken)
+        taken.push(info.file.clone())
+        out.push((info, text))
+    }
+    if out.is_empty() { fail BrainError.Usage("export-site: this index holds no code of ${if only_root.is_empty() { "any repository" } else { only_root.clone() }}. Indexed: ${std.text.join(names, ", ")}") }
+    out
+}
+
+pub fn export_site(db_path: str, wanted: Vec<str>, only_root: str, out: str) -> SiteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let db = match move (try open_db_ro(db_path)) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
+    defer db.close()
+    let packs: Vec<SitePack> = []
+    let texts: Vec<str> = []
+    for (info, text) in move read_packs(mut db, wanted, only_root)? { packs.push(info); texts.push(text) }
+    claim_site_dir(out)?
+    let shown: Vec<str> = []
+    for p in packs { shown.push(p.repo.clone()) }
+    let page = WEB_HTML.replace("data-mode=\"live\"", "data-mode=\"static\"").replace("<meta charset=\"utf-8\">", "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"$WEB_CSP\">")
+    let all: Vec<(str, str)> = [
+        ("index.html", page), ("app.css", WEB_CSS.clone()), ("app.js", WEB_JS.clone()),
+        ("data/site.json", std.json.encode<SiteMeta>(SiteMeta { version: version(), readonly: true, repos: shown, packs: packs.clone() })),
+    ]
+    for i in 0u64..packs.len() { all.push(("data/${packs[i].file}", texts[i].clone())) }
+    let bytes = 0u64
+    for (name, text) in all {
+        if (try std.sys.write_text(std.path.join(out, name), text)) is .Err(e) { fail BrainError.Io(e) }
+        bytes += text.len()
+    }
+    SiteReport { out: out.clone(), packs, bytes }
+}
+
+fn cmd_export_site(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let out = flag_value(args, "--out")
+    if out.trim().is_empty() { fail BrainError.Usage("export-site: say where to write the files, for example: ${command_intro("export-site").1}") }
+    let target = command_target(args, home)?
+    require_index(target, home)?
+    let wanted = flag_values(args, "--repo-filter")
+    // The default index can hold private repositories: without an explicit choice only the current one goes out.
+    let only = if has_flag(args, "--repo") || (!has_flag(args, "--db") && wanted.is_empty()) { target.repo.clone() } else { "" }
+    let rep = export_site(target.db, wanted, only, out)?
+    if has_flag(args, "--json") { return "${std.json.encode<SiteReport>(rep)}\n" }
+    let text = "EXPORTED ${rep.packs.len()} repositories, ${rep.bytes / 1024} KB, to ${rep.out}\n"
+    for p in rep.packs {
+        text.push("  ${p.repo} at ${p.sha}: ${p.symbols} symbols, ${p.commits} commits, ${p.documents} document sections")
+        if p.skipped > 0 { text.push(" (${p.skipped} files left out: uncommitted changes or possible secrets)") }
+        text.push("\n")
+    }
+    "${text}Look at the list above before you publish: everything in these files becomes public.\n"
+}

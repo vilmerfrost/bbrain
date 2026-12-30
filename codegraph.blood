@@ -1,0 +1,557 @@
+namespace bbrain
+
+// A call graph read from the source files at the moment of the question. It is based on names, not on types:
+// an edge says "this body names that function". The answers call it static evidence for that reason.
+
+const GRAPH_MAX_FILES: u64 = 8000
+const GRAPH_MAX_BYTES: u64 = 50_331_648
+
+pub struct CodeSym {
+    /// `parse` or `Reader.parse`.
+    pub name: str,
+    pub short: str,
+    pub kind: str,
+    pub sig: str,
+    pub repo: str,
+    pub path: str,
+    /// First and last line, from 1.
+    pub line: u64,
+    pub end: u64,
+    pub is_test: bool,
+    pub is_public: bool,
+}
+
+@derive(Copy)
+pub struct CodeEdge {
+    pub peer: u64,
+    pub line: u64,
+    /// `false`: the function is named but not called, for example handed over as a callback.
+    pub call: bool,
+}
+
+/// A place where a body fails, passes a failure on, or handles one.
+pub struct FailureSite {
+    pub sym: u64,
+    /// raise, propagate, handle or abort.
+    pub kind: str,
+    pub line: u64,
+    pub text: str,
+}
+
+pub struct CodeGraph {
+    pub syms: Vec<CodeSym>,
+    pub by_short: Map<str, Vec<u64>>,
+    pub calls: Vec<Vec<CodeEdge>>,
+    pub callers: Vec<Vec<CodeEdge>>,
+    pub failures: Vec<FailureSite>,
+    /// FNV-1a of the body of each symbol, comments and strings included.
+    pub prints: Vec<u64>,
+    pub files: u64,
+    pub bytes: u64,
+    /// The file or byte limit was reached: missing callers prove nothing.
+    pub truncated: bool,
+}
+
+@derive(Copy)
+enum Lang { Blood, Python, Shell, Script, Rust, Go, C }
+
+fn lang_of(path: str, shebang: str) -> Lang {
+    if path.ends_with(".blood") { return .Blood }
+    if path.ends_with(".py") || shebang == "py" { return .Python }
+    if is_shell_file(path) || shebang == "sh" { return .Shell }
+    if path.ends_with(".rs") { return .Rust }
+    if path.ends_with(".go") { return .Go }
+    if is_c_header_or_source(path) || is_cpp_file(path) { return .C }
+    .Script
+}
+
+fn at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
+
+fn starts_at(text: str, i: u64, want: str) -> bool {
+    if i + want.len() > text.len() { return false }
+    for k in 0u64..want.len() { if text.byte(i + k) != want.byte(k) { return false } }
+    true
+}
+
+/// One open string or interpolation while masking.
+@derive(Copy)
+struct MaskFrame {
+    /// The byte that ends the string; 0 for the code inside `${...}`.
+    quote: u8,
+    triple: bool,
+    raw: bool,
+    interpolates: bool,
+    depth: u64 = 0,
+}
+
+/// The text with comments and string contents replaced by spaces. Length and line breaks stay, so positions and
+/// line numbers still fit. Code inside `${...}` stays too: a call there is a call.
+fn mask_code(text: str, lang: Lang) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let stack: Vec<MaskFrame> = []
+    let hash = lang is .Python || lang is .Shell
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        let top: Option<MaskFrame> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) }
+        if top is .Some(f) && f.quote != 0 {
+            let close = b == f.quote && if f.raw { at(text, i + 1) == '#' } else if f.triple { at(text, i + 1) == b && at(text, i + 2) == b } else { true }
+            if close {
+                let width: u64 = if f.raw { 2 } else if f.triple { 3 } else { 1 }
+                for _ in 0..width { out.push_byte(' ') }
+                i += width
+                let _ = stack.pop() ?? f
+                continue
+            }
+            if b == '\n' {
+                out.push_byte(b)
+                i += 1
+                // A plain string that runs into a line break is a misread quote, not half a file of text.
+                if !f.triple && !f.raw && f.quote != '`' && !(lang is .Shell) { let _ = stack.pop() ?? f }
+                continue
+            }
+            if b == '\\' && !f.raw {
+                out.push_byte(' ')
+                i += 1
+                if i < n { out.push_byte(if text.byte(i) == '\n' { '\n' } else { ' ' }); i += 1 }
+                continue
+            }
+            if f.interpolates && b == '$' && at(text, i + 1) == '{' {
+                out.push_str("  ")
+                i += 2
+                stack.push(MaskFrame { quote: 0, triple: false, raw: false, interpolates: false })
+                continue
+            }
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if top is .Some(f) {
+            // Code inside an interpolation: its own closing brace ends it.
+            if b == '{' { stack[stack.len() - 1].depth = f.depth + 1 }
+            if b == '}' {
+                if f.depth == 0 { let _ = stack.pop() ?? f; out.push_byte(' '); i += 1; continue }
+                stack[stack.len() - 1].depth = f.depth - 1
+            }
+        }
+        let line_comment = if hash { b == '#' && (i == 0 || at(text, i - 1) <= ' ') } else { b == '/' && at(text, i + 1) == '/' }
+        if line_comment {
+            while i < n && text.byte(i) != '\n' { out.push_byte(' '); i += 1 }
+            continue
+        }
+        if !hash && b == '/' && at(text, i + 1) == '*' {
+            while i < n {
+                if text.byte(i) == '*' && at(text, i + 1) == '/' { out.push_str("  "); i += 2; break }
+                out.push_byte(if text.byte(i) == '\n' { '\n' } else { ' ' })
+                i += 1
+            }
+            continue
+        }
+        if (lang is .Blood || lang is .Rust) && b == 'r' && at(text, i + 1) == '#' && at(text, i + 2) == '"' {
+            out.push_str("   ")
+            i += 3
+            stack.push(MaskFrame { quote: '"', triple: false, raw: true, interpolates: false })
+            continue
+        }
+        let quoted = b == '"' || (b == '`' && (lang is .Script || lang is .Go)) || (b == '\'' && (hash || lang is .Script))
+        if quoted {
+            let triple = b != '`' && at(text, i + 1) == b && at(text, i + 2) == b && (lang is .Python || lang is .Blood)
+            let width: u64 = if triple { 3 } else { 1 }
+            for _ in 0..width { out.push_byte(' ') }
+            i += width
+            stack.push(MaskFrame { quote: b, triple, raw: false, interpolates: (lang is .Blood) || (b == '`' && (lang is .Script)) })
+            continue
+        }
+        if b == '\'' {
+            // A character literal, or a Rust lifetime that has no closing quote nearby.
+            let j = if at(text, i + 1) == '\\' { i + 3 } else { i + 2 }
+            while j < i + 8 && j < n && text.byte(j) != '\'' && text.byte(j) != '\n' { j += 1 }
+            if at(text, j) == '\'' {
+                while i <= j { out.push_byte(' '); i += 1 }
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Last line (from 1) of the body that starts on line `start` (from 1).
+fn body_end(lines: Vec<str>, start: u64, lang: Lang) -> u64 {
+    let n = lines.len()
+    if start == 0 || start > n { return start }
+    if lang is .Python {
+        let base = indent_of(lines[start - 1])
+        let last = start
+        // The closing line of a signature over several lines has the indent of its `def`.
+        let open = 0i64
+        for j in (start - 1)..n {
+            let l = lines[j]
+            if j >= start && !l.trim().is_empty() && open <= 0 && indent_of(l) <= base { return last }
+            for k in 0u64..l.len() {
+                let b = l.byte(k)
+                if b == '(' || b == '[' || b == '{' { open += 1 }
+                if b == ')' || b == ']' || b == '}' { open -= 1 }
+            }
+            if !l.trim().is_empty() { last = j + 1 }
+        }
+        return last
+    }
+    let depth = 0i64
+    let seen = false
+    let parens = 0i64
+    for j in (start - 1)..n {
+        let l = lines[j]
+        for k in 0u64..l.len() {
+            let b = l.byte(k)
+            if b == '(' { parens += 1 }
+            if b == ')' { parens -= 1 }
+            if parens > 0 { continue }
+            // `needs { Fs }` and `fails { E }` are part of the signature.
+            if b == '{' {
+                if !seen && lang is .Blood && ends_with_effect_word(l, k, if j == 0 { "" } else { lines[j - 1] }) { depth += 1; continue }
+                depth += 1
+                seen = true
+            }
+            if b == '}' {
+                depth -= 1
+                if depth <= 0 && seen { return j + 1 }
+            }
+            if b == ';' && !seen && depth == 0 { return j + 1 }
+        }
+        // A declaration without a body ends where the next line starts something new at the margin.
+        if !seen && depth <= 0 && parens <= 0 && j + 1 < n && j + 1 > start && !lines[j + 1].trim().is_empty() && indent_of(lines[j + 1]) == 0
+            && at(lines[j + 1], 0) != '{' && at(lines[j + 1], 0) != ')' { return j + 1 }
+    }
+    n
+}
+
+fn ends_with_effect_word(line: str, brace: u64, prev: str) -> bool {
+    let head = line[0..brace].trim()
+    if head.is_empty() { head = prev.trim() }
+    head.ends_with("needs") || head.ends_with("fails")
+}
+
+fn indent_of(l: str) -> u64 {
+    let i = 0u64
+    while i < l.len() && (l.byte(i) == ' ' || l.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// `test "name" {` blocks of a Blood file: they call code, and no declaration names them.
+fn blood_test_blocks(raw: Vec<str>, src: SourceFile) -> Vec<CodeSym> {
+    let out: Vec<CodeSym> = []
+    for i in 0u64..raw.len() {
+        let l = raw[i]
+        if !l.starts_with("test \"") { continue }
+        let end = l.find_from("\"", 6) ?? l.len()
+        let name = "test \"${l[6..end]}\""
+        out.push(CodeSym { name: name.clone(), short: name.clone(), kind: "test", sig: name, repo: src.repo_name.clone(), path: src.rel_path.clone(),
+            line: i + 1, end: i + 1, is_test: true, is_public: false })
+    }
+    out
+}
+
+fn is_callable_kind(kind: str) -> bool {
+    match kind { "fn" | "def" | "async def" | "func" | "function" | "test" | "file" | "cli" => true, _ => false }
+}
+
+/// Symbols of one file with the extent of their bodies, ordered by line. The first one stands for the file itself.
+fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang: str) -> Vec<CodeSym> {
+    let test_file = is_test_path(src.rel_path)
+    let out: Vec<CodeSym> = []
+    for it in parse_code_symbols(src, text, shebang) {
+        let kind = extract_symbol_kind(it.kind, it.extra)
+        // A declaration inside a string is a fixture, not a symbol of this file.
+        let line = it.line.to_u64()
+        if line == 0 || line > masked.len() || masked[line - 1].trim().is_empty() { continue }
+        out.push(CodeSym {
+            name: it.ref_id.clone(), short: short_symbol_name(it.ref_id), kind, sig: truncate_utf8(it.summary.split(" — ")[0], 160),
+            repo: src.repo_name.clone(), path: src.rel_path.clone(), line, end: line,
+            is_test: test_file || short_symbol_name(it.ref_id).starts_with("test_"), is_public: it.extra.starts_with("pub|"),
+        })
+    }
+    if lang is .Blood { for t in move blood_test_blocks(text.lines(), src) { out.push(move t) } }
+    out.sort_by(|a, b| if a.line < b.line { std.Ordering.Less } else if a.line > b.line { std.Ordering.Greater } else { std.Ordering.Equal })
+    for i in 0u64..out.len() { out[i].end = body_end(masked, out[i].line, lang) }
+    let base = path_basename(src.rel_path)
+    let all: Vec<CodeSym> = [CodeSym { name: "($base)", short: "($base)", kind: "file", sig: "top level of ${src.rel_path}", repo: src.repo_name.clone(),
+        path: src.rel_path.clone(), line: 1, end: masked.len(), is_test: test_file, is_public: false }]
+    for s in move out { all.push(move s) }
+    all
+}
+
+/// Index in `syms` of the innermost symbol that holds `line`; `first` is the symbol of the file itself.
+fn enclosing(syms: Vec<CodeSym>, first: u64, line: u64) -> u64 {
+    let best = first
+    for i in (first + 1)..syms.len() {
+        if syms[i].line > line { break }
+        if syms[i].end >= line { best = i }
+    }
+    best
+}
+
+/// An identifier in a body, before it is matched with a definition.
+struct RawUse { from: u64, name: str, owner: str, dotted: bool, line: u64, call: bool, file: u64 }
+
+fn is_keyword(w: str) -> bool {
+    match w {
+        "if" | "for" | "while" | "match" | "return" | "fn" | "def" | "class" | "let" | "const" | "switch" | "catch" | "with" | "and" | "or" | "not"
+        | "in" | "is" | "else" | "elif" | "fail" | "assert" | "function" | "func" | "struct" | "enum" | "pub" | "import" | "from" | "new"
+        | "self" | "true" | "false" | "None" | "True" | "False" | "null" | "move" | "mut" | "view" | "try" | "needs" | "fails" | "sizeof" => true,
+        _ => false,
+    }
+}
+
+fn uses_in_line(l: str, line: u64, from: u64, file: u64, lang: Lang, mut out: Vec<RawUse>) {
+    let i = 0u64
+    let n = l.len()
+    let prev_word = ""
+    while i < n {
+        if !is_ident_byte(l.byte(i)) || is_ascii_digit(l.byte(i)) {
+            if is_ident_byte(l.byte(i)) { while i < n && is_ident_byte(l.byte(i)) { i += 1 } } else { i += 1 }
+            continue
+        }
+        let start = i
+        while i < n && is_ident_byte(l.byte(i)) { i += 1 }
+        let word = l[start..i].clone()
+        let dotted = start > 0 && (l.byte(start - 1) == '.' || (start > 1 && l.byte(start - 1) == ':' && l.byte(start - 2) == ':') || (start > 1 && l.byte(start - 1) == '>' && l.byte(start - 2) == '-'))
+        let owner = if dotted { prev_word.clone() } else { "" }
+        prev_word = word.clone()
+        if word.len() < 2 || is_keyword(word) { continue }
+        let j = i
+        while j < n && l.byte(j) == ' ' { j += 1 }
+        let next = at(l, j)
+        let call = next == '(' || (next == '<' && l[j..n].contains(">(")) || (next == '!' && lang is .Rust) || (lang is .Shell && next != '=')
+        // A plain word is usually a variable. Only a compound name is taken for a reference to a definition.
+        let compound = word.contains("_") || { for k in 1u64..word.len() { if is_ascii_upper(word.byte(k)) { break true } } else { false } }
+        if !call && (!compound || next == ':' || (next == '=' && at(l, j + 1) != '=')) { continue }
+        out.push(RawUse { from, name: word, owner, dotted, line, call, file })
+    }
+}
+
+fn has_word(l: str, w: str) -> bool {
+    let from = 0u64
+    while (try l.find_from(w, from)) is .Ok(p) {
+        let before = p == 0 || !is_ident_byte(l.byte(p - 1))
+        let after = p + w.len() >= l.len() || !is_ident_byte(l.byte(p + w.len()))
+        if before && after { return true }
+        from = p + 1
+    }
+    false
+}
+
+/// A single `?` behind an expression. `??` supplies a value and `a ? b : c` chooses one.
+fn propagates(l: str) -> bool {
+    for i in 1u64..l.len() {
+        if l.byte(i) == '?' && at(l, i + 1) != '?' && l.byte(i - 1) != '?' && at(l, i + 1) != '.' {
+            let p = l.byte(i - 1)
+            if p == ')' || p == ']' || p == '}' || is_ident_byte(p) { return true }
+        }
+    }
+    false
+}
+
+/// `fail e` hands on a failure that was caught; `fail Bad { at }` makes one.
+fn passes_on(l: str) -> bool {
+    let from = l.find("fail ") ?? 0
+    let rest = l[(from + 5)..l.len()].trim()
+    let i = 0u64
+    while i < rest.len() && is_ident_byte(rest.byte(i)) { i += 1 }
+    i > 0 && !is_ascii_upper(rest.byte(0)) && at(rest, i) != '.' && at(rest, i) != '(' && at(rest, i) != ' ' || (i > 0 && rest[i..rest.len()].trim().starts_with("}"))
+}
+
+/// What a masked line does with failures, or "".
+fn failure_kind(l: str, lang: Lang) -> str {
+    match lang {
+        .Blood => {
+            if has_word(l, "fail") { if passes_on(l) { "propagate" } else { "raise" } } else if has_word(l, "catch") || l.contains(".Err(") { "handle" }
+            else if has_word(l, "panic") { "abort" } else if propagates(l) { "propagate" } else { "" }
+        }
+        .Python => {
+            if has_word(l, "raise") { "raise" } else if has_word(l, "except") { "handle" }
+            else if l.contains("sys.exit(") || l.contains("os._exit(") { "abort" } else { "" }
+        }
+        .Script => {
+            if has_word(l, "throw") || l.contains("reject(") { "raise" } else if has_word(l, "catch") { "handle" }
+            else if l.contains("process.exit(") { "abort" } else { "" }
+        }
+        .Rust => {
+            if l.contains("panic!") || l.contains(".unwrap()") || l.contains(".expect(") { "abort" } else if l.contains("return Err(") { "raise" }
+            else if l.contains("Err(") && l.contains("=>") { "handle" } else if propagates(l) { "propagate" } else { "" }
+        }
+        .Go => {
+            if l.contains("panic(") { "abort" } else if l.contains("errors.New(") || l.contains("fmt.Errorf(") { "raise" }
+            else if l.contains("err != nil") { "handle" } else if has_word(l, "return") && has_word(l, "err") { "propagate" } else { "" }
+        }
+        .C => {
+            if has_word(l, "throw") || l.contains("return -E") { "raise" } else if has_word(l, "catch") { "handle" }
+            else if l.contains("abort(") || l.contains("exit(") { "abort" } else if l.contains("goto err") || l.contains("goto fail") { "propagate" } else { "" }
+        }
+        .Shell => { if has_word(l, "exit") { "abort" } else if has_word(l, "trap") || l.contains("||") { "handle" } else { "" } }
+    }
+}
+
+/// Methods that nearly every standard library has. Behind an unknown receiver they mean that library.
+fn is_common_method(name: str) -> bool {
+    match name {
+        "len" | "is_empty" | "push" | "pop" | "get" | "set" | "contains" | "clone" | "insert" | "remove" | "close" | "open" | "drop" | "read"
+        | "write" | "find" | "split" | "trim" | "join" | "next" | "iter" | "map" | "filter" | "min" | "max" | "append" | "add" | "update"
+        | "keys" | "values" | "items" | "format" | "encode" | "decode" | "copy" | "clear" | "sort" | "reset" | "replace" | "lines" | "load"
+        | "store" | "send" | "recv" | "lock" | "wait" | "run" | "start" | "stop" | "exists" | "query" | "step" | "bind" | "log" | "name" => true,
+        _ => false,
+    }
+}
+
+/// Definitions that a use can mean. Several of the same name are kept only while the choice stays small.
+fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>) -> Vec<u64> {
+    let all = match by_short.get_view(u.name) { .Some(v) => v, .None => return [] }
+    let here = syms[u.from].path.clone()
+    let repo = syms[u.from].repo.clone()
+    let owned: Vec<u64> = []
+    let free: Vec<u64> = []
+    let blood = here.ends_with(".blood")
+    for c in all {
+        let s = syms[c]
+        if c == u.from && !u.call { continue }
+        if u.dotted && !u.owner.is_empty() && s.name == "${u.owner}.${u.name}" { return [c] }
+        let stem = strip_extension(path_basename(s.path))
+        if u.dotted && (u.owner == stem || u.owner == s.repo) { return [c] }
+        // Another repository is reached by a qualified name, as above, or by a rare imported one.
+        if s.repo != repo && (blood || u.dotted || !u.name.contains("_")) { continue }
+        if u.dotted && is_common_method(u.name) { continue }
+        // `x.push(...)` is a method. A free function of that name is something else.
+        if s.name.contains(".") == u.dotted { owned.push(c) } else if !u.dotted { free.push(c) }
+    }
+    let pick = if owned.is_empty() { free } else { owned }
+    let local: Vec<u64> = []
+    for c in pick { if syms[c].repo == repo && syms[c].path == here { local.push(c) } }
+    if local.len() == 1 { return local }
+    let near: Vec<u64> = []
+    for c in pick { if syms[c].repo == repo { near.push(c) } }
+    let best = if near.is_empty() { pick } else { near }
+    if best.len() <= 3 { best } else { [] }
+}
+
+pub fn empty_graph() -> CodeGraph {
+    CodeGraph { syms: [], by_short: Map.new(), calls: [], callers: [], failures: [], prints: [], files: 0, bytes: 0, truncated: false }
+}
+
+fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str, shebang: str) {
+    let lang = lang_of(src.rel_path, shebang)
+    let raw = text.lines()
+    let masked = mask_code(text, lang).lines()
+    let first = g.syms.len()
+    for s in move symbols_of(src, text, masked, lang, shebang) {
+        let body = std.text.join(raw.slice(s.line - 1, std.num.min(s.end, raw.len())), "\n")
+        g.prints.push(std.hash.fnv1a(std.bytes.of_str(body).view_of()))
+        g.syms.push(move s)
+    }
+    for i in 0u64..masked.len() {
+        if masked[i].trim().is_empty() || masked[i].len() > 4096 { continue }
+        let line = i + 1
+        let own = enclosing(g.syms, first, line)
+        if own != first && g.syms[own].line == line && !g.syms[own].is_test && g.syms[own].end != line { continue }
+        uses_in_line(masked[i], line, own, g.files, lang, mut uses)
+        let kind = failure_kind(masked[i], lang)
+        if !kind.is_empty() && own != first {
+            g.failures.push(FailureSite { sym: own, kind, line, text: clean_one_line(raw[i].trim(), 120) })
+        }
+    }
+    g.files += 1
+    g.bytes += text.len()
+}
+
+fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>) {
+    for i in 0u64..g.syms.len() {
+        g.calls.push([])
+        g.callers.push([])
+        if g.syms[i].kind == "file" || g.syms[i].kind == "test" { continue }
+        let key = g.syms[i].short.clone()
+        let list = g.by_short.remove(key) ?? []
+        list.push(i)
+        g.by_short.insert(key, list)
+    }
+    let seen: Set<(u64, u64)> = Set.new()
+    for u in uses {
+        for to in resolve_use(u, g.syms, g.by_short) {
+            if to == u.from || !seen.insert((u.from, to)) { continue }
+            g.calls[u.from].push(CodeEdge { peer: to, line: u.line, call: u.call })
+            g.callers[to].push(CodeEdge { peer: u.from, line: u.line, call: u.call })
+        }
+    }
+}
+
+/// Reads the indexed code files of the given repositories, `first_repo` before the others.
+fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str) -> CodeGraph needs { std.sys.Fs } fails { bsqlite.Error } {
+    let g = empty_graph()
+    let uses: Vec<RawUse> = []
+    for wanted in [true, false] {
+        for (name, root) in roots {
+            if (name == first_repo) != wanted { continue }
+            let rows = db.query_params("SELECT path FROM sources WHERE root = ? AND kind = 'code' ORDER BY path", [bsqlite.OwnedVal.text("repo:$root")])?
+            for i in 0u64..rows.len() {
+                let path = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let base = path_basename(path)
+                let shebang = if is_code_file(base) { "" } else if base.contains(".") { continue } else { detect_shebang_lang(path) }
+                if (!is_code_file(base) && shebang.is_empty()) || is_secret_fenced_path(path) { continue }
+                if g.files >= GRAPH_MAX_FILES || g.bytes >= GRAPH_MAX_BYTES { g.truncated = true; break }
+                if read_text_bounded(path, 1_048_576) is .Some(text) {
+                    add_file(mut g, mut uses, SourceFile { repo_name: name.clone(), rel_path: rel_path_of(root, path), source_path: path.clone() }, text, shebang)
+                }
+            }
+        }
+    }
+    link_uses(mut g, uses)
+    g
+}
+
+/// A symbol met while walking the graph.
+@derive(Copy)
+pub struct Reached { pub sym: u64, pub depth: u64, pub via: u64, pub line: u64, pub call: bool }
+
+/// Breadth first from `start`, against the calls (`up`) or along them. The start itself is left out.
+pub fn walk_graph(g: CodeGraph, start: Vec<u64>, up: bool, max_depth: u64, limit: u64) -> Vec<Reached> {
+    let out: Vec<Reached> = []
+    let seen: Set<u64> = Set.new()
+    for s in start { seen.insert(s) }
+    let level = start.clone()
+    for depth in 1u64..(max_depth + 1) {
+        let next: Vec<u64> = []
+        for s in level {
+            for e in if up { g.callers[s] } else { g.calls[s] } {
+                if out.len() >= limit { return out }
+                // Downwards only what runs; a type that a body names is not a step of it.
+                if !up && !is_callable_kind(g.syms[e.peer].kind) { continue }
+                if up && g.syms[e.peer].kind == "file" && g.syms[e.peer].path.ends_with(".blood") { continue }
+                if !seen.insert(e.peer) { continue }
+                out.push(Reached { sym: e.peer, depth, via: s, line: e.line, call: e.call })
+                next.push(e.peer)
+            }
+        }
+        if next.is_empty() { break }
+        level = move next
+    }
+    out
+}
+
+/// Definitions of `parse`, `Reader.parse` or `parse()`, production code first.
+pub fn find_definitions(g: CodeGraph, raw: str) -> Vec<u64> {
+    let want = raw.trim().replace("()", "").replace("::", ".")
+    let short = short_symbol_name(want)
+    let out: Vec<u64> = []
+    for tests in [false, true] {
+        for i in 0u64..g.syms.len() {
+            let s = g.syms[i]
+            if s.is_test != tests || s.kind == "file" { continue }
+            if s.name == want || (!want.contains(".") && s.short == short) { out.push(i) }
+        }
+    }
+    if out.is_empty() {
+        let low = to_lower_ascii(short)
+        for i in 0u64..g.syms.len() { if g.syms[i].kind != "file" && to_lower_ascii(g.syms[i].short) == low { out.push(i) } }
+    }
+    out
+}

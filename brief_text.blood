@@ -1,0 +1,102 @@
+namespace bbrain
+
+// The text form of a brief: what an agent pastes into its context. It stays near 1,000 tokens; every cut list
+// says how many entries it had.
+
+const BRIEF_MAX_BYTES: u64 = 3900
+
+/// `repo:path:line` where the brief covers several repositories, `path:line` in one.
+fn place_loc(p: Place, many: bool) -> str {
+    if p.path.is_empty() { return "" }
+    let repo = if many && !p.repo.is_empty() { "${p.repo}:" } else { "" }
+    if p.line > 0 { " $repo${p.path}:${p.line}" } else { " $repo${p.path}" }
+}
+
+priv fn place_line(p: Place, many: bool, with_depth: bool) -> str {
+    let loc = place_loc(p, many)
+    let out = "- ${p.name}$loc"
+    if with_depth && p.depth > 1 { out.push(" (${p.depth} calls, via ${p.via})") }
+    if !p.note.is_empty() { out.push(" — ${p.note}") }
+    if out.len() > 190 { "${truncate_utf8(out, 187)}..." } else { out }
+}
+
+priv fn push_section(mut lines: Vec<str>, title: str, places: Vec<Place>, total: u64, cap: u64, many: bool, with_depth: bool = false) {
+    if places.is_empty() { return }
+    let shown = std.num.min(places.len(), cap)
+    let all = std.num.max(total, places.len())
+    lines.push(if all > shown { "$title ($shown of $all)" } else { "$title" })
+    for i in 0u64..shown { lines.push(place_line(places[i], many, with_depth)) }
+}
+
+/// Callees as an indented call tree below the subject.
+fn push_tree(mut lines: Vec<str>, places: Vec<Place>, parent: str, indent: u64, mut left: u64) {
+    for p in places {
+        if p.via != parent || p.depth != indent { continue }
+        if left == 0 { return }
+        left -= 1
+        let pad = ""
+        for _ in 1u64..indent { pad.push("  ") }
+        lines.push("$pad-> ${p.name} ${p.path}:${p.line}")
+        push_tree(mut lines, places, p.name, indent + 1, mut left)
+    }
+}
+
+fn render_brief(b: Brief, cap: u64) -> str {
+    let lines: Vec<str> = []
+    let many = b.as_of_sha.contains(",")
+    let stale = if b.stale { " [STALE: run bbrain index]" } else { "" }
+    lines.push("${b.tier}: ${b.action} \"${truncate_utf8(b.target, 120)}\" — ${b.tier_reason}")
+    lines.push("[${truncate_utf8(b.as_of_sha, 90)}, ${format_index_age(b.index_age_s)}, ${b.files_scanned} files read, ${b.latency_ms} ms]$stale")
+    lines.push("Index says ${b.query_status}: ${truncate_utf8(b.query_summary, 220)}")
+    push_section(mut lines, "SYMBOLS", b.symbols, 0, cap, many)
+    if b.symbols.len() <= 1 && b.action != "trace" { () } else if b.files.len() > 1 && b.action != "trace" {
+        let shown = b.files.slice(0, std.num.min(b.files.len(), cap))
+        lines.push("FILES ${std.text.join(shown, ", ")}${if b.files.len() > shown.len() { " and ${b.files.len() - shown.len()} more" } else { "" }}")
+    }
+    push_section(mut lines, "CALLERS", b.callers, b.callers_total, cap, many, true)
+    if b.action == "trace" && !b.symbols.is_empty() {
+        lines.push("CALLS (${b.callees_total})")
+        lines.push(b.symbols[0].name.clone())
+        let left = cap * 2
+        push_tree(mut lines, b.callees, b.symbols[0].name, 1, mut left)
+    } else { push_section(mut lines, "CALLS", b.callees, b.callees_total, cap, many) }
+    if !b.failures.is_empty() {
+        let shown = std.num.min(b.failures.len(), cap)
+        lines.push(if b.failures_total > shown { "FAILURE PATHS ($shown of ${b.failures_total})" } else { "FAILURE PATHS" })
+        for i in 0u64..shown {
+            let f = b.failures[i]
+            lines.push("- ${f.kind} in ${f.name} ${f.path}:${f.line} `${truncate_utf8(f.text, 90)}`")
+        }
+    }
+    push_section(mut lines, "HANDLED BY", b.handlers, 0, cap, many, true)
+    push_section(mut lines, "SIMILAR", b.similar, 0, cap, many)
+    push_section(mut lines, "TESTS THAT REACH IT", b.tests, b.tests_total, cap, many, true)
+    if b.diff is .Some(d) {
+        lines.push("DIFF against ${if d.base.is_empty() { "(none)" } else { d.base.clone() }}: ${d.files_total} files, ${d.changed_total} functions or types${if d.problem.is_empty() { "" } else { " (${d.problem})" }}")
+        push_section(mut lines, "  changed", d.changed, d.changed_total, cap, many)
+        push_section(mut lines, "  changed, no test reaches it", d.untested, 0, cap, many)
+        if !d.outside.is_empty() { lines.push("  outside the subject: ${std.text.join(d.outside.slice(0, std.num.min(d.outside.len(), cap)), ", ")}") }
+    }
+    push_section(mut lines, "AGAINST IT", b.contradictions, 0, cap, many)
+    push_section(mut lines, "DOCUMENTS", b.docs, 0, cap, many)
+    push_section(mut lines, "HISTORY", b.history, 0, cap, many)
+    if !b.notes.is_empty() {
+        lines.push("NOTES FROM PEOPLE")
+        for i in 0u64..std.num.min(b.notes.len(), cap) { lines.push("- [${b.notes[i].kind}] ${clean_one_line(b.notes[i].body, 200)}") }
+    }
+    if !b.missing.is_empty() {
+        lines.push("NOT CONFIRMED")
+        for i in 0u64..std.num.min(b.missing.len(), cap) { lines.push("- ${truncate_utf8(b.missing[i], 200)}") }
+    }
+    if !b.next.is_empty() { lines.push("NEXT ${b.next}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The longest rendering that fits the budget.
+pub fn format_brief(b: Brief) -> str {
+    for cap in [8u64, 6, 5, 4, 3] {
+        let text = render_brief(b, cap)
+        if text.len() <= BRIEF_MAX_BYTES { return text }
+    }
+    render_brief(b, 2)
+}

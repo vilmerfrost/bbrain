@@ -42,8 +42,15 @@ fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
     out
 }
 
+// Every session pays for this text, so shared properties are described once and briefly.
+const MCP_REPO_PROPS: str = r#""repo":{"type":"string","description":"Repository or linked worktree. Refresh its default index when missing or stale."},"repo_filter":{"type":"string","description":"One repository of a multi-repo index"},"db":{"type":"string","description":"Index file, used as given"}"#
+const MCP_FORMAT_PROP: str = r#""format":{"type":"string","enum":["json","text"],"default":"json"}"#
+
 fn mcp_tools_list_payload() -> str {
-    "{\"tools\":[{\"name\":\"bbrain_query\",\"description\":\"Offline <10ms hybrid lexical+semantic Already-Built vs. Gap memory query across todos, specs, git commits, code symbols, and vetoes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Feature or question to check against indexed history\"},\"have\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Existing capabilities supplied as context\"},\"want\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Requested capabilities to check, also accepted without query\"},\"repo\":{\"type\":\"string\",\"description\":\"Repository or linked worktree. Refresh its default index when missing or stale.\"},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":5},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override (honored verbatim)\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"default\":\"json\",\"description\":\"JSON report or compact text card. Only matching repositories contribute SHAs.\"}}}},{\"name\":\"bbrain_dupes\",\"description\":\"Offline <10ms duplicate and already-done detector across open/doing/done todos and merged commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Candidate todo title to check for duplicates\"},\"exclude\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo\":{\"type\":\"string\",\"description\":\"Repository or linked worktree. Refresh its default index when missing or stale.\"},\"repo_filter\":{\"type\":\"string\",\"description\":\"Optional repo name filter for multi-repo DBs\"},\"max_results\":{\"type\":\"integer\",\"default\":3},\"db\":{\"type\":\"string\",\"description\":\"Optional DB path override (honored verbatim)\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"default\":\"json\",\"description\":\"JSON report or compact text card. Only matching repositories contribute SHAs.\"}},\"required\":[\"title\"]}}]}"
+    let query = r#"{"name":"bbrain_query","description":"What is already built, in flight or missing? Offline search over todos, specs, commits, code symbols and vetoes.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Feature or question"},"have":{"type":"array","items":{"type":"string"},"description":"Existing capabilities"},"want":{"type":"array","items":{"type":"string"},"description":"Requested capabilities, also without query"},"max_results":{"type":"integer","default":5},"#
+    let dupes = r#"{"name":"bbrain_dupes","description":"Is there a todo or merged commit for this title already?","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"exclude":{"type":"array","items":{"type":"string"},"description":"Todo IDs to leave out"},"max_results":{"type":"integer","default":3},"#
+    let brief = r#"{"name":"bbrain_investigate","description":"One brief instead of many searches. investigate: code, callers, failures, tests and documents of a ticket or topic. impact: callers and tests of a symbol. trace: call tree of a function. verify: how much is proven.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["investigate","impact","trace","verify"]},"target":{"type":"string","description":"Ticket, topic or symbol"},"exceptions":{"type":"boolean","description":"trace: who handles its failures"},"diff":{"type":"boolean","description":"verify: compare with the working tree"},"format":{"type":"string","enum":["text","json"],"default":"text"},"#
+    "{\"tools\":[$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}}]}"
 }
 
 /// Resolve `(db_path, auto_index_repo, explicit_db)` for one MCP tool call.
@@ -91,9 +98,9 @@ pub fn handle_mcp_request_with_home(
     disabled: bool,
     home_dir: str,
     now_s: u64,
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { _db, _repo => (false, 0.0) })
+    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { _db, _repo => (false, 0.0) }, { _root => WorkDiff { problem: "Git is not available in this mode" } })
 }
 
 /// Same as `handle_mcp_request_with_home`, with worktree-aware auto-index enabled when
@@ -104,14 +111,14 @@ pub fn handle_mcp_request_auto(
     disabled: bool,
     home_dir: str,
     now_s: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
     handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { db, repo =>
         mcp_auto_index_repo(db, repo, now_s)
-    })
+    }, { root => read_work_diff(root) })
 }
 
-priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> (bool, f64) needs { std.sys.Fs, std.sys.Process } {
+priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if db_path.is_empty() || repo_root.is_empty() || !is_repo_root_dir(repo_root) {
         return (false, 0.0)
     }
@@ -142,7 +149,7 @@ fn matching_shas(label: str, repos: Set<str>) -> str {
     std.text.join(parts, ",")
 }
 
-fn auto_repo_stale(path: str, repo: str) -> bool needs { std.sys.Fs } {
+fn auto_repo_stale(path: str, repo: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let db = match try open_db_ro(path) { .Ok(d) => d, .Err(_) => return false }
     defer db.close()
     indexed_stale(mut db, repo, "")
@@ -158,7 +165,8 @@ priv fn handle_tracked_ex(
     now_s: u64,
     mut info: CallInfo,
     try_auto_index: (str, str) -> (bool, f64),
-) -> Option<str> needs { std.sys.Fs } {
+    read_diff: (str) -> WorkDiff,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
         .Ok(.Some(id_c)) => match try id_c.raw() {
@@ -218,6 +226,7 @@ priv fn handle_tracked_ex(
             "bbrain_query" => "mcp-query",
             "bbrain_dupes" => "mcp-dupes",
             "bbrain_index" => "mcp-index",
+            "bbrain_investigate" => "mcp-investigate",
             _ => "mcp-unknown",
         }
         if disabled {
@@ -234,7 +243,7 @@ priv fn handle_tracked_ex(
             _ => std.json.Cursor.new("{}"),
         }
 
-        if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" {
+        if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" || tool_name == "bbrain_investigate" {
             let (db_path, auto_repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
             if !db_err.is_empty() {
                 let msg = json_quote_str(db_err)
@@ -251,6 +260,10 @@ priv fn handle_tracked_ex(
                 if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
                 }
+            } else if tool_name == "bbrain_investigate" {
+                if (args_c.str_or("action", "") ?? "").trim().is_empty() || (args_c.str_or("target", "") ?? "").trim().is_empty() {
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_investigate requires action and target\"}", true))
+                }
             } else {
                 let title = args_c.str_or("title", "") ?? ""
                 if title.trim().is_empty() {
@@ -260,7 +273,7 @@ priv fn handle_tracked_ex(
 
             let did_auto = false
             let auto_ms: f64 = 0.0
-            let format = args_c.str_or("format", "json") ?? "json"
+            let format = args_c.str_or("format", if tool_name == "bbrain_investigate" { "text" } else { "json" }) ?? "json"
             if format != "json" && format != "text" {
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
@@ -284,6 +297,21 @@ priv fn handle_tracked_ex(
             if (try require_repo_filter(tool_name, db_path, repo_filter)) is .Err(err) {
                 let message = json_quote_str(brain_error_message(err))
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
+            }
+
+            if tool_name == "bbrain_investigate" {
+                let made = try draft_brief(BriefOptions {
+                    db_path, action: (args_c.str_or("action", "") ?? "").trim(), target: args_c.str_or("target", "") ?? "",
+                    repo_filter, fallback_repo: auto_repo, exceptions: args_c.bool_or("exceptions", false) ?? false, now_s,
+                })
+                let draft = match move made {
+                    .Ok(d) => d,
+                    .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
+                }
+                let work: Option<WorkDiff> = if args_c.bool_or("diff", false) ?? false { .Some(read_diff(draft.root)) } else { .None }
+                let brief = finish_brief(move draft, work)
+                info.code = 0
+                return .Some(mcp_tool_text_result(id_raw, if format == "text" { format_brief(brief) } else { std.json.encode<Brief>(brief) }, false))
             }
 
             if tool_name == "bbrain_query" {
@@ -365,7 +393,7 @@ pub fn handle_mcp_request(
     req_json: str,
     default_db: str,
     disabled: bool,
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     handle_mcp_request_with_home(req_json, default_db, disabled, "", 0u64)
 }
 
@@ -552,7 +580,7 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                         let now_s = unix_seconds()
                         if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info, { db, repo =>
                             mcp_auto_index_repo(db, repo, now_s)
-                        }) is .Some(resp) {
+                        }, { root => read_work_diff(root) }) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)
                             if info.cmd != "" {

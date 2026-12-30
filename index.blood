@@ -193,31 +193,36 @@ pub fn kind_code_to_name(code: i64) -> str {
     }
 }
 
-pub fn open_db_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let attempt: u64 = 0u64
-    while true {
+pub const SCHEMA_VERSION: str = "6"
+
+const BUSY_ATTEMPTS: u64 = 40
+
+/// Wait before attempt `attempt + 1` on a busy database: 1 to 40 ms and up to half of that again, so that
+/// processes that collided once do not wake together. The sleep gives the CPU to the writer it waits for.
+fn busy_backoff_ns(attempt: u64, seed: u64) -> u64 {
+    let base = attempt * 1_000_000
+    base + std.hash.fnv1a(std.bytes.of_str("$seed:$attempt").view_of()) % (base / 2 + 1)
+}
+
+fn sleep_while_busy(attempt: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: busy_backoff_ns(attempt, std.perf.now_ns()).to_i64() })
+}
+
+pub fn open_db_ro(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    for attempt in 1u64..(BUSY_ATTEMPTS + 1) {
         match try bsqlite.Database.open(path) {
             .Ok(db) => {
                 db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
                 return db
             }
-            .Err(bsqlite.Error.Busy) => {
-                if attempt >= 40u64 {
-                    fail bsqlite.Error.Busy
-                }
-                attempt = attempt + 1u64
-                // Brief monotonic spin backoff (1-5ms) without requiring extra Clock cap
-                let wait_ns = attempt * 1_000_000u64
-                let t_start = std.perf.now_ns()
-                while std.perf.now_ns() - t_start < wait_ns { () }
-            }
+            .Err(bsqlite.Error.Busy) => sleep_while_busy(attempt),
             .Err(e) => fail e,
         }
     }
     fail bsqlite.Error.Busy
 }
 
-pub fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     if (try std.path.parent(path)) is .Ok(parent) {
         if !parent.is_empty() && parent != "." {
             match try std.sys.Fs.make_dir_all(parent) {
@@ -226,22 +231,13 @@ pub fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bs
             }
         }
     }
-    let attempt: u64 = 0u64
-    while true {
+    for attempt in 1u64..(BUSY_ATTEMPTS + 1) {
         match try bsqlite.Database.open_rw(path) {
             .Ok(db) => {
                 db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
                 return db
             }
-            .Err(bsqlite.Error.Busy) => {
-                if attempt >= 40u64 {
-                    fail bsqlite.Error.Busy
-                }
-                attempt = attempt + 1u64
-                let wait_ns = attempt * 1_000_000u64
-                let t_start = std.perf.now_ns()
-                while std.perf.now_ns() - t_start < wait_ns { () }
-            }
+            .Err(bsqlite.Error.Busy) => sleep_while_busy(attempt),
             .Err(e) => fail e,
         }
     }
@@ -269,7 +265,7 @@ fn ensure_signals_seq_column(mut db: bsqlite.Database) needs { std.sys.Fs } fail
 }
 
 fn create_secondary_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_items_path ON items(path, kind_code);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
+    let idx_sql = "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_path);\nCREATE INDEX IF NOT EXISTS idx_items_ref_key ON items(ref_key);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\nCREATE INDEX IF NOT EXISTS idx_items_path ON items(path, kind_code);\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, prio, kind_code, item_id, tf, field_mask, doc_len);\nCREATE INDEX IF NOT EXISTS idx_postings_item ON postings(item_id);\nCREATE INDEX IF NOT EXISTS idx_signals_target ON signals(target_ref);\nCREATE INDEX IF NOT EXISTS idx_signals_path ON signals(path);\nCREATE INDEX IF NOT EXISTS idx_signals_source ON signals(source_path);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_term ON signal_terms(term, signal_id);\nCREATE INDEX IF NOT EXISTS idx_signal_terms_sig ON signal_terms(signal_id);\n"
     // One transaction: each statement on its own would commit, checkpoint and sync the file.
     let _ = db.exec("BEGIN IMMEDIATE;\n${idx_sql}COMMIT;\n")?
 }
@@ -283,34 +279,44 @@ fn ensure_postings_prio_column(mut db: bsqlite.Database) needs { std.sys.Fs } fa
         false
     }
     if !has_prio {
-        let _ = db.exec("ALTER TABLE postings ADD COLUMN prio INTEGER NOT NULL DEFAULT 0;\nUPDATE postings SET prio = CASE WHEN (field_mask & 6) != 0 THEN 0 ELSE 1 END;\nDROP INDEX IF EXISTS idx_postings_term;\nCREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term, kind_code, prio, item_id, tf, field_mask, doc_len);\n")?
+        let _ = db.exec("ALTER TABLE postings ADD COLUMN prio INTEGER NOT NULL DEFAULT 0;\nUPDATE postings SET prio = CASE WHEN (field_mask & 6) != 0 THEN 0 ELSE 1 END;\n")?
+    }
+}
+
+/// Schema 6 reads `prio` before `kind_code`, so one range covers every kind of a term. The index keeps its
+/// name, and `CREATE INDEX IF NOT EXISTS` would keep the old column order: drop it first, whatever its age.
+fn migrate_to_v6(mut db: bsqlite.Database, from: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let own = !db.is_in_transaction()
+    if own { let _ = db.exec("BEGIN IMMEDIATE")? }
+    let done = try {
+        if from == "2" {
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\n")?
+        }
+        if from == "2" || from == "3" {
+            let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
+            ensure_signals_seq_column(mut db)?
+        }
+        if from != "5" { ensure_postings_prio_column(mut db)? }
+        let _ = db.exec("DROP INDEX IF EXISTS idx_postings_term")?
+        let _ = db.exec("CREATE INDEX idx_postings_term ON postings(term, prio, kind_code, item_id, tf, field_mask, doc_len)")?
+        set_meta(mut db, "schema_version", SCHEMA_VERSION)?
+        if own { let _ = db.exec("COMMIT")? }
+    }
+    if done is .Err(e) {
+        // The version is written last: after a rollback the file is still a complete older index.
+        if own && (try db.exec("ROLLBACK")) is .Err(_) { () }
+        fail e
     }
 }
 
 pub fn init_schema_opts(mut db: bsqlite.Database, defer_indexes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Fast-path: if schema_version=5 is already initialized, skip re-running DDL statements on warm open!
+    // Fast path: a current schema needs no DDL on a warm open.
     if (try db.query("SELECT v FROM meta WHERE k = 'schema_version'")) is .Ok(rows) {
         if rows.cell(0u64, 0u64) is .Some(v) {
             let ver = v.as_str() ?? ""
-            if ver == "5" {
-                return
-            }
-            if ver == "4" {
-                ensure_postings_prio_column(mut db)?
-                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '5');\n")?
-                return
-            }
-            if ver == "3" {
-                let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
-                ensure_signals_seq_column(mut db)?
-                ensure_postings_prio_column(mut db)?
-                let _ = db.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', '5');\n")?
-                return
-            }
-            if ver == "2" {
-                let _ = db.exec("CREATE TABLE IF NOT EXISTS item_vectors (\n  item_id INTEGER PRIMARY KEY,\n  vec BLOB NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_items_repo ON items(repo);\n")?
-                ensure_signals_seq_column(mut db)?
-                ensure_postings_prio_column(mut db)?
+            if ver == SCHEMA_VERSION { return }
+            if ver == "5" || ver == "4" || ver == "3" || ver == "2" {
+                migrate_to_v6(mut db, ver)?
                 return
             }
         }
@@ -4389,7 +4395,7 @@ priv fn open_and_prepare_rw(
     db_path: str,
     need_schema_init: bool,
     is_cold_db: bool,
-) -> (bsqlite.Database, bool) needs { std.sys.Fs } fails { BrainError } {
+) -> (bsqlite.Database, bool) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let db = match try open_db_rw(db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
@@ -4667,7 +4673,7 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
 priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: bool, chunks_flushed: u64,
     move deferred_indexes: bool, move db_opt: Option<bsqlite.Database>, move updates: Vec<FileUpdate>,
     started: u64, obsolete: Vec<str>, move meta_map: Map<str, str>, move meta_updates: Vec<(str, str)>,
-    to_remove: Vec<str>, move delta: CorpusDelta, mut items_added: u64) -> Map<str, str> needs { std.sys.Fs } fails { BrainError } {
+    to_remove: Vec<str>, move delta: CorpusDelta, mut items_added: u64) -> Map<str, str> needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     // Stage 2: Flush any remaining buffered updates, apply removals/terms/meta, and build deferred cold indexes!
     let did_mutate = need_schema_init || chunks_flushed > 0u64 || !updates.is_empty() || !to_remove.is_empty() || !meta_updates.is_empty() || !obsolete.is_empty()
     let fresh_meta = move meta_map
@@ -4772,7 +4778,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 set_meta(mut d, "count_commits", cms)?
                 set_meta(mut d, "count_symbols", sys)?
                 set_meta(mut d, "count_decisions", dcs)?
-                set_meta(mut d, "schema_version", "5")?
+                set_meta(mut d, "schema_version", SCHEMA_VERSION)?
                 set_meta(mut d, "index_format", BBRAIN_VERSION)?
                 let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
                 let total_f = if src_rows.cell(0u64, 0u64) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0u64 }
@@ -4803,7 +4809,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
 }
 
 /// Throttle no-op timestamp writes to one every fifteen minutes.
-priv fn stamp_index_time(opts: IndexOptions, mut meta_map: Map<str, str>) needs { std.sys.Fs } {
+priv fn stamp_index_time(opts: IndexOptions, mut meta_map: Map<str, str>) needs { std.sys.Clock, std.sys.Fs } {
     if opts.now_s < meta_u64(meta_map, "indexed_at_s") + 900u64 { return }
     if (try open_db_rw(opts.db_path)) is .Ok(db) {
         if (try set_meta(mut db, "indexed_at_s", "${opts.now_s}")) is .Ok(_) {
@@ -4815,13 +4821,13 @@ priv fn stamp_index_time(opts: IndexOptions, mut meta_map: Map<str, str>) needs 
 
 fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, SourceMeta>, mut meta_map: Map<str, str>,
     mut prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>>, mut need_schema_init: bool, mut plans: Map<str, Refresh>)
-    -> Option<IndexStats> needs { std.sys.Fs, std.sys.Process } {
+    -> Option<IndexStats> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if std.sys.Fs.exists(opts.db_path) ?? false {
         if (try open_db_ro(opts.db_path)) is .Ok(ro_db) {
             let probe_res = try {
                 let m = load_meta_map(mut ro_db)?
                 let ver = m.get_view("schema_version") ?? ""
-                if ver == "5" {
+                if ver == SCHEMA_VERSION {
                     need_schema_init = false
                 }
                 meta_map = move m
@@ -4955,7 +4961,7 @@ priv fn flush_index_chunk_if_needed(
     mut items_added: u64,
     mut chunks_flushed: u64,
     mut delta: CorpusDelta,
-) needs { std.sys.Fs } fails { BrainError } {
+) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     if pending_items_cnt < 8_000u64 && updates.len() < 500u64 {
         return
     }
@@ -5004,7 +5010,7 @@ fn remove_db_sidecars_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 // An inaccessible database is not permission to overwrite it.
-fn index_is_complete(path: str) -> bool needs { std.sys.Fs } {
+fn index_is_complete(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? true) { return false }
     let db = match try open_db_ro(path) { .Ok(d) => d, .Err(_) => return true }
     defer db.close()
@@ -5013,6 +5019,22 @@ fn index_is_complete(path: str) -> bool needs { std.sys.Fs } {
         .Err(.NotFound) => false,
         .Err(_) => true,
     }
+}
+
+/// Brings a complete index of an older release to `SCHEMA_VERSION`. The caller holds the writer lock.
+fn upgrade_schema(path: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let done = try {
+        let ro = open_db_ro(path)?
+        let rows = try ro.query("SELECT v FROM meta WHERE k = 'schema_version'")
+        ro.close()
+        let ver = if rows?.cell(0u64, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ver != SCHEMA_VERSION {
+            let db = open_db_rw(path)?
+            defer db.close()
+            init_schema(mut db)?
+        }
+    }
+    if done is .Err(e) { fail BrainError.Db(e) }
 }
 
 fn writer_lock(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { BrainError } {
@@ -5041,7 +5063,7 @@ fn sweep_builds(path: str) needs { std.sys.Fs } {
     }
 }
 
-fn obsolete_checkouts(opts: IndexOptions) -> Vec<str> needs { std.sys.Fs } {
+fn obsolete_checkouts(opts: IndexOptions) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
     let out: Vec<str> = []
     if !opts.shared_default || opts.repos.is_empty() { return out }
     let db = match try open_db_ro(opts.db_path) { .Ok(d) => d, .Err(_) => return out }
@@ -5077,7 +5099,7 @@ fn refresh_sha_label(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     set_meta(mut db, "as_of_sha", if parts.len() > 1u64 { std.text.join(parts, ",") } else { single })?
 }
 
-fn db_roots_covered_by_opts(opts: IndexOptions, obsolete: Vec<str>) -> bool needs { std.sys.Fs } {
+fn db_roots_covered_by_opts(opts: IndexOptions, obsolete: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let target_roots: Set<str> = Set.new()
     for old in obsolete { target_roots.insert("repo:$old"); target_roots.insert("git:$old") }
     for r in opts.repos { target_roots.insert("repo:${strip_trailing_slash(r)}") }
@@ -5106,7 +5128,7 @@ fn db_roots_covered_by_opts(opts: IndexOptions, obsolete: Vec<str>) -> bool need
 }
 
 /// Serialize planning and publication across index and watch, including across renames.
-pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     if opts.db_path.is_empty() || opts.db_path == ":memory:" { return run_index_inner(opts, [])? }
     let lock = writer_lock(opts.db_path)?
     defer std.sys.Fs.Lock.release(move lock)
@@ -5125,9 +5147,12 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     fail BrainError.Db(bsqlite.Error.Busy)
 }
 
-fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let complete = index_is_complete(opts.db_path)
+    // Migrate before planning: a plan that sees an old schema takes the file for a first build, and a
+    // first build adds every item without removing the ones that are there.
+    if complete { upgrade_schema(opts.db_path)? }
     let obsolete = if complete { obsolete_checkouts(opts) } else { [] }
     if !complete || (!opts.git_only && (opts.full || !obsolete.is_empty()) && db_roots_covered_by_opts(opts, obsolete)) {
         let tmp_db = "${opts.db_path}.tmp.${t0}"
@@ -5179,7 +5204,7 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Fs, std.sys.P
     run_index_inner(opts, obsolete)?
 }
 
-fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
     // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
@@ -5709,7 +5734,7 @@ pub fn apply_watch_incremental_update(
     specs: Vec<WatchFileSpec>,
     dirty_git_repos: Vec<str>,
     now_s: u64 = 0u64,
-) -> WatchDeltaStats needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+) -> WatchDeltaStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let lock = writer_lock(db_path)?
     defer std.sys.Fs.Lock.release(move lock)
     let db = open_watch_writer(db_path)?
@@ -5717,7 +5742,7 @@ pub fn apply_watch_incremental_update(
     apply_watch_batch(mut db, specs, dirty_git_repos, now_s)?
 }
 
-fn open_watch_writer(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { BrainError } {
+fn open_watch_writer(db_path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let db = match try open_db_rw(db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
@@ -5768,7 +5793,7 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
         }
     }
     let ver = meta_map.get_view("schema_version") ?? ""
-    if ver != "5" {
+    if ver != SCHEMA_VERSION {
         if (try init_schema(mut db)) is .Err(e) {
             fail BrainError.Db(e)
         }
@@ -5905,7 +5930,7 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
             set_meta(mut d, "count_commits", cms)?
             set_meta(mut d, "count_symbols", sys)?
             set_meta(mut d, "count_decisions", dcs)?
-            set_meta(mut d, "schema_version", "5")?
+            set_meta(mut d, "schema_version", SCHEMA_VERSION)?
             if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?
             if git_updated > 0u64 { refresh_sha_label(mut d)? }

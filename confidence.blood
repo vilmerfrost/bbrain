@@ -1,0 +1,159 @@
+namespace bbrain
+
+// What the evidence of one clause allows us to claim. Matching code proves that code exists. "Built" also
+// needs a record of the work (a done card or a merged commit) or a description of the behavior.
+
+const LIVE_ON: str = "shipped & ON"
+const LS_SYMBOL: str = "symbol found"
+const LS_MERGED: str = "merged code found"
+const LS_MENTION: str = "only mentioned"
+const LS_DONE_MERGED: str = "done, merged code found"
+const LS_DONE_ONLY: str = "done, no code verified"
+
+/// Records that speak about the subject of the clause itself, collected while its hits are ranked.
+@derive(Copy)
+struct StatusProof {
+    /// The card of the requested ticket.
+    ticket_open: bool = false,
+    ticket_done: bool = false,
+    /// A commit that names the ticket and whose code is still in the tree.
+    ticket_merged: bool = false,
+    /// A live commit or a done card that names the requested symbol.
+    names_symbol: bool = false,
+    /// A live symbol whose name holds a word of the clause.
+    code_shares_word: bool = false,
+}
+
+struct Claim {
+    state: str,
+    live_status: str,
+    /// Put before the evidence of the best hit, or empty.
+    note: str,
+}
+
+fn is_subject_word(t: str) -> bool {
+    !is_gap_exempt_word(t) && !is_query_scaffold_word(t) && !is_stopword(t)
+}
+
+/// "T42" or "is T42 done": no word describes a behavior.
+fn asks_ticket_only(cl: ClauseInput) -> bool {
+    if cl.exact_ids.is_empty() { return false }
+    for t in cl.tokens {
+        if is_subject_word(t) && extract_todo_ids(t).is_empty() { return false }
+    }
+    true
+}
+
+/// "retry_with_backoff" or one plain word. A name says what a thing is called, not what works.
+fn asks_name_only(cl: ClauseInput) -> bool {
+    if !cl.exact_ids.is_empty() || cl.exact_symbols.len() > 1 { return false }
+    // Common words count here: "error handling on missing file" describes a behavior.
+    let words = 0u64
+    for w in cl.label.split(" ") { if !w.trim().is_empty() && !is_query_scaffold_word(to_lower_ascii(w)) { words += 1 } }
+    words == 1
+}
+
+fn commit_prose(item: ScoredItem) -> str {
+    to_lower_ascii("${item.title} ${item.summary.split("| files: ")[0]}")
+}
+
+fn names_ticket(item: ScoredItem, cl: ClauseInput) -> bool {
+    for id in extract_todo_ids("${item.title} ${item.extra}") { if cl.exact_ids.contains(id) { return true } }
+    false
+}
+
+fn note_status_proof(mut proof: StatusProof, item: ScoredItem, live_status: str, has_live_symbol: bool, cl: ClauseInput) {
+    let live = live_status == LIVE_ON || live_status == "merged on main / adoption unknown"
+    if !cl.exact_ids.is_empty() {
+        let own_card = for id in cl.exact_ids { if to_lower_ascii(id) == item.ref_key { break true } } else { false }
+        if own_card && item.kind_code == KIND_TODO_DONE && live { proof.ticket_done = true }
+        if own_card && (item.kind_code == KIND_TODO_OPEN || item.kind_code == KIND_TODO_DOING) { proof.ticket_open = true }
+        if item.kind_code == KIND_COMMIT && live && names_ticket(item, cl) && (live_status == LIVE_ON || has_live_symbol) {
+            proof.ticket_merged = true
+        }
+    }
+    if live && item.kind_code == KIND_SYMBOL && !proof.code_shares_word {
+        for t in tokenize_index(item.ref_id) { if cl.tokens.contains(t) && is_subject_word(t) { proof.code_shares_word = true } }
+    }
+    if live && (item.kind_code == KIND_COMMIT || item.kind_code == KIND_TODO_DONE) {
+        let prose = commit_prose(item)
+        for name in cl.exact_symbols { if prose.contains(name) { proof.names_symbol = true } }
+        if cl.exact_symbols.is_empty() {
+            for t in tokenize_index(prose) { if cl.tokens.contains(t) && is_subject_word(t) { proof.names_symbol = true } }
+        }
+    }
+}
+
+/// The claim for a clause that matched live code, a merged commit, a done card or a document.
+fn claim_for(cl: ClauseInput, proof: StatusProof, top_kind: i64, top_live: str, has_live_symbol: bool) -> Claim {
+    let plain = Claim { state: "already_built", live_status: top_live.clone(), note: "" }
+    if !cl.exact_ids.is_empty() {
+        let ids = std.text.join(cl.exact_ids, ", ")
+        if proof.ticket_open && !proof.ticket_done {
+            return Claim { state: "in_flight", live_status: "in flight", note: "the card of $ids is still open; code that matches it exists" }
+        }
+        if !proof.ticket_done && !proof.ticket_merged {
+            let has_code = has_live_symbol || top_kind == KIND_SYMBOL
+            return Claim {
+                state: if has_code { "code_found" } else { "mentioned" }, live_status: if has_code { "code found" } else { LS_MENTION },
+                note: "no done card or merged commit for $ids",
+            }
+        }
+        if !asks_ticket_only(cl) { return plain }
+        if !proof.ticket_done {
+            return Claim { state: "code_found", live_status: LS_MERGED, note: "a merged commit names $ids; no record says that it is done" }
+        }
+        return Claim { state: "already_built", live_status: if proof.ticket_merged { LS_DONE_MERGED } else { LS_DONE_ONLY }, note: "" }
+    }
+    if top_kind == KIND_SYMBOL && !proof.names_symbol && asks_name_only(cl) {
+        return Claim { state: "symbols_found", live_status: LS_SYMBOL, note: "the name exists; its behavior is not verified" }
+    }
+    // A document that uses a name as an example does not define it. An upper-case name is a setting: its
+    // documentation is the description of what it does.
+    if top_kind == KIND_SPEC && !has_live_symbol && !proof.names_symbol && cl.exact_symbols.len() == 1 && asks_name_only(cl) && is_code_name(cl.label) {
+        return Claim { state: "mentioned", live_status: LS_MENTION, note: "no symbol has this name; a document mentions it" }
+    }
+    plain
+}
+
+fn is_code_name(label: str) -> bool {
+    for i in 0u64..label.len() { if is_ascii_lower(label.byte(i)) { return !label.starts_with("-") } }
+    false
+}
+
+/// Hits that only this clause returned must not claim more than the clause itself.
+fn relabel_hits(mut hits: Map<i64, QueryHit>, clause: str, live_status: str) {
+    let ids: Vec<i64> = []
+    for id in hits.keys_view() {
+        if hits.get_view(id) is .Some(h) && h.live_status == LIVE_ON && h.matched_clauses.len() == 1 && h.matched_clauses[0] == clause { ids.push(id) }
+    }
+    for id in ids {
+        if hits.lookup(id) is .Some(h) {
+            h.live_status = if h.kind == "symbol" { LS_SYMBOL } else { live_status.clone() }
+            hits.insert(id, move h)
+        }
+    }
+}
+
+test "a name or a ticket alone never asks about behavior" {
+    for q in ["retry_with_backoff", "what is retry_with_backoff", "scanner", "parseHeader()"] { assert asks_name_only(make_clause(q)) }
+    for q in ["http retry with backoff", "retry_with_backoff honors deadlines", "T42", "scanner parses attributes"] { assert !asks_name_only(make_clause(q)) }
+    for q in ["T42", "is T42 done", "T42 T43"] { assert asks_ticket_only(make_clause(q)) }
+    for q in ["T42 retry with jitter", "retry"] { assert !asks_ticket_only(make_clause(q)) }
+}
+
+test "a claim needs a record, not only a match" {
+    let name = make_clause("retry_with_backoff")
+    assert claim_for(name, StatusProof {}, KIND_SYMBOL, LIVE_ON, true).state == "symbols_found"
+    assert claim_for(name, StatusProof { names_symbol: true }, KIND_SYMBOL, LIVE_ON, true).state == "already_built"
+    assert claim_for(name, StatusProof {}, KIND_SPEC, "documented (doc)", false).state == "mentioned"
+    assert claim_for(make_clause("APP_NO_CACHE"), StatusProof {}, KIND_SPEC, "documented (doc)", false).state == "already_built"
+    let id = make_clause("T42")
+    assert claim_for(id, StatusProof {}, KIND_SYMBOL, LIVE_ON, true).state == "code_found"
+    assert claim_for(id, StatusProof { ticket_merged: true }, KIND_COMMIT, LIVE_ON, true).state == "code_found"
+    assert claim_for(id, StatusProof { ticket_open: true, ticket_merged: true }, KIND_COMMIT, LIVE_ON, true).state == "in_flight"
+    for merged in [false, true] {
+        let c = claim_for(id, StatusProof { ticket_done: true, ticket_merged: merged }, KIND_TODO_DONE, LIVE_ON, true)
+        assert c.state == "already_built" && !c.live_status.contains("ON")
+    }
+}
