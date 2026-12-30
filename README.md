@@ -109,7 +109,9 @@ bbrain export-site --out site                 # the current repository
 bbrain export-site --db all.db --out site     # every repository in that index
 ```
 
-`export-site` writes a static, searchable copy for any web host. It holds symbols, calls, failure sites, commits and document sections of the committed files at HEAD. Files with uncommitted changes, cards, decisions, vetoes, memory records and notes stay out, and home directories, e-mail addresses and known secret formats are masked. It holds no diffs, and each repository has its own call graph. Masking is a safety net, not a review: read the list that it prints before you publish.
+`export-site` writes a static, searchable copy for any web host. It holds symbols, calls, failure sites, commits and document sections of the committed files at HEAD. Files with uncommitted changes, cards, decisions, vetoes, memory records and notes stay out. The site holds no diffs. Each repository has its own call graph.
+
+The web diff endpoint returns HTTP 403 for files under `.ssh`, `.aws`, `.gnupg` and `.kube` at any depth. Both slash styles work. The export omits these paths and skips commits with no publishable files. A mixed commit lists only its public files. Diffs and exports mask known secret formats, including `aws_secret_access_key`, `api_key` and `secret_key` assignments with spaces or tabs around `=` or `:`. Exports also mask home directories and email addresses. Review the exported data before publishing.
 
 ## Refresh and query a workspace
 
@@ -163,7 +165,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (50 tests). Build the release and run `./bbrain torture-check --all` (51 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (52 tests). Build the release and run `./bbrain torture-check --all` (51 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

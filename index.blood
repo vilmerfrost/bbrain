@@ -818,14 +818,15 @@ fn rel_path_of(root: str, full: str) -> str {
     full.clone()
 }
 
-/// Secret-fence path guard: strictly exclude `.env`, `*.pem`, `*.key`, `id_rsa`, credentials, and keystores
-/// across both indexing and live `pkg/watch` refreshes.
+/// Check whole components even for repo-relative Git paths. Normalize only for the
+/// check so web diffs, exports and the index keep the original file name.
 pub fn is_secret_fenced_path(path: str) -> bool {
-    let base = to_lower_ascii(path_basename(path))
-    if base.is_empty() {
-        return false
+    let low = to_lower_ascii(path).replace("\\", "/")
+    for part in low.split("/") {
+        if part == ".ssh" || part == ".aws" || part == ".gnupg" || part == ".kube" { return true }
     }
-    if base == ".env"
+    let base = path_basename(low)
+    base == ".env"
         || base.starts_with(".env.")
         || base.ends_with(".env")
         || base.ends_with(".pem")
@@ -852,11 +853,6 @@ pub fn is_secret_fenced_path(path: str) -> bool {
         || base == ".npmrc"
         || base == ".netrc"
         || base == ".pypirc"
-    {
-        return true
-    }
-    let low_full = to_lower_ascii(path)
-    low_full.contains("/.ssh/") || low_full.contains("/.aws/") || low_full.contains("/.gnupg/")
 }
 
 /// Zero-allocation fast pre-filter: returns false immediately if `text` has none of the trigger bytes
@@ -944,19 +940,8 @@ pub fn contains_secret_material(text: str) -> bool {
         }
     }
     let low = to_lower_ascii(text)
-    if low.contains("bearer ")
-        || low.contains("password=")
-        || low.contains("password:")
-        || low.contains("api_key:")
-        || low.contains("apikey:")
-        || low.contains("api_key=")
-        || low.contains("apikey=")
-        || low.contains("secret_key=")
-        || low.contains("client_secret=")
-        || low.contains("private_key=")
-        || low.contains("access_token=")
-    {
-        return true
+    for i in 0u64..low.len() {
+        if match_kv_secret_at(low, i) is .Some(_) { return true }
     }
     false
 }
@@ -1013,27 +998,27 @@ fn match_secret_prefix_at(text: str, pos: u64) -> Option<u64> {
     .None
 }
 
+/// Detection and masking share this rule. Return the byte after the separator
+/// so the redactor preserves whitespace and recognizes type annotations.
 fn match_kv_secret_at(low: str, pos: u64) -> Option<u64> {
-    let rem = low.len() - pos
-    let kvs: Vec<str> = [
-        "bearer ",
-        "password=",
-        "password:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "secret_key=",
-        "client_secret=",
-        "private_key=",
-        "access_token=",
-    ]
-    for kv in kvs {
-        let klen = kv.len()
-        if rem > klen && bytes_match_at(low, pos, kv) {
-            return .Some(pos + klen)
-        }
+    let key = match low.byte(pos) {
+        'a' => if bytes_match_at(low, pos, "api_key") { "api_key" }
+            else if bytes_match_at(low, pos, "apikey") { "apikey" }
+            else if bytes_match_at(low, pos, "access_token") { "access_token" }
+            else { "aws_secret_access_key" },
+        'p' => if bytes_match_at(low, pos, "password") { "password" } else { "private_key" },
+        's' => "secret_key",
+        'c' => "client_secret",
+        'b' => {
+            if bytes_match_at(low, pos, "bearer ") { return .Some(pos + 7) }
+            return .None
+        },
+        _ => return .None,
     }
+    if !bytes_match_at(low, pos, key) { return .None }
+    let sep = pos + key.len()
+    while sep < low.len() && (low.byte(sep) == ' ' || low.byte(sep) == '\t') { sep += 1 }
+    if sep < low.len() && (low.byte(sep) == '=' || low.byte(sep) == ':') { return .Some(sep + 1) }
     .None
 }
 

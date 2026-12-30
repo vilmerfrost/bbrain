@@ -185,6 +185,63 @@ priv fn expect_web(mut bad: Vec<str>, what: str, answer: str, status: u64, holds
     if !answer.starts_with("HTTP/1.1 $status ") || !answer.contains(holds) { bad.push("$what: ${truncate_utf8(answer.replace("\r\n", " "), 160)}") }
 }
 
+priv fn credential_paths() -> Vec<str> {
+    [".ssh/config", ".ssh/deploy_key", ".aws/credentials", ".gnupg/private.asc", "sub/.ssh/deploy_key", ".kube/config"]
+}
+
+test "v170 credential directory boundaries" {
+    for path in credential_paths() {
+        assert is_secret_fenced_path(path)
+        assert is_secret_fenced_path(path.replace("/", "\\"))
+    }
+    for path in [".ssh", ".aws", ".gnupg", ".kube", "sub/.SSH", "a\\.AWS\\config", "sub\\.env"] {
+        assert is_secret_fenced_path(path)
+    }
+    for path in ["docs/my.ssh.md", "src/aws_client.py", ".ssh-old/config", "sub/.awsome/config"] {
+        assert !is_secret_fenced_path(path)
+    }
+}
+
+test "v170 credential assignments with horizontal whitespace" {
+    let value = "example/Toy+Value=123"
+    for label in ["aws_secret_access_key = ", "api_key\t=\t", "secret_key: ", "APIKEY \t:  ", "secret_key="] {
+        assert contains_secret_material("$label$value")
+        assert redact_secrets_in_text("$label$value ; keep") == "$label[REDACTED] ; keep"
+    }
+    let prose = "Set api_key before use. The secret_key name is reserved. api_key\n= example"
+    assert !contains_secret_material(prose)
+    assert redact_secrets_in_text("api_key : str") == "api_key : str"
+}
+
+priv fn check_credential_diffs(root: str, repo: str, st: WebState, listener: std.os.Fd, mut bad: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { BrainError }
+{
+    // Generate the entire private fixture from literal patch data. Never stage a disk credential.
+    let patch = ""
+    for path in credential_paths() {
+        patch.push("diff --git a/$path b/$path\nnew file mode 100644\n--- /dev/null\n+++ b/$path\n@@ -0,0 +1 @@\n+fixture only\n")
+    }
+    write_fixture_file("$root/fixture.patch", patch)?
+    run_git_cmd(repo, ["apply", "--index", "$root/fixture.patch"])?
+    run_git_cmd(repo, ["commit", "-qm", "Private fixture only"])?
+    let private_sha = (git_text(["git", "-C", repo.clone(), "rev-parse", "HEAD"]) ?? "").trim()
+    for path in credential_paths() {
+        expect_web(mut bad, path, web_get(st, listener, "/api/diff?repo=shop&sha=$private_sha&path=$path"), 403, "error")
+    }
+    expect_web(mut bad, "backslash", web_get(st, listener, "/api/diff?repo=shop&sha=$private_sha&path=.aws%5Ccredentials"), 403, "error")
+    // A mixed commit must still publish its ordinary file and mask the value.
+    write_fixture_file("$root/mixed.patch", "diff --git a/.ssh/config b/.ssh/config\n--- a/.ssh/config\n+++ b/.ssh/config\n@@ -1 +1 @@\n-fixture only\n+changed fixture\n")?
+    run_git_cmd(repo, ["apply", "--index", "$root/mixed.patch"])?
+    make_fixture_dir("$repo/docs")?
+    write_fixture_file("$repo/docs/my.ssh.md", "# Setup\naws_secret_access_key = example/Toy+Value=123\n")?
+    run_git_cmd(repo, ["add", "docs/my.ssh.md"])?
+    run_git_cmd(repo, ["commit", "-qm", "Public setup"])?
+    let public_sha = (git_text(["git", "-C", repo.clone(), "rev-parse", "HEAD"]) ?? "").trim()
+    let diff = web_get(st, listener, "/api/diff?repo=shop&sha=$public_sha&path=docs/my.ssh.md")
+    expect_web(mut bad, "public diff", diff, 200, "+aws_secret_access_key = [REDACTED]")
+    if diff.contains("Toy+Value") { bad.push("unmasked diff") }
+}
+
 priv fn check_v170_web(root: str, repo: str, st: WebState, listener: std.os.Fd, mut cases: Vec<TortureCaseResult>)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { BrainError }
 {
@@ -260,7 +317,12 @@ priv fn check_v170_notes(root: str, repo: str, st: WebState, listener: std.os.Fd
     check_case(mut cases, "v170_notes_and_expiring_verification", bad.is_empty(), if bad.is_empty() { "tested, verified, then outdated" } else { std.text.join(bad, "; ") })
 }
 
-priv fn check_v170_export(root: str, repo: str, db: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+priv fn check_v170_export(root: str, repo: str, st: WebState, listener: std.os.Fd, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { BrainError }
+{
+    let db = st.db_path.clone()
+    let bad: Vec<str> = []
+    check_credential_diffs(root, repo, st, listener, mut bad)?
     // Made up, and joined here so that no scanner takes this file for a leak.
     let token = "ghp_"
     token.push("0123456789abcdefghijABCDEFGHIJ012345")
@@ -279,7 +341,11 @@ priv fn check_v170_export(root: str, repo: str, db: str, mut cases: Vec<TortureC
     for f in ["index.html", "app.css", "app.js", "data/site.json", "data/${rep.packs[0].file}"] { all.push(read_text_bounded("$out/$f", 4_000_000) ?? "MISSING $f") }
     // The name of the SVG standard is no request.
     all = all.replace("http://www.w3.org/2000/svg", "")
-    let bad: Vec<str> = []
+    for path in credential_paths() { if all.contains(path) { bad.push("exported $path") } }
+    if all.contains("Private fixture only") || all.contains("Toy+Value") { bad.push("private commit or value in export") }
+    for item in ["docs/my.ssh.md", "Public setup", "aws_secret_access_key = [REDACTED]"] {
+        if !all.contains(item) { bad.push("export lacks $item") }
+    }
     for w in ["MISSING", "somebody", "0123456789abcdefghij", "owner.person", root.clone(), "unreleased_feature", "Unfinished headline", "prints a receipt", "http://", "https://"] {
         if all.contains(w) { bad.push("holds '$w'") }
     }
@@ -305,7 +371,7 @@ pub fn run_v170_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
     let st = WebState { db_path: db.clone(), port: std.sys.Net.local_port(listener) ?? 0 }
     check_v170_web(root, repo, st, listener, mut cases)?
     check_v170_notes(root, repo, st, listener, mut cases)?
-    check_v170_export(root, repo, db, mut cases)?
+    check_v170_export(root, repo, st, listener, mut cases)?
 }
 
 test "v170 schema, tiers, briefs, page and export" {

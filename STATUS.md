@@ -2,7 +2,7 @@
 
 - **Version** `1.7.0`
 - **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
-- **Verification** 50 unit tests and 51 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
+- **Verification** 52 unit tests and 51 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
 
 ## 1.7.0
 
@@ -92,7 +92,7 @@ The offline suite covers 51 cases.
    - #48 checks the four briefs by CLI and MCP, and an untested change in `verify --diff`.
    - #49 sends 23 requests to the page: every endpoint, foreign hosts and origins, bad input and read-only mode. The CLI suite also starts and stops the real program.
    - #50 checks notes, and that a verification expires when the code changes.
-   - #51 checks that an export holds committed code only, and no private paths, addresses, secrets or cards.
+   - #51 checks that an export holds committed code only, and no private paths, addresses, secrets or cards. It checks HTTP 403 for credential directories, private and mixed commits in the export, and spaced INI assignments in both diffs and exports.
 
 ## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
