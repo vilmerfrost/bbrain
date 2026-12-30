@@ -24,7 +24,7 @@ Read the installed `blood-engineering` skill for the full Blood `0.0.28` enginee
 - Use the suite's `doctor` command to verify toolchain and installed suite health.
 
 ## Repo-Specific Notes (`bbrain`)
-- Run `./bbrain torture-check --all --json` (`51/51` torture checks) after indexing, WAL, semantic, or MCP edits.
+- Run `./bbrain torture-check --all --json` (`60/60` torture checks) after indexing, WAL, semantic, or MCP edits.
 - Preserve offline `< 5 ms` query latency (`<= 15 ms` on 2,500+ file repos), auto-index on first `query`/`dupes` (`--no-auto-index` opt-out), `Done != Live` status tracking (reverts/re-lands/retirements/exclusions/kill-switches/flags), leading `~/` expansion via `$HOME` + automatic parent-dir creation, DB/usage exit code `2`, `bbrain mcp --db PATH`, `BBRAIN_OFF=1` (MCP only), and zero lock errors under concurrent WAL readers.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
@@ -52,7 +52,7 @@ Version `1.7.0` adds checks #45–#51 in `torture_v170.blood`:
 - **Export** (`export_site.blood`): only committed, unchanged files. New data in the export needs a check that it is public.
 - A locked database waits with `Clock.sleep` and jitter. Never spin.
 
-Version `1.8.0` adds checks #52–#58 in `torture_v180.blood`:
+Version `1.8.0` adds checks #52–#60 in `torture_v180.blood`:
 - **Lock-free warm reads, shared immutable blob cache & per-worktree dirty overlays (`overlay.blood`):** `open_db_ro` retries transient contention/rename races (`busy_timeout` 10 s, jittered backoff) so concurrent 8-way readers + concurrent refresh incur `0` SQLite lock failures. Linked worktrees share `<db>.blobs.db` (content-addressed immutable parsed symbols) and keep uncommitted/untracked edits isolated in `<db>.wt-<hash>.overlay.db` without locking or rebuilding the shared committed index. `--no-refresh` guarantees an instant read-only snapshot (`lock_state: "snapshot"`).
 - **External `--todos-dir`, exact module-stem ranking & provenance (`index.blood`, `query.blood`, `workspace_config.blood`, `verdict.blood`):** `--todos-dir` (repeatable, `~/`-expanded, and supported via `todos_dirs` in `workspace.toml`/`.json`) indexes Markdown cards (`T*.md`, `docs/*.md`, YAML frontmatter `id`/`title`/`status`/`tags`/`supersedes`) preserving `open`/`doing`/`done`/`superseded`/`dropped`/`missing`. Exact symbol and module-stem matches (`test_foo`, `foo.py`, `FooService`) outrank incidental substring hits. JSON responses include `index_sources`, `omissions`, `omitted`, `head_rev`, `index_age_ms`, `lock_state`, `dirty_files_present`, `coverage` (`bsafe.coverage`), and capped `warnings`.
 - **Proof-backed verdicts, `--base REF` & language-scoped trace (`verdict.blood`, `codegraph.blood`, `investigate.blood`):** `verdict` distinguishes `VERIFIED_PRESENT` (concrete non-test symbol + reaching test), `PARTIAL_OR_UNPROVEN` (symbol without reaching test or dynamic dispatch), `CONTRADICTORY`, and `NOT_FOUND`, with `dynamic_dispatch_caveat`. `--base REF` is honored explicitly (never silently falling back to `main`). `trace`/`impact`/`investigate` scope call-graph edges to the symbol's language family (`blood`, `python`, `shell`, `script` [TS/JS/Vue], `rust`, `go`, `c`) unless `--cross-language` is passed. `bbrain check` aliases `verify`.

@@ -5362,7 +5362,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         let (wt_st, dirty_set, untracked_set) = shared_worktree_dirty_plan(opts, repo)
         let use_overlay = opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() && (!dirty_set.is_empty() || !untracked_set.is_empty())
         if opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() {
-            pending_overlays.push((repo.clone(), repo_name.clone(), wt_st))
+            pending_overlays.push((repo.clone(), repo_name.clone(), wt_st.clone()))
         }
         let force = opts.full || plan.renamed
         if !opts.git_only {
@@ -5445,6 +5445,51 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                     }
                 } else {
                     files_skipped = files_skipped + 1u64
+                }
+            }
+
+            // Populate the shared committed index for any tracked files deleted in this dirty worktree
+            // (`git show HEAD:<rel>`), while this worktree's own overlay records the deletion!
+            if use_overlay {
+                for del_rel in wt_st.deleted_paths {
+                    if is_secret_fenced_path(del_rel) { continue }
+                    let del_base = path_basename(del_rel)
+                    if !is_code_file(del_base) && !is_config_file(del_base) && !is_repo_doc_file(del_rel) { continue }
+                    let del_fp = std.path.join(repo, del_rel)
+                    if seen_paths.contains(del_fp) { continue }
+                    if read_committed_file_text(repo, del_rel) is .Some(txt) {
+                        seen_paths.insert(del_fp.clone())
+                        let sf = SourceFile { repo_name: repo_name.clone(), rel_path: del_rel.clone(), source_path: del_fp.clone() }
+                        let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
+                            .Some(cached) => cached,
+                            .None => {
+                                let parsed = parse_repo_file_items(sf, txt)
+                                blob_cache_stage(mut blob_cache, del_rel, txt, parsed.0, parsed.1)
+                                parsed
+                            }
+                        }
+                        pending_items_cnt = pending_items_cnt + syms.len()
+                        updates.push(FileUpdate {
+                            source_path: del_fp,
+                            root: root_key.clone(),
+                            kind: "code",
+                            mtime_ns: 0,
+                            size: txt.len().to_i64(),
+                            append_only: false,
+                            items: syms,
+                            signals: flag_sigs,
+                        })
+                        files_indexed = files_indexed + 1u64
+                        if (try flush_index_chunk_if_needed(
+                            opts.db_path, need_schema_init, is_cold_db,
+                            mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
+                            mut items_added, mut chunks_flushed, mut delta,
+                        )) is .Err(e) {
+                            close_db_opt(move blob_ro)
+                            close_db_opt(move db_opt)
+                            fail e
+                        }
+                    }
                 }
             }
 

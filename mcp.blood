@@ -100,7 +100,11 @@ pub fn handle_mcp_request_with_home(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { _db, _repo, _todos => (false, 0.0) }, { _root, _base => WorkDiff { problem: "Git is not available in this mode" } })
+    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
+        { _db, _repo, _todos => (false, 0.0) },
+        { _root, _base => WorkDiff { problem: "Git is not available in this mode" } },
+        { _db, _repo, base => if base.is_empty() { "" } else { "--base '$base' requires Git process access" } },
+    )
 }
 
 /// Same as `handle_mcp_request_with_home`, with worktree-aware auto-index enabled when
@@ -113,9 +117,29 @@ pub fn handle_mcp_request_auto(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { db, repo, todos =>
-        mcp_auto_index_repo(db, repo, todos, now_s)
-    }, { root, base => read_work_diff(root, base) })
+    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
+        { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
+        { root, base => read_work_diff(root, base) },
+        { db, repo, base => mcp_validate_base_ref(db, repo, base) },
+    )
+}
+
+priv fn mcp_validate_base_ref(db_path: str, auto_repo: str, base_ref: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let trimmed = base_ref.trim()
+    if trimmed.is_empty() { return "" }
+    let repo = auto_repo.clone()
+    if repo.is_empty() && !db_path.is_empty() {
+        if (try open_db_ro(db_path)) is .Ok(d) {
+            if (try repo_roots(mut d, "")) is .Ok(roots) {
+                if !roots.is_empty() { repo = roots[0u64].1.clone() }
+            }
+            d.close()
+        }
+    }
+    match try resolve_explicit_base_ref(repo, trimmed) {
+        .Ok(_) => "",
+        .Err(e) => brain_error_message(e),
+    }
 }
 
 priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
@@ -166,6 +190,7 @@ priv fn handle_tracked_ex(
     mut info: CallInfo,
     try_auto_index: (str, str, Vec<str>) -> (bool, f64),
     read_diff: (str, str) -> WorkDiff,
+    validate_base: (str, str, str) -> str,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -311,6 +336,13 @@ priv fn handle_tracked_ex(
             if (try require_repo_filter(tool_name, db_path, repo_filter)) is .Err(err) {
                 let message = json_quote_str(brain_error_message(err))
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
+            }
+            if !base_ref.is_empty() && (tool_name == "bbrain_query" || tool_name == "bbrain_dupes") {
+                let base_err = validate_base(db_path, auto_repo, base_ref)
+                if !base_err.is_empty() {
+                    let message = json_quote_str(base_err)
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
+                }
             }
 
             if tool_name == "bbrain_investigate" {
@@ -604,9 +636,11 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                         let info = CallInfo {}
                         let start = std.sys.Clock.now()
                         let now_s = unix_seconds()
-                        if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info, { db, repo, todos =>
-                            mcp_auto_index_repo(db, repo, todos, now_s)
-                        }, { root, base => read_work_diff(root, base) }) is .Some(resp) {
+                        if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info,
+                            { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
+                            { root, base => read_work_diff(root, base) },
+                            { db, repo, base => mcp_validate_base_ref(db, repo, base) },
+                        ) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)
                             if info.cmd != "" {

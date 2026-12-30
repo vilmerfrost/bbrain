@@ -59,7 +59,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-The offline suite covers 51 cases.
+The offline suite covers 60 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.

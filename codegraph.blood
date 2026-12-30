@@ -502,21 +502,27 @@ fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>, cross_language: bool = false) 
 }
 
 /// Reads the indexed code files of the given repositories, `first_repo` before the others.
-fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str, cross_language: bool = false) -> CodeGraph needs { std.sys.Fs } fails { bsqlite.Error } {
+/// When `fallback_repo` belongs to the same git repository (`git-common-dir`), reads live files from
+/// `fallback_repo` so linked worktrees never inspect another worktree's dirty edits.
+fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str, cross_language: bool = false, fallback_repo: str = "") -> CodeGraph needs { std.sys.Fs } fails { bsqlite.Error } {
     let g = empty_graph()
     let uses: Vec<RawUse> = []
+    let fb_common = if fallback_repo.is_empty() { "" } else { resolve_repo_identity(fallback_repo).1 }
     for wanted in [true, false] {
         for (name, root) in roots {
             if (name == first_repo) != wanted { continue }
+            let use_fallback = !fb_common.is_empty() && resolve_repo_identity(root).1 == fb_common
             let rows = db.query_params("SELECT path FROM sources WHERE root = ? AND kind = 'code' ORDER BY path", [bsqlite.OwnedVal.text("repo:$root")])?
             for i in 0u64..rows.len() {
-                let path = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let indexed_path = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let rel = rel_path_of(root, indexed_path)
+                let path = if use_fallback { std.path.join(fallback_repo, rel) } else { indexed_path }
                 let base = path_basename(path)
                 let shebang = if is_code_file(base) { "" } else if base.contains(".") { continue } else { detect_shebang_lang(path) }
                 if (!is_code_file(base) && shebang.is_empty()) || is_secret_fenced_path(path) { continue }
                 if g.files >= GRAPH_MAX_FILES || g.bytes >= GRAPH_MAX_BYTES { g.truncated = true; break }
                 if read_text_bounded(path, 1_048_576) is .Some(text) {
-                    add_file(mut g, mut uses, SourceFile { repo_name: name.clone(), rel_path: rel_path_of(root, path), source_path: path.clone() }, text, shebang)
+                    add_file(mut g, mut uses, SourceFile { repo_name: name.clone(), rel_path: rel, source_path: path.clone() }, text, shebang)
                 }
             }
         }

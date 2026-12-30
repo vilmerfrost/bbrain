@@ -364,6 +364,142 @@ priv fn check_v180_lang_scoped_trace_and_docs(root: str, mut cases: Vec<TortureC
         "lang=${scoped.lang_family} py=$has_py_caller sh_leak=$has_sh_caller_scoped cross=$has_sh_caller_cross vue=$has_vue_caller docs=$docs_ok")
 }
 
+priv fn check_v180_audit_verdict_and_ranking(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-audit-verdict")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/tests")?
+    make_fixture_dir("$repo/docs")?
+    commit_fixture(repo, [
+        // Bug 1: non-test file whose basename contains substring "test" (`untested.py`)
+        ("src/untested.py", "def lonelywaterfall():\n    return 1\n"),
+        // Bug 2: test matching by name ONLY (`def test_reconcile_ledger(): assert True`) with zero call/ref
+        ("src/ledger.py", "def reconcile_ledger(items):\n    return len(items)\n"),
+        ("tests/test_ledger.py", "def test_reconcile_ledger():\n    assert True\n"),
+        // Bug 3: untested `foo.py` committed alongside tested `finance.py`
+        ("src/foo.py", "def foo_untested_helper():\n    return 42\n"),
+        ("src/finance.py", "def actual_billing(cents):\n    return cents * 2\n"),
+        ("tests/test_finance.py", "from src.finance import actual_billing\n\ndef test_actual_billing():\n    assert actual_billing(10) == 20\n"),
+        // Bug 6: Markdown headings containing `prefix_test_foo_suffix` and `old_foo.py` vs exact files `tests/test_foo.py` & `src/foo.py`
+        ("tests/test_foo.py", "def test_foo():\n    assert 1 == 1\n"),
+        ("docs/guide.md", "# Guide\n\n## prefix_test_foo_suffix\n\nDetailed notes about prefix_test_foo_suffix and prefix_test_foo_suffix.\n\n## old_foo.py\n\nMigration notes for old_foo.py and old_foo.py legacy behavior.\n"),
+    ], [], "feat: add lonelywaterfall, reconcile_ledger, actual_billing, foo.py and finance.py")?
+
+    let db = "$root/v180-audit-verdict.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // Bug 1: must NOT verify citing own declaration in `src/untested.py`!
+    let q_lonely = run_query(QueryOptions { db_path: db.clone(), query: "lonelywaterfall", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let d_lonely = run_dupes(DupeOptions { db_path: db.clone(), title: "lonelywaterfall", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let bug1_ok = q_lonely.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_lonely.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+
+    // Bug 2: name-only test `def test_reconcile_ledger(): assert True` must NOT certify `VERIFIED_PRESENT`!
+    let q_ledger = run_query(QueryOptions { db_path: db.clone(), query: "reconcile_ledger", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let d_ledger = run_dupes(DupeOptions { db_path: db.clone(), title: "reconcile_ledger", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let b_ledger = finish_brief(draft_brief(BriefOptions { db_path: db.clone(), action: "investigate", target: "reconcile_ledger", fallback_repo: repo.clone() })?, .None)
+    let bug2_ok = q_ledger.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && d_ledger.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && b_ledger.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && b_ledger.tests_total == 0u64
+
+    // Bug 3: `dupes foo.py` must NOT certify `VERIFIED_PRESENT` using sibling `finance.py`'s `actual_billing`!
+    let d_foo = run_dupes(DupeOptions { db_path: db.clone(), title: "foo.py", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let d_fin = run_dupes(DupeOptions { db_path: db.clone(), title: "actual_billing", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let bug3_ok = d_foo.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d_foo.verdict_evidence.contains("actual_billing")
+        && d_fin.verdict == VERDICT_VERIFIED_PRESENT
+
+    // Bug 6: exact filename/module-stem matches (`test_foo`, `foo.py`) outrank Markdown substring headings!
+    let q_tfoo = run_query(QueryOptions { db_path: db.clone(), query: "test_foo", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let q_fpy = run_query(QueryOptions { db_path: db.clone(), query: "foo.py", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let bug6_ok = !q_tfoo.already_built.is_empty() && q_tfoo.already_built[0u64].path == "tests/test_foo.py"
+        && !q_fpy.already_built.is_empty() && q_fpy.already_built[0u64].path == "src/foo.py"
+
+    let ok = bug1_ok && bug2_ok && bug3_ok && bug6_ok
+    check_case(mut cases, "v180_audit_verdict_and_reachability_regressions", ok,
+        "b1=$bug1_ok(${q_lonely.verdict}/${d_lonely.verdict}) b2=$bug2_ok(${q_ledger.verdict}/${b_ledger.verdict}) b3=$bug3_ok(${d_foo.verdict}/${d_fin.verdict}) b6=$bug6_ok")
+}
+
+priv fn check_v180_audit_worktree_mcp_and_brief(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let main_repo = fixture_repo(root, "v180-audit-wt")?
+    make_fixture_dir("$main_repo/src")?
+    make_fixture_dir("$main_repo/tests")?
+    commit_fixture(main_repo, [
+        ("src/edit.py", "def committed_edit_target(x):\n    return x + 1\n"),
+        ("src/clean_router.py", "def static_route_handler(req):\n    return req\n"),
+        ("tests/test_clean_router.py", "from src.clean_router import static_route_handler\n\ndef test_static_route_handler():\n    assert static_route_handler(1) == 1\n"),
+    ], [], "feat: committed edit and clean router")?
+
+    let wt_a_raw = "$root/v180-audit-wt-a"
+    let wt_b_raw = "$root/v180-audit-wt-b"
+    run_git_cmd(main_repo, ["worktree", "add", "-qb", "audit-wt-a", wt_a_raw.clone()])?
+    run_git_cmd(main_repo, ["worktree", "add", "-qb", "audit-wt-b", wt_b_raw.clone()])?
+    let wt_a = std.sys.Fs.resolve(wt_a_raw) ?? wt_a_raw
+    let wt_b = std.sys.Fs.resolve(wt_b_raw) ?? wt_b_raw
+    let home = "$root/v180-audit-wt-home"
+    make_fixture_dir(home)?
+    let shared_db = default_db_path(main_repo, home)
+
+    // Bug 4 & Bug 5: in worktree A, DELETE tracked `src/edit.py` AND dirty `src/clean_router.py` with `getattr()`!
+    remove_file_if_exists_quiet("$wt_a/src/edit.py")
+    write_fixture_file("$wt_a/src/clean_router.py", "def static_route_handler(req):\n    return getattr(req, 'x')\n")?
+
+    // Cold-index from DIRTY worktree A (`shared_default: true`)!
+    let _ = run_index(IndexOptions {
+        db_path: shared_db.clone(), shared_default: true, repos: [wt_a.clone()],
+        todos_dirs: [], decisions_paths: [], now_s: 1_800_000_000u64,
+    })?
+
+    // Bug 4: Clean worktree B MUST still find committed `committed_edit_target` from shared DB, while worktree A sees GAP!
+    let qb_edit = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "committed_edit_target", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_b.clone(), no_refresh: true,
+    })?
+    let qa_edit = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "committed_edit_target", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_a.clone(), no_refresh: true,
+    })?
+    let bug4_ok = !qb_edit.already_built.is_empty() && qb_edit.verdict != VERDICT_NOT_FOUND
+        && (qa_edit.status == "GAP" || qa_edit.status == "REMOVED")
+        && qa_edit.verdict != VERDICT_VERIFIED_PRESENT
+
+    // Bug 5: Clean worktree B MUST NOT inherit dirty `getattr()` caveat from worktree A!
+    let qb_router = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "static_route_handler", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_b.clone(), no_refresh: true,
+    })?
+    let qa_router = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "static_route_handler", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_a.clone(), no_refresh: true,
+    })?
+    let bug5_ok = qb_router.dynamic_dispatch_caveat.is_empty() && qb_router.verdict == VERDICT_VERIFIED_PRESENT
+        && !qa_router.dynamic_dispatch_caveat.is_empty() && qa_router.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+
+    // Bug 7: MCP `query` and `dupes` must reject nonexistent `base` ref identically to CLI!
+    let mcp_q_bad = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"static_route_handler\",\"repo\":${json_quote_str(wt_b)},\"base\":\"nonexistent-ref-999\",\"no_refresh\":true}}}",
+        "", false, home, 1_800_000_010u64,
+    ) ?? ""
+    let mcp_d_bad = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"static_route_handler\",\"repo\":${json_quote_str(wt_b)},\"base\":\"nonexistent-ref-999\",\"no_refresh\":true}}}",
+        "", false, home, 1_800_000_010u64,
+    ) ?? ""
+    let bug7_ok = mcp_q_bad.contains("\"isError\":true") && mcp_q_bad.contains("nonexistent-ref-999")
+        && mcp_d_bad.contains("\"isError\":true") && mcp_d_bad.contains("nonexistent-ref-999")
+
+    // Nit 8: Brief JSON includes `coverage` and `dirty_files_present`!
+    let brief_a = finish_brief(draft_brief(BriefOptions {
+        db_path: shared_db.clone(), action: "investigate", target: "static_route_handler", fallback_repo: wt_a.clone(), no_refresh: true,
+    })?, .None)
+    let brief_json = std.json.encode<Brief>(brief_a)
+    let nit8_ok = brief_a.coverage.is_some() && brief_a.dirty_files_present
+        && brief_json.contains("\"coverage\":") && brief_json.contains("\"dirty_files_present\":true")
+
+    let ok = bug4_ok && bug5_ok && bug7_ok && nit8_ok
+    check_case(mut cases, "v180_audit_worktree_mcp_base_and_brief_regressions", ok,
+        "b4=$bug4_ok(b=${qb_edit.verdict}/a=${qa_edit.status}) b5=$bug5_ok(b=${qb_router.verdict}/a=${qa_router.verdict}) b7=$bug7_ok nit8=$nit8_ok")
+}
+
 pub fn run_v180_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
     needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
     check_v180_lock_free_8way(root, mut cases)?
@@ -373,4 +509,6 @@ pub fn run_v180_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
     check_v180_proof_verdicts_and_dynamic_dispatch(root, mut cases)?
     check_v180_explicit_base_ref(root, mut cases)?
     check_v180_lang_scoped_trace_and_docs(root, mut cases)?
+    check_v180_audit_verdict_and_ranking(root, mut cases)?
+    check_v180_audit_worktree_mcp_and_brief(root, mut cases)?
 }

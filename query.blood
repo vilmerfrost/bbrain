@@ -1807,49 +1807,87 @@ fn doc_authority_multiplier(path: str, title: str, extra: str, tokens: Vec<str>,
     1.04
 }
 
+fn extract_raw_query_words(clause_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if clause_text.trim().is_empty() { return out }
+    for raw in to_lower_ascii(clause_text).split(" ") {
+        let w = raw.trim().replace("\"", "").replace("'", "").replace("`", "").replace("(", "").replace(")", "").replace(",", "").replace("?", "")
+        if !w.is_empty() && !out.contains(w) { out.push(move w) }
+    }
+    out
+}
+
 fn apply_item_ranking_priors(
     row: RawItemRow,
     base_score: f64,
     tokens: Vec<str>,
     intent: str,
     is_stack: bool,
+    clause_text: str = "",
 ) -> f64 {
     let overview = tokens.contains("layout") || tokens.contains("subcommand") || tokens.contains("entrypoint")
         || (tokens.contains("main") && (tokens.contains("cli") || tokens.contains("command")))
     let sc = base_score
     let asks_test = asks_about_tests(tokens)
+    let raw_words = extract_raw_query_words(clause_text)
     let base_low = if row.path.is_empty() { "" } else { to_lower_ascii(path_basename(row.path)) }
     let stem_low = if base_low.is_empty() { "" } else { to_lower_ascii(strip_extension(base_low)) }
     let ref_low = to_lower_ascii(row.ref_id)
     let short_low = to_lower_ascii(short_symbol_name(row.ref_id))
-    let exact_sym_or_stem = for qt in tokens {
-        if qt.len() >= 3u64 && (ref_low == qt || short_low == qt || (!base_low.is_empty() && base_low == qt) || (!stem_low.is_empty() && stem_low == qt)) {
-            break true
+    let exact_file_hit = !base_low.is_empty() && (raw_words.contains(base_low) || tokens.contains(base_low))
+    let exact_stem_hit = !stem_low.is_empty() && stem_low.len() >= 3u64 && (raw_words.contains(stem_low) || tokens.contains(stem_low))
+    let exact_sym_hit = row.kind_code == KIND_SYMBOL && (
+        (ref_low.len() >= 3u64 && (raw_words.contains(ref_low) || tokens.contains(ref_low)))
+        || (short_low.len() >= 3u64 && (raw_words.contains(short_low) || tokens.contains(short_low)))
+    )
+    let query_asks_code_file_or_stem = {
+        let in_raw = for rw in raw_words {
+            if (rw.contains(".") && is_code_file(rw)) || rw.starts_with("test_") || rw.ends_with("_test") { break true }
+        } else { false }
+        in_raw || {
+            for qt in tokens {
+                if (qt.contains(".") && is_code_file(qt)) || qt.starts_with("test_") || qt.ends_with("_test") { break true }
+            } else { false }
         }
-    } else {
-        false
     }
     if row.extra.starts_with("test|") {
-        if exact_sym_or_stem && asks_test {
-            return sc * 2.25
+        if exact_file_hit {
+            return sc * 5.00
+        }
+        if (exact_sym_hit || exact_stem_hit) && (asks_test || query_asks_code_file_or_stem) {
+            return sc * 4.50
         }
         return sc * (if asks_test { 0.85 } else { 0.18 })
     }
     if row.kind_code == KIND_SPEC {
         sc = sc * doc_authority_multiplier(row.path, row.title, row.extra, tokens, intent, is_stack)
         if overview && authoritative_doc(row.path) { sc = sc * 1.8 }
-        // Verbatim heading title boost (`## MCP`, `## Schema`, `## Limits`, `## Local telemetry`)
+        // Verbatim heading title boost (`## MCP`, `## Schema`, `## Limits`, `## Local telemetry`).
+        // Do not let substring headings like `## prefix_test_foo_suffix` or `## old_foo.py` outrank exact files/stems!
         let low_title = to_lower_ascii(row.title)
+        let raw_heading_words: Set<str> = Set.new()
+        for hw in low_title.split(" ") {
+            let cleaned = hw.trim().replace("`", "").replace("#", "").replace(":", "").replace(",", "")
+            if !cleaned.is_empty() { raw_heading_words.insert(move cleaned) }
+        }
         let title_toks: Set<str> = Set.new()
         for tt in move tokenize_index(low_title) { title_toks.insert(move tt) }
         let heading_hits: u64 = 0u64
         for qt in tokens {
             if qt.len() >= 2u64 && !is_gap_exempt_word(qt) && title_toks.contains(qt) {
-                heading_hits = heading_hits + 1u64
+                let exact_heading = raw_heading_words.contains(qt) || {
+                    for rw in raw_words { if raw_heading_words.contains(rw) { break true } } else { false }
+                }
+                if !query_asks_code_file_or_stem || exact_heading {
+                    heading_hits = heading_hits + 1u64
+                }
             }
         }
         if heading_hits >= 1u64 {
             sc = sc * (if heading_hits >= 2u64 { 1.28 } else { 1.16 })
+        }
+        if query_asks_code_file_or_stem && !exact_file_hit && !exact_stem_hit {
+            sc = sc * 0.45
         }
     } else if row.kind_code == KIND_SYMBOL {
         if row.extra.starts_with("pub|cli") {
@@ -1915,13 +1953,8 @@ fn apply_item_ranking_priors(
     }
 
     // Path-hierarchy & exact symbol / file-stem boost (e.g. `test_foo`, `foo.py`, `FooService` outrank incidental substring hits!)
-    if row.kind_code == KIND_SYMBOL {
-        for qt in tokens {
-            if qt.len() >= 3u64 && (ref_low == qt || short_low == qt) {
-                sc = sc * 2.20
-                break
-            }
-        }
+    if exact_sym_hit {
+        sc = sc * 2.50
     }
     if !row.path.is_empty() && row.extra != "doc|repo_profile" {
         let path_toks: Set<str> = Set.new()
@@ -1930,19 +1963,17 @@ fn apply_item_ranking_priors(
         for st in move tokenize_index(stem_low) { stem_toks.insert(move st) }
         let path_hits: u64 = 0u64
         let stem_hits: u64 = 0u64
-        let exact_file = false
-        let exact_stem = false
         for qt in tokens {
             if qt.len() < 2u64 || is_gap_exempt_word(qt) { continue }
             if path_toks.contains(qt) { path_hits = path_hits + 1u64 }
             if stem_toks.contains(qt) || stem_low == qt { stem_hits = stem_hits + 1u64 }
-            if base_low == qt { exact_file = true }
-            if stem_low.len() >= 3u64 && stem_low == qt { exact_stem = true }
         }
-        if exact_file {
-            sc = sc * 2.15
-        } else if exact_stem && (row.kind_code == KIND_SYMBOL || row.extra == "doc|module_doc") {
-            sc = sc * 1.85
+        if exact_file_hit && row.kind_code == KIND_SYMBOL {
+            sc = sc * 5.00
+        } else if exact_file_hit {
+            sc = sc * 3.50
+        } else if exact_stem_hit && (row.kind_code == KIND_SYMBOL || row.extra == "doc|module_doc") {
+            sc = sc * 4.00
         } else if path_hits >= 2u64 {
             sc = sc * 1.32
         } else if stem_hits >= 1u64 && (row.kind_code == KIND_SYMBOL || row.extra == "doc|module_doc") {
@@ -2361,7 +2392,7 @@ priv fn score_tokens_against_db(
                     mode = "hybrid"
                 }
             }
-            adj_score = apply_item_ranking_priors(row, adj_score, tokens, intent, is_stack_query)
+            adj_score = apply_item_ranking_priors(row, adj_score, tokens, intent, is_stack_query, clause_text)
             if row.kind_code == KIND_SPEC || row.kind_code == KIND_SYMBOL {
                 let body = "${row.title} ${row.summary} ${row.ref_id}"
                 for literal in tokens {
@@ -4976,7 +5007,7 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
     let (status, summary) = summarize_clauses(buckets.clause_results)
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
     let prov = collect_index_provenance(mut db, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, status, already_built, in_flight, related, warnings)
+    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings)
     let omissions: Vec<str> = []
     let omitted: u64 = warnings_omitted
     if total_built_cand > already_built.len() {

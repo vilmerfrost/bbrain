@@ -169,7 +169,31 @@ pub fn find_dynamic_dispatch_pattern(text: str) -> str {
     ""
 }
 
-fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: str) -> str {
+/// Resolve the checkout root for `repo_name`, ALWAYS preferring the caller's `fallback_repo`
+/// when it belongs to the same repository (or linked worktree via `git-common-dir`).
+/// Prevents dirty working-tree files in worktree A from leaking into evidence reads for clean worktree B.
+fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: str) -> str needs { std.sys.Fs } {
+    if !fallback_repo.is_empty() {
+        if repo_name.is_empty() || to_lower_ascii(path_basename(fallback_repo)) == to_lower_ascii(repo_name) {
+            return fallback_repo.clone()
+        }
+        let (fb_name, fb_common) = resolve_repo_identity(fallback_repo)
+        if to_lower_ascii(fb_name) == to_lower_ascii(repo_name) {
+            return fallback_repo.clone()
+        }
+        for k in meta.keys_view() {
+            if !k.starts_with("repo_name:") { continue }
+            if (meta.get_view(k) ?? "") == repo_name {
+                let indexed_root = k[10u64..k.len()].clone()
+                let (_, idx_common) = resolve_repo_identity(indexed_root)
+                if fb_common == idx_common {
+                    return fallback_repo.clone()
+                }
+                return indexed_root
+            }
+        }
+        return fallback_repo.clone()
+    }
     if !repo_name.is_empty() {
         for k in meta.keys_view() {
             if !k.starts_with("repo_name:") { continue }
@@ -178,7 +202,7 @@ fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: s
             }
         }
     }
-    fallback_repo.clone()
+    ""
 }
 
 /// Inspect a bounded window around `line` in `rel_path` (plus hit text) for dynamic dispatch / reflection patterns.
@@ -215,8 +239,100 @@ pub fn detect_dynamic_dispatch_in_hits(
     ""
 }
 
-/// Fast (< 2 ms) check whether any indexed test item or test file in `db` reaches one of the concrete
-/// production symbols `(ref_id, repo, path, line)`.
+fn is_decl_or_import_line(lt: str, short: str) -> bool {
+    if lt.starts_with("import ") || lt.starts_with("from ") || lt.starts_with("use ") || lt.starts_with("#include") {
+        return true
+    }
+    // Skip test function headers (`def test_foo():`, `fn test_foo()`, `function test_foo()`) and
+    // declarations of the symbol itself (`def foo(`, `pub fn foo(`, `class Foo`, etc.).
+    let is_def_kw = lt.starts_with("def ") || lt.starts_with("async def ")
+        || lt.starts_with("fn ") || lt.starts_with("pub fn ") || lt.starts_with("priv fn ")
+        || lt.starts_with("func ") || lt.starts_with("function ") || lt.starts_with("export function ")
+        || lt.starts_with("export async function ") || lt.starts_with("async function ")
+        || lt.starts_with("class ") || lt.starts_with("struct ") || lt.starts_with("enum ")
+    if !is_def_kw { return false }
+    if lt.contains("def test_") || lt.contains("fn test_") || lt.contains("function test_") || lt.contains("func Test") {
+        return true
+    }
+    has_word(lt, short)
+}
+
+fn line_calls_or_refs_symbol(lt: str, short: str) -> bool {
+    if lt.is_empty() || !has_word(lt, short) { return false }
+    if is_decl_or_import_line(lt, short) { return false }
+    lt.contains("$short(")
+        || lt.contains(".$short(")
+        || lt.contains("::$short(")
+        || lt.contains("$short<")
+        || lt.contains("($short")
+        || lt.contains(", $short")
+        || lt.contains("= $short")
+        || lt.contains(" $short.")
+        || lt.contains("return $short")
+        || lt.contains("assert $short")
+        || lt.contains("assert($short")
+}
+
+struct TestRefCheck {
+    root: str,
+    test_rel: str,
+    target_path: str,
+    short: str,
+    target_line: i64,
+}
+
+/// Verify that a genuine test file (never the symbol's own non-test file or declaration) actually
+/// invokes or references `short` in an executable test body line.
+fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.Fs } {
+    if c.root.is_empty() || c.test_rel.is_empty() { return .None }
+    let same_file = c.test_rel == c.target_path
+    let inline_blood_tests = same_file && c.test_rel.ends_with(".blood")
+    // Strictly reject citing a non-test file (including `src/untested.py`) or self-declaration!
+    if same_file && !inline_blood_tests { return .None }
+    if !same_file && !is_test_path(c.test_rel) { return .None }
+    let full = std.path.join(c.root, c.test_rel)
+    if is_secret_fenced_path(full) { return .None }
+    let txt = match read_text_bounded(full, 65_536u64) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if !txt.contains(c.short) { return .None }
+    let lang = lang_of(c.test_rel, "")
+    let raw_lines = txt.lines()
+    let masked_lines = mask_code(txt, lang).lines()
+    let in_blood_test = false
+    let brace_depth: i64 = 0
+    for li in 0u64..masked_lines.len() {
+        let line_no = li + 1u64
+        let raw_t = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
+        let lt = masked_lines[li].trim()
+        if inline_blood_tests {
+            if !in_blood_test {
+                if raw_t.starts_with("test \"") {
+                    in_blood_test = true
+                    brace_depth = 0
+                } else {
+                    continue
+                }
+            }
+            for b in std.bytes.of_str(lt).view_of() {
+                if b == 123u8 { brace_depth = brace_depth + 1 }
+                else if b == 125u8 { brace_depth = brace_depth - 1 }
+            }
+            let check_here = line_no.to_i64() != c.target_line && line_calls_or_refs_symbol(lt, c.short)
+            if brace_depth <= 0 && lt.contains("}") { in_blood_test = false }
+            if check_here { return .Some(line_no) }
+            continue
+        }
+        if line_calls_or_refs_symbol(lt, c.short) {
+            return .Some(line_no)
+        }
+    }
+    .None
+}
+
+/// Fast (< 2 ms) check whether a genuine test file reaches one of the concrete production symbols
+/// `(ref_id, repo, path, line)` via an actual body call or reference (never name-only or self-declaration!).
 pub fn find_reaching_test_evidence(
     mut db: bsqlite.Database,
     meta: Map<str, str>,
@@ -224,80 +340,134 @@ pub fn find_reaching_test_evidence(
     symbols: Vec<(str, str, str, i64)>,
 ) -> Option<str> needs { std.sys.Fs } {
     if symbols.is_empty() { return .None }
-    for (ref_id, repo, path, _) in symbols {
+    for (ref_id, repo, path, sym_line) in symbols {
         let short = short_symbol_name(ref_id)
         if short.len() < 3u64 { continue }
+        let root = find_repo_root_for_name(meta, repo, fallback_repo)
+        if root.is_empty() { continue }
         let low_short = to_lower_ascii(short)
-        // 1. Check indexed test symbols/files in `postings` referencing `short` directly!
+        let cand_files: Vec<str> = []
+
+        // 1. Collect candidate test files from indexed `test|` postings referencing `short`
         let rows_res = try db.query_params(
-            "SELECT i.ref_id, i.path, i.line FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND i.kind_code = 6 AND i.extra LIKE 'test|%' LIMIT 10",
+            "SELECT DISTINCT i.path FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND i.kind_code = 6 AND i.extra LIKE 'test|%' LIMIT 8",
             [bsqlite.OwnedVal.text(low_short)],
         )
         if rows_res is .Ok(rows) {
             for r in 0u64..rows.len() {
-                let tref = cell_text(rows, r, 0u64)
-                let tpath = cell_text(rows, r, 1u64)
-                let tline = cell_int(rows, r, 2u64)
-                if !tpath.is_empty() {
-                    return .Some("$tpath:$tline ($tref)")
+                let tpath = cell_text(rows, r, 0u64)
+                if !tpath.is_empty() && is_test_path(tpath) && !cand_files.contains(tpath) {
+                    cand_files.push(move tpath)
                 }
             }
         }
-        // 2. Check at most 2 stem-matching test files on disk (O(1) bounded, zero repo-wide disk scan).
-        let root = find_repo_root_for_name(meta, repo, fallback_repo)
-        if root.is_empty() { continue }
+        // 2. Collect up to 4 stem-matching test files from `sources` (strictly `is_test_path`, never `.contains("test")`!)
         let stem = to_lower_ascii(strip_extension(path_basename(path)))
-        if stem.len() < 2u64 { continue }
-        let src_res = try db.query_params(
-            "SELECT path FROM sources WHERE root = ? AND kind = 'code' AND path LIKE ? LIMIT 8",
-            [bsqlite.OwnedVal.text("repo:$root"), bsqlite.OwnedVal.text("%$stem%")],
-        )
-        if src_res is .Ok(srows) {
-            let checked: u64 = 0u64
-            for r in 0u64..srows.len() {
-                if checked >= 2u64 { break }
-                let spath = cell_text(srows, r, 0u64)
-                let srel = rel_path_of(root, spath)
-                if !is_test_path(srel) && !to_lower_ascii(path_basename(srel)).contains("test") { continue }
-                checked = checked + 1u64
-                if read_text_bounded(spath, 65_536u64) is .Some(txt) {
-                    if !txt.contains(short) { continue }
-                    let lang = lang_of(srel, "")
-                    let masked = mask_code(txt, lang)
-                    if masked.contains("$short(") || masked.contains(".$short(") {
-                        let tlines = masked.lines()
-                        for li in 0u64..tlines.len() {
-                            if tlines[li].contains("$short(") || tlines[li].contains(".$short(") {
-                                return .Some("$srel:${li + 1u64}")
+        if stem.len() >= 2u64 {
+            let src_res = try db.query_params(
+                "SELECT path FROM sources WHERE kind = 'code' AND path LIKE ? LIMIT 12",
+                [bsqlite.OwnedVal.text("%$stem%")],
+            )
+            if src_res is .Ok(srows) {
+                for r in 0u64..srows.len() {
+                    if cand_files.len() >= 8u64 { break }
+                    let spath = cell_text(srows, r, 0u64)
+                    // Resolve relative path cleanly against whichever root owns `spath`
+                    let srel = if spath.starts_with("$root/") {
+                        rel_path_of(root, spath)
+                    } else {
+                        let rel_guess = rel_path_of(root, spath)
+                        if rel_guess != spath { rel_guess } else {
+                            // Strip indexed root prefix from another linked worktree
+                            let stripped = ""
+                            for k in meta.keys_view() {
+                                if !k.starts_with("repo_name:") { continue }
+                                let ir = k[10u64..k.len()].clone()
+                                if spath.starts_with("$ir/") { stripped = rel_path_of(ir, spath); break }
                             }
+                            if stripped.is_empty() { spath } else { stripped }
                         }
                     }
+                    if is_test_path(srel) && !cand_files.contains(srel) {
+                        cand_files.push(move srel)
+                    }
                 }
+            }
+        }
+        // 3. Blood files can host inline `test "..."` blocks in the same file
+        if path.ends_with(".blood") && !cand_files.contains(path) {
+            cand_files.push(path.clone())
+        }
+        // Verify an actual executable body call/reference in the caller's checkout!
+        for cpath in cand_files {
+            if test_file_references_symbol(TestRefCheck {
+                root: root.clone(), test_rel: cpath.clone(), target_path: path.clone(), short: short.clone(), target_line: sym_line,
+            }) is .Some(hit_line) {
+                return .Some("$cpath:$hit_line")
             }
         }
     }
     .None
 }
 
-/// Look up concrete non-test production symbols in `db` that live in `paths` or share tokens with `title`.
+/// Extract explicit filenames mentioned in `target` (e.g., `foo.py`, `src/router.ts`).
+fn extract_explicit_filenames(target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in target.split(" ") {
+        let w = raw.trim().replace("\"", "").replace("'", "").replace("`", "").replace(",", "").replace("?", "")
+        if w.is_empty() || !w.contains(".") { continue }
+        let base = to_lower_ascii(path_basename(w))
+        if is_code_file(base) && !out.contains(base) {
+            out.push(move base)
+        }
+    }
+    out
+}
+
+/// True iff concrete symbol `(ref_id, path)` actually belongs to the queried `target` (prevents
+/// unrelated sibling files touched by the same commit from certifying `VERIFIED_PRESENT`).
+fn symbol_matches_target(ref_id: str, path: str, target: str) -> bool {
+    let explicit_files = extract_explicit_filenames(target)
+    if !explicit_files.is_empty() {
+        let base = to_lower_ascii(path_basename(path))
+        return explicit_files.contains(base)
+    }
+    let q_toks = dedup_strings(tokenize_query(target))
+    if q_toks.is_empty() { return true }
+    let sym_toks: Set<str> = Set.new()
+    for t in move tokenize_index("$ref_id ${strip_extension(path_basename(path))}") {
+        sym_toks.insert(move t)
+    }
+    let short_low = to_lower_ascii(short_symbol_name(ref_id))
+    for qt in q_toks {
+        if qt.len() < 2u64 || is_stopword(qt) || is_gap_exempt_word(qt) { continue }
+        if sym_toks.contains(qt) || short_low == qt { return true }
+    }
+    false
+}
+
+/// Look up concrete non-test production symbols in `db` scoped strictly to the queried target/path.
 fn concrete_symbols_for_hits(
     mut db: bsqlite.Database,
     hits: Vec<QueryHit>,
+    target: str,
 ) -> Vec<(str, str, str, i64, str)> needs { std.sys.Fs } {
     let out: Vec<(str, str, str, i64, str)> = []
     let seen: Set<str> = Set.new()
     for h in hits {
         if h.kind == "symbol" && !h.is_test {
+            if !symbol_matches_target(h.ref_id, h.path, target) { continue }
             let k = "${h.path}:${h.ref_id}"
             if seen.insert(k) { out.push((h.ref_id.clone(), h.repo.clone(), h.path.clone(), h.line, h.snippet.clone())) }
         } else if !h.backed_by_path.is_empty() && !is_test_path(h.backed_by_path) {
             if (try db.query_params(
-                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 4",
+                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
                 [bsqlite.OwnedVal.text(h.backed_by_path)],
             )) is .Ok(rows) {
                 for r in 0u64..rows.len() {
                     let rid = cell_text(rows, r, 0u64)
                     let rpath = cell_text(rows, r, 2u64)
+                    if !symbol_matches_target(rid, rpath, target) { continue }
                     if seen.insert("$rpath:$rid") {
                         out.push((rid, cell_text(rows, r, 1u64), rpath, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
@@ -313,6 +483,7 @@ fn concrete_symbols_for_hits(
 pub fn evaluate_query_proof_verdict(
     mut db: bsqlite.Database,
     fallback_repo: str,
+    query: str,
     status: str,
     built: Vec<QueryHit>,
     in_flight: Vec<QueryHit>,
@@ -362,7 +533,7 @@ pub fn evaluate_query_proof_verdict(
     }
 
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
-    let concrete = concrete_symbols_for_hits(mut db, built)
+    let concrete = concrete_symbols_for_hits(mut db, built, query)
     let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
     if !dyn_caveat.is_empty() {
         return ProofVerdict {
@@ -440,32 +611,17 @@ pub fn evaluate_dupes_proof_verdict(
         }
     }
 
-    // Look up concrete non-test production symbols matching the title tokens or matched commit paths!
+    // Look up concrete non-test production symbols STRICTLY matching the queried target/path
+    // (never pulling unrelated sibling files from a multi-file commit!).
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
     let concrete: Vec<(str, str, str, i64, str)> = []
     let seen: Set<str> = Set.new()
-    for p in cand_paths {
-        if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
-        if (try db.query_params(
-            "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 5",
-            [bsqlite.OwnedVal.text(p)],
-        )) is .Ok(rows) {
-            for r in 0u64..rows.len() {
-                let rid = cell_text(rows, r, 0u64)
-                let rp = cell_text(rows, r, 2u64)
-                if seen.insert("$rp:$rid") {
-                    concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
-                }
-            }
-        }
-    }
-    // Also probe symbol postings directly for title tokens if commit path didn't yield a symbol
-    if concrete.is_empty() {
-        for tok in dedup_strings(tokenize_query(title)) {
-            if tok.len() < 3u64 || is_stopword(tok) { continue }
+    let explicit_files = extract_explicit_filenames(title)
+    if !explicit_files.is_empty() {
+        for ef in explicit_files {
             if (try db.query_params(
-                "SELECT i.ref_id, i.repo, i.path, i.line, i.summary FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND p.prio = 0 AND i.kind_code = 6 AND i.extra NOT LIKE 'test|%' LIMIT 5",
-                [bsqlite.OwnedVal.text(tok)],
+                "SELECT ref_id, repo, path, line, summary FROM items WHERE (path = ? OR path LIKE ?) AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
+                [bsqlite.OwnedVal.text(ef), bsqlite.OwnedVal.text("%/$ef")],
             )) is .Ok(rows) {
                 for r in 0u64..rows.len() {
                     let rid = cell_text(rows, r, 0u64)
@@ -475,7 +631,43 @@ pub fn evaluate_dupes_proof_verdict(
                     }
                 }
             }
-            if concrete.len() >= 5u64 { break }
+        }
+    } else {
+        for p in cand_paths {
+            if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
+            if (try db.query_params(
+                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 5",
+                [bsqlite.OwnedVal.text(p)],
+            )) is .Ok(rows) {
+                for r in 0u64..rows.len() {
+                    let rid = cell_text(rows, r, 0u64)
+                    let rp = cell_text(rows, r, 2u64)
+                    if !symbol_matches_target(rid, rp, title) { continue }
+                    if seen.insert("$rp:$rid") {
+                        concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    }
+                }
+            }
+        }
+        // Also probe symbol postings directly for title tokens if commit path didn't yield a target-matching symbol
+        if concrete.is_empty() {
+            for tok in dedup_strings(tokenize_query(title)) {
+                if tok.len() < 3u64 || is_stopword(tok) { continue }
+                if (try db.query_params(
+                    "SELECT i.ref_id, i.repo, i.path, i.line, i.summary FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND p.prio = 0 AND i.kind_code = 6 AND i.extra NOT LIKE 'test|%' LIMIT 5",
+                    [bsqlite.OwnedVal.text(tok)],
+                )) is .Ok(rows) {
+                    for r in 0u64..rows.len() {
+                        let rid = cell_text(rows, r, 0u64)
+                        let rp = cell_text(rows, r, 2u64)
+                        if !symbol_matches_target(rid, rp, title) { continue }
+                        if seen.insert("$rp:$rid") {
+                            concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                        }
+                    }
+                }
+                if concrete.len() >= 5u64 { break }
+            }
         }
     }
 

@@ -95,9 +95,12 @@ pub struct Brief {
     pub index_age_s: Option<u64> = .None,
     pub index_age_ms: Option<u64> = .None,
     pub lock_state: str = "lock_free",
+    pub dirty_files_present: bool = false,
+    pub dirty_files_count: u64 = 0,
     pub index_sources: Vec<str> = [],
     pub omissions: Vec<str> = [],
     pub omitted: u64 = 0,
+    @std.Json(omit_empty) pub coverage: Option<CoverageInfo> = .None,
     pub stale: bool = false,
     pub symbols: Vec<Place> = [],
     pub files: Vec<str> = [],
@@ -504,21 +507,29 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         query_summary: rep.summary.clone(), verdict: rep.verdict.clone(), verdict_evidence: rep.verdict_evidence.clone(),
         dynamic_dispatch_caveat: rep.dynamic_dispatch_caveat.clone(), cross_language: opts.cross_language,
         as_of_sha: rep.as_of_sha.clone(), head_rev: rep.head_rev.clone(), index_age_s: rep.index_age_s,
-        index_age_ms: rep.index_age_ms, lock_state: rep.lock_state.clone(), index_sources: rep.index_sources.clone(), stale: rep.stale,
+        index_age_ms: rep.index_age_ms, lock_state: rep.lock_state.clone(),
+        dirty_files_present: rep.dirty_files_present, dirty_files_count: rep.dirty_files_count,
+        index_sources: rep.index_sources.clone(), coverage: rep.coverage.clone(), stale: rep.stale,
     }
     let made = try {
         let db = open_db_ro(opts.db_path)?
         defer db.close()
         let roots = repo_roots(mut db, opts.repo_filter)?
         let hit_repo = for list in [rep.already_built.clone(), rep.related.clone()] { if !list.is_empty() { break list[0].repo.clone() } } else { "" }
-        let g = load_graph(mut db, roots, hit_repo, opts.cross_language)?
+        let g = load_graph(mut db, roots, hit_repo, opts.cross_language, opts.fallback_repo)?
         let anchors = pick_targets(mut db, g, rep, opts, mut b)?
         let repo = if anchors.is_empty() { hit_repo } else { g.syms[anchors[0]].repo.clone() }
         let paths: Vec<str> = []
         for a in anchors { if !paths.contains(g.syms[a].path) { paths.push(g.syms[a].path.clone()) } }
         b.history = recent_history(mut db, paths, repo)?
         b.notes = read_notes(opts.db_path, opts.target)?
-        let root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
+        let idx_root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
+        let root = if !opts.fallback_repo.is_empty() && !idx_root.is_empty()
+            && resolve_repo_identity(opts.fallback_repo).1 == resolve_repo_identity(idx_root).1 {
+            opts.fallback_repo.clone()
+        } else {
+            idx_root
+        }
         (g, anchors, repo, root)
     }
     let (g, anchors, repo, root) = match move made { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }
@@ -555,6 +566,11 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
     let (tier, reason, next) = judge_tier(b, rep, g, anchors)
     b.tier = tier
     b.tier_reason = reason
+    // Keep proof-backed verdict strictly aligned with static call-graph reachability in Brief!
+    if !anchors.is_empty() && b.tests_total == 0u64 && b.verdict == VERDICT_VERIFIED_PRESENT {
+        b.verdict = VERDICT_PARTIAL_OR_UNPROVEN
+        b.verdict_evidence = "concrete symbol found without reaching test in call graph"
+    }
     b.next = if anchors.is_empty() || opts.action != "impact" { next } else {
         "Change it together with its callers${if b.tests.is_empty() { "; no test will catch a mistake" } else { ", then run the listed tests" }}."
     }
