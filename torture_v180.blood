@@ -450,7 +450,13 @@ priv fn check_v180_audit_worktree_mcp_and_brief(root: str, mut cases: Vec<Tortur
         todos_dirs: [], decisions_paths: [], now_s: 1_800_000_000u64,
     })?
 
-    // Bug 4: Clean worktree B MUST still find committed `committed_edit_target` from shared DB, while worktree A sees GAP!
+    // Bug 4: Clean worktree B MUST return a live symbol hit (`SYMBOLS_FOUND`, NOT `REMOVED`)
+    // for `committed_edit_target` while `src/edit.py` remains deleted in worktree A (both default and `--no-refresh`),
+    // whereas worktree A sees `GAP`/`REMOVED` with NO live symbol hit!
+    let qb_edit_def = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "committed_edit_target", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_b.clone(), no_refresh: false,
+    })?
     let qb_edit = run_query(QueryOptions {
         db_path: shared_db.clone(), query: "committed_edit_target", have_clauses: [], want_clauses: [],
         max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_b.clone(), no_refresh: true,
@@ -459,9 +465,25 @@ priv fn check_v180_audit_worktree_mcp_and_brief(root: str, mut cases: Vec<Tortur
         db_path: shared_db.clone(), query: "committed_edit_target", have_clauses: [], want_clauses: [],
         max_results: 5u64, budget_lines: 0u64, fallback_repo: wt_a.clone(), no_refresh: true,
     })?
-    let bug4_ok = !qb_edit.already_built.is_empty() && qb_edit.verdict != VERDICT_NOT_FOUND
+    let qb_def_has_sym = for h in qb_edit_def.already_built {
+        if h.kind == "symbol" && h.ref_id == "committed_edit_target" && h.path == "src/edit.py" && h.live_status != "deleted from HEAD" {
+            break true
+        }
+    } else { false }
+    let qb_snap_has_sym = for h in qb_edit.already_built {
+        if h.kind == "symbol" && h.ref_id == "committed_edit_target" && h.path == "src/edit.py" && h.live_status != "deleted from HEAD" {
+            break true
+        }
+    } else { false }
+    let qa_has_sym = for h in qa_edit.already_built {
+        if h.kind == "symbol" && h.ref_id == "committed_edit_target" {
+            break true
+        }
+    } else { false }
+    let bug4_ok = qb_edit_def.status == "SYMBOLS_FOUND" && qb_def_has_sym
+        && qb_edit.status == "SYMBOLS_FOUND" && qb_snap_has_sym
         && (qa_edit.status == "GAP" || qa_edit.status == "REMOVED")
-        && qa_edit.verdict != VERDICT_VERIFIED_PRESENT
+        && !qa_has_sym && qa_edit.verdict != VERDICT_VERIFIED_PRESENT
 
     // Bug 5: Clean worktree B MUST NOT inherit dirty `getattr()` caveat from worktree A!
     let qb_router = run_query(QueryOptions {

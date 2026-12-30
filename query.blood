@@ -691,10 +691,54 @@ fn lookup_df(
     df
 }
 
+struct CallerCheckout {
+    repo: str = "",
+    same_roots: Set<str> = Set.new(),
+}
+
+priv fn build_caller_checkout(mut db: bsqlite.Database, fallback_repo: str) -> CallerCheckout needs { std.sys.Fs } {
+    if fallback_repo.is_empty() {
+        return CallerCheckout {}
+    }
+    let active_root = git_root(fallback_repo)
+    let (_, active_common) = resolve_repo_identity(active_root)
+    let same: Set<str> = Set.new()
+    same.insert(active_root.clone())
+    if active_root != fallback_repo {
+        same.insert(fallback_repo.clone())
+    }
+    if (try load_meta_map(mut db)) is .Ok(meta) {
+        for key in meta.keys_view() {
+            let start = if key.starts_with("repo_name:") { 10u64 } else if key.starts_with("git_head:") { 9u64 } else { continue }
+            let idx_root = key[start..key.len()].clone()
+            if idx_root.is_empty() || same.contains(idx_root) { continue }
+            if idx_root == active_root || (!active_common.is_empty() && resolve_repo_identity(idx_root).1 == active_common) {
+                same.insert(move idx_root)
+            }
+        }
+    }
+    CallerCheckout { repo: active_root, same_roots: same }
+}
+
+priv fn resolve_caller_source_path(source: str, rel_path: str, caller: CallerCheckout) -> str {
+    if caller.repo.is_empty() || rel_path.is_empty() || !source.starts_with("/") {
+        return source.clone()
+    }
+    let suffix = "/$rel_path"
+    if source.len() > suffix.len() && source.ends_with(suffix) {
+        let indexed_root = source[0u64..(source.len() - suffix.len())].clone()
+        if caller.same_roots.contains(indexed_root) {
+            return std.path.join(caller.repo, rel_path)
+        }
+    }
+    source.clone()
+}
+
 fn fetch_item_by_id(
     mut db: bsqlite.Database,
     mut st_item: bsqlite.Statement,
     item_id: i64,
+    caller: CallerCheckout = CallerCheckout {},
 ) -> Option<RawItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     st_item.bind(1u32, bsqlite.OwnedVal.Int(item_id))?
     let res: Option<RawItemRow> = .None
@@ -713,9 +757,12 @@ fn fetch_item_by_id(
         let extra = st_item.column(11u32)?.as_str() ?? ""
         if kind_code == KIND_SYMBOL {
             let source = st_item.column(12u32)?.as_str() ?? ""
-            if source.starts_with("/") && !(std.sys.Fs.exists(source) ?? true) {
-                st_item.reset(mut db)?
-                return .None
+            if source.starts_with("/") {
+                let check_path = resolve_caller_source_path(source, path, caller)
+                if !(std.sys.Fs.exists(check_path) ?? true) {
+                    st_item.reset(mut db)?
+                    return .None
+                }
             }
         }
         res = .Some(RawItemRow {
@@ -2091,6 +2138,7 @@ priv fn score_tokens_against_db(
     has_v3: bool,
     seek: PostingSeek,
     repo_scope: RepoScope,
+    caller: CallerCheckout,
     clause_text: str,
     tokens: Vec<str>,
     exact_ids: Vec<str>,
@@ -2360,7 +2408,7 @@ priv fn score_tokens_against_db(
             if acc.kind_code != KIND_DECISION { continue }
         }
         let entry = ranked_ids[i]
-        if fetch_item_by_id(mut db, mut st_item, entry.id)? is .Some(row) {
+        if fetch_item_by_id(mut db, mut st_item, entry.id, caller)? is .Some(row) {
             let adj_score = entry.score
             let sem_cos: f64 = 0.0
             let shared_c: u64 = 0u64
@@ -2446,7 +2494,7 @@ priv fn score_tokens_against_db(
         let sem_cap = if sem_list.len() < 12u64 { sem_list.len() } else { 12u64 }
         for si in 0u64..sem_cap {
             let (sid, _) = sem_list[si]
-            if fetch_item_by_id(mut db, mut st_item, sid)? is .Some(row) {
+            if fetch_item_by_id(mut db, mut st_item, sid, caller)? is .Some(row) {
                 let dtxt = "${row.title} ${row.summary}"
                 let (dvec, doc_concepts) = if has_v3 && !has_v5 {
                     let v = fetch_item_vec(mut db, mut st_vec, row.id, dtxt)?
@@ -3285,11 +3333,15 @@ fn strip_repo_self_tokens(mut cl: ClauseInput, repo_names: Vec<str>, repo_filter
 }
 
 /// Only claim the displayed path as live when it exists in the checkout.
-fn commit_has_live_source_file(mut db: bsqlite.Database, item: ScoredItem) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+fn commit_has_live_source_file(
+    mut db: bsqlite.Database,
+    item: ScoredItem,
+    caller: CallerCheckout = CallerCheckout {},
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if item.kind_code != KIND_COMMIT {
         return false
     }
-    let files = commit_code_files(mut db, item)?
+    let files = commit_code_files(mut db, item, caller)?
     files.alive.contains(item.path)
 }
 
@@ -3381,6 +3433,7 @@ priv fn rescue_lifecycle_retire_commits(
     mut st_ref: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
     repo_scope: RepoScope,
+    caller: CallerCheckout,
     cl: ClauseInput,
     mut scored: Vec<ScoredItem>,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -3460,7 +3513,7 @@ priv fn rescue_lifecycle_retire_commits(
         }
         st_ref.reset(mut db)?
         if commit_id > 0 && !existing_ids.contains(commit_id) {
-            if fetch_item_by_id(mut db, mut st_item, commit_id)? is .Some(row) {
+            if fetch_item_by_id(mut db, mut st_item, commit_id, caller)? is .Some(row) {
                 if !retirement_in_scope(cl, "${row.title} ${row.summary} ${row.path} ${sig.path}") { continue }
                 existing_ids.insert(commit_id)
                 let boost_sc: f64 = if exact_compound_hit || named { 65.0 } else { 48.0 }
@@ -3493,7 +3546,7 @@ priv fn rescue_lifecycle_retire_commits(
 }
 
 fn clause_live_evidence(
-    mut db: bsqlite.Database, mut ss: SignalStmts, repo_scope: RepoScope, cl: ClauseInput,
+    mut db: bsqlite.Database, mut ss: SignalStmts, repo_scope: RepoScope, caller: CallerCheckout, cl: ClauseInput,
     scored: Vec<ScoredItem>, missing_toks: u64, mapped_toks: u64, content_toks: u64,
     union_ids: Set<i64>,
 ) -> (Vec<SignalRow>, bool, Option<ScoredItem>, Map<i64, CommitFate>) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -3570,11 +3623,11 @@ fn clause_live_evidence(
                 }
             }
         }
-        fates = commit_fates(mut db, commits, cl)?
+        fates = commit_fates(mut db, commits, cl, caller)?
         let lost = has_lost_commit(fates)
         for it in commits {
             if lost && (!cl.exact_symbols.is_empty() || fates.lookup(it.id) != .Some(.Kept)) { continue }
-            let cfiles = commit_code_files(mut db, it)?.alive
+            let cfiles = commit_code_files(mut db, it, caller)?.alive
             // Skip giant initial/mega-commits touching > 15 files when picking a single backing symbol!
             if cfiles.len() > 15u64 { continue }
             for cf in move cfiles {
@@ -3806,18 +3859,30 @@ enum CommitFate {
 /// Code files of one commit, split by whether HEAD still has them.
 struct CommitFiles {
     repo_dir: str,
+    indexed_dir: str,
     alive: Vec<str>,
     deleted: Vec<str>,
 }
 
 // Resolve the exact source root by item id, even when repo basenames collide.
+// Prefer the caller's active worktree root when it shares `git-common-dir` with the indexed root.
 // An empty file is still live. The sources table includes files with no symbols.
-fn commit_code_files(mut db: bsqlite.Database, item: ScoredItem) -> CommitFiles needs { std.sys.Fs } fails { bsqlite.Error } {
-    let out = CommitFiles { repo_dir: "", alive: [], deleted: [] }
+fn commit_code_files(
+    mut db: bsqlite.Database,
+    item: ScoredItem,
+    caller: CallerCheckout = CallerCheckout {},
+) -> CommitFiles needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = CommitFiles { repo_dir: "", indexed_dir: "", alive: [], deleted: [] }
     let roots = db.query_params("SELECT source_path FROM items WHERE id = ?", [bsqlite.OwnedVal.Int(item.id)])?
     let source = if roots.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
     if !source.starts_with("git:") { return out }
-    out.repo_dir = source[4..source.len()].clone()
+    let indexed_root = source[4..source.len()].clone()
+    out.indexed_dir = indexed_root.clone()
+    out.repo_dir = if !caller.repo.is_empty() && caller.same_roots.contains(indexed_root) {
+        caller.repo.clone()
+    } else {
+        indexed_root
+    }
     // An unmounted or moved checkout says nothing about its files.
     if !(std.sys.Fs.exists(out.repo_dir) ?? false) { return out }
     for path in extract_commit_files_list(item.path, item.summary) {
@@ -3891,7 +3956,8 @@ fn commit_fate(mut db: bsqlite.Database, item: ScoredItem, files: CommitFiles, c
             let summary = if rows.cell(r, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
             add_tokens(mut live_words, "$ref_id $title $summary")
         }
-        let parsed = is_indexed_source(mut db, full)?
+        let indexed_full = if files.indexed_dir.is_empty() { full.clone() } else { std.path.join(files.indexed_dir, path) }
+        let parsed = is_indexed_source(mut db, indexed_full)?
         if parsed && !by_name { continue }
         // A file without symbols in the index, or a name that is no function or type: read the text.
         let .Some(body) = read_text_bounded(full, 524_288u64) else { return .Kept }
@@ -3933,12 +3999,17 @@ fn commit_fate(mut db: bsqlite.Database, item: ScoredItem, files: CommitFiles, c
 }
 
 /// Fates of the given commit hits; empty while every file they touched still exists.
-fn commit_fates(mut db: bsqlite.Database, commits: Vec<ScoredItem>, cl: ClauseInput) -> Map<i64, CommitFate> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn commit_fates(
+    mut db: bsqlite.Database,
+    commits: Vec<ScoredItem>,
+    cl: ClauseInput,
+    caller: CallerCheckout = CallerCheckout {},
+) -> Map<i64, CommitFate> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Map<i64, CommitFate> = Map.new()
     let files: Vec<CommitFiles> = []
     let lost = false
     for item in commits {
-        let f = commit_code_files(mut db, item)?
+        let f = commit_code_files(mut db, item, caller)?
         lost = lost || !f.deleted.is_empty()
         files.push(move f)
     }
@@ -3987,6 +4058,7 @@ fn names_defect_target(cl: ClauseInput, item: ScoredItem) -> bool {
 
 priv fn record_gap_clause(
     mut db: bsqlite.Database,
+    caller: CallerCheckout,
     cl: ClauseInput,
     move partial_hits: Vec<ScoredItem>,
     sigs: Vec<SignalRow>,
@@ -4027,7 +4099,7 @@ priv fn record_gap_clause(
                 resolve_item_live_status(ph, sigs, has_rel_sym)
             }
             if !is_ex && ph.kind_code == KIND_COMMIT && ls == "merged on main / adoption unknown" {
-                if commit_has_live_source_file(mut db, ph)? {
+                if commit_has_live_source_file(mut db, ph, caller)? {
                     ls = "shipped & ON"
                     le = "live source files verified in current tree (${ph.path})"
                 }
@@ -4140,6 +4212,7 @@ struct ClauseVerdictState {
 
 priv fn finalize_clause_verdict(
     mut db: bsqlite.Database,
+    caller: CallerCheckout,
     cl: ClauseInput,
     st: ClauseVerdictState,
     move partial_hits: Vec<ScoredItem>,
@@ -4408,7 +4481,7 @@ priv fn finalize_clause_verdict(
                 partial_hits.push(move sd)
             }
         }
-        record_gap_clause(mut db, cl, move partial_hits, sigs, mut b)?
+        record_gap_clause(mut db, caller, cl, move partial_hits, sigs, mut b)?
     }
 }
 
@@ -4418,6 +4491,7 @@ priv fn evaluate_query_clause(
     mut st_ref: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
     repo_scope: RepoScope,
+    caller: CallerCheckout,
     cl: ClauseInput,
     clause_idx: u64,
     move scored: Vec<ScoredItem>,
@@ -4426,7 +4500,7 @@ priv fn evaluate_query_clause(
     content_toks: u64,
     mut b: QueryBuckets,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
-    rescue_lifecycle_retire_commits(mut db, mut ss, mut st_ref, mut st_item, repo_scope, cl, mut scored)?
+    rescue_lifecycle_retire_commits(mut db, mut ss, mut st_ref, mut st_item, repo_scope, caller, cl, mut scored)?
     scored.retain(|it| it.kind_code != KIND_COMMIT || it.status != "retired"
         || retirement_in_scope(cl, "${it.title} ${it.summary} ${it.path}"))
 
@@ -4456,7 +4530,7 @@ priv fn evaluate_query_clause(
     }
 
     let (sigs, has_live_symbol, cross_linked_sym, fates) = clause_live_evidence(
-        mut db, mut ss, repo_scope, cl, scored, missing_toks, mapped_toks, content_toks, union_ids,
+        mut db, mut ss, repo_scope, caller, cl, scored, missing_toks, mapped_toks, content_toks, union_ids,
     )?
     let any_lost_commit = has_lost_commit(fates)
     let st = ClauseVerdictState {
@@ -4659,7 +4733,7 @@ priv fn evaluate_query_clause(
 
         let (ls, le) = resolve_item_live_status(item, sigs, has_live_symbol)
         if ls == "retired (later re-landed)" {
-            let files = commit_code_files(mut db, item)?
+            let files = commit_code_files(mut db, item, caller)?
             if !files.deleted.is_empty() && (files.alive.is_empty() || commit_fate(mut db, item, files, cl)? == .Removed) {
                 ls = "retired / removed"
                 le = "retirement commit ${item.ref_id}: ${item.title}"
@@ -4677,7 +4751,7 @@ priv fn evaluate_query_clause(
             ls = "partly deleted from HEAD"
             le = partly_removed_evidence(item.ref_id)
         } else if item.kind_code == KIND_COMMIT && ls == "merged on main / adoption unknown" && fate == .Kept && !any_lost_commit {
-            if commit_has_live_source_file(mut db, item)? {
+            if commit_has_live_source_file(mut db, item, caller)? {
                 ls = "shipped & ON"
                 le = "live source files verified in current tree (${item.path})"
             }
@@ -4776,7 +4850,7 @@ priv fn evaluate_query_clause(
         }
     }
 
-    finalize_clause_verdict(mut db, cl, st, move partial_hits, move single_term_docs, sigs, mut b)?
+    finalize_clause_verdict(mut db, caller, cl, st, move partial_hits, move single_term_docs, sigs, mut b)?
 }
 
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
@@ -4800,6 +4874,7 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
     }
     defer db.close()
     let ov = load_worktree_overlay(opts.db_path, opts.fallback_repo)
+    let caller = build_caller_checkout(mut db, opts.fallback_repo)
 
     let cstats = match try read_corpus_stats(mut db) {
         .Ok(cs) => cs,
@@ -4917,6 +4992,7 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
                 has_v3,
                 seek,
                 repo_scope,
+                caller,
                 cl.label,
                 cl.tokens,
                 cl.exact_ids,
@@ -4967,6 +5043,7 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
                 mut st_ref,
                 mut st_item,
                 repo_scope,
+                caller,
                 cl,
                 cidx,
                 move scored,
@@ -5260,6 +5337,7 @@ priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, s
     }
     defer db.close()
     let ov = load_worktree_overlay(opts.db_path, opts.fallback_repo)
+    let caller = build_caller_checkout(mut db, opts.fallback_repo)
 
     let cstats = match try read_corpus_stats(mut db) {
         .Ok(cs) => cs,
@@ -5372,6 +5450,7 @@ priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, s
         has_v3,
         seek,
         repo_scope,
+        caller,
         opts.title,
         q_toks,
         exact_ids,
