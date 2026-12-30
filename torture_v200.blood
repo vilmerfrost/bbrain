@@ -135,7 +135,7 @@ def cycle_b(n):
         ("src/wiring.py", """
 import atexit
 import subprocess
-from src.core import process_event, PaymentDeclined, retry_budget, prod_used_fn, dyn_only_fn
+from src.core import process_event, PaymentDeclined, retry_budget, prod_used_fn
 
 HANDLERS = {"ev": process_event}
 
@@ -399,7 +399,7 @@ def save_order_batch(items):
     return {"status": "ok", "discount_cents": total}
 """),
     ], [], "fix: adjust discount_cents calculation")?
-    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+    sync_bidx_for_repo(repo, db, 1_800_000_060u64)
 
     let imp = run_changed_impact(ImpactOptions {
         repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 2u64,
@@ -440,11 +440,310 @@ def save_order_batch(items):
         "layers=[${std.text.join(tr.layers_touched, ",")}] dirs=$has_both_dirs loop=$has_loop_n1 sql=$has_mig/$has_write/$has_read mock=$has_mock whole=$has_whole test=$has_reaching_test imp=$imp_changed_svc/$imp_has_test/$imp_has_cross/$imp_paginates contract=$contract_ok")
 }
 
+priv fn check_v200_b1_bidx_head_and_worktree_freshness(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-b1-fresh")?
+    make_fixture_dir("$repo/src")?
+    let db = "$root/v200-b1.db"
+    commit_fixture(repo, [
+        ("src/mod.py", "def fresh_fn():\n    return 1\n"),
+    ], [], "feat: seed fresh_fn")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let cd0 = run_can_delete(repo, db, "fresh_fn")?
+    let initial_safe = cd0.verdict == DELETE_SAFE && cd0.safe_to_delete && !cd0.stale
+
+    // Dirty worktree edit WITHOUT re-indexing:
+    write_fixture_file("$repo/src/dirty_caller.py", "from src.mod import fresh_fn\n\ndef call_dirty():\n    return fresh_fn()\n")?
+
+    // With --no-refresh: must report stale=true and refuse can-delete (never SAFE_TO_DELETE)!
+    let c_stale = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "fresh_fn", no_refresh: true })?
+    let cd_stale = run_can_delete_opts(repo, db, "fresh_fn", true)?
+    let mcp_stale_cd = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_can_delete\",\"arguments\":{\"symbol\":\"fresh_fn\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        "", false, root, 1_800_000_040u64,
+    ) ?? ""
+    let no_refresh_dirty_ok = c_stale.stale
+        && cd_stale.stale && !cd_stale.safe_to_delete && cd_stale.verdict == DELETE_STALE
+        && mcp_stale_cd.contains("STALE_INDEX") && mcp_stale_cd.contains("safe_to_delete\\\":false") && !mcp_stale_cd.contains("SAFE_TO_DELETE")
+
+    // Without --no-refresh: auto-refreshes overlay and detects dirty caller in CLI & MCP!
+    let c_fresh = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "fresh_fn" })?
+    let cd_fresh = run_can_delete(repo, db, "fresh_fn")?
+    let mcp_fresh_cd = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_can_delete\",\"arguments\":{\"symbol\":\"fresh_fn\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, root, 1_800_000_041u64,
+    ) ?? ""
+    let auto_dirty_ok = !c_fresh.stale && c_fresh.total >= 1u64
+        && !cd_fresh.stale && cd_fresh.verdict == DELETE_HAS_CALLERS && !cd_fresh.safe_to_delete
+        && mcp_fresh_cd.contains("HAS_CALLERS") && !mcp_fresh_cd.contains("\"isError\":true")
+
+    // Move HEAD to a new commit WITHOUT re-indexing:
+    remove_file_if_exists_quiet("$repo/src/dirty_caller.py")
+    commit_fixture(repo, [
+        ("src/committed_caller.py", "from src.mod import fresh_fn\n\ndef call_committed():\n    return fresh_fn()\n"),
+    ], [], "feat: commit caller without reindex")?
+
+    let tr_stale = run_cross_trace(CrossTraceOptions { repo: repo.clone(), db_path: db.clone(), target: "fresh_fn", no_refresh: true })?
+    let imp_stale = run_changed_impact(ImpactOptions { repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", no_refresh: true })?
+    let cd_head_stale = run_can_delete_opts(repo, db, "fresh_fn", true)?
+    let head_stale_ok = tr_stale.stale && imp_stale.stale && cd_head_stale.stale && !cd_head_stale.safe_to_delete
+
+    let c_head_fresh = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "fresh_fn" })?
+    let sees_committed = for e in c_head_fresh.callers {
+        if e.file_path == "src/committed_caller.py" { break true }
+    } else { false }
+    let head_refresh_ok = !c_head_fresh.stale && sees_committed
+
+    let ok = initial_safe && no_refresh_dirty_ok && auto_dirty_ok && head_stale_ok && head_refresh_ok
+    check_case(mut cases, "v200_b1_bidx_head_and_worktree_freshness", ok,
+        "init=$initial_safe dirty_nr=$no_refresh_dirty_ok dirty_auto=$auto_dirty_ok head_nr=$head_stale_ok head_auto=$head_refresh_ok")
+}
+
+priv fn check_v200_b2_worktrees_different_commits_isolated(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-b2-main")?
+    make_fixture_dir("$repo/src")?
+    commit_fixture(repo, [
+        ("src/base.py", "def base_fn():\n    return 0\n"),
+    ], [], "chore: base commit")?
+
+    let wt_a = "$root/v200-b2-wt-a"
+    let wt_b = "$root/v200-b2-wt-b"
+    run_git_cmd(repo, ["worktree", "add", "-q", "-b", "branch-c1", wt_a.clone()])?
+    run_git_cmd(repo, ["worktree", "add", "-q", "-b", "branch-c2", wt_b.clone()])?
+
+    // Commit C1 in wt_a: only_a.py defining and calling ghost_a()
+    commit_fixture(wt_a, [
+        ("src/only_a.py", "def ghost_a():\n    return 1\n\ndef call_ghost():\n    return ghost_a()\n"),
+    ], [], "feat(a): add only_a and ghost_a")?
+
+    // Commit C2 in wt_b: helper() called by use_helper.py (no only_a.py!)
+    commit_fixture(wt_b, [
+        ("src/helper.py", "def helper():\n    return 42\n"),
+        ("src/use_helper.py", "from src.helper import helper\n\ndef run_helper():\n    return helper()\n"),
+    ], [], "feat(b): add helper and caller")?
+
+    let home = "$root/v200-b2-home"
+    make_fixture_dir(home)?
+    let shared_db = default_db_path(wt_b, home)
+
+    // Index B, THEN index A (previously indexing A overwrote B's snapshot!)
+    let _ = run_index(IndexOptions { db_path: shared_db.clone(), shared_default: true, repos: [wt_b.clone()], todos_dirs: [], decisions_paths: [] })?
+    let _ = run_index(IndexOptions { db_path: shared_db.clone(), shared_default: true, repos: [wt_a.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // Query in B: helper MUST be HAS_CALLERS, ghost_a MUST have 0 callers (never only_a.py!)
+    let cd_b = run_can_delete(wt_b, shared_db, "helper")?
+    let ghost_b = run_callers(CallersOptions { repo: wt_b.clone(), db_path: shared_db.clone(), symbol: "ghost_a" })?
+    let b_sees_only_a = for e in ghost_b.callers {
+        if e.file_path == "src/only_a.py" { break true }
+    } else { false }
+
+    // Query in A: ghost_a MUST have caller in only_a.py, helper MUST be NOT_FOUND!
+    let ghost_a = run_callers(CallersOptions { repo: wt_a.clone(), db_path: shared_db.clone(), symbol: "ghost_a" })?
+    let cd_a_helper = run_can_delete(wt_a, shared_db, "helper")?
+
+    let ok = cd_b.verdict == DELETE_HAS_CALLERS && !cd_b.safe_to_delete && !cd_b.stale
+        && ghost_b.total == 0u64 && !b_sees_only_a
+        && ghost_a.total >= 1u64
+        && cd_a_helper.verdict == DELETE_NOT_FOUND && !cd_a_helper.safe_to_delete
+    check_case(mut cases, "v200_b2_worktrees_different_commits_isolated", ok,
+        "b_helper=${cd_b.verdict} b_ghost=${ghost_b.total} b_leak=$b_sees_only_a a_ghost=${ghost_a.total} a_helper=${cd_a_helper.verdict}")
+}
+
+priv fn check_v200_b3_b4_can_delete_aliases_reexports_and_not_found(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-b3-b4")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/pkg")?
+    make_fixture_dir("$repo/web")?
+    let db = "$root/v200-b3-b4.db"
+
+    commit_fixture(repo, [
+        ("src/dead.py", """
+def d_alias():
+    return 1
+
+def d_reexport():
+    return 2
+
+def d_imported():
+    return 3
+
+def truly_unused():
+    return 4
+"""),
+        ("src/use_alias.py", """
+from src.dead import d_alias as run_it
+
+def invoke_alias():
+    return run_it()
+"""),
+        ("pkg/__init__.py", "from src.dead import d_reexport\n"),
+        ("src/just_import.py", "from src.dead import d_imported\n"),
+        ("web/dead.ts", """
+export function d_ts_reexport() {
+    return 1;
+}
+export function d_ts_alias() {
+    return 2;
+}
+"""),
+        ("web/index.ts", "export { d_ts_reexport } from \"./dead\";\n"),
+        ("web/use.ts", """
+import { d_ts_alias as runTs } from "./dead";
+export function callTs() {
+    return runTs();
+}
+"""),
+    ], [], "feat: alias, reexport, and import fixture")?
+
+    sync_bidx_for_repo(repo, db, 1_800_000_045u64)
+
+    let cd_alias = run_can_delete(repo, db, "d_alias")?
+    let has_alias_ev = for e in cd_alias.production_callers {
+        if e.edge_evidence == EDGE_ALIASED_CALL { break true }
+    } else { false }
+
+    let cd_reexp = run_can_delete(repo, db, "d_reexport")?
+    let has_reexp_ev = for e in cd_reexp.production_callers {
+        if e.edge_evidence == EDGE_REEXPORT && e.file_path == "pkg/__init__.py" { break true }
+    } else { false }
+
+    let cd_imp = run_can_delete(repo, db, "d_imported")?
+    let cd_ts_reexp = run_can_delete(repo, db, "d_ts_reexport")?
+    let cd_ts_alias = run_can_delete(repo, db, "d_ts_alias")?
+    let cd_unused = run_can_delete(repo, db, "truly_unused")?
+
+    // B4: nonexistent symbol MUST return NOT_FOUND, safe_to_delete=false!
+    let cd_missing = run_can_delete(repo, db, "no_such_symbol_anywhere")?
+    let mcp_missing = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_can_delete\",\"arguments\":{\"symbol\":\"no_such_symbol_anywhere\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, root, 1_800_000_050u64,
+    ) ?? ""
+
+    let b3_ok = cd_alias.verdict == DELETE_HAS_CALLERS && !cd_alias.safe_to_delete && has_alias_ev
+        && cd_reexp.verdict == DELETE_HAS_CALLERS && !cd_reexp.safe_to_delete && has_reexp_ev
+        && cd_imp.verdict == DELETE_HAS_CALLERS && !cd_imp.safe_to_delete
+        && cd_ts_reexp.verdict == DELETE_HAS_CALLERS && !cd_ts_reexp.safe_to_delete
+        && cd_ts_alias.verdict == DELETE_HAS_CALLERS && !cd_ts_alias.safe_to_delete
+        && cd_unused.verdict == DELETE_SAFE && cd_unused.safe_to_delete
+    let b4_ok = cd_missing.verdict == DELETE_NOT_FOUND && !cd_missing.safe_to_delete && cd_missing.definitions.is_empty()
+        && mcp_missing.contains("verdict\\\":\\\"NOT_FOUND\\\"") && mcp_missing.contains("safe_to_delete\\\":false") && !mcp_missing.contains("SAFE_TO_DELETE")
+
+    let ok = b3_ok && b4_ok
+    check_case(mut cases, "v200_b3_b4_can_delete_aliases_reexports_and_not_found", ok,
+        "alias=${cd_alias.verdict}/$has_alias_ev reexp=${cd_reexp.verdict}/$has_reexp_ev imp=${cd_imp.verdict} ts=${cd_ts_reexp.verdict}/${cd_ts_alias.verdict} unused=${cd_unused.verdict} missing=${cd_missing.verdict}")
+}
+
+priv fn check_v200_b5_impact_and_trace_300_callers(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-b5-300")?
+    make_fixture_dir("$repo/src")?
+    let db = "$root/v200-b5.db"
+
+    let callers_src = "from src.hub import big_hub\n\n"
+    for i in 0u64..300u64 {
+        callers_src.push("def caller_$i(v):\n    return big_hub(v + $i)\n\n")
+    }
+    commit_fixture(repo, [
+        ("src/hub.py", "def big_hub(x):\n    return x * 2\n"),
+        ("src/many_callers.py", callers_src),
+    ], [], "feat: seed 300 callers of big_hub")?
+
+    commit_fixture(repo, [
+        ("src/hub.py", "def big_hub(x):\n    return x * 3\n"),
+    ], [], "fix: change big_hub")?
+
+    sync_bidx_for_repo(repo, db, 1_800_000_055u64)
+
+    let imp_all = run_changed_impact(ImpactOptions {
+        repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 500u64,
+    })?
+    let imp_page1 = run_changed_impact(ImpactOptions {
+        repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 50u64,
+    })?
+    let page2_ok = match imp_page1.next_cursor {
+        .Some(cur) => {
+            let imp_page2 = run_changed_impact(ImpactOptions {
+                repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 50u64, cursor: cur.clone(),
+            })?
+            imp_page2.total == 300u64 && imp_page2.returned == 50u64 && imp_page2.offset == 50u64 && imp_page2.truncated
+        }
+        .None => false,
+    }
+
+    let tr = run_cross_trace(CrossTraceOptions {
+        repo: repo.clone(), db_path: db.clone(), target: "big_hub", direction: "up", depth: 2u64,
+    })?
+
+    let all_ok = imp_all.total == 300u64 && imp_all.returned == 300u64 && !imp_all.truncated && imp_all.next_cursor.is_none()
+    let p1_ok = imp_page1.total == 300u64 && imp_page1.returned == 50u64 && imp_page1.truncated && imp_page1.next_cursor.is_some()
+    let tr_ok = tr.total_hops >= 300u64 && tr.hops.len() >= 300u64 && !tr.truncated
+
+    let ok = all_ok && p1_ok && page2_ok && tr_ok
+    check_case(mut cases, "v200_b5_impact_and_trace_300_callers_no_truncation", ok,
+        "all=${imp_all.returned}/${imp_all.total}(trunc=${imp_all.truncated}) p1=${imp_page1.returned}/${imp_page1.total}(trunc=${imp_page1.truncated}) p2=$page2_ok trace=${tr.hops.len()}/${tr.total_hops}(trunc=${tr.truncated})")
+}
+
+priv fn check_v200_b6_impact_deleted_function_surviving_callers(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-b6-deleted")?
+    make_fixture_dir("$repo/backend")?
+    let db = "$root/v200-b6.db"
+
+    commit_fixture(repo, [
+        ("backend/defs.py", "def doomed():\n    return 42\n\ndef keep_me():\n    return 1\n"),
+        ("backend/uses.py", "from backend.defs import doomed\n\ndef uses_doomed():\n    return doomed()\n"),
+        ("backend/old_file.py", "def removed_file_fn():\n    return 7\n"),
+        ("backend/uses_old.py", "from backend.old_file import removed_file_fn\n\ndef calls_removed_file():\n    return removed_file_fn()\n"),
+    ], [], "feat: seed doomed and old_file")?
+
+    // Commit 2: delete doomed() from backend/defs.py AND delete backend/old_file.py completely!
+    commit_fixture(repo, [
+        ("backend/defs.py", "def keep_me():\n    return 1\n"),
+    ], ["backend/old_file.py"], "refactor: delete doomed and old_file")?
+
+    sync_bidx_for_repo(repo, db, 1_800_000_060u64)
+
+    let imp = run_changed_impact(ImpactOptions {
+        repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD~1", limit: 100u64,
+    })?
+
+    let has_doomed_del = for cs in imp.changed_symbols {
+        if cs.symbol.contains("doomed") && cs.change_kind == "deleted" { break true }
+    } else { false }
+    let has_file_fn_del = for cs in imp.changed_symbols {
+        if cs.symbol.contains("removed_file_fn") && cs.change_kind == "deleted" { break true }
+    } else { false }
+    let has_uses_doomed = for s in imp.impacted {
+        if s.file_path == "backend/uses.py" && s.name.contains("uses_doomed") { break true }
+    } else { false }
+    let has_uses_old = for s in imp.impacted {
+        if s.file_path == "backend/uses_old.py" && s.name.contains("calls_removed_file") { break true }
+    } else { false }
+
+    // Also verify MCP help documents v2.0.0 tools and parameters
+    let mcp_help = command_help("mcp")
+    let help_ok = mcp_help.contains("bbrain_callers") && mcp_help.contains("bbrain_can_delete")
+        && mcp_help.contains("bbrain_trace") && mcp_help.contains("bbrain_impact")
+        && mcp_help.contains("no_refresh") && mcp_help.contains("direction") && mcp_help.contains("cursor")
+
+    let ok = has_doomed_del && has_file_fn_del && has_uses_doomed && has_uses_old && help_ok
+    check_case(mut cases, "v200_b6_impact_deleted_functions_and_surviving_callers", ok,
+        "doomed_del=$has_doomed_del file_fn_del=$has_file_fn_del uses_doomed=$has_uses_doomed uses_old=$has_uses_old help=$help_ok")
+}
+
 pub fn run_v200_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     check_v200_bidx_worktree_sync_and_latency(root, mut cases)?
     check_v200_callers_cursors_evidence_and_can_delete(root, mut cases)?
     check_v200_cross_stack_trace_and_impact(root, mut cases)?
+    check_v200_b1_bidx_head_and_worktree_freshness(root, mut cases)?
+    check_v200_b2_worktrees_different_commits_isolated(root, mut cases)?
+    check_v200_b3_b4_can_delete_aliases_reexports_and_not_found(root, mut cases)?
+    check_v200_b5_impact_and_trace_300_callers(root, mut cases)?
+    check_v200_b6_impact_deleted_function_surviving_callers(root, mut cases)?
 }
 
 test "v200_field_variants_and_path_glob_filters" {

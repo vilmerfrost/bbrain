@@ -16,6 +16,7 @@ pub struct CrossTraceOptions {
     pub target: str,
     pub direction: str = "both",
     pub depth: u64 = 4u64,
+    pub no_refresh: bool = false,
 }
 
 @derive(std.Json, std.Show)
@@ -105,12 +106,15 @@ pub struct CrossTraceReport {
     pub upstream_hops: Vec<TraceHop> = [],
     pub downstream_hops: Vec<TraceHop> = [],
     pub hops: Vec<TraceHop> = [],
+    pub total_hops: u64 = 0u64,
+    pub truncated: bool = false,
     pub loop_hazards: Vec<LoopHazard> = [],
     pub storage_effects: Vec<StorageEffectInfo> = [],
     pub reaching_tests: Vec<TestReachInfo> = [],
     pub mocked_boundaries: Vec<MockBoundaryInfo> = [],
     pub whole_output_assertions: Vec<WholeOutputAssertionInfo> = [],
     pub index_source: str = "",
+    pub stale: bool = false,
     pub latency_ms: f64 = 0.0,
 }
 
@@ -120,12 +124,14 @@ pub struct ImpactOptions {
     pub base_ref: str = "",
     pub limit: u64 = 50u64,
     pub cursor: str = "",
+    pub no_refresh: bool = false,
 }
 
 @derive(std.Json, std.Show)
 pub struct ChangedSymbolInfo {
     pub symbol: str,
     pub kind: str,
+    pub change_kind: str = "modified",
     pub layer: str,
     pub file_path: str,
     pub line: u64,
@@ -162,6 +168,7 @@ pub struct ImpactReport {
     pub next_cursor: Option<str> = .None,
     pub tree_fingerprint: str = "",
     pub index_source: str = "",
+    pub stale: bool = false,
     pub latency_ms: f64 = 0.0,
 }
 
@@ -605,6 +612,7 @@ priv fn line_might_have_sql(trimmed: str) -> bool {
 priv fn build_cross_stack_graph(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
+    extra_nodes: Vec<CsNode>,
     mut file_texts: Map<str, Vec<str>>,
     mut storage_all: Vec<StorageEffectInfo>,
     mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
@@ -642,6 +650,10 @@ priv fn build_cross_stack_graph(
         if s.kind == .Table {
             g.sql_tables.insert(to_lower_ascii(s.name), nid)
         }
+    }
+    // 1b. Seed any extra nodes (e.g. deleted symbols from `--base`) so surviving call edges resolve to them!
+    for en in extra_nodes {
+        cs_add_node(mut g, en)
     }
 
     // 2. Scan files for routes, HTTP clients, SQL ops/columns, queues, loops, mocks, whole-output assertions
@@ -985,6 +997,9 @@ priv fn find_cross_trace_seeds(
     seeds
 }
 
+priv const TRACE_MAX_HOPS_PER_DIR: u64 = 5_000u64
+priv const IMPACT_MAX_HOPS_PER_DIR: u64 = 50_000u64
+
 priv fn walk_cs_direction(
     g: CsGraph,
     seed_ids: Vec<str>,
@@ -992,8 +1007,11 @@ priv fn walk_cs_direction(
     max_depth: u64,
     mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
     whole_asserts: Vec<WholeOutputAssertionInfo>,
-) -> Vec<TraceHop> {
+    max_hops: u64,
+) -> (Vec<TraceHop>, u64, bool) {
     let hops: Vec<TraceHop> = []
+    let total_found: u64 = 0u64
+    let was_truncated = false
     let visited: Set<str> = Set.new()
     for s in seed_ids { visited.insert(s.clone()) }
     let frontier = seed_ids.clone()
@@ -1010,29 +1028,33 @@ priv fn walk_cs_direction(
                 let peer = if is_up { e.from_id.clone() } else { e.to_id.clone() }
                 let from_n = match g.nodes.get_view_str(e.from_id) { .Some(n) => n, .None => continue }
                 let to_n = match g.nodes.get_view_str(e.to_id) { .Some(n) => n, .None => continue }
-                let mocked = mocks_by_test.contains(e.from_id) || mocks_by_test.contains(e.to_id)
-                let whole_out = whole_test_keys.contains("${from_n.file_path}:${from_n.name}")
-                    || whole_test_keys.contains("${to_n.file_path}:${to_n.name}")
-                hops.push(TraceHop {
-                    direction: direction.clone(),
-                    depth: d,
-                    link_kind: e.link_kind.clone(),
-                    from_symbol: from_n.name.clone(),
-                    from_layer: from_n.layer.clone(),
-                    from_path: from_n.file_path.clone(),
-                    from_line: if e.line > 0u64 { e.line } else { from_n.line },
-                    to_symbol: to_n.name.clone(),
-                    to_layer: to_n.layer.clone(),
-                    to_path: to_n.file_path.clone(),
-                    to_line: to_n.line,
-                    evidence: e.evidence.clone(),
-                    in_loop: e.in_loop,
-                    loop_cardinality_hint: e.loop_hint.clone(),
-                    storage_effect: e.storage_effect.clone(),
-                    mocked,
-                    whole_output_assertion: whole_out,
-                })
-                if hops.len() >= 200u64 { return hops }
+                total_found += 1u64
+                if max_hops == 0u64 || hops.len() < max_hops {
+                    let mocked = mocks_by_test.contains(e.from_id) || mocks_by_test.contains(e.to_id)
+                    let whole_out = whole_test_keys.contains("${from_n.file_path}:${from_n.name}")
+                        || whole_test_keys.contains("${to_n.file_path}:${to_n.name}")
+                    hops.push(TraceHop {
+                        direction: direction.clone(),
+                        depth: d,
+                        link_kind: e.link_kind.clone(),
+                        from_symbol: from_n.name.clone(),
+                        from_layer: from_n.layer.clone(),
+                        from_path: from_n.file_path.clone(),
+                        from_line: if e.line > 0u64 { e.line } else { from_n.line },
+                        to_symbol: to_n.name.clone(),
+                        to_layer: to_n.layer.clone(),
+                        to_path: to_n.file_path.clone(),
+                        to_line: to_n.line,
+                        evidence: e.evidence.clone(),
+                        in_loop: e.in_loop,
+                        loop_cardinality_hint: e.loop_hint.clone(),
+                        storage_effect: e.storage_effect.clone(),
+                        mocked,
+                        whole_output_assertion: whole_out,
+                    })
+                } else {
+                    was_truncated = true
+                }
                 if visited.insert(peer.clone()) {
                     next.push(peer)
                 }
@@ -1041,7 +1063,7 @@ priv fn walk_cs_direction(
         if next.is_empty() { break }
         frontier = move next
     }
-    hops
+    (hops, total_found, was_truncated)
 }
 
 /// F46: Bidirectional cross-stack tracer linking UI <-> API routes <-> service <-> SQL <-> queues <-> tests/mocks.
@@ -1058,13 +1080,13 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
         fail BrainError.Usage("trace: --depth must be between 1 and 8, got ${opts.depth}")
     }
 
-    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let file_texts: Map<str, Vec<str>> = Map.new()
     let storage_all: Vec<StorageEffectInfo> = []
     let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
     let whole_asserts: Vec<WholeOutputAssertionInfo> = []
 
-    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
     let seed_ids = find_cross_trace_seeds(g, loaded.view, file_texts, target)
 
     let seeds: Vec<TraceSeed> = []
@@ -1084,12 +1106,13 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
         }
     }
 
-    let up_hops: Vec<TraceHop> = if dir == "up" || dir == "both" {
-        walk_cs_direction(g, seed_ids, "up", opts.depth, mocks_by_test, whole_asserts)
-    } else { [] }
-    let down_hops: Vec<TraceHop> = if dir == "down" || dir == "both" {
-        walk_cs_direction(g, seed_ids, "down", opts.depth, mocks_by_test, whole_asserts)
-    } else { [] }
+    let empty_hops: Vec<TraceHop> = []
+    let (up_hops, up_total, up_trunc) = if dir == "up" || dir == "both" {
+        walk_cs_direction(g, seed_ids, "up", opts.depth, mocks_by_test, whole_asserts, TRACE_MAX_HOPS_PER_DIR)
+    } else { (empty_hops.clone(), 0u64, false) }
+    let (down_hops, down_total, down_trunc) = if dir == "down" || dir == "both" {
+        walk_cs_direction(g, seed_ids, "down", opts.depth, mocks_by_test, whole_asserts, TRACE_MAX_HOPS_PER_DIR)
+    } else { (move empty_hops, 0u64, false) }
 
     let combined: Vec<TraceHop> = []
     let loop_hazards: Vec<LoopHazard> = []
@@ -1199,12 +1222,15 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
         upstream_hops: up_hops,
         downstream_hops: down_hops,
         hops: combined,
+        total_hops: up_total + down_total,
+        truncated: up_trunc || down_trunc,
         loop_hazards,
         storage_effects: storage_out,
         reaching_tests,
         mocked_boundaries,
         whole_output_assertions: whole_out_list,
         index_source: loaded.source,
+        stale: loaded.stale,
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
 }
@@ -1223,21 +1249,130 @@ priv fn cmp_impacted_surface(a: ImpactedSurface, b: ImpactedSurface) -> std.Orde
     std.text.cmp(a.name, b.name)
 }
 
-/// V10: Maps changed files/symbols since `--base <ref>` (or dirty worktree) to impacted callers,
+priv fn collect_deleted_and_added_symbols_from_base(
+    repo_root: str,
+    resolved_base: str,
+    changed_files: Vec<str>,
+    view: bsafe.index.MergedIndexView,
+    mut seen_changed_sym: Set<str>,
+    mut changed_syms: Vec<ChangedSymbolInfo>,
+    mut deleted_nodes: Vec<CsNode>,
+) needs { std.sys.Process } {
+    if resolved_base.is_empty() { return }
+    let base_sym_keys: Set<str> = Set.new()
+    for rel in changed_files {
+        let base_txt = match git_text(["git", "-C", repo_root.clone(), "show", "$resolved_base:$rel"]) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let bytes = std.bytes.of_str(base_txt)
+        if bytes.len() > bsafe.index.MAX_SCAN_BYTES { continue }
+        let .Some(base_ff) = bsafe.index.extract_file_facts(rel, bytes.view_of(), bytes.len(), 0i64) else { continue }
+
+        let cur_syms = view.file_symbols(rel)
+        let cur_names: Set<str> = Set.new()
+        for cs in cur_syms {
+            cur_names.insert(cs.qualified_name.clone())
+            cur_names.insert(cs.name.clone())
+        }
+        for bs in base_ff.symbols {
+            base_sym_keys.insert("$rel:${bs.qualified_name}")
+            base_sym_keys.insert("$rel:${bs.name}")
+            if !cur_names.contains(bs.qualified_name) && !cur_names.contains(bs.name) {
+                let key = "$rel:${bs.qualified_name}"
+                if seen_changed_sym.insert(key) {
+                    let layer = infer_layer_from_path(rel, base_ff.file.lang, bs.is_test)
+                    let kind = index_symbol_kind_name(bs.kind)
+                    changed_syms.push(ChangedSymbolInfo {
+                        symbol: bs.qualified_name.clone(),
+                        kind: kind.clone(),
+                        change_kind: "deleted",
+                        layer: layer.clone(),
+                        file_path: rel.clone(),
+                        line: bs.start_line,
+                        tested: bs.is_test,
+                    })
+                    deleted_nodes.push(CsNode {
+                        id: "sym:$rel:${bs.qualified_name}",
+                        name: bs.qualified_name.clone(),
+                        layer,
+                        kind,
+                        file_path: rel.clone(),
+                        line: bs.start_line,
+                    })
+                }
+            }
+        }
+    }
+    for idx in 0u64..changed_syms.len() {
+        if changed_syms[idx].change_kind == "deleted" { continue }
+        let rel = changed_syms[idx].file_path.clone()
+        let sym = changed_syms[idx].symbol.clone()
+        let short = short_symbol_name(sym)
+        if !base_sym_keys.contains("$rel:$sym") && !base_sym_keys.contains("$rel:$short") {
+            changed_syms[idx].change_kind = "added"
+        }
+    }
+}
+
+priv fn append_deleted_symbol_ref_surfaces(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    deleted_nodes: Vec<CsNode>,
+    mut seen_imp: Set<str>,
+    mut reaching_tests: Vec<ImpactedSurface>,
+    mut cross_stack_surfaces: Vec<ImpactedSurface>,
+    mut all_impacted: Vec<ImpactedSurface>,
+) needs { std.sys.Fs } {
+    if deleted_nodes.is_empty() { return }
+    let line_cache: Map<str, Vec<str>> = Map.new()
+    for dn in deleted_nodes {
+        let edges: Vec<CallerEdgeInfo> = []
+        let seen_e: Set<str> = Set.new()
+        collect_level_callers(repo_root, view, dn.name, 1u64, "", "", "", true, mut line_cache, mut seen_e, mut edges)
+        for ce in edges {
+            let caller_disp = if ce.caller_symbol == "(top-level)" { ce.file_path.clone() } else { ce.caller_symbol.clone() }
+            let key = "up:${ce.file_path}:$caller_disp:${ce.line}"
+            if !seen_imp.insert(key) { continue }
+            let lang = bsafe.index.language_of(ce.file_path)
+            let layer = infer_layer_from_path(ce.file_path, lang, ce.is_test)
+            let surf = ImpactedSurface {
+                name: caller_disp,
+                layer: layer.clone(),
+                relation: "caller(${ce.edge_evidence})",
+                file_path: ce.file_path.clone(),
+                line: ce.line,
+                depth: 1u64,
+                via: dn.name.clone(),
+                is_test: layer == LAYER_TEST || ce.is_test,
+                evidence: ce.snippet.clone(),
+            }
+            if surf.is_test { reaching_tests.push(surf.clone()) }
+            if surf.layer == LAYER_UI || surf.layer == LAYER_API_ROUTE || surf.layer == LAYER_SQL || surf.layer == LAYER_QUEUE {
+                cross_stack_surfaces.push(surf.clone())
+            }
+            all_impacted.push(move surf)
+        }
+    }
+}
+
+/// V10: Maps changed/deleted files and symbols since `--base <ref>` (or dirty worktree) to impacted callers,
 /// cross-stack UI/API/SQL/queue surfaces, and reaching tests — powered by `bsafe.index` + V14 cursors.
 pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     if opts.limit == 0u64 || opts.limit > 500u64 {
         fail BrainError.Usage("impact: --limit must be between 1 and 500, got ${opts.limit}")
     }
-    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let base_trimmed = opts.base_ref.trim()
     let resolved_base = if !base_trimmed.is_empty() {
-        resolve_explicit_base_ref(loaded.repo_root, base_trimmed)?.0
+        let _ = resolve_explicit_base_ref(loaded.repo_root, base_trimmed)?
+        (git_text(["git", "-C", loaded.repo_root.clone(), "rev-parse", "--verify", "$base_trimmed^{commit}"]) ?? "").trim()
     } else {
         (git_text(["git", "-C", loaded.repo_root.clone(), "rev-parse", "HEAD"]) ?? "").trim()
     }
-    let base_label = if !base_trimmed.is_empty() { "$base_trimmed (${truncate_utf8(resolved_base, 12u64)})" } else { "HEAD (${truncate_utf8(resolved_base, 12u64)})" }
+    let short_base = if resolved_base.len() > 12u64 { resolved_base[0u64..12u64].clone() } else { resolved_base.clone() }
+    let base_label = if !base_trimmed.is_empty() { "$base_trimmed ($short_base)" } else { "HEAD ($short_base)" }
 
     let scope = bsafe.handle.scope_hash(["bbrain.impact", base_trimmed.clone(), resolved_base.clone()])
     let tree_fp = compute_live_tree_fingerprint(loaded.repo_root, loaded.view)
@@ -1277,6 +1412,16 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     let changed_syms: Vec<ChangedSymbolInfo> = []
     let seen_changed_sym: Set<str> = Set.new()
 
+    // Include ALL modified, added, AND deleted files since `resolved_base` (even when `+++ /dev/null`).
+    if !resolved_base.is_empty() {
+        let name_only = git_text(["git", "-C", loaded.repo_root.clone(), "diff", "--name-only", "--no-renames", "-z", resolved_base.clone(), "--"]) ?? ""
+        for rel in name_only.split("\x00") {
+            if !rel.is_empty() && bsafe.index.is_indexable(rel) && !bidx_is_internal_artifact(rel, loaded.repo_root, opts.db_path) {
+                if changed_file_set.insert(rel.clone()) { changed_files.push(rel.clone()) }
+            }
+        }
+    }
+
     for (rel, first, last) in hunks {
         if !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, loaded.repo_root, opts.db_path) { continue }
         if changed_file_set.insert(rel.clone()) { changed_files.push(rel.clone()) }
@@ -1289,6 +1434,7 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
             changed_syms.push(ChangedSymbolInfo {
                 symbol: s.qualified_name.clone(),
                 kind: index_symbol_kind_name(s.kind),
+                change_kind: "modified",
                 layer: infer_layer_from_path(rel, lang, s.is_test),
                 file_path: rel.clone(),
                 line: s.start_line,
@@ -1298,12 +1444,24 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     }
     changed_files.sort()
 
-    // Build cross-stack graph once and walk upstream & downstream from every changed symbol/file!
+    // Extract symbols removed from modified/deleted files compared to `--base`!
+    let deleted_nodes: Vec<CsNode> = []
+    collect_deleted_and_added_symbols_from_base(
+        loaded.repo_root,
+        resolved_base,
+        changed_files,
+        loaded.view,
+        mut seen_changed_sym,
+        mut changed_syms,
+        mut deleted_nodes,
+    )
+
+    // Build cross-stack graph once (including deleted symbol nodes!) and walk upstream & downstream!
     let file_texts: Map<str, Vec<str>> = Map.new()
     let storage_all: Vec<StorageEffectInfo> = []
     let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
     let whole_asserts: Vec<WholeOutputAssertionInfo> = []
-    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, deleted_nodes, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
 
     let seed_ids: Vec<str> = []
     for cs in changed_syms {
@@ -1321,8 +1479,8 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
         }
     }
 
-    let up_hops = walk_cs_direction(g, seed_ids, "up", 4u64, mocks_by_test, whole_asserts)
-    let down_hops = walk_cs_direction(g, seed_ids, "down", 4u64, mocks_by_test, whole_asserts)
+    let (up_hops, _, up_trunc) = walk_cs_direction(g, seed_ids, "up", 4u64, mocks_by_test, whole_asserts, IMPACT_MAX_HOPS_PER_DIR)
+    let (down_hops, _, down_trunc) = walk_cs_direction(g, seed_ids, "down", 4u64, mocks_by_test, whole_asserts, IMPACT_MAX_HOPS_PER_DIR)
 
     let all_impacted: Vec<ImpactedSurface> = []
     let seen_imp: Set<str> = Set.new()
@@ -1370,12 +1528,23 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
         all_impacted.push(move surf)
     }
 
+    // Supplement surviving non-call references (imports/re-exports/aliased calls/dynamic dispatch) to deleted symbols.
+    append_deleted_symbol_ref_surfaces(
+        loaded.repo_root,
+        loaded.view,
+        deleted_nodes,
+        mut seen_imp,
+        mut reaching_tests,
+        mut cross_stack_surfaces,
+        mut all_impacted,
+    )
+
     // Mark changed symbols reached by any test
     let untested: Vec<str> = []
     for idx in 0u64..changed_syms.len() {
         if changed_syms[idx].tested { continue }
         let sid = "sym:${changed_syms[idx].file_path}:${changed_syms[idx].symbol}"
-        let per_up = walk_cs_direction(g, [sid], "up", 4u64, mocks_by_test, whole_asserts)
+        let (per_up, _, _) = walk_cs_direction(g, [sid], "up", 4u64, mocks_by_test, whole_asserts, IMPACT_MAX_HOPS_PER_DIR)
         let reached = for h in per_up { if h.from_layer == LAYER_TEST { break true } } else { false }
         if reached {
             changed_syms[idx].tested = true
@@ -1390,8 +1559,8 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     let end = std.num.min(start + page_limit, total)
     let page = all_impacted.slice(start, end)
     let returned = page.len()
-    let truncated = end < total
-    let next_cursor: Option<str> = if truncated {
+    let truncated = end < total || up_trunc || down_trunc
+    let next_cursor: Option<str> = if end < total {
         let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end, page_limit, if base_trimmed.is_empty() { "HEAD" } else { base_trimmed })
         .Some(bsafe.handle.encode_cursor(tok))
     } else {
@@ -1414,14 +1583,17 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
         next_cursor,
         tree_fingerprint: tree_fp,
         index_source: loaded.source,
+        stale: loaded.stale,
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
 }
 
 pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
     let layers = if rep.layers_touched.is_empty() { "(none)" } else { std.text.join(rep.layers_touched, " -> ") }
+    let stale_tag = if rep.stale { ", STALE" } else { "" }
+    let trunc_tag = if rep.truncated { ", truncated=${rep.hops.len()}/${rep.total_hops}" } else { "" }
     let lines: Vec<str> = [
-        "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source})",
+        "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, hops=${rep.total_hops}$trunc_tag, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source}$stale_tag)",
     ]
     if !rep.seeds.is_empty() {
         lines.push("SEEDS (${rep.seeds.len()})")
@@ -1468,14 +1640,15 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
 }
 
 pub fn format_impact_text(rep: ImpactReport) -> str {
+    let stale_tag = if rep.stale { ", STALE" } else { "" }
     let lines: Vec<str> = [
-        "IMPACT since ${rep.base_ref} (changed_files=${rep.changed_files.len()}, changed_symbols=${rep.changed_symbols.len()}, impacted=${rep.returned}/${rep.total}, ${rep.latency_ms} ms, source=${rep.index_source})",
+        "IMPACT since ${rep.base_ref} (changed_files=${rep.changed_files.len()}, changed_symbols=${rep.changed_symbols.len()}, impacted=${rep.returned}/${rep.total}, ${rep.latency_ms} ms, source=${rep.index_source}$stale_tag)",
     ]
     if !rep.changed_symbols.is_empty() {
         lines.push("CHANGED SYMBOLS")
         for cs in rep.changed_symbols {
             let t = if cs.tested { "tested" } else { "untested" }
-            lines.push("  - [${cs.layer}/${t}] ${cs.symbol} ${cs.file_path}:${cs.line}")
+            lines.push("  - [${cs.layer}/${cs.change_kind}/${t}] ${cs.symbol} ${cs.file_path}:${cs.line}")
         }
     }
     if !rep.impacted.is_empty() {

@@ -53,7 +53,7 @@ fn mcp_tools_list_payload() -> str {
     let callers = r#"{"name":"bbrain_callers","description":"Complete paginated callers with V14 opaque read-revalidated cursors and explicit edge evidence (direct, method, wrapper_as_value, string_dispatch, fixture, exception, cleanup, writer, reader, subprocess) powered by V06 bsafe.index.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to find callers for"},"lang":{"type":"string","description":"Optional language filter"},"path":{"type":"string","description":"Optional path prefix or glob filter"},"depth":{"type":"integer","default":1,"description":"Transitive caller depth (1..5)"},"limit":{"type":"integer","default":50,"description":"Page size (1..500)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
     let trace = r#"{"name":"bbrain_trace","description":"Bidirectional cross-stack tracer linking Vue/TS UI <-> API routes <-> Python/TS/Blood services <-> SQL/migrations <-> queues <-> tests/mocks with loop cardinality hints and storage effects.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Field, column, route, queue, or symbol to trace"},"direction":{"type":"string","enum":["both","up","down"],"default":"both"},"depth":{"type":"integer","default":4,"description":"Traversal depth (1..8)"},"#
     let impact = r#"{"name":"bbrain_impact","description":"V10 changed-symbol cross-stack impact since base ref (or dirty worktree), returning impacted callers, UI/API/SQL/queue surfaces, reaching tests, and V14 pagination cursors.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","default":50,"description":"Page size (1..500)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
-    let can_del = r#"{"name":"bbrain_can_delete","description":"Safe deletion analysis reporting SAFE_TO_DELETE, HAS_CALLERS, DYNAMIC_DISPATCH_RISK, or TEST_ONLY_REFS with production callers, test-only refs, dynamic dispatch hits, and export visibility.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to evaluate for deletion"},"#
+    let can_del = r#"{"name":"bbrain_can_delete","description":"Safe deletion analysis reporting SAFE_TO_DELETE, HAS_CALLERS, DYNAMIC_DISPATCH_RISK, TEST_ONLY_REFS, NOT_FOUND, or STALE_INDEX with production callers, imports/re-exports, aliased calls, test-only refs, dynamic dispatch hits, and export visibility.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to evaluate for deletion"},"#
     "{\"tools\":[$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}},$callers$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$trace$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"target\"]}},$impact$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$can_del$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}}]}"
 }
 
@@ -92,36 +92,54 @@ priv fn resolve_mcp_call_db(
     (default_db_path(cwd_root, home_dir), cwd_root, false, "")
 }
 
+priv struct McpV200Ctx {
+    db_path: str,
+    repo_root: str,
+    home_dir: str,
+    format: str,
+}
+
 priv fn mcp_exec_v200_tool(
     tool_name: str,
     args_c: std.json.Cursor,
-    db_path: str,
-    repo_root: str,
-    format: str,
+    ctx: McpV200Ctx,
 ) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let effective_repo = if !repo_root.is_empty() { repo_root.clone() } else { git_root(".") }
+    let repo_override = (args_c.str_or("repo", "") ?? "").trim()
+    let effective_repo = if !repo_override.is_empty() {
+        let expanded = expand_tilde_with_home(repo_override, ctx.home_dir)
+        if !(std.sys.Fs.exists(expanded) ?? false) {
+            return ("{\"error\":${json_quote_str("repo path not found: $repo_override")}}", true)
+        }
+        git_root(expanded)
+    } else if !ctx.repo_root.is_empty() {
+        ctx.repo_root.clone()
+    } else {
+        git_root(".")
+    }
+    let no_refresh = args_c.bool_or("no_refresh", false) ?? false
     if tool_name == "bbrain_callers" {
         let sym = (args_c.str_or("symbol", "") ?? "").trim()
         if sym.is_empty() { return ("{\"error\":\"bbrain_callers requires symbol\"}", true) }
         return match try run_callers(CallersOptions {
             repo: effective_repo,
-            db_path: db_path.clone(),
+            db_path: ctx.db_path.clone(),
             symbol: sym,
             lang_filter: (args_c.str_or("lang", "") ?? "").trim(),
             path_filter: (args_c.str_or("path", "") ?? "").trim(),
             depth: args_c.u64_or("depth", 1u64) ?? 1u64,
             limit: args_c.u64_or("limit", 50u64) ?? 50u64,
             cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+            no_refresh,
         }) {
-            .Ok(rep) => (if format == "text" { format_callers_text(rep) } else { std.json.encode<CallersReport>(rep) }, false),
+            .Ok(rep) => (if ctx.format == "text" { format_callers_text(rep) } else { std.json.encode<CallersReport>(rep) }, false),
             .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
         }
     }
     if tool_name == "bbrain_can_delete" {
         let sym = (args_c.str_or("symbol", "") ?? "").trim()
         if sym.is_empty() { return ("{\"error\":\"bbrain_can_delete requires symbol\"}", true) }
-        return match try run_can_delete(effective_repo, db_path, sym) {
-            .Ok(rep) => (if format == "text" { format_can_delete_text(rep) } else { std.json.encode<CanDeleteReport>(rep) }, false),
+        return match try run_can_delete_opts(effective_repo, ctx.db_path, sym, no_refresh) {
+            .Ok(rep) => (if ctx.format == "text" { format_can_delete_text(rep) } else { std.json.encode<CanDeleteReport>(rep) }, false),
             .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
         }
     }
@@ -130,23 +148,25 @@ priv fn mcp_exec_v200_tool(
         if tgt.is_empty() { return ("{\"error\":\"bbrain_trace requires target\"}", true) }
         return match try run_cross_trace(CrossTraceOptions {
             repo: effective_repo,
-            db_path: db_path.clone(),
+            db_path: ctx.db_path.clone(),
             target: tgt,
             direction: (args_c.str_or("direction", "both") ?? "both").trim(),
             depth: args_c.u64_or("depth", 4u64) ?? 4u64,
+            no_refresh,
         }) {
-            .Ok(rep) => (if format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false),
+            .Ok(rep) => (if ctx.format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false),
             .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
         }
     }
     match try run_changed_impact(ImpactOptions {
         repo: effective_repo,
-        db_path: db_path.clone(),
+        db_path: ctx.db_path.clone(),
         base_ref: (args_c.str_or("base", "") ?? "").trim(),
         limit: args_c.u64_or("limit", 50u64) ?? 50u64,
         cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+        no_refresh,
     }) {
-        .Ok(rep) => (if format == "text" { format_impact_text(rep) } else { std.json.encode<ImpactReport>(rep) }, false),
+        .Ok(rep) => (if ctx.format == "text" { format_impact_text(rep) } else { std.json.encode<ImpactReport>(rep) }, false),
         .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
     }
 }
@@ -185,7 +205,7 @@ pub fn handle_mcp_request_auto(
         { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
-        { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, db, repo, fmt) },
+        { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },
     )
 }
 
@@ -725,7 +745,7 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                             { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
                             { root, base => read_work_diff(root, base) },
                             { db, repo, base => mcp_validate_base_ref(db, repo, base) },
-                            { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, db, repo, fmt) },
+                            { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },
                         ) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)

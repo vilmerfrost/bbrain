@@ -13,11 +13,16 @@ pub const EDGE_CLEANUP: str = "cleanup"
 pub const EDGE_WRITER: str = "writer"
 pub const EDGE_READER: str = "reader"
 pub const EDGE_SUBPROCESS: str = "subprocess"
+pub const EDGE_IMPORT: str = "import"
+pub const EDGE_REEXPORT: str = "reexport"
+pub const EDGE_ALIASED_CALL: str = "aliased_call"
 
 pub const DELETE_SAFE: str = "SAFE_TO_DELETE"
 pub const DELETE_HAS_CALLERS: str = "HAS_CALLERS"
 pub const DELETE_DYNAMIC_RISK: str = "DYNAMIC_DISPATCH_RISK"
 pub const DELETE_TEST_ONLY: str = "TEST_ONLY_REFS"
+pub const DELETE_NOT_FOUND: str = "NOT_FOUND"
+pub const DELETE_STALE: str = "STALE_INDEX"
 
 @derive(std.Json, std.Show)
 pub struct CallerEdgeInfo {
@@ -48,6 +53,7 @@ pub struct CallersOptions {
     pub depth: u64 = 1u64,
     pub limit: u64 = 50u64,
     pub cursor: str = "",
+    pub no_refresh: bool = false,
 }
 
 @derive(std.Json, std.Show)
@@ -66,6 +72,7 @@ pub struct CallersReport {
     pub edge_evidence_counts: Vec<EdgeEvidenceCount> = [],
     pub tree_fingerprint: str = "",
     pub index_source: str = "",
+    pub stale: bool = false,
     pub latency_ms: f64 = 0.0,
 }
 
@@ -98,6 +105,7 @@ pub struct CanDeleteReport {
     pub test_only_count: u64 = 0u64,
     pub dynamic_dispatch_count: u64 = 0u64,
     pub index_source: str = "",
+    pub stale: bool = false,
     pub latency_ms: f64 = 0.0,
 }
 
@@ -200,7 +208,137 @@ priv fn enclosing_bidx_symbol(view: bsafe.index.MergedIndexView, rel_path: str, 
 
 priv fn is_import_only_line(trimmed: str) -> bool {
     trimmed.starts_with("import ") || trimmed.starts_with("from ") || trimmed.starts_with("use ")
-        || trimmed.starts_with("export {") || trimmed.starts_with("__all__")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("export {") || trimmed.starts_with("export *") || trimmed.starts_with("__all__")
+}
+
+priv fn is_reexport_path(rel_path: str) -> bool {
+    let base = path_basename(rel_path)
+    base == "__init__.py" || base == "index.ts" || base == "index.tsx"
+        || base == "index.js" || base == "index.jsx" || base == "index.mjs"
+        || base == "mod.rs" || base == "lib.rs"
+}
+
+priv fn parse_alias_after_sym(line: str, sym_pos: u64, sym_len: u64, sym: str) -> Option<str> {
+    let i = sym_pos + sym_len
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    if i + 3u64 > line.len() { return .None }
+    if line.byte(i) != 'a' || line.byte(i + 1u64) != 's' { return .None }
+    let after_as = i + 2u64
+    if after_as >= line.len() || (line.byte(after_as) != ' ' && line.byte(after_as) != '\t') { return .None }
+    let j = after_as
+    while j < line.len() && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1u64 }
+    let start = j
+    while j < line.len() && is_ident_byte(line.byte(j)) { j += 1u64 }
+    if j <= start { return .None }
+    let alias = line[start..j].clone()
+    if alias.is_empty() || alias == sym { return .None }
+    .Some(alias)
+}
+
+priv fn is_in_multiline_import_block(lines: [str], idx: u64, lang: bsafe.index.IndexLang) -> (bool, bool) {
+    if idx == 0u64 { return (false, false) }
+    let k = idx
+    let scanned: u64 = 0u64
+    while k > 0u64 && scanned < 25u64 {
+        k -= 1u64
+        scanned += 1u64
+        let t = lines[k].trim()
+        if t.is_empty() { continue }
+        if lang == .Python {
+            if t.contains(")") || t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ") {
+                return (false, false)
+            }
+            if t.starts_with("from ") && t.contains(" import ") && t.contains("(") {
+                return (true, false)
+            }
+        } else if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
+            if t.contains("}") || t.starts_with("function ") || t.starts_with("class ") {
+                return (false, false)
+            }
+            if t.starts_with("import ") && t.contains("{") { return (true, false) }
+            if t.starts_with("export ") && t.contains("{") { return (true, true) }
+        } else {
+            return (false, false)
+        }
+    }
+    (false, false)
+}
+
+/// Detect whether `line` imports or re-exports `short`, returning `(matched, is_reexport, optional_alias)`.
+priv fn detect_symbol_import_on_line(
+    line: str,
+    rel_path: str,
+    short: str,
+    lang: bsafe.index.IndexLang,
+    lines: [str],
+    idx: u64,
+) -> (bool, bool, Option<str>) {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.contains(short) { return (false, false, .None) }
+
+    if lang == .Python {
+        if trimmed.starts_with("from ") {
+            if (try trimmed.find(" import ")) is .Ok(imp_at) {
+                let rhs = trimmed[(imp_at + 8u64)..trimmed.len()].clone()
+                if find_ident_pos(rhs, short, 0u64) is .Some(pos) {
+                    if !is_comment_before(rhs, pos, lang) && !is_in_quotes(rhs, pos) {
+                        let alias = parse_alias_after_sym(rhs, pos, short.len(), short)
+                        return (true, is_reexport_path(rel_path), alias)
+                    }
+                }
+            }
+            return (false, false, .None)
+        }
+        let (in_ml, _) = is_in_multiline_import_block(lines, idx, lang)
+        if in_ml {
+            if find_ident_pos(trimmed, short, 0u64) is .Some(pos) {
+                if !is_comment_before(trimmed, pos, lang) && !is_in_quotes(trimmed, pos) {
+                    let alias = parse_alias_after_sym(trimmed, pos, short.len(), short)
+                    return (true, is_reexport_path(rel_path), alias)
+                }
+            }
+        }
+        return (false, false, .None)
+    }
+
+    if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
+        if trimmed.starts_with("import ") || trimmed.starts_with("export {") || trimmed.starts_with("export type {") {
+            let is_exp = trimmed.starts_with("export ")
+            let binding_part = match try trimmed.find(" from ") {
+                .Ok(at) => trimmed[0u64..at].clone(),
+                .Err(_) => trimmed.clone(),
+            }
+            if find_ident_pos(binding_part, short, 0u64) is .Some(pos) {
+                if !is_comment_before(binding_part, pos, lang) && !is_in_quotes(binding_part, pos) {
+                    let alias = parse_alias_after_sym(binding_part, pos, short.len(), short)
+                    return (true, is_exp || is_reexport_path(rel_path), alias)
+                }
+            }
+            return (false, false, .None)
+        }
+        let (in_ml, is_exp_ml) = is_in_multiline_import_block(lines, idx, lang)
+        if in_ml {
+            if find_ident_pos(trimmed, short, 0u64) is .Some(pos) {
+                if !is_comment_before(trimmed, pos, lang) && !is_in_quotes(trimmed, pos) {
+                    let alias = parse_alias_after_sym(trimmed, pos, short.len(), short)
+                    return (true, is_exp_ml || is_reexport_path(rel_path), alias)
+                }
+            }
+        }
+        return (false, false, .None)
+    }
+
+    if lang == .Blood && (trimmed.starts_with("use ") || trimmed.starts_with("pub use ")) {
+        if find_ident_pos(trimmed, short, 0u64) is .Some(pos) {
+            if !is_comment_before(trimmed, pos, lang) && !is_in_quotes(trimmed, pos) {
+                let alias = parse_alias_after_sym(trimmed, pos, short.len(), short)
+                return (true, trimmed.starts_with("pub use "), alias)
+            }
+        }
+    }
+
+    (false, false, .None)
 }
 
 priv fn is_def_line_for(trimmed: str, sym: str) -> bool {
@@ -458,6 +596,113 @@ priv fn target_is_callable_in_view(view: bsafe.index.MergedIndexView, symbol: st
     false
 }
 
+priv fn record_alias_for_file(mut aliases_by_file: Map<str, Vec<str>>, rel: str, alias: str) {
+    if alias.is_empty() || alias == "*" { return }
+    let list = aliases_by_file.remove(rel) ?? []
+    if !list.contains(alias) { list.push(alias.clone()) }
+    aliases_by_file.insert(rel.clone(), move list)
+}
+
+priv fn collect_import_and_alias_edges(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    target_sym: str,
+    short: str,
+    callable: bool,
+    depth: u64,
+    via: str,
+    lang_filter: str,
+    path_filter: str,
+    mut aliases_by_file: Map<str, Vec<str>>,
+    mut line_cache: Map<str, Vec<str>>,
+    mut seen_edges: Set<str>,
+    mut out: Vec<CallerEdgeInfo>,
+) needs { std.sys.Fs } {
+    // 1. Inspect `bsafe.index` ImportEdge entries matching `short`
+    for imp in view.imports() {
+        if !(imp.target == short || imp.target.ends_with(".$short")) { continue }
+        let rel = imp.file_path.clone()
+        let file_lang = bsafe.index.language_of(rel)
+        if file_lang == .Markdown || file_lang == .Other { continue }
+        let lang_str = index_lang_name(file_lang)
+        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
+        if !matches_path_filter(rel, path_filter) { continue }
+        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
+        let ln = imp.line
+        let raw_line = if ln >= 1u64 && ln <= lines.len() { lines[ln - 1u64].clone() } else { imp.target.clone() }
+        let trimmed = raw_line.trim()
+        // In Python, bare `import pkg.mod` imports a module rather than a symbol inside it.
+        if file_lang == .Python && trimmed.starts_with("import ") { continue }
+        if !imp.alias.is_empty() && imp.alias != "*" && imp.alias != short {
+            record_alias_for_file(mut aliases_by_file, rel, imp.alias)
+        }
+        let caller_name = enclosing_bidx_symbol(view, rel, ln)
+        let is_test = bsafe.index.is_test_path(rel) || to_lower_ascii(caller_name).contains("test_")
+        let ev = if is_reexport_path(rel) || trimmed.starts_with("export ") || trimmed.starts_with("pub use ") {
+            EDGE_REEXPORT
+        } else {
+            EDGE_IMPORT
+        }
+        let key = "$rel:$ln:$caller_name:$short"
+        if seen_edges.insert(key) {
+            out.push(CallerEdgeInfo {
+                caller_symbol: caller_name,
+                callee_symbol: target_sym.clone(),
+                file_path: rel,
+                line: ln,
+                lang: lang_str,
+                depth,
+                via: via.clone(),
+                edge_evidence: ev,
+                is_test,
+                snippet: bsafe.redact.redact(clean_one_line(trimmed, 160u64)),
+            })
+        }
+    }
+
+    // 2. Track calls/references through every recorded local alias (`from ... import sym as alias; alias()`)
+    for rel in aliases_by_file.keys_view() {
+        let alias_list = aliases_by_file.get_view_str(rel) ?? []
+        if alias_list.is_empty() { continue }
+        let file_lang = bsafe.index.language_of(rel)
+        let lang_str = index_lang_name(file_lang)
+        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
+        let file_is_test = bsafe.index.is_test_path(rel)
+        for alias in alias_list {
+            for idx in 0u64..lines.len() {
+                let raw_line = lines[idx]
+                if !raw_line.contains(alias) { continue }
+                let trimmed = raw_line.trim()
+                if is_import_only_line(trimmed) { continue }
+                let (in_ml, _) = is_in_multiline_import_block(lines.view_of(), idx, file_lang)
+                if in_ml { continue }
+                let ln = idx + 1u64
+                let caller_name = enclosing_bidx_symbol(view, rel, ln)
+                let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
+                let in_fin = is_in_finally_block(lines, ln, file_lang)
+                if classify_line_evidence(raw_line, alias, file_lang, caller_name, is_test, callable, in_fin, .None) is .Some(ev) {
+                    let final_ev = if ev == EDGE_STRING_DISPATCH { EDGE_STRING_DISPATCH } else { EDGE_ALIASED_CALL }
+                    let key = "$rel:$ln:$caller_name:$short:$alias"
+                    if !seen_edges.insert(key) { continue }
+                    let alias_via = if via.is_empty() { "alias:$alias" } else { "$via,alias:$alias" }
+                    out.push(CallerEdgeInfo {
+                        caller_symbol: caller_name,
+                        callee_symbol: target_sym.clone(),
+                        file_path: rel.clone(),
+                        line: ln,
+                        lang: lang_str.clone(),
+                        depth,
+                        via: alias_via,
+                        edge_evidence: final_ev,
+                        is_test,
+                        snippet: bsafe.redact.redact(clean_one_line(trimmed, 160u64)),
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn collect_level_callers(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -514,7 +759,9 @@ priv fn collect_level_callers(
     }
 
     // Pass 2: Supplement non-call references (wrapper_as_value, fixture, exception, cleanup, writer, reader, subprocess, string_dispatch)
+    // plus source import / re-export / aliased-import detection.
     if !scan_all_files { return }
+    let aliases_by_file: Map<str, Vec<str>> = Map.new()
     let files = view.files()
     for f in files {
         let rel = f.rel_path.clone()
@@ -535,11 +782,34 @@ priv fn collect_level_callers(
         let file_is_test = f.is_test
         for idx in 0u64..lines.len() {
             let ln = idx + 1u64
-            if indexed_lines.contains("$rel:$ln") { continue }
             let raw_line = lines[idx]
             if !raw_line.contains(short) { continue }
             let caller_name = enclosing_bidx_symbol(view, rel, ln)
             let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
+            let (is_imp, is_reexp, opt_alias) = detect_symbol_import_on_line(raw_line, rel, short, file_lang, lines.view_of(), idx)
+            if is_imp {
+                if opt_alias is .Some(al) {
+                    record_alias_for_file(mut aliases_by_file, rel, al)
+                }
+                let imp_ev = if is_reexp { EDGE_REEXPORT } else { EDGE_IMPORT }
+                let key = "$rel:$ln:$caller_name:$short"
+                if seen_edges.insert(key) {
+                    out.push(CallerEdgeInfo {
+                        caller_symbol: caller_name.clone(),
+                        callee_symbol: target_sym.clone(),
+                        file_path: rel.clone(),
+                        line: ln,
+                        lang: lang_str.clone(),
+                        depth,
+                        via: via.clone(),
+                        edge_evidence: imp_ev,
+                        is_test,
+                        snippet: bsafe.redact.redact(clean_one_line(raw_line.trim(), 160u64)),
+                    })
+                }
+                continue
+            }
+            if indexed_lines.contains("$rel:$ln") { continue }
             let in_fin = is_in_finally_block(lines, ln, file_lang)
             let ev_opt = classify_line_evidence(raw_line, short, file_lang, caller_name, is_test, callable, in_fin, .None)
             if ev_opt is .Some(ev) {
@@ -560,6 +830,22 @@ priv fn collect_level_callers(
             }
         }
     }
+
+    collect_import_and_alias_edges(
+        repo_root,
+        view,
+        target_sym,
+        short,
+        callable,
+        depth,
+        via,
+        lang_filter,
+        path_filter,
+        mut aliases_by_file,
+        mut line_cache,
+        mut seen_edges,
+        mut out,
+    )
 }
 
 priv fn cmp_caller_edge(a: CallerEdgeInfo, b: CallerEdgeInfo) -> std.Ordering {
@@ -598,7 +884,7 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         fail BrainError.Usage("callers: --limit must be between 1 and 500, got ${opts.limit}")
     }
 
-    let loaded = load_bidx_view(opts.repo, opts.db_path)?
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let lang_f = normalize_lang_filter(opts.lang_filter)
     let path_f = opts.path_filter.trim()
     let scope = bsafe.handle.scope_hash([
@@ -698,6 +984,7 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         edge_evidence_counts: evidence_counts,
         tree_fingerprint: tree_fp,
         index_source: loaded.source,
+        stale: loaded.stale,
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
 }
@@ -715,13 +1002,28 @@ priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>,
     false
 }
 
-/// F43: Safe deletion analysis classifying production callers, test-only refs, dynamic dispatch, and export visibility.
-pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+/// F43: Safe deletion analysis classifying production callers, imports/re-exports, aliased calls,
+/// test-only refs, dynamic dispatch, missing symbols (`NOT_FOUND`), and stale snapshots (`STALE_INDEX`).
+pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh: bool) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let sym = raw_symbol.trim().replace("()", "").replace("::", ".")
     if sym.is_empty() { fail BrainError.Usage("can-delete: specify a symbol name, for example: bbrain can-delete legacy_helper") }
 
-    let loaded = load_bidx_view(repo, db_path)?
+    let loaded = load_bidx_view_opts(repo, db_path, no_refresh)?
+    if loaded.stale {
+        let why = if loaded.stale_reason.is_empty() { "snapshot is stale" } else { loaded.stale_reason.clone() }
+        return CanDeleteReport {
+            symbol: sym,
+            verdict: DELETE_STALE,
+            safe_to_delete: false,
+            reason: "refusing to evaluate deletion on stale index ($why); re-run without --no-refresh or run `bbrain index`",
+            is_exported: false,
+            index_source: loaded.source,
+            stale: true,
+            latency_ms: round_ms_f64(std.perf.now_ns() - t0),
+        }
+    }
+
     let short = short_symbol_name(sym)
     let defs: Vec<SymbolDefInfo> = []
     for s in loaded.view.find_symbols(short) {
@@ -749,21 +1051,29 @@ pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteRepo
     let prod: Vec<CallerEdgeInfo> = []
     let test_only: Vec<CallerEdgeInfo> = []
     let dynamic_hits: Vec<CallerEdgeInfo> = []
+    let has_reexport = false
     for e in move all_edges {
         if e.edge_evidence == EDGE_STRING_DISPATCH {
             dynamic_hits.push(move e)
         } else if e.is_test || e.edge_evidence == EDGE_FIXTURE {
             test_only.push(move e)
         } else {
+            if e.edge_evidence == EDGE_REEXPORT { has_reexport = true }
             prod.push(move e)
         }
     }
 
-    let is_exported = check_symbol_exported_in_files(loaded.repo_root, defs, short)
+    let is_exported = has_reexport || check_symbol_exported_in_files(loaded.repo_root, defs, short)
     let export_note = if is_exported { "symbol is public/exported; confirm no external package depends on it" } else { "" }
 
-    let (verdict, reason) = if !prod.is_empty() {
-        (DELETE_HAS_CALLERS, "${prod.len()} production caller(s) reference '$sym'")
+    let (verdict, reason) = if defs.is_empty() {
+        if !prod.is_empty() || !test_only.is_empty() || !dynamic_hits.is_empty() {
+            (DELETE_NOT_FOUND, "symbol '$sym' is not defined in this repository (${prod.len()} production, ${dynamic_hits.len()} dynamic, ${test_only.len()} test ref(s) found)")
+        } else {
+            (DELETE_NOT_FOUND, "symbol '$sym' was not found in this repository; refusing to approve deletion of an unknown symbol")
+        }
+    } else if !prod.is_empty() {
+        (DELETE_HAS_CALLERS, "${prod.len()} production caller/import reference(s) to '$sym'")
     } else if !dynamic_hits.is_empty() {
         (DELETE_DYNAMIC_RISK, "${dynamic_hits.len()} string/dynamic dispatch reference(s) to '$sym' found")
     } else if !test_only.is_empty() {
@@ -787,13 +1097,19 @@ pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteRepo
         test_only_callers: test_only,
         dynamic_dispatch_hits: dynamic_hits,
         index_source: loaded.source,
+        stale: loaded.stale,
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
 }
 
+pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    run_can_delete_opts(repo, db_path, raw_symbol, false)?
+}
+
 pub fn format_callers_text(rep: CallersReport) -> str {
+    let stale_tag = if rep.stale { ", STALE" } else { "" }
     let lines: Vec<str> = [
-        "CALLERS ${rep.symbol} (returned=${rep.returned} of total=${rep.total}, depth=${rep.depth}, ${rep.latency_ms} ms, source=${rep.index_source})",
+        "CALLERS ${rep.symbol} (returned=${rep.returned} of total=${rep.total}, depth=${rep.depth}, ${rep.latency_ms} ms, source=${rep.index_source}$stale_tag)",
     ]
     if rep.callers.is_empty() {
         lines.push("  (no callers found)")
