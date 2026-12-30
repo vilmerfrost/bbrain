@@ -21,6 +21,12 @@ pub struct BriefOptions {
     pub repo_filter: str = "",
     pub fallback_repo: str = "",
     pub exceptions: bool = false,
+    /// Allow cross-language call-graph edges (default false: callers stay in the same language family).
+    pub cross_language: bool = false,
+    /// Read-only snapshot mode (`--no-refresh`).
+    pub no_refresh: bool = false,
+    /// Explicit base Git ref (`--base REF`) for `verify --diff` / `check`.
+    pub base_ref: str = "",
     /// Add nodes and edges for a drawing.
     pub with_graph: bool = false,
     pub now_s: u64 = 0,
@@ -79,8 +85,19 @@ pub struct Brief {
     /// Answer of `bbrain query` for the same target.
     pub query_status: str,
     pub query_summary: str,
+    pub verdict: str = "",
+    pub verdict_evidence: str = "",
+    pub dynamic_dispatch_caveat: str = "",
+    pub lang_family: str = "",
+    pub cross_language: bool = false,
     pub as_of_sha: str,
+    pub head_rev: str = "",
     pub index_age_s: Option<u64> = .None,
+    pub index_age_ms: Option<u64> = .None,
+    pub lock_state: str = "lock_free",
+    pub index_sources: Vec<str> = [],
+    pub omissions: Vec<str> = [],
+    pub omitted: u64 = 0,
     pub stale: bool = false,
     pub symbols: Vec<Place> = [],
     pub files: Vec<str> = [],
@@ -480,17 +497,21 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
     let rep = run_query(QueryOptions {
         db_path: opts.db_path.clone(), query: opts.target.clone(), have_clauses: [], want_clauses: [], repo_filter: opts.repo_filter.clone(),
         max_results: 8, budget_lines: 0, fallback_repo: opts.fallback_repo.clone(), now_s: opts.now_s,
+        no_refresh: opts.no_refresh, base_ref: opts.base_ref.clone(),
     })?
     let b = Brief {
         action: opts.action.clone(), target: opts.target.trim(), tier: TIER_GAP, tier_reason: "", query_status: rep.status.clone(),
-        query_summary: rep.summary.clone(), as_of_sha: rep.as_of_sha.clone(), index_age_s: rep.index_age_s, stale: rep.stale,
+        query_summary: rep.summary.clone(), verdict: rep.verdict.clone(), verdict_evidence: rep.verdict_evidence.clone(),
+        dynamic_dispatch_caveat: rep.dynamic_dispatch_caveat.clone(), cross_language: opts.cross_language,
+        as_of_sha: rep.as_of_sha.clone(), head_rev: rep.head_rev.clone(), index_age_s: rep.index_age_s,
+        index_age_ms: rep.index_age_ms, lock_state: rep.lock_state.clone(), index_sources: rep.index_sources.clone(), stale: rep.stale,
     }
     let made = try {
         let db = open_db_ro(opts.db_path)?
         defer db.close()
         let roots = repo_roots(mut db, opts.repo_filter)?
         let hit_repo = for list in [rep.already_built.clone(), rep.related.clone()] { if !list.is_empty() { break list[0].repo.clone() } } else { "" }
-        let g = load_graph(mut db, roots, hit_repo)?
+        let g = load_graph(mut db, roots, hit_repo, opts.cross_language)?
         let anchors = pick_targets(mut db, g, rep, opts, mut b)?
         let repo = if anchors.is_empty() { hit_repo } else { g.syms[anchors[0]].repo.clone() }
         let paths: Vec<str> = []
@@ -501,10 +522,29 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         (g, anchors, repo, root)
     }
     let (g, anchors, repo, root) = match move made { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }
+    if !anchors.is_empty() { b.lang_family = g.syms[anchors[0]].lang.clone() }
     let up = walk_graph(g, anchors, true, WALK_DEPTH, WALK_LIMIT)
     let down = walk_graph(g, anchors, false, if opts.action == "trace" { WALK_DEPTH } else { 1 }, WALK_LIMIT)
     for a in anchors { b.symbols.push(place_of(g, a, g.syms[a].sig)) }
     fill_paths(mut b, g, up, down)
+    if b.callers_total > b.callers.len() {
+        let d = b.callers_total - b.callers.len()
+        b.omitted = b.omitted + d
+        b.omissions.push("$d callers omitted (cap=$BRIEF_LIST)")
+    }
+    if b.callees_total > b.callees.len() {
+        let d = b.callees_total - b.callees.len()
+        b.omitted = b.omitted + d
+        b.omissions.push("$d callees omitted (cap=$BRIEF_LIST)")
+    }
+    if b.tests_total > b.tests.len() {
+        let d = b.tests_total - b.tests.len()
+        b.omitted = b.omitted + d
+        b.omissions.push("$d tests omitted (cap=$BRIEF_LIST)")
+    }
+    if !b.dynamic_dispatch_caveat.is_empty() {
+        b.missing.push(b.dynamic_dispatch_caveat.clone())
+    }
     let scope = anchors.clone()
     if opts.exceptions || opts.action == "investigate" { for r in down { scope.push(r.sym) } }
     push_failures(mut b, g, scope)
@@ -550,17 +590,36 @@ pub struct WorkDiff {
     pub problem: str = "",
 }
 
-/// The change since the branch left its main branch, committed or not, and the files Git does not know yet.
-pub fn read_work_diff(root: str) -> WorkDiff needs { std.sys.Process } {
+/// The change since `base_ref` (or the branch's merge-base with its default main branch when `base_ref` is empty),
+/// committed or not, and the files Git does not know yet.
+pub fn read_work_diff(root: str, base_ref: str = "") -> WorkDiff needs { std.sys.Process } {
     if root.is_empty() { return WorkDiff { problem: "no checkout to compare" } }
     let head = (git_text(["git", "-C", root.clone(), "rev-parse", "HEAD"]) ?? "").trim()
     if head.is_empty() { return WorkDiff { problem: "Git cannot read this checkout" } }
-    let base = head.clone()
-    for main in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
-        let common = (git_text(["git", "-C", root.clone(), "merge-base", "HEAD", main.clone()]) ?? "").trim()
-        if !common.is_empty() { base = common; break }
+    let explicit = base_ref.trim()
+    let base = ""
+    let base_label = ""
+    if !explicit.is_empty() {
+        let common = (git_text(["git", "-C", root.clone(), "merge-base", "HEAD", explicit.clone()]) ?? "").trim()
+        if !common.is_empty() {
+            base = common
+        } else {
+            let direct = (git_text(["git", "-C", root.clone(), "rev-parse", "--verify", "$explicit^{commit}"]) ?? "").trim()
+            if direct.is_empty() {
+                return WorkDiff { base: explicit, problem: "base ref '$explicit' not found" }
+            }
+            base = direct
+        }
+        base_label = "$explicit (${truncate_utf8(base, 12)})"
+    } else {
+        base = head.clone()
+        for main in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+            let common = (git_text(["git", "-C", root.clone(), "merge-base", "HEAD", main.clone()]) ?? "").trim()
+            if !common.is_empty() { base = common; break }
+        }
+        base_label = truncate_utf8(base, 12)
     }
-    let out = WorkDiff { base: truncate_utf8(base, 12) }
+    let out = WorkDiff { base: base_label }
     match git_text(["git", "-C", root.clone(), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", base, "--"]) {
         .Some(t) => { out.text = t },
         .None => { out.problem = "git diff failed" },

@@ -10,31 +10,43 @@ bbrain tells a coding agent what is already built, what is live (vs. reverted, r
 Inside a Git or Blood repository no setup or flag is needed:
 
 ```sh
-bbrain query "http retry with backoff"       # auto-indexes on first query, then answers
-bbrain dupes "Add HTTP retry with backoff"   # is there a todo or commit for this?
-bbrain investigate "retry backoff"           # one brief: code, callers, failures, tests, docs, gaps
-bbrain web                                   # the same as a page on 127.0.0.1
-bbrain status                                # read-only index summary, staleness & counts
-bbrain index                                 # optional explicit refresh after changes
+bbrain query "http retry with backoff"                 # auto-indexes on first query, lock-free warm reads
+bbrain query --no-refresh "http retry with backoff"    # instant read-only snapshot (<50 ms)
+bbrain dupes "Add HTTP retry with backoff"             # proof-backed verdict (not blind ALREADY_BUILT)
+bbrain investigate "retry backoff"                     # one brief: code, language-scoped callers, failures, tests, docs, gaps
+bbrain trace parse_header --exceptions                 # language-scoped call tree (add --cross-language to cross languages)
+bbrain verify T42 --diff --base main                   # explicit --base REF (alias: `bbrain check`)
+bbrain web                                             # the same as a page on 127.0.0.1
+bbrain status                                          # read-only index summary, provenance, staleness & counts
+bbrain index --todos-dir ~/path/to/todo-docs           # optional external Markdown cards (YAML frontmatter)
 ```
 
-The default index lives at `~/.cache/bbrain/REPO-HASH.db`. Linked worktrees share that file. It follows the last checkout indexed. Switching trees can rebuild the index. Use an explicit `--db` to retain multiple checkouts together.
+The default index lives at `~/.cache/bbrain/REPO-HASH.db`. Linked worktrees share that committed index plus an immutable content-addressed blob cache (`REPO-HASH.db.blobs.db`) and keep uncommitted edits/untracked files isolated in per-worktree overlays (`REPO-HASH.db.wt-HASH.overlay.db`). Parallel linked worktrees on the same commit update only their own overlays without locking or rebuilding the shared index. Use an explicit `--db` to retain multiple checkouts together.
 
-On the first `query` or `dupes`, bbrain builds a missing or incomplete index and reports `auto_indexed` and `auto_index_ms`. Use `--no-auto-index` to get exit 2 and a build command instead. Readers see a complete database during rebuilds. Writers coordinate through a sibling lock file. Leave it in place.
+On the first `query` or `dupes`, bbrain builds a missing or incomplete index and reports `auto_indexed` and `auto_index_ms` (`lock_state: "refreshed"`). Pass `--no-refresh` for a guaranteed instant read-only snapshot (`lock_state: "snapshot"`, reporting `head_rev`, `index_age_ms`, `dirty_files_present`, `index_sources`, and `omissions`), or `--no-auto-index` to get exit 2 and a build command instead. Readers retry transient contention with jittered sleeps and never block on concurrent WAL writers.
 
-Git scans include tracked files and non-ignored untracked files. Other directories use the filesystem walk. `watch` follows code, configuration, Markdown and extensionless scripts with a supported shebang. It reuses its write connection until the index file changes.
-
-The CLI compares the stored Git heads with the indexed checkouts. `--repo-filter` scopes the check. A linked checkout can also report a different HEAD. Look for `[STALE: run bbrain index]` in text or `"stale":true` in JSON. Uncommitted edits do not move HEAD. Run `index` or use `watch` to include them.
-
-**Upgrading to 1.7.0** The next `index` or `watch` moves an older index to schema 6 in place. Read-only commands still answer from a schema 5 file. A name or a ticket alone no longer returns `ALREADY_BUILT` (see [What each status proves](#what-each-status-proves)): update scripts that wait for that word. From a version before 1.6.5, also run `bbrain index --full` with all your sources, because older files may retain unredacted text.
+**Upgrading to 1.8.0** Lock-free warm reads with shared immutable blob caches and per-worktree overlays work in place on schema 6 indexes. JSON answers now include proof-backed verdicts (`verdict`, `verdict_evidence`, `dynamic_dispatch_caveat`) and provenance (`index_sources`, `omissions`, `omitted`, `head_rev`, `index_age_ms`, `lock_state`, `dirty_files_present`, `coverage`). `trace` / `impact` / `investigate` scope callers to the symbol's language family by default (pass `--cross-language` to opt in). External `--todos-dir` cards support YAML frontmatter (`id`, `title`, `status`, `tags`, `supersedes`) and preserve `open`, `doing`, `done`, `superseded`, `dropped`, and `missing` statuses.
 
 ### MCP
 
-Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale. Explicit database paths stay under your control. All three tools support `repo_filter` and suggest a known name for a typo. Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
+Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale unless `"no_refresh": true` is passed. Explicit database paths stay under your control. All three tools support `repo_filter` (suggesting a known name on typo), `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
 
-`bbrain_query` accepts a question in `query`, existing capabilities in `have`, or requests in `want`. For example, `{"want":["retry with backoff"],"format":"text"}` works on its own. `bbrain_dupes` requires `title`. `bbrain_investigate` takes a `target` and an `action`: `investigate`, `impact`, `trace` (with `exceptions`) or `verify` (with `diff`).
+`bbrain_query` accepts `query`, `have`, `want`, `todos_dirs`, `no_refresh`, `base`, and `max_results`. `bbrain_dupes` requires `title` and accepts `exclude`, `todos_dirs`, `no_refresh`, `base`, and `max_results`. `bbrain_investigate` takes `target` and `action` (`investigate`, `impact`, `trace` with `exceptions`, or `verify` with `diff`/`base`), plus optional `cross_language` (default `false`) and `no_refresh`.
 
-### What each status proves
+### Proof-backed verdicts & dynamic-dispatch caveat
+
+Every `query`, `dupes`, and `investigate`/`verify` JSON response includes a proof-backed `verdict`, `verdict_evidence`, and `dynamic_dispatch_caveat` alongside the legacy status summary:
+
+| Verdict | Proof required |
+|---|---|
+| `VERIFIED_PRESENT` | Concrete non-test implementation symbol **and** reaching test evidence, with zero contradictions and no dynamic-dispatch-only uncertainty |
+| `PARTIAL_OR_UNPROVEN` | Symbol, commit, doc, or todo match found without reaching test evidence, or when dynamic dispatch / reflection uncertainty (`getattr`, `importlib`, `eval`, `Reflect`, registry tables, etc.) is detected |
+| `CONTRADICTORY` | Conflicting records/todos (e.g., open vs. done, or superseded/reverted/excluded/flag-OFF conflicting with live code or active veto) |
+| `NOT_FOUND` | No matching implementation symbol, todo, spec, or commit |
+
+When dynamic dispatch or reflection is detected in matched code, `dynamic_dispatch_caveat` names the mechanism and `file:line`, and `bbrain` never claims `VERIFIED_PRESENT`.
+
+### What each query status proves
 
 | Status | What bbrain found |
 |---|---|
@@ -123,6 +135,7 @@ bbrain query --db brain.db "retry queue" --repo-filter service --json
 
 ```toml
 jsonl = ["notes.jsonl"]
+todos_dirs = ["~/notes/todo-docs"]
 [[repos]]
 path = "packages/api"
 name = "service"
@@ -130,7 +143,7 @@ name = "service"
 path = "packages/worker"
 ```
 
-JSON accepts the same fields, for example `{"repos":[{"path":"packages/api","name":"service"},{"path":"packages/worker"}],"jsonl":["notes.jsonl"]}`. Relative paths start at the config directory. Leading `~/` uses the current home directory. The TOML reader accepts one assignment per line, double-quoted paths and a single-line JSONL array. A repo name defaults to its directory name.
+JSON accepts the same fields, for example `{"repos":[{"path":"packages/api","name":"service"},{"path":"packages/worker"}],"todos_dirs":["~/notes/todo-docs"],"jsonl":["notes.jsonl"]}`. Relative paths start at the config directory. Leading `~/` uses the current home directory. The TOML reader accepts one assignment per line, double-quoted paths and single-line arrays for `jsonl` and `todos_dirs`. A repo name defaults to its directory name.
 
 A clean, attached Git checkout records its source SHA separately from the commit cursor in the database. A repeat index skips the walk at the same SHA. A fast-forward refresh reads the changed paths and new commits and retires deleted symbols. Dirty, detached and rewritten trees fall back to a walk. Use `--full` to reparse all sources and rebuild history for the selected repos. With a nonzero `--max-commits`, a changed history window is rebuilt. Index JSON reports `incremental` and `files_reindexed` for source files. JSONL inputs are upserted separately.
 
@@ -193,7 +206,7 @@ Exit `0` is an answer, also when the answer is `GAP`. Exit `1` means that the ou
 
 ## Local telemetry
 
-`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

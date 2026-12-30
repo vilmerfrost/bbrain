@@ -195,12 +195,13 @@ pub fn kind_code_to_name(code: i64) -> str {
 
 pub const SCHEMA_VERSION: str = "6"
 
-const BUSY_ATTEMPTS: u64 = 40
+const BUSY_ATTEMPTS: u64 = 80
 
-/// Wait before attempt `attempt + 1` on a busy database: 1 to 40 ms and up to half of that again, so that
+/// Wait before attempt `attempt + 1` on a busy database: 1 to 80 ms and up to half of that again, so that
 /// processes that collided once do not wake together. The sleep gives the CPU to the writer it waits for.
 fn busy_backoff_ns(attempt: u64, seed: u64) -> u64 {
-    let base = attempt * 1_000_000
+    let capped = if attempt > 40u64 { 40u64 } else { attempt }
+    let base = capped * 1_000_000
     base + std.hash.fnv1a(std.bytes.of_str("$seed:$attempt").view_of()) % (base / 2 + 1)
 }
 
@@ -212,10 +213,18 @@ pub fn open_db_ro(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.
     for attempt in 1u64..(BUSY_ATTEMPTS + 1) {
         match try bsqlite.Database.open(path) {
             .Ok(db) => {
-                db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+                db.set_busy_timeout(std.time.Duration { ns: 10_000_000_000 })
                 return db
             }
             .Err(bsqlite.Error.Busy) => sleep_while_busy(attempt),
+            .Err(bsqlite.Error.Io) => {
+                // Retry transient I/O errors during concurrent atomic DB replacement when file still exists.
+                if attempt <= 20u64 && (std.sys.Fs.exists(path) ?? false) {
+                    sleep_while_busy(attempt)
+                } else {
+                    fail bsqlite.Error.Busy
+                }
+            }
             .Err(e) => fail e,
         }
     }
@@ -234,7 +243,7 @@ pub fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.
     for attempt in 1u64..(BUSY_ATTEMPTS + 1) {
         match try bsqlite.Database.open_rw(path) {
             .Ok(db) => {
-                db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+                db.set_busy_timeout(std.time.Duration { ns: 10_000_000_000 })
                 return db
             }
             .Err(bsqlite.Error.Busy) => sleep_while_busy(attempt),
@@ -1166,6 +1175,9 @@ pub fn is_code_file(name: str) -> bool {
         || name.ends_with(".tsx")
         || name.ends_with(".js")
         || name.ends_with(".jsx")
+        || name.ends_with(".mjs")
+        || name.ends_with(".cjs")
+        || name.ends_with(".vue")
         || name.ends_with(".c")
         || name.ends_with(".h")
         || name.ends_with(".cc")
@@ -3125,6 +3137,37 @@ pub fn parse_todo_markdown(src: SourceFile, text: str, default_status: str) -> V
     out
 }
 
+fn unquote_yaml_val(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1u64..(t.len() - 1u64)].trim()
+    }
+    t
+}
+
+fn normalize_card_status(raw: str) -> str {
+    let low = to_lower_ascii(unquote_yaml_val(raw))
+    if low.is_empty() { return "" }
+    if low.contains("superseded") || low.contains("replaced") { return "superseded" }
+    if low == "missing" || low.contains("not found") || low.contains("unbuilt") { return "missing" }
+    if low.contains("done") || low.contains("shipped") || low.contains("merged") || low.contains("completed") || low == "closed" { return "done" }
+    if low.contains("doing") || low.contains("in progress") || low.contains("in_progress") || low.contains("in-progress") || low.contains("in flight") || low.contains("in_flight") || low == "active" { return "doing" }
+    if low.contains("dropped") || low.contains("rejected") || low.contains("vetoed") || low.contains("cancelled") || low.contains("canceled") || low.contains("wontfix") { return "dropped" }
+    if low.contains("open") || low == "todo" || low == "backlog" || low == "pending" { return "open" }
+    ""
+}
+
+fn parse_yaml_tags_val(raw: str, mut tags: Vec<str>) {
+    let t = raw.trim()
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+        t = t[1u64..(t.len() - 1u64)].trim()
+    }
+    for part in t.split(",") {
+        let item = unquote_yaml_val(part)
+        if !item.is_empty() && !tags.contains(item) { tags.push(move item) }
+    }
+}
+
 pub fn parse_spec_markdown(
     src: SourceFile,
     text: str,
@@ -3137,12 +3180,57 @@ pub fn parse_spec_markdown(
     let stem = strip_extension(base)
     let lines = text.lines()
 
+    let fm_id = ""
     let title = ""
-    let detected_status = folder_status.clone()
+    let detected_status = normalize_card_status(folder_status)
+    let tags: Vec<str> = []
+    let supersedes: Vec<str> = []
     let headings = std.bytes.Bytes.new()
     let body = std.bytes.Bytes.new()
 
-    for idx in 0u64..lines.len() {
+    // Parse optional YAML frontmatter (`---` ... `---`) at the start of external todo/spec cards.
+    let body_start: u64 = 0u64
+    if !lines.is_empty() && lines[0u64].trim() == "---" {
+        let in_tags_list = false
+        let in_sup_list = false
+        for idx in 1u64..lines.len() {
+            let trimmed = lines[idx].trim()
+            if trimmed == "---" || trimmed == "..." {
+                body_start = idx + 1u64
+                break
+            }
+            if idx > 60u64 { break }
+            if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+            if trimmed.starts_with("- ") {
+                let item = unquote_yaml_val(trimmed[2u64..trimmed.len()].trim())
+                if in_tags_list && !item.is_empty() && !tags.contains(item) { tags.push(move item) }
+                else if in_sup_list && !item.is_empty() && !supersedes.contains(item) { supersedes.push(move item) }
+                continue
+            }
+            in_tags_list = false
+            in_sup_list = false
+            if (try trimmed.find(":")) is .Ok(col) {
+                let key = to_lower_ascii(trimmed[0u64..col].trim())
+                let val = trimmed[(col + 1u64)..trimmed.len()].trim()
+                if key == "id" || key == "card_id" || key == "ticket" {
+                    let v = unquote_yaml_val(val)
+                    if !v.is_empty() { fm_id = move v }
+                } else if key == "title" {
+                    let v = unquote_yaml_val(val)
+                    if !v.is_empty() { title = clean_one_line(v, 160u64) }
+                } else if key == "status" || key == "state" {
+                    let st = normalize_card_status(val)
+                    if !st.is_empty() && detected_status.is_empty() { detected_status = move st }
+                } else if key == "tags" || key == "labels" {
+                    if val.is_empty() { in_tags_list = true } else { parse_yaml_tags_val(val, mut tags) }
+                } else if key == "supersedes" || key == "replaces" {
+                    if val.is_empty() { in_sup_list = true } else { parse_yaml_tags_val(val, mut supersedes) }
+                }
+            }
+        }
+    }
+
+    for idx in body_start..lines.len() {
         let trimmed = lines[idx].trim()
         if trimmed.is_empty() { continue }
         if title.is_empty() && trimmed.starts_with("# ") {
@@ -3154,17 +3242,28 @@ pub fn parse_spec_markdown(
                 headings.push_str(" ")
             }
         }
-        if idx < 25u64 && detected_status.is_empty() {
+        if idx < body_start + 30u64 {
             let low = to_lower_ascii(trimmed)
-            if low.starts_with("status:") || low.starts_with("**status:**") || low.starts_with("- status:") {
-                if low.contains("done") || low.contains("shipped") || low.contains("merged") || low.contains("completed") {
-                    detected_status = "done"
-                } else if low.contains("doing") || low.contains("in progress") || low.contains("in flight") {
-                    detected_status = "doing"
-                } else if low.contains("dropped") || low.contains("rejected") || low.contains("vetoed") {
-                    detected_status = "dropped"
-                } else if low.contains("open") {
-                    detected_status = "open"
+            if detected_status.is_empty() && (low.starts_with("status:") || low.starts_with("**status:**") || low.starts_with("- status:")) {
+                let col = trimmed.find(":") ?? 0u64
+                let tail = if col + 1u64 < trimmed.len() { trimmed[(col + 1u64)..trimmed.len()].clone().replace("*", "") } else { trimmed.clone() }
+                let st = normalize_card_status(tail)
+                if !st.is_empty() { detected_status = move st }
+            } else if fm_id.is_empty() && (low.starts_with("id:") || low.starts_with("**id:**")) {
+                let col = trimmed.find(":") ?? 0u64
+                if col + 1u64 < trimmed.len() {
+                    let v = unquote_yaml_val(trimmed[(col + 1u64)..trimmed.len()].clone().replace("*", ""))
+                    if !v.is_empty() { fm_id = move v }
+                }
+            } else if low.starts_with("tags:") || low.starts_with("**tags:**") || low.starts_with("- tags:") {
+                let col = trimmed.find(":") ?? 0u64
+                if col + 1u64 < trimmed.len() {
+                    parse_yaml_tags_val(trimmed[(col + 1u64)..trimmed.len()].clone().replace("*", ""), mut tags)
+                }
+            } else if low.starts_with("supersedes:") || low.starts_with("**supersedes:**") || low.starts_with("- supersedes:") {
+                let col = trimmed.find(":") ?? 0u64
+                if col + 1u64 < trimmed.len() {
+                    parse_yaml_tags_val(trimmed[(col + 1u64)..trimmed.len()].clone().replace("*", ""), mut supersedes)
                 }
             }
         }
@@ -3179,7 +3278,9 @@ pub fn parse_spec_markdown(
     }
     let file_tids = extract_todo_ids(stem)
     let title_tids = extract_todo_ids(title)
-    let ref_id = if !file_tids.is_empty() {
+    let ref_id = if !fm_id.is_empty() {
+        fm_id.clone()
+    } else if !file_tids.is_empty() {
         file_tids[0u64].clone()
     } else if !title_tids.is_empty() {
         title_tids[0u64].clone()
@@ -3187,20 +3288,29 @@ pub fn parse_spec_markdown(
         stem.clone()
     }
 
-    let (kind_name, kind_code, status_norm) = if !folder_status.is_empty() {
-        map_status_kind(folder_status)
-    } else if detected_status == "done" {
-        ("todo_done", KIND_TODO_DONE, "done")
-    } else if detected_status == "dropped" {
-        ("todo_dropped", KIND_TODO_DROPPED, "dropped")
-    } else {
-        let st = if detected_status.is_empty() { "spec" } else { detected_status }
-        ("spec", KIND_SPEC, st)
+    let (kind_name, kind_code, status_norm) = match detected_status {
+        "open" => ("todo_open", KIND_TODO_OPEN, "open"),
+        "doing" => ("todo_doing", KIND_TODO_DOING, "doing"),
+        "done" => ("todo_done", KIND_TODO_DONE, "done"),
+        "superseded" => ("todo_dropped", KIND_TODO_DROPPED, "superseded"),
+        "dropped" => ("todo_dropped", KIND_TODO_DROPPED, "dropped"),
+        "missing" => ("spec", KIND_SPEC, "missing"),
+        _ => ("spec", KIND_SPEC, "spec"),
     }
 
     let body_str = body.to_str() ?? ""
+    if !tags.is_empty() {
+        body_str.push(" tags: ${std.text.join(tags, " ")}")
+    }
+    if !supersedes.is_empty() {
+        body_str.push(" supersedes ${std.text.join(supersedes, ", ")}")
+    }
     let headings_str = headings.to_str() ?? ""
     let summary = clean_one_line(body_str, 400u64)
+    let extra_parts: Vec<str> = []
+    if !tags.is_empty() { extra_parts.push("tags:${std.text.join(tags, ",")}") }
+    if !supersedes.is_empty() { extra_parts.push("supersedes:${std.text.join(supersedes, ",")}") }
+    let extra = std.text.join(extra_parts, "|")
 
     [PendingItem {
         kind: kind_name,
@@ -3214,8 +3324,8 @@ pub fn parse_spec_markdown(
         line: 1,
         status: status_norm,
         source_path: source_path.clone(),
-        extra: "",
-        title_text: "$title $headings_str",
+        extra,
+        title_text: "$title $headings_str ${std.text.join(tags, " ")}",
         ref_text: "$ref_id $stem",
         body_text: body_str,
     }]
@@ -3495,6 +3605,69 @@ fn is_spec_filename(name: str) -> bool {
     false
 }
 
+fn discover_todo_dir_rec(dir: str, rel_prefix: str, inherited_status: str, depth: u64, mut out: Vec<DiscoveredTodoFile>) needs { std.sys.Fs } {
+    if depth >= 4u64 || is_secret_fenced_path(dir) { return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let status_subdirs: Vec<str> = ["open", "doing", "done", "dropped", "superseded", "todo-docs", "specs", "docs", "cards"]
+    for e in move entries {
+        if e.name.starts_with(".") || is_skipped_dir(e.name) { continue }
+        let full = std.path.join(dir, e.name)
+        if is_secret_fenced_path(full) { continue }
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { std.path.join(rel_prefix, e.name) }
+        match e.kind {
+            .File => {
+                if is_todo_list_filename(e.name) {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: move rel,
+                        mode: "todo_md",
+                        default_status: if inherited_status.is_empty() { default_status_for_filename(e.name) } else { inherited_status.clone() },
+                    })
+                } else if e.name.ends_with(".tsv") {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: move rel,
+                        mode: "tsv",
+                        default_status: inherited_status.clone(),
+                    })
+                } else if e.name.ends_with(".json") && to_lower_ascii(e.name).contains("todo") {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: move rel,
+                        mode: "json",
+                        default_status: inherited_status.clone(),
+                    })
+                } else if e.name.ends_with(".md") {
+                    out.push(DiscoveredTodoFile {
+                        full_path: move full,
+                        rel_path: move rel,
+                        mode: "spec_md",
+                        default_status: inherited_status.clone(),
+                    })
+                }
+            }
+            .Dir => {
+                let low = to_lower_ascii(e.name)
+                if status_subdirs.contains(low) || depth >= 1u64 {
+                    let folder_st = match low {
+                        "open" => "open",
+                        "doing" => "doing",
+                        "done" => "done",
+                        "dropped" => "dropped",
+                        "superseded" => "superseded",
+                        _ => inherited_status,
+                    }
+                    discover_todo_dir_rec(full, rel, folder_st, depth + 1u64, mut out)
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.sys.Fs } {
     if is_secret_fenced_path(root) {
         return
@@ -3525,82 +3698,7 @@ fn discover_todo_files(root: str, mut out: Vec<DiscoveredTodoFile>) needs { std.
         })
         return
     }
-
-    let entries = match try std.sys.Fs.list(root) {
-        .Ok(v) => v,
-        .Err(_) => return,
-    }
-    let root_base = to_lower_ascii(path_basename(root))
-    let is_spec_dir = root_base == "todo-docs" || root_base == "specs"
-    let status_subdirs: Vec<str> = ["open", "doing", "done", "dropped", "todo-docs", "specs"]
-
-    for e in move entries {
-        if e.name.starts_with(".") { continue }
-        let full = std.path.join(root, e.name)
-        if is_secret_fenced_path(full) { continue }
-        match e.kind {
-            .File => {
-                if is_todo_list_filename(e.name) {
-                    out.push(DiscoveredTodoFile {
-                        full_path: move full,
-                        rel_path: e.name.clone(),
-                        mode: "todo_md",
-                        default_status: default_status_for_filename(e.name),
-                    })
-                } else if e.name.ends_with(".tsv") {
-                    out.push(DiscoveredTodoFile {
-                        full_path: move full,
-                        rel_path: e.name.clone(),
-                        mode: "tsv",
-                        default_status: "",
-                    })
-                } else if e.name.ends_with(".json") && to_lower_ascii(e.name).contains("todo") {
-                    out.push(DiscoveredTodoFile {
-                        full_path: move full,
-                        rel_path: e.name.clone(),
-                        mode: "json",
-                        default_status: "",
-                    })
-                } else if e.name.ends_with(".md") && (is_spec_dir || is_spec_filename(e.name)) {
-                    out.push(DiscoveredTodoFile {
-                        full_path: move full,
-                        rel_path: e.name.clone(),
-                        mode: "spec_md",
-                        default_status: "",
-                    })
-                }
-            }
-            .Dir => {
-                let low = to_lower_ascii(e.name)
-                if status_subdirs.contains(low) {
-                    let sub_entries = match try std.sys.Fs.list(full) {
-                        .Ok(sv) => sv,
-                        .Err(_) => [],
-                    }
-                    let folder_st = match low {
-                        "open" => "open",
-                        "doing" => "doing",
-                        "done" => "done",
-                        "dropped" => "dropped",
-                        _ => "",
-                    }
-                    for se in move sub_entries {
-                        if se.kind is .File && se.name.ends_with(".md") && !se.name.starts_with(".") {
-                            let sfull = std.path.join(full, se.name)
-                            let srel = std.path.join(e.name, se.name)
-                            out.push(DiscoveredTodoFile {
-                                full_path: move sfull,
-                                rel_path: move srel,
-                                mode: "spec_md",
-                                default_status: folder_st.clone(),
-                            })
-                        }
-                    }
-                }
-            }
-            _ => (),
-        }
-    }
+    discover_todo_dir_rec(root, "", "", 0u64, mut out)
 }
 
 fn discover_decision_files_bounded(root: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -4523,7 +4621,7 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
                 let todo_sigs: Vec<PendingSignal> = []
                 for it in parsed {
                     let sf_sig = SourceFile { repo_name: repo_name.clone(), rel_path: df.rel_path.clone(), source_path: df.full_path.clone() }
-                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary}")
+                    let sgs = extract_text_supersede_signals(sf_sig, it.line, it.ref_id, "${it.title} ${it.summary} ${it.body_text}")
                     for sg in move sgs {
                         todo_sigs.push(move sg)
                     }
@@ -5115,6 +5213,10 @@ fn db_roots_covered_by_opts(opts: IndexOptions, obsolete: Vec<str>) -> bool need
 /// Serialize planning and publication across index and watch, including across renames.
 pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     if opts.db_path.is_empty() || opts.db_path == ":memory:" { return run_index_inner(opts, [])? }
+    let t_fast = std.perf.now_ns()
+    if try_worktree_overlay_fast_index(opts, t_fast) is .Some(ov_stats) {
+        return ov_stats
+    }
     let lock = writer_lock(opts.db_path)?
     defer std.sys.Fs.Lock.release(move lock)
     sweep_builds(opts.db_path)
@@ -5143,6 +5245,7 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
         let tmp_db = "${opts.db_path}.tmp.${t0}"
         let tmp_opts = IndexOptions {
             db_path: tmp_db.clone(),
+            shared_default: opts.shared_default,
             repos: opts.repos.clone(),
             full: false,
             repo_names: opts.repo_names.clone(),
@@ -5172,6 +5275,16 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
             let tdb = match try open_db_rw(tmp_db) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
             defer tdb.close()
             if (try tdb.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(e) { fail BrainError.Db(e) }
+        }
+        // Drain any old WAL frames cleanly before swapping the new checkpointed inode into place.
+        if complete && (std.sys.Fs.exists("${opts.db_path}-wal") ?? false) {
+            if (try open_db_rw(opts.db_path)) is .Ok(old_db) {
+                match try old_db.exec("PRAGMA wal_checkpoint(TRUNCATE)") {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                old_db.close()
+            }
         }
         remove_db_sidecars_quiet(tmp_db)
         remove_db_sidecars_quiet(opts.db_path)
@@ -5232,6 +5345,9 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
     let pending_items_cnt: u64 = 0u64
     let chunks_flushed: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
+    let blob_cache = open_blob_cache(if opts.shared_default { opts.db_path.clone() } else { "" })
+    let blob_ro: Option<bsqlite.Database> = .None
+    let pending_overlays: Vec<(str, str, WorktreeStatus)> = []
     for old in obsolete {
         active_roots.insert("repo:$old")
         active_roots.insert("git:$old")
@@ -5243,6 +5359,11 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         let root_key = "repo:$repo"
         let repo_name = opts.repo_names.get(repo) ?? path_basename(repo)
         let plan = if opts.git_only { Refresh {} } else { plans.remove(repo) ?? plan_refresh(repo, opts.db_path, repo_name, meta_map, opts.full) }
+        let (wt_st, dirty_set, untracked_set) = shared_worktree_dirty_plan(opts, repo)
+        let use_overlay = opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() && (!dirty_set.is_empty() || !untracked_set.is_empty())
+        if opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() {
+            pending_overlays.push((repo.clone(), repo_name.clone(), wt_st))
+        }
         let force = opts.full || plan.renamed
         if !opts.git_only {
             let code_files: Vec<str> = []
@@ -5264,9 +5385,13 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
             }
             let profile_files_snapshot: Vec<str> = []
             for fp in code_files {
+                let rel_p = rel_path_of(repo, fp)
+                if use_overlay && untracked_set.contains(rel_p) { continue }
                 profile_files_snapshot.push(fp.clone())
             }
             for fp in move code_files {
+                let rel = rel_path_of(repo, fp)
+                if use_overlay && untracked_set.contains(rel) { continue }
                 files_scanned = files_scanned + 1u64
                 let st = match try std.sys.Fs.stat(fp) {
                     .Ok(s) => s,
@@ -5275,17 +5400,28 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                 let mtime_ns = st.modified.ns
                 let size = st.len.to_i64()
                 if existing_sources.get_view(fp) is .Some(prev) {
-                    if !force && !plan.incremental && prev.mtime_ns == mtime_ns && prev.size == size {
+                    if !force && !plan.incremental && !use_overlay && prev.mtime_ns == mtime_ns && prev.size == size {
                         seen_paths.insert(fp.clone())
                         files_skipped = files_skipped + 1u64
                         continue
                     }
                 }
-                if read_text_bounded(fp, 1_048_576u64) is .Some(txt) {
+                let txt_opt: Option<str> = if use_overlay && dirty_set.contains(rel) {
+                    read_committed_file_text(repo, rel)
+                } else {
+                    read_text_bounded(fp, 1_048_576u64)
+                }
+                if txt_opt is .Some(txt) {
                     seen_paths.insert(fp.clone())
-                    let rel = rel_path_of(repo, fp)
-                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel, source_path: fp.clone() }
-                    let (syms, flag_sigs) = parse_repo_file_items(sf, txt)
+                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
+                    let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
+                        .Some(cached) => cached,
+                        .None => {
+                            let parsed = parse_repo_file_items(sf, txt)
+                            blob_cache_stage(mut blob_cache, rel, txt, parsed.0, parsed.1)
+                            parsed
+                        }
+                    }
                     pending_items_cnt = pending_items_cnt + syms.len()
                     updates.push(FileUpdate {
                         source_path: fp,
@@ -5303,6 +5439,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                         mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
                         mut items_added, mut chunks_flushed, mut delta,
                     )) is .Err(e) {
+                        close_db_opt(move blob_ro)
                         close_db_opt(move db_opt)
                         fail e
                     }
@@ -5336,6 +5473,12 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         seen_paths.insert(git_source_key.clone())
         let head_sha = if !plan.head.is_empty() { plan.head.clone() } else {
             match history_head(repo) { .Some(h) => h, .None => continue }
+        }
+        if !opts.git_only && !head_sha.is_empty() {
+            let (_, common_key) = resolve_repo_identity(repo)
+            if (meta_map.get_view("committed_head:$common_key") ?? "") != head_sha {
+                meta_updates.push(("committed_head:$common_key", head_sha.clone()))
+            }
         }
         let meta_head_key = "git_head:$repo"
         let meta_max_key = "git_max:$repo"
@@ -5435,6 +5578,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                             mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
                             mut items_added, mut chunks_flushed, mut delta,
                         )) is .Err(e) {
+                            close_db_opt(move blob_ro)
                             close_db_opt(move db_opt)
                             fail e
                         }
@@ -5468,6 +5612,8 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
             }
         }
     }
+    close_db_opt(move blob_ro)
+    blob_cache_flush(mut blob_cache)
     let files_reindexed = files_indexed
     collect_documents(opts, existing_sources, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
 
@@ -5501,6 +5647,12 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
 
     let fresh_meta = finish_index(opts, need_schema_init, is_cold_db, chunks_flushed, deferred_indexes, move db_opt,
         move updates, t0, obsolete, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
+    for (ov_repo, ov_name, ov_st) in move pending_overlays {
+        match try sync_worktree_overlay(opts.db_path, ov_repo, ov_name, ov_st, opts.now_s) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
     let total_terms = meta_u64(fresh_meta, "count_terms")

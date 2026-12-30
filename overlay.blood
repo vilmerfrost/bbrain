@@ -1,0 +1,693 @@
+namespace bbrain
+
+// Shared immutable content-addressed blob cache (`<db>.blobs.db`) and per-worktree dirty/untracked
+// overlays (`<db>.wt-<hash>.overlay.db`). Keeps warm queries lock-free and lets parallel linked
+// worktrees reuse committed parsed symbols without rebuilding the shared index from scratch.
+
+@derive(std.Json)
+struct CachedBlobItem {
+    kind: str,
+    kind_code: i64,
+    ref_id: str,
+    ref_key: str,
+    title: str,
+    summary: str,
+    path: str,
+    line: i64,
+    status: str,
+    extra: str,
+    title_text: str,
+    ref_text: str,
+    body_text: str,
+}
+
+@derive(std.Json)
+struct CachedBlobSignal {
+    sig_kind: str,
+    target_ref: str,
+    target_tokens: Vec<str>,
+    actor_ref: str,
+    path: str,
+    line: i64,
+    seq: i64,
+    detail: str,
+}
+
+@derive(std.Json)
+struct CachedBlobPayload {
+    items: Vec<CachedBlobItem> = [],
+    signals: Vec<CachedBlobSignal> = [],
+}
+
+pub struct BlobCache {
+    db_path: str,
+    pending: Vec<(str, str)>,
+    hits: u64,
+    misses: u64,
+}
+
+pub fn blob_store_path(db_path: str) -> str {
+    if db_path.is_empty() || db_path == ":memory:" { return "" }
+    // Strip `.tmp.<digits>` suffix when building into a temp DB so atomic rebuilds still share the blob store!
+    let base = db_path.clone()
+    if (try base.find(".tmp.")) is .Ok(pos) {
+        let tail = base[(pos + 5u64)..base.len()].clone()
+        let digits = !tail.is_empty() && {
+            for b in std.bytes.of_str(tail).view_of() {
+                if b < 48u8 || b > 57u8 { break false }
+            } else { true }
+        }
+        if digits { base = base[0u64..pos].clone() }
+    }
+    "$base.blobs.db"
+}
+
+fn hex12_hash(key: str) -> str {
+    let h = std.hash.fnv1a(std.bytes.of_str(key).view_of())
+    let hex = ""
+    for i in 0u64..12u64 {
+        let digit = (h >> (60u64 - i * 4u64)) & 15u64
+        hex.push("0123456789abcdef"[digit..(digit + 1u64)])
+    }
+    hex
+}
+
+pub fn blob_content_key(rel_path: str, text: str) -> str {
+    let h1 = std.hash.fnv1a(std.bytes.of_str("$BBRAIN_VERSION\x00$rel_path\x00$text").view_of())
+    let h2 = std.hash.fnv1a(std.bytes.of_str("v180:$text\x00$rel_path").view_of())
+    "$BBRAIN_VERSION:${text.len()}:$h1:$h2"
+}
+
+pub fn open_blob_cache(db_path: str) -> BlobCache {
+    BlobCache { db_path: blob_store_path(db_path), pending: [], hits: 0u64, misses: 0u64 }
+}
+
+fn init_blob_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL;\nPRAGMA busy_timeout=10000;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS blobs (\n  blob_key TEXT PRIMARY KEY,\n  payload TEXT NOT NULL\n);\n")?
+}
+
+pub fn blob_cache_lookup(
+    mut cache: BlobCache,
+    mut ro_opt: Option<bsqlite.Database>,
+    sf: SourceFile,
+    text: str,
+) -> Option<(Vec<PendingItem>, Vec<PendingSignal>)> needs { std.sys.Clock, std.sys.Fs } {
+    if cache.db_path.is_empty() || text.len() < 16u64 { return .None }
+    if ro_opt.is_none() {
+        if !(std.sys.Fs.exists(cache.db_path) ?? false) { return .None }
+        match try open_db_ro(cache.db_path) {
+            .Ok(d) => {
+                let prev = std.mem.replace(mut ro_opt, .Some(move d))
+                close_db_opt(move prev)
+            }
+            .Err(_) => return .None,
+        }
+    }
+    let key = blob_content_key(sf.rel_path, text)
+    let raw: Option<str> = match move ro_opt {
+        .Some(d) => {
+            let got = match try d.query_params("SELECT payload FROM blobs WHERE blob_key = ?", [bsqlite.OwnedVal.text(key)]) {
+                .Ok(rows) => if rows.cell(0u64, 0u64) is .Some(v) { .Some(v.as_str() ?? "") } else { .None },
+                .Err(_) => .None,
+            }
+            ro_opt = .Some(move d)
+            got
+        }
+        .None => {
+            ro_opt = .None
+            .None
+        }
+    }
+    let .Some(payload_str) = raw else {
+        cache.misses = cache.misses + 1u64
+        return .None
+    }
+    let decoded = match try std.json.decode<CachedBlobPayload>(payload_str) {
+        .Ok(p) => p,
+        .Err(_) => {
+            cache.misses = cache.misses + 1u64
+            return .None
+        }
+    }
+    let items: Vec<PendingItem> = Vec.with_capacity(decoded.items.len())
+    for ci in move decoded.items {
+        items.push(PendingItem {
+            kind: ci.kind,
+            kind_code: ci.kind_code,
+            ref_id: ci.ref_id,
+            ref_key: ci.ref_key,
+            repo: sf.repo_name.clone(),
+            title: ci.title,
+            summary: ci.summary,
+            path: ci.path,
+            line: ci.line,
+            status: ci.status,
+            source_path: sf.source_path.clone(),
+            extra: ci.extra,
+            title_text: ci.title_text,
+            ref_text: ci.ref_text,
+            body_text: ci.body_text,
+        })
+    }
+    let sigs: Vec<PendingSignal> = Vec.with_capacity(decoded.signals.len())
+    for cs in move decoded.signals {
+        sigs.push(PendingSignal {
+            sig_kind: cs.sig_kind,
+            target_ref: cs.target_ref,
+            target_tokens: cs.target_tokens,
+            actor_ref: cs.actor_ref,
+            path: cs.path,
+            line: cs.line,
+            seq: cs.seq,
+            detail: cs.detail,
+            source_path: sf.source_path.clone(),
+        })
+    }
+    cache.hits = cache.hits + 1u64
+    .Some((items, sigs))
+}
+
+pub fn blob_cache_stage(
+    mut cache: BlobCache,
+    rel_path: str,
+    text: str,
+    items: Vec<PendingItem>,
+    sigs: Vec<PendingSignal>,
+) {
+    if cache.db_path.is_empty() || text.len() < 16u64 || cache.pending.len() >= 4000u64 { return }
+    let key = blob_content_key(rel_path, text)
+    let citems: Vec<CachedBlobItem> = Vec.with_capacity(items.len())
+    for it in items {
+        citems.push(CachedBlobItem {
+            kind: it.kind.clone(),
+            kind_code: it.kind_code,
+            ref_id: it.ref_id.clone(),
+            ref_key: it.ref_key.clone(),
+            title: it.title.clone(),
+            summary: it.summary.clone(),
+            path: it.path.clone(),
+            line: it.line,
+            status: it.status.clone(),
+            extra: it.extra.clone(),
+            title_text: it.title_text.clone(),
+            ref_text: it.ref_text.clone(),
+            body_text: it.body_text.clone(),
+        })
+    }
+    let csigs: Vec<CachedBlobSignal> = Vec.with_capacity(sigs.len())
+    for sg in sigs {
+        csigs.push(CachedBlobSignal {
+            sig_kind: sg.sig_kind.clone(),
+            target_ref: sg.target_ref.clone(),
+            target_tokens: sg.target_tokens.clone(),
+            actor_ref: sg.actor_ref.clone(),
+            path: sg.path.clone(),
+            line: sg.line,
+            seq: sg.seq,
+            detail: sg.detail.clone(),
+        })
+    }
+    let payload = std.json.encode<CachedBlobPayload>(CachedBlobPayload { items: citems, signals: csigs })
+    cache.pending.push((key, payload))
+}
+
+pub fn blob_cache_flush(mut cache: BlobCache) needs { std.sys.Clock, std.sys.Fs } {
+    if cache.db_path.is_empty() || cache.pending.is_empty() { return }
+    let lock = match try writer_lock(cache.db_path) {
+        .Ok(l) => l,
+        .Err(_) => { cache.pending.clear(); return }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = match try open_db_rw(cache.db_path) {
+        .Ok(d) => d,
+        .Err(_) => { cache.pending.clear(); return }
+    }
+    defer db.close()
+    if (try init_blob_schema(mut db)) is .Err(_) {
+        cache.pending.clear()
+        return
+    }
+    match try {
+        db.transaction_immediate(|mut d| {
+            for (k, v) in cache.pending {
+                let _ = d.exec_params("INSERT OR IGNORE INTO blobs (blob_key, payload) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
+            }
+            0u64
+        })?
+    } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    cache.pending.clear()
+}
+
+// ============================================================================
+// Per-Worktree Dirty/Untracked Overlay
+// ============================================================================
+
+pub struct WorktreeStatus {
+    pub head: str = "",
+    pub dirty_paths: Vec<str> = [],
+    pub deleted_paths: Vec<str> = [],
+    pub is_git: bool = false,
+}
+
+pub fn worktree_overlay_path(db_path: str, worktree_root: str) -> str needs { std.sys.Fs } {
+    if db_path.is_empty() || db_path == ":memory:" || worktree_root.is_empty() { return "" }
+    let resolved = std.sys.Fs.resolve(worktree_root) ?? worktree_root.clone()
+    let base = db_path.clone()
+    if (try base.find(".tmp.")) is .Ok(pos) { base = base[0u64..pos].clone() }
+    "$base.wt-${hex12_hash(resolved)}.overlay.db"
+}
+
+/// Parse `git status --porcelain=v2 --branch -z --untracked-files=all --no-renames` output into
+/// HEAD oid + dirty/untracked paths + deleted paths relative to `repo`.
+pub fn parse_worktree_status(repo: str, db_path: str, status: str) -> WorktreeStatus {
+    let out = WorktreeStatus {}
+    if status.is_empty() { return out }
+    out.is_git = true
+    let lock = std.path.join(std.path.parent(db_path) ?? ".", ".${path_basename(db_path)}.lock")
+    for line in status.split("\x00") {
+        if line.is_empty() { continue }
+        if line.starts_with("# branch.oid ") {
+            let oid = line[13u64..line.len()].trim()
+            if oid.len() == 40u64 || oid.len() == 64u64 { out.head = oid }
+            continue
+        }
+        if line.starts_with("# ") { continue }
+        if line.starts_with("? ") {
+            let rel = line[2u64..line.len()].clone()
+            let fp = std.path.join(repo, rel)
+            if fp == lock || fp == db_path || fp == "$db_path-wal" || fp == "$db_path-shm" || fp == "$db_path-journal"
+                || fp.starts_with(notes_path(db_path)) || fp.contains(".overlay.db") || fp.contains(".blobs.db") { continue }
+            if !out.dirty_paths.contains(rel) { out.dirty_paths.push(move rel) }
+            continue
+        }
+        // Porcelain v2 ordinary changed entry: `1 XY sub mH mI mW hH hI path` (8 space-separated fields before path)
+        if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            let xy = if line.len() >= 4u64 { line[2u64..4u64].clone() } else { ".." }
+            let spaces_needed: u64 = if line.starts_with("u ") { 10u64 } else if line.starts_with("2 ") { 9u64 } else { 8u64 }
+            let pos: u64 = 0u64
+            let seen: u64 = 0u64
+            while pos < line.len() && seen < spaces_needed {
+                if line.byte(pos) == 32u8 { seen = seen + 1u64 }
+                pos = pos + 1u64
+            }
+            if pos >= line.len() { continue }
+            let rel = line[pos..line.len()].clone()
+            if rel.is_empty() { continue }
+            let is_del = xy == "D." || xy == ".D" || xy == "DD"
+            if is_del {
+                if !out.deleted_paths.contains(rel) { out.deleted_paths.push(move rel) }
+            } else {
+                if !out.dirty_paths.contains(rel) { out.dirty_paths.push(move rel) }
+            }
+        }
+    }
+    out
+}
+
+fn init_overlay_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=10000;
+PRAGMA synchronous=NORMAL;
+CREATE TABLE IF NOT EXISTS overlay_meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS overlay_paths (
+  rel_path TEXT PRIMARY KEY,
+  deleted INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS overlay_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  kind_code INTEGER NOT NULL,
+  ref_id TEXT NOT NULL,
+  ref_key TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  path TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  extra TEXT NOT NULL,
+  body_text TEXT NOT NULL
+);
+""")?
+}
+
+pub fn remove_worktree_overlay_quiet(db_path: str, worktree_root: str) needs { std.sys.Fs } {
+    let ov = worktree_overlay_path(db_path, worktree_root)
+    if ov.is_empty() { return }
+    remove_file_if_exists_quiet(ov)
+    remove_db_sidecars_quiet(ov)
+}
+
+/// Persist the dirty and untracked files of one linked worktree into its isolated overlay DB.
+/// Never takes the shared DB's writer lock, so 5 parallel worktrees update overlays with zero contention!
+pub fn sync_worktree_overlay(
+    db_path: str,
+    repo: str,
+    repo_name: str,
+    wt_status: WorktreeStatus,
+    now_s: u64,
+) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    if wt_status.dirty_paths.is_empty() && wt_status.deleted_paths.is_empty() {
+        remove_worktree_overlay_quiet(db_path, repo)
+        return (0u64, 0u64)
+    }
+    let ov_path = worktree_overlay_path(db_path, repo)
+    if ov_path.is_empty() { return (0u64, 0u64) }
+    let lock = writer_lock(ov_path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = match try open_db_rw(ov_path) {
+        .Ok(d) => d,
+        .Err(e) => fail BrainError.Db(e),
+    }
+    defer db.close()
+    if (try init_overlay_schema(mut db)) is .Err(e) { fail BrainError.Db(e) }
+
+    let items_all: Vec<PendingItem> = []
+    let indexed_files: u64 = 0u64
+    for rel in wt_status.dirty_paths {
+        if !safe_changed_file(repo, rel) { continue }
+        let full = std.path.join(repo, rel)
+        let base = path_basename(rel)
+        let sh_lang = if is_code_file(base) || is_config_file(base) || is_repo_doc_file(rel) { "" } else if base.contains(".") { "" } else { detect_shebang_lang(full) }
+        if !is_code_file(base) && !is_config_file(base) && !is_repo_doc_file(rel) && sh_lang.is_empty() { continue }
+        if read_text_bounded(full, 1_048_576u64) is .Some(txt) {
+            let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: full }
+            let (parsed, _) = parse_repo_file_items(sf, txt)
+            for it in move parsed { items_all.push(move it) }
+            indexed_files = indexed_files + 1u64
+        }
+    }
+
+    let items_cnt = items_all.len()
+    let write_res = try {
+        db.transaction_immediate(|mut d| {
+            let _ = d.exec("DELETE FROM overlay_paths; DELETE FROM overlay_items; DELETE FROM overlay_meta;")?
+            for rel in wt_status.dirty_paths {
+                let _ = d.exec_params("INSERT OR REPLACE INTO overlay_paths (rel_path, deleted) VALUES (?, ?)", [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.Int(0)])?
+            }
+            for rel in wt_status.deleted_paths {
+                let _ = d.exec_params("INSERT OR REPLACE INTO overlay_paths (rel_path, deleted) VALUES (?, ?)", [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.Int(1)])?
+            }
+            for it in items_all {
+                let _ = d.exec_params(
+                    "INSERT INTO overlay_items (kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra, body_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(it.kind),
+                        bsqlite.OwnedVal.Int(it.kind_code),
+                        bsqlite.OwnedVal.text(it.ref_id),
+                        bsqlite.OwnedVal.text(it.ref_key),
+                        bsqlite.OwnedVal.text(it.repo),
+                        bsqlite.OwnedVal.text(it.title),
+                        bsqlite.OwnedVal.text(it.summary),
+                        bsqlite.OwnedVal.text(it.path),
+                        bsqlite.OwnedVal.Int(it.line),
+                        bsqlite.OwnedVal.text(it.status),
+                        bsqlite.OwnedVal.text(it.extra),
+                        bsqlite.OwnedVal.text(it.body_text),
+                    ],
+                )?
+            }
+
+            let dirty_total = wt_status.dirty_paths.len() + wt_status.deleted_paths.len()
+            for (k, v) in [
+                ("worktree_root", repo.clone()),
+                ("base_head", wt_status.head.clone()),
+                ("dirty_count", "$dirty_total"),
+                ("updated_at_s", "$now_s"),
+            ] {
+                let _ = d.exec_params("INSERT OR REPLACE INTO overlay_meta (k, v) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
+            }
+            0u64
+        })?
+    }
+    if write_res is .Err(e) { fail BrainError.Db(e) }
+    let _ = passive_wal_checkpoint(mut db)
+    (indexed_files, items_cnt)
+}
+
+pub struct LoadedOverlay {
+    pub active: bool = false,
+    pub base_head: str = "",
+    pub dirty_count: u64 = 0u64,
+    pub overridden_paths: Set<str> = Set.new(),
+    pub items: Vec<RawItemRow> = [],
+    pub bodies: Vec<str> = [],
+}
+
+pub fn load_worktree_overlay(db_path: str, worktree_root: str) -> LoadedOverlay needs { std.sys.Clock, std.sys.Fs } {
+    let empty = LoadedOverlay {}
+    if db_path.is_empty() || worktree_root.is_empty() { return empty }
+    let ov_path = worktree_overlay_path(db_path, worktree_root)
+    if ov_path.is_empty() || !(std.sys.Fs.exists(ov_path) ?? false) { return empty }
+    let db = match try open_db_ro(ov_path) {
+        .Ok(d) => d,
+        .Err(_) => return empty,
+    }
+    defer db.close()
+    let ov = LoadedOverlay { active: true }
+    if (try db.query("SELECT k, v FROM overlay_meta")) is .Ok(mrows) {
+        for i in 0u64..mrows.len() {
+            let k = cell_text(mrows, i, 0u64)
+            let v = cell_text(mrows, i, 1u64)
+            if k == "base_head" { ov.base_head = v }
+            else if k == "dirty_count" { ov.dirty_count = std.num.parse_u64(v) ?? 0u64 }
+        }
+    }
+    if (try db.query("SELECT rel_path FROM overlay_paths")) is .Ok(prows) {
+        for i in 0u64..prows.len() {
+            let p = cell_text(prows, i, 0u64)
+            if !p.is_empty() { ov.overridden_paths.insert(move p) }
+        }
+    }
+    if ov.dirty_count == 0u64 { ov.dirty_count = ov.overridden_paths.len() }
+    if (try db.query("SELECT id, kind, kind_code, ref_id, ref_key, repo, title, summary, path, line, status, extra, body_text FROM overlay_items")) is .Ok(irows) {
+        for i in 0u64..irows.len() {
+            let raw_id = cell_int(irows, i, 0u64)
+            // Negative IDs distinguish overlay items cleanly from shared base DB row IDs.
+            ov.items.push(RawItemRow {
+                id: -200_000i64 - raw_id,
+                kind: cell_text(irows, i, 1u64),
+                kind_code: cell_int(irows, i, 2u64),
+                ref_id: cell_text(irows, i, 3u64),
+                ref_key: cell_text(irows, i, 4u64),
+                repo: cell_text(irows, i, 5u64),
+                title: cell_text(irows, i, 6u64),
+                summary: cell_text(irows, i, 7u64),
+                path: cell_text(irows, i, 8u64),
+                line: cell_int(irows, i, 9u64),
+                status: cell_text(irows, i, 10u64),
+                extra: cell_text(irows, i, 11u64),
+            })
+            ov.bodies.push(cell_text(irows, i, 12u64))
+        }
+    }
+    ov
+}
+
+/// Score overlay items directly in memory (< 1 ms) and merge with base `scored` items,
+/// suppressing any stale base hits whose path was modified or deleted in this worktree.
+pub fn merge_overlay_scored(
+    ov: LoadedOverlay,
+    move base_scored: Vec<ScoredItem>,
+    tokens: Vec<str>,
+    exact_ids: Vec<str>,
+    exact_symbols: Vec<str>,
+    repo_scope: RepoScope,
+    max_kind_code: i64,
+    intent: str,
+    is_stack: bool,
+) -> Vec<ScoredItem> {
+    if !ov.active { return base_scored }
+    let out: Vec<ScoredItem> = []
+    for it in move base_scored {
+        if !it.path.is_empty() && ov.overridden_paths.contains(it.path) && it.kind_code != KIND_COMMIT {
+            continue
+        }
+        out.push(move it)
+    }
+    for idx in 0u64..ov.items.len() {
+        let row = ov.items[idx]
+        if row.kind_code > max_kind_code { continue }
+        if repo_scope.active && to_lower_ascii(row.repo) != repo_scope.filter_low { continue }
+        let full_text = "${row.ref_id} ${row.title} ${row.summary} ${row.path} ${ov.bodies[idx]}"
+        let doc_toks: Set<str> = Set.new()
+        for t in move tokenize_index(full_text) { doc_toks.insert(move t) }
+        let title_toks: Set<str> = Set.new()
+        for t in move tokenize_index("${row.ref_id} ${row.title} ${row.path}") { title_toks.insert(move t) }
+
+        let matched: u64 = 0u64
+        let title_hits: u64 = 0u64
+        let exact_hit = false
+        for eid in exact_ids {
+            if to_lower_ascii(eid) == row.ref_key { exact_hit = true }
+        }
+        let low_ref = to_lower_ascii(row.ref_id)
+        let low_short = to_lower_ascii(short_symbol_name(row.ref_id))
+        for es in exact_symbols {
+            let les = to_lower_ascii(es)
+            if les == low_ref || les == low_short { exact_hit = true }
+        }
+        let score: f64 = 0.0
+        for qt in tokens {
+            if doc_toks.contains(qt) {
+                matched = matched + 1u64
+                let in_t = title_toks.contains(qt)
+                if in_t { title_hits = title_hits + 1u64 }
+                score = score + (if in_t { 5.2 } else { 2.4 })
+            }
+        }
+        if exact_hit { score = score + 14.0 }
+        if matched == 0u64 && !exact_hit { continue }
+        let final_score = apply_item_ranking_priors(row, score, tokens, intent, is_stack)
+        out.push(ScoredItem {
+            id: row.id,
+            kind: row.kind.clone(),
+            kind_code: row.kind_code,
+            ref_id: row.ref_id.clone(),
+            ref_key: row.ref_key.clone(),
+            repo: row.repo.clone(),
+            title: row.title.clone(),
+            summary: row.summary.clone(),
+            path: row.path.clone(),
+            line: row.line,
+            status: row.status.clone(),
+            extra: row.extra.clone(),
+            score: final_score,
+            semantic_score: 0.0,
+            shared_concepts: 0u64,
+            concept_cov: 0.0,
+            match_mode: "overlay",
+            matched_terms: if exact_hit && matched == 0u64 { 1u64 } else { matched },
+            title_or_ref_hits: title_hits,
+            exact_hit,
+        })
+    }
+    out.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+    out
+}
+
+/// Check if an existing shared DB already covers `head` for the same canonical git repository,
+/// enabling a zero-write-lock overlay-only fast path for parallel linked worktrees!
+pub fn shared_db_matches_committed_head(db_path: str, repo: str, head: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if head.is_empty() || !(std.sys.Fs.exists(db_path) ?? false) { return false }
+    let (_, common_key) = resolve_repo_identity(repo)
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer db.close()
+    let meta = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    if (meta.get_view("schema_version") ?? "") != SCHEMA_VERSION { return false }
+    if (meta.get_view("index_format") ?? "") != BBRAIN_VERSION { return false }
+    if (meta.get_view("committed_head:$common_key") ?? "") == head { return true }
+    for k in meta.keys_view() {
+        if !k.starts_with("git_head:") { continue }
+        if (meta.get_view(k) ?? "") != head { continue }
+        let indexed_repo = k[9u64..k.len()].clone()
+        let (_, indexed_common) = resolve_repo_identity(indexed_repo)
+        if indexed_common == common_key { return true }
+    }
+    false
+}
+
+/// Fast read-only check whether a bsqlite error is a transient contention/rename race that should be retried.
+pub fn is_transient_read_error(e: bsqlite.Error) -> bool {
+    match e {
+        .Busy | .Io => true,
+        _ => false,
+    }
+}
+
+/// Fast path for linked worktrees sharing the default DB: when the shared committed index already matches
+/// this worktree's `HEAD`, update ONLY this worktree's isolated dirty/untracked overlay with zero lock on the
+/// shared database! Returns `.Some(IndexStats)` if handled, `.None` to fall back to shared indexing.
+pub fn try_worktree_overlay_fast_index(opts: IndexOptions, t0: u64) -> Option<IndexStats> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if opts.full || opts.git_only || !opts.shared_default || opts.repos.len() != 1u64 { return .None }
+    if !opts.todos_dirs.is_empty() || !opts.decisions_paths.is_empty() || !opts.vetoes_paths.is_empty()
+        || !opts.jsonl_paths.is_empty() || opts.jsonl_stdin_text.is_some() { return .None }
+    let repo = strip_trailing_slash(opts.repos[0u64])
+    let raw_status = git_statuses([repo.clone()])[0u64]
+    let wt_st = parse_worktree_status(repo, opts.db_path, raw_status)
+    if !wt_st.is_git || wt_st.head.is_empty() { return .None }
+    if !shared_db_matches_committed_head(opts.db_path, repo, wt_st.head) { return .None }
+
+    let repo_name = opts.repo_names.get(repo) ?? path_basename(repo)
+    let (ov_files, ov_items) = match try sync_worktree_overlay(opts.db_path, repo, repo_name, wt_st, opts.now_s) {
+        .Ok(pair) => pair,
+        .Err(_) => return .None,
+    }
+    let db = match try open_db_ro(opts.db_path) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let meta = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(_) => { db.close(); return .None }
+    }
+    db.close()
+    let elapsed_ns = std.perf.now_ns() - t0
+    .Some(IndexStats {
+        db_path: opts.db_path.clone(),
+        as_of_sha: match meta.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => truncate_utf8(wt_st.head, 7u64) },
+        incremental: true,
+        files_reindexed: ov_files,
+        total_files_count: meta_u64(meta, "count_files"),
+        files_scanned: ov_files,
+        files_skipped: 0u64,
+        files_indexed: ov_files,
+        files_removed: 0u64,
+        git_repos_refreshed: 0u64,
+        git_repos_incremental: 0u64,
+        git_repos_skipped: 1u64,
+        items_added: ov_items,
+        total_items: meta_u64(meta, "total_docs"),
+        total_postings: meta_u64(meta, "count_postings"),
+        total_terms: meta_u64(meta, "count_terms"),
+        todos_count: meta_u64(meta, "count_todos"),
+        specs_count: meta_u64(meta, "count_specs"),
+        commits_count: meta_u64(meta, "count_commits"),
+        symbols_count: meta_u64(meta, "count_symbols"),
+        decisions_count: meta_u64(meta, "count_decisions"),
+        indexed_at_s: meta_u64(meta, "indexed_at_s"),
+        elapsed_ms: round_ms_f64(elapsed_ns),
+    })
+}
+
+/// For `shared_default` repos, return `(untracked_or_dirty_set, wt_status)` so the shared DB indexes
+/// committed tree state cleanly while dirty/untracked files live in the per-worktree overlay.
+pub fn shared_worktree_dirty_plan(opts: IndexOptions, repo: str) -> (WorktreeStatus, Set<str>, Set<str>) needs { std.sys.Process } {
+    let dirty_set: Set<str> = Set.new()
+    let untracked_set: Set<str> = Set.new()
+    if !opts.shared_default || opts.git_only { return (WorktreeStatus {}, dirty_set, untracked_set) }
+    let raw = git_statuses([repo.clone()])[0u64]
+    let wt = parse_worktree_status(repo, opts.db_path, raw)
+    if !wt.is_git || wt.head.is_empty() { return (wt, dirty_set, untracked_set) }
+    for line in raw.split("\x00") {
+        if line.starts_with("? ") {
+            let rel = line[2u64..line.len()].clone()
+            untracked_set.insert(rel)
+        }
+    }
+    for rel in wt.dirty_paths { dirty_set.insert(rel.clone()) }
+    for rel in wt.deleted_paths { dirty_set.insert(rel.clone()) }
+    (wt, dirty_set, untracked_set)
+}
+
+/// Read the committed content of `rel` at `HEAD` so a dirty worktree's uncommitted edit does not pollute
+/// the shared committed index (the uncommitted version is stored in this worktree's overlay instead).
+pub fn read_committed_file_text(repo: str, rel: str) -> Option<str> needs { std.sys.Process } {
+    let txt = git_text(["git", "-C", repo.clone(), "show", "HEAD:$rel"])?
+    if txt.len() > 1_048_576u64 { return .None }
+    .Some(txt)
+}
+

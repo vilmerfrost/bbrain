@@ -1,0 +1,376 @@
+namespace bbrain
+
+// Checks #52 to #58 (bbrain 1.8.0): lock-free 8-way reads + concurrent refresh, shared immutable
+// blob cache + 5 linked worktrees with per-worktree overlays, --no-refresh snapshots, external
+// --todos-dir YAML frontmatter + workspace todos_dirs, exact symbol/module-stem ranking,
+// provenance metadata, proof-backed verdicts + dynamic_dispatch_caveat, explicit --base REF,
+// language-scoped trace (--cross-language opt-in), and CLI/MCP doc contract.
+
+priv fn check_v180_lock_free_8way(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-lockfree")?
+    make_fixture_dir("$repo/src")?
+    let db = "$root/v180-lockfree.db"
+    let bin = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    let run_multi_proc = !bin.is_empty() && std.os.args().contains("torture-check")
+    let n_mods = if run_multi_proc { 32u64 } else { 8u64 }
+    let files: Vec<(str, str)> = []
+    for i in 0u64..n_mods {
+        files.push(("src/mod_$i.py", "def worker_route_$i(x):\n    return x + $i\n"))
+    }
+    commit_fixture(repo, files.slice(0u64, files.len()), [], "feat: seed modules")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], now_s: 1_800_000_000u64 })?
+
+    let busy_errors: u64 = 0u64
+    let other_errors: u64 = 0u64
+    let latencies: Vec<f64> = []
+
+    if run_multi_proc {
+        // Launch 8 concurrent reader batches while a writer concurrently refreshes the same DB!
+        let rounds: u64 = 4u64
+        for round in 0u64..rounds {
+            write_fixture_file("$repo/src/mod_0.py", "def worker_route_0(x):\n    return x + ${round + 10u64}\n")?
+            let cmds: Vec<std.sys.Command> = []
+            // 1 concurrent writer refresh
+            let wcmd = std.sys.argv_command([bin.clone(), "index", "--repo", repo.clone(), "--db", db.clone(), "--json"])
+            wcmd.stdout = std.sys.Stream.Capture
+            wcmd.stderr = std.sys.Stream.Capture
+            cmds.push(move wcmd)
+            // 8 concurrent lock-free readers (`query --no-refresh` + `dupes --no-refresh`)
+            for r in 0u64..8u64 {
+                let argv: Vec<str> = if r % 2u64 == 0u64 {
+                    [bin.clone(), "query", "--db", db.clone(), "--no-refresh", "--json", "worker_route_${r}"]
+                } else {
+                    [bin.clone(), "dupes", "--db", db.clone(), "--no-refresh", "--json", "worker_route_${r}"]
+                }
+                let rc = std.sys.argv_command(argv)
+                rc.stdout = std.sys.Stream.Capture
+                rc.stderr = std.sys.Stream.Capture
+                cmds.push(move rc)
+            }
+            let t_batch = std.perf.now_ns()
+            match try std.sys.run_batch(cmds, 9u64) {
+                .Ok(answers) => {
+                    let batch_ms = round_ms_f64(std.perf.now_ns() - t_batch)
+                    for idx in 1u64..answers.len() {
+                        let ans = answers[idx]
+                        if ans.status is .Code(0) {
+                            let lat = extract_latency_ms_from_json(ans.stdout) ?? batch_ms
+                            latencies.push(lat)
+                        } else if is_busy_error_text(ans.stderr) || is_busy_error_text(ans.stdout) {
+                            busy_errors = busy_errors + 1u64
+                        } else {
+                            other_errors = other_errors + 1u64
+                        }
+                    }
+                }
+                .Err(_) => { other_errors = other_errors + 1u64 }
+            }
+        }
+    } else {
+        // In-process fast path during `blood test`
+        for r in 0u64..16u64 {
+            let t0 = std.perf.now_ns()
+            match try run_query(QueryOptions {
+                db_path: db.clone(), query: "worker_route_${r % 10u64}", have_clauses: [], want_clauses: [],
+                max_results: 5u64, budget_lines: 0u64, no_refresh: true, now_s: 1_800_000_010u64,
+            }) {
+                .Ok(_) => latencies.push(round_ms_f64(std.perf.now_ns() - t0)),
+                .Err(.Db(.Busy)) => { busy_errors = busy_errors + 1u64 }
+                .Err(_) => { other_errors = other_errors + 1u64 }
+            }
+        }
+    }
+    let p95 = percentile_f64(latencies, 95u64, 100u64)
+    let ok = busy_errors == 0u64 && other_errors == 0u64 && !latencies.is_empty() && p95 < 200.0
+    check_case(mut cases, "v180_lock_free_8way_readers_plus_refresh", ok,
+        "reads=${latencies.len()} busy=$busy_errors other=$other_errors p95=${p95}ms")
+}
+
+priv fn check_v180_5_worktree_overlays(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let main_repo = fixture_repo(root, "v180-wt-main")?
+    make_fixture_dir("$main_repo/src")?
+    commit_fixture(main_repo, [
+        ("src/shared_core.py", "def shared_committed_engine(x):\n    return x * 2\n"),
+        ("src/editable.py", "def original_committed_value():\n    return 1\n"),
+    ], [], "feat: shared committed base")?
+    let home = "$root/v180-wt-home"
+    make_fixture_dir(home)?
+    let shared_db = default_db_path(main_repo, home)
+
+    // Cold index of main repo builds shared DB + shared immutable blob cache!
+    let base_stats = run_index(IndexOptions {
+        db_path: shared_db.clone(), shared_default: true, repos: [main_repo.clone()],
+        todos_dirs: [], decisions_paths: [], now_s: 1_800_000_000u64,
+    })?
+    let blobs_exist = std.sys.Fs.exists(blob_store_path(shared_db)) ?? false
+
+    // Create 5 linked Git worktrees on the SAME commit with distinct dirty/untracked files!
+    let wt_names: Vec<str> = ["alpha_zephyr", "beta_quartz", "gamma_cobalt", "delta_amber", "epsilon_nebula"]
+    let wts: Vec<str> = []
+    let all_overlay_fast = true
+    for i in 0u64..5u64 {
+        let tag = wt_names[i].clone()
+        let wt_raw = "$root/v180-wt-${i + 1u64}"
+        run_git_cmd(main_repo, ["worktree", "add", "-qb", "wt-branch-${i + 1u64}", wt_raw.clone()])?
+        let wt = std.sys.Fs.resolve(wt_raw) ?? wt_raw
+        write_fixture_file("$wt/src/${tag}.py", "def ${tag}_handler():\n    return ${i + 1u64}\n")?
+        if i == 0u64 {
+            write_fixture_file("$wt/src/editable.py", "def modified_in_wt_one():\n    return 99\n")?
+        }
+        let st = run_index(IndexOptions {
+            db_path: shared_db.clone(), shared_default: true, repos: [wt.clone()],
+            todos_dirs: [], decisions_paths: [], now_s: 1_800_000_010u64,
+        })?
+        // Overlay-only fast path must NOT re-index git history or full shared committed DB!
+        if st.git_repos_refreshed != 0u64 || !st.incremental { all_overlay_fast = false }
+        wts.push(move wt)
+    }
+
+    // Verify worktree 1 sees its own untracked + edited symbol, sees shared base, and does NOT see worktree 5!
+    let q1_own = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "alpha_zephyr_handler", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wts[0u64].clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+    let q1_edit = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "modified_in_wt_one", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wts[0u64].clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+    let q1_stale_orig = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "original_committed_value", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wts[0u64].clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+    let q1_other = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "epsilon_nebula_handler", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wts[0u64].clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+    let q5_own = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "epsilon_nebula_handler", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: wts[4u64].clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+    let q_main_orig = run_query(QueryOptions {
+        db_path: shared_db.clone(), query: "original_committed_value", have_clauses: [], want_clauses: [],
+        max_results: 5u64, budget_lines: 0u64, fallback_repo: main_repo.clone(), no_refresh: true, now_s: 1_800_000_020u64,
+    })?
+
+    let snap_ok = q1_own.lock_state == LOCK_SNAPSHOT && q1_own.dirty_files_present && q1_own.dirty_files_count == 2u64
+        && !q1_own.head_rev.is_empty() && q1_own.index_age_ms is .Some(_) && q1_own.latency_ms < 50.0
+    let isolated_ok = !q1_own.already_built.is_empty() && !q1_edit.already_built.is_empty()
+        && q1_stale_orig.status == "GAP" && q1_other.status == "GAP"
+        && !q5_own.already_built.is_empty() && !q_main_orig.already_built.is_empty()
+    let ok = base_stats.total_items > 0u64 && blobs_exist && all_overlay_fast && snap_ok && isolated_ok
+    check_case(mut cases, "v180_shared_blobs_and_5_worktree_overlays", ok,
+        "blobs=$blobs_exist fast=$all_overlay_fast snap=$snap_ok iso=$isolated_ok wt1_ms=${q1_own.latency_ms}")
+}
+
+priv fn check_v180_external_todos_and_workspace(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-todos-repo")?
+    make_fixture_dir("$repo/src")?
+    commit_fixture(repo, [("src/oauth.py", "def verify_oauth_pkce(code):\n    return len(code) > 0\n")], [], "init oauth")?
+    let home = "$root/v180-todos-home"
+    let ext_todos = "$home/parent/todo-docs"
+    make_fixture_dir("$ext_todos/docs")?
+    write_fixture_file("$ext_todos/T901-open.md", "---\nid: T901\ntitle: Add WebAuthn hardware passkey login\nstatus: open\ntags: [auth, webauthn]\n---\n\nHardware key enrollment spec.\n")?
+    write_fixture_file("$ext_todos/T902-done.md", "---\nid: T902\ntitle: OAuth PKCE verifier v2\nstatus: done\ntags: [auth, oauth]\nsupersedes: T903\n---\n\nReplaces legacy flow.\n")?
+    write_fixture_file("$ext_todos/T903-old.md", "---\nid: T903\ntitle: Legacy implicit OAuth token flow\nstatus: superseded\ntags: [auth, legacy]\n---\n\nReplaced by T902.\n")?
+    write_fixture_file("$ext_todos/docs/missing-card.md", "# Missing Audit Stream\n\nStatus: missing\nTags: audit, compliance\n\nNot yet built.\n")?
+
+    // Test CLI `--todos-dir ~/parent/todo-docs` expansion + workspace.toml `todos_dirs`!
+    let db_cli = "$root/v180-todos-cli.db"
+    let (cli_ok, cli_out) = run_cli(["index", "--db", db_cli.clone(), "--repo", repo.clone(), "--todos-dir", "~/parent/todo-docs", "--json"], home)
+    let q_open = run_query(fixture_query(db_cli, "T901"))?
+    let q_done = run_query(fixture_query(db_cli, "T902"))?
+    let q_sup = run_query(fixture_query(db_cli, "T903"))?
+    let q_miss = run_query(fixture_query(db_cli, "Missing Audit Stream"))?
+
+    let ws_toml = "$root/v180-ws.toml"
+    write_fixture_file(ws_toml, "todos_dirs = [\"$ext_todos\"]\n[[repos]]\npath = \"$repo\"\nname = \"oauth-svc\"\n")?
+    let ws_repos: Vec<str> = []
+    let ws_names: Map<str, str> = Map.new()
+    let ws_jsonl: Vec<str> = []
+    let ws_todos: Vec<str> = []
+    load_workspace_full(ws_toml, mut ws_repos, mut ws_names, mut ws_jsonl, mut ws_todos)?
+
+    let has_sup_status = for h in q_sup.already_built { if h.live_status == "superseded" || h.status == "superseded" { break true } } else { false }
+    let has_miss_status = for list in [q_miss.already_built.clone(), q_miss.in_flight.clone(), q_miss.related.clone()] {
+        let hit = for h in list { if h.status == "missing" || h.live_status == "missing" { break true } } else { false }
+        if hit { break true }
+    } else { false }
+    let ok = cli_ok && cli_out.contains("todos_count") && q_open.status == "IN_FLIGHT"
+        && q_done.status == "ALREADY_BUILT" && (q_sup.status == "SUPERSEDED" || has_sup_status)
+        && has_miss_status && ws_todos.len() == 1u64
+    check_case(mut cases, "v180_external_todos_dir_frontmatter_and_workspace", ok,
+        "cli=$cli_ok open=${q_open.status} done=${q_done.status} sup=${q_sup.status}($has_sup_status) miss=$has_miss_status ws_todos=${ws_todos.len()}")
+}
+
+priv fn check_v180_stem_ranking_and_provenance(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-ranking")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/tests")?
+    make_fixture_dir("$repo/docs")?
+    commit_fixture(repo, [
+        ("src/foo.py", "class FooService:\n    def handle(self):\n        return 1\n"),
+        ("tests/test_foo.py", "def test_foo():\n    assert True\n"),
+        ("docs/notes.md", "# Notes\n\nIncidentally mentions foo, foo.py, test_foo, and FooService multiple times: test_foo FooService foo.py.\n"),
+        ("src/other.py", "def helper_for_foo_service_wrapper():\n    # mentions FooService and test_foo\n    return 2\n"),
+    ], [], "feat: add FooService and test_foo")?
+    let db = "$root/v180-ranking.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], now_s: 1_800_000_000u64 })?
+
+    let q_test = run_query(QueryOptions { db_path: db.clone(), query: "test_foo", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), now_s: 1_800_000_030u64 })?
+    let q_file = run_query(QueryOptions { db_path: db.clone(), query: "foo.py", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), now_s: 1_800_000_030u64 })?
+    let q_sym = run_query(QueryOptions { db_path: db.clone(), query: "FooService", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), now_s: 1_800_000_030u64 })?
+
+    let top_test_ok = !q_test.already_built.is_empty() && q_test.already_built[0u64].path == "tests/test_foo.py"
+    let top_file_ok = !q_file.already_built.is_empty() && q_file.already_built[0u64].path == "src/foo.py"
+    let top_sym_ok = !q_sym.already_built.is_empty() && q_sym.already_built[0u64].ref_id == "FooService"
+    let prov_ok = !q_sym.index_sources.is_empty() && !q_sym.head_rev.is_empty()
+        && q_sym.index_age_ms == .Some(30_000u64) && q_sym.lock_state == LOCK_FREE && q_sym.coverage.is_some()
+    let ok = top_test_ok && top_file_ok && top_sym_ok && prov_ok
+    check_case(mut cases, "v180_exact_symbol_and_module_stem_ranking", ok,
+        "test=$top_test_ok file=$top_file_ok sym=$top_sym_ok prov=$prov_ok")
+}
+
+priv fn check_v180_proof_verdicts_and_dynamic_dispatch(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-verdicts")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/tests")?
+    commit_fixture(repo, [
+        ("src/billing.py", "def verified_billing_calc(amount):\n    return amount * 100\n"),
+        ("tests/test_billing.py", "from src.billing import verified_billing_calc\n\ndef test_verified_billing_calc():\n    assert verified_billing_calc(5) == 500\n"),
+        ("src/ledger.py", "def untested_ledger_sync(rows):\n    return len(rows)\n"),
+        ("src/router.py", "HANDLERS = {}\n\ndef dynamic_plugin_dispatch(mod, name):\n    fn = getattr(mod, name)\n    return fn()\n"),
+        ("tests/test_router.py", "from src.router import dynamic_plugin_dispatch\n\ndef test_dynamic_plugin_dispatch():\n    assert dynamic_plugin_dispatch is not None\n"),
+    ], [], "feat: billing calc, ledger sync, dynamic plugin dispatch")?
+    let todos = "$root/v180-verdict-todos"
+    make_fixture_dir(todos)?
+    write_fixture_file("$todos/todo.md", "# Todos\n\n- [ ] T808 Conflict widget scheduler\n- [x] T808 Conflict widget scheduler\n")?
+    let db = "$root/v180-verdicts.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [todos], decisions_paths: [], now_s: 1_800_000_000u64 })?
+
+    let q_ver = run_query(QueryOptions { db_path: db.clone(), query: "verified_billing_calc", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let q_unt = run_query(QueryOptions { db_path: db.clone(), query: "untested_ledger_sync", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let q_dyn = run_query(QueryOptions { db_path: db.clone(), query: "dynamic_plugin_dispatch", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let q_con = run_query(QueryOptions { db_path: db.clone(), query: "Conflict widget scheduler", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let q_nf = run_query(QueryOptions { db_path: db.clone(), query: "nonexistent_quantum_teleporter", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone() })?
+    let d_ver = run_dupes(DupeOptions { db_path: db.clone(), title: "verified_billing_calc", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let d_con = run_dupes(DupeOptions { db_path: db.clone(), title: "Conflict widget scheduler", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+    let d_nf = run_dupes(DupeOptions { db_path: db.clone(), title: "nonexistent_quantum_teleporter", excludes: [], max_results: 3u64, fallback_repo: repo.clone() })?
+
+    let ok = q_ver.verdict == VERDICT_VERIFIED_PRESENT
+        && q_unt.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && q_dyn.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_dyn.dynamic_dispatch_caveat.is_empty()
+        && q_con.verdict == VERDICT_CONTRADICTORY
+        && q_nf.verdict == VERDICT_NOT_FOUND
+        && d_ver.verdict == VERDICT_VERIFIED_PRESENT
+        && d_con.verdict == VERDICT_CONTRADICTORY
+        && d_nf.verdict == VERDICT_NOT_FOUND
+    check_case(mut cases, "v180_proof_backed_verdicts_and_dynamic_dispatch", ok,
+        "ver=${q_ver.verdict}/${d_ver.verdict} unt=${q_unt.verdict} dyn=${q_dyn.verdict}(caveat=${!q_dyn.dynamic_dispatch_caveat.is_empty()}) con=${q_con.verdict}/${d_con.verdict} nf=${q_nf.verdict}/${d_nf.verdict}")
+}
+
+priv fn check_v180_explicit_base_ref(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = "$root/v180-base-repo"
+    make_fixture_dir("$repo/src")?
+    run_git_cmd(repo, ["init", "-q", "-b", "trunk"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Fixture"])?
+    commit_fixture(repo, [("src/core.py", "def base_core_fn():\n    return 1\n")], [], "initial on trunk")?
+    run_git_cmd(repo, ["branch", "release-1"])?
+    run_git_cmd(repo, ["checkout", "-qb", "feature-tax"])?
+    commit_fixture(repo, [("src/tax.py", "def compute_vat_tax(n):\n    return n * 25\n")], [], "feat: add compute_vat_tax")?
+
+    let db = "$root/v180-base.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+    let home = "$root/v180-base-home"
+    make_fixture_dir(home)?
+
+    // `bbrain check` (alias for `verify`) with explicit `--base release-1` (no `main` branch exists!)
+    let (ok_chk, chk_json) = run_cli(["check", "--db", db.clone(), "--repo", repo.clone(), "--base", "release-1", "--json", "compute_vat_tax"], home)
+    let chk_good = match try std.json.decode<Brief>(chk_json.trim()) {
+        .Ok(b) => match b.diff {
+            .Some(d) => d.base.starts_with("release-1") && d.files.contains("src/tax.py") && d.problem.is_empty(),
+            .None => false,
+        }
+        .Err(_) => false,
+    }
+    let (ok_bad_base, bad_msg) = run_cli(["dupes", "--db", db.clone(), "--repo", repo.clone(), "--base", "nonexistent-ref-xyz", "compute_vat_tax"], home)
+    let bad_refused = !ok_bad_base && bad_msg.contains("nonexistent-ref-xyz")
+    let ok = ok_chk && chk_good && bad_refused
+    check_case(mut cases, "v180_explicit_base_ref_never_hardcodes_main", ok,
+        "check=$ok_chk diff_good=$chk_good bad_refused=$bad_refused")
+}
+
+priv fn check_v180_lang_scoped_trace_and_docs(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v180-polyglot")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/scripts")?
+    make_fixture_dir("$repo/web")?
+    commit_fixture(repo, [
+        ("src/calc.py", "def compute_min(a, b):\n    return a if a < b else b\n\ndef py_caller(x, y):\n    return compute_min(x, y)\n"),
+        ("scripts/tools.sh", "compute_min() {\n  echo \"$1\"\n}\n\nsh_local_caller() {\n  compute_min 1 2\n}\n"),
+        ("scripts/bridge.sh", "sh_bridge_caller() {\n  compute_min 3 4\n}\n"),
+        ("web/util.ts", "export function formatBadge(label: string): string { return label; }\n"),
+        ("web/App.vue", "<script setup lang=\"ts\">\nfunction renderBadge() { return formatBadge('ok'); }\n</script>\n"),
+    ], [], "feat: polyglot trace fixture")?
+    let db = "$root/v180-polyglot.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    // Default trace: Python `compute_min` must ONLY see Python caller `py_caller`, NEVER bash callers!
+    let scoped = finish_brief(draft_brief(BriefOptions {
+        db_path: db.clone(), action: "trace", target: "compute_min", fallback_repo: repo.clone(),
+    })?, .None)
+    let has_py_caller = for c in scoped.callers { if c.name == "py_caller" { break true } } else { false }
+    let has_sh_caller_scoped = for c in scoped.callers { if c.path.ends_with(".sh") { break true } } else { false }
+
+    // Explicit `--cross-language` opt-in includes cross-language shell callers!
+    let cross = finish_brief(draft_brief(BriefOptions {
+        db_path: db.clone(), action: "trace", target: "compute_min", fallback_repo: repo.clone(), cross_language: true,
+    })?, .None)
+    let has_sh_caller_cross = for c in cross.callers { if c.name == "sh_bridge_caller" { break true } } else { false }
+
+    // TS/Vue stay in the same `"script"` language family!
+    let vue_brief = finish_brief(draft_brief(BriefOptions {
+        db_path: db.clone(), action: "trace", target: "formatBadge", fallback_repo: repo.clone(),
+    })?, .None)
+    let has_vue_caller = for c in vue_brief.callers { if c.path == "web/App.vue" { break true } } else { false }
+
+    // CLI `--help` & MCP `tools/list` doc contract (`D29`, `D30`)
+    let q_help = command_help("query")
+    let d_help = command_help("dupes")
+    let i_help = command_help("index")
+    let t_help = command_help("trace")
+    let v_help = command_help("verify")
+    let mcp_list = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", db, false) ?? ""
+    let docs_ok = q_help.contains("--no-refresh") && q_help.contains("--todos-dir") && q_help.contains("--base") && q_help.contains("VERIFIED_PRESENT")
+        && d_help.contains("--no-refresh") && d_help.contains("PARTIAL_OR_UNPROVEN")
+        && i_help.contains("--todos-dir") && i_help.contains("--workspace-config") && i_help.contains("--jsonl")
+        && t_help.contains("--cross-language") && t_help.contains("--no-refresh")
+        && v_help.contains("--base") && v_help.contains("bbrain check")
+        && mcp_list.contains("no_refresh") && mcp_list.contains("cross_language") && mcp_list.contains("todos_dirs") && mcp_list.contains("VERIFIED_PRESENT")
+
+    let ok = scoped.lang_family == "python" && has_py_caller && !has_sh_caller_scoped && has_sh_caller_cross
+        && vue_brief.lang_family == "script" && has_vue_caller && docs_ok
+    check_case(mut cases, "v180_language_scoped_trace_and_docs_contract", ok,
+        "lang=${scoped.lang_family} py=$has_py_caller sh_leak=$has_sh_caller_scoped cross=$has_sh_caller_cross vue=$has_vue_caller docs=$docs_ok")
+}
+
+pub fn run_v180_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    check_v180_lock_free_8way(root, mut cases)?
+    check_v180_5_worktree_overlays(root, mut cases)?
+    check_v180_external_todos_and_workspace(root, mut cases)?
+    check_v180_stem_ranking_and_provenance(root, mut cases)?
+    check_v180_proof_verdicts_and_dynamic_dispatch(root, mut cases)?
+    check_v180_explicit_base_ref(root, mut cases)?
+    check_v180_lang_scoped_trace_and_docs(root, mut cases)?
+}

@@ -12,6 +12,10 @@ pub struct QueryOptions {
     pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
+    /// Read-only snapshot mode (`--no-refresh`): guaranteed instant read, never triggers auto-index/refresh.
+    pub no_refresh: bool = false,
+    /// Optional explicit Git base ref (`--base REF`).
+    pub base_ref: str = "",
 }
 
 @derive(std.Json, std.Show)
@@ -87,8 +91,21 @@ pub struct QueryReport {
     pub query: str,
     pub repo_filter: str = "",
     pub as_of_sha: str = "no-git",
+    pub head_rev: str = "",
+    @std.Json(omit_empty) pub base_ref: str = "",
     /// Seconds since the last `bbrain index` run or `bbrain watch` refresh; null when it is unknown.
     pub index_age_s: Option<u64> = .None,
+    pub index_age_ms: Option<u64> = .None,
+    pub lock_state: str = "lock_free",
+    pub dirty_files_present: bool = false,
+    pub dirty_files_count: u64 = 0u64,
+    pub verdict: str = "",
+    pub verdict_evidence: str = "",
+    pub dynamic_dispatch_caveat: str = "",
+    pub index_sources: Vec<str> = [],
+    pub omissions: Vec<str> = [],
+    pub omitted: u64 = 0u64,
+    @std.Json(omit_empty) pub coverage: Option<CoverageInfo> = .None,
     pub clauses: Vec<ClauseResult>,
     pub already_built: Vec<QueryHit>,
     pub in_flight: Vec<QueryHit>,
@@ -110,7 +127,13 @@ pub struct QueryReport {
 pub struct StatusReport {
     pub db_path: str,
     pub as_of_sha: str = "no-git",
+    pub head_rev: str = "",
     pub index_age_s: Option<u64> = .None,
+    pub index_age_ms: Option<u64> = .None,
+    pub lock_state: str = "lock_free",
+    pub dirty_files_present: bool = false,
+    pub dirty_files_count: u64 = 0u64,
+    pub index_sources: Vec<str> = [],
     pub stale: bool = false,
     pub repos: Vec<str> = [],
     pub total_files: u64 = 0u64,
@@ -137,6 +160,10 @@ pub struct DupeOptions {
     pub fallback_repo: str = "",
     /// Unix time now, for `index_age_s`. 0 leaves the age unknown.
     pub now_s: u64 = 0u64,
+    /// Read-only snapshot mode (`--no-refresh`).
+    pub no_refresh: bool = false,
+    /// Optional explicit Git base ref (`--base REF`).
+    pub base_ref: str = "",
 }
 
 @derive(std.Json, std.Show)
@@ -166,8 +193,22 @@ pub struct DupeReport {
     pub title: str,
     pub repo_filter: str = "",
     pub as_of_sha: str = "no-git",
+    pub head_rev: str = "",
+    @std.Json(omit_empty) pub base_ref: str = "",
     /// Seconds since the last `bbrain index` run or `bbrain watch` refresh; null when it is unknown.
     pub index_age_s: Option<u64> = .None,
+    pub index_age_ms: Option<u64> = .None,
+    pub lock_state: str = "lock_free",
+    pub dirty_files_present: bool = false,
+    pub dirty_files_count: u64 = 0u64,
+    pub verdict: str = "",
+    pub verdict_evidence: str = "",
+    pub dynamic_dispatch_caveat: str = "",
+    pub index_sources: Vec<str> = [],
+    pub omissions: Vec<str> = [],
+    pub omitted: u64 = 0u64,
+    pub warnings: Vec<Warning> = [],
+    @std.Json(omit_empty) pub coverage: Option<CoverageInfo> = .None,
     pub exclude: Vec<str>,
     pub matches: Vec<DupeHit>,
     pub auto_indexed: bool = false,
@@ -388,6 +429,19 @@ fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool n
 }
 
 pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    for attempt in 1u64..13u64 {
+        match try run_status_once(db_path, repo_dir, now_s) {
+            .Ok(r) => return r.clone(),
+            .Err(.Db(e)) => {
+                if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail BrainError.Db(bsqlite.Error.Busy)
+}
+
+priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(db_path) {
         .Ok(d) => d,
@@ -412,10 +466,19 @@ pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs
         }
     }
     let stale = indexed_stale(mut db, repo_dir, "")
+    let age_s = index_age(meta_u64(m, "indexed_at_s"), now_s)
+    let ov = load_worktree_overlay(db_path, repo_dir)
+    let prov = collect_index_provenance(mut db, repo_dir, "", as_of_sha, age_s, ov)
     StatusReport {
         db_path: db_path.clone(),
         as_of_sha: as_of_sha.clone(),
-        index_age_s: index_age(meta_u64(m, "indexed_at_s"), now_s),
+        head_rev: prov.head_rev,
+        index_age_s: age_s,
+        index_age_ms: prov.index_age_ms,
+        lock_state: LOCK_FREE,
+        dirty_files_present: prov.dirty_files_present,
+        dirty_files_count: prov.dirty_files_count,
+        index_sources: prov.index_sources,
         stale,
         repos,
         total_files,
@@ -1074,7 +1137,12 @@ fn pick_best_commit_path(item_path: str, summary: str, q_tokens: Vec<str>) -> st
 }
 
 fn asks_about_tests(tokens: Vec<str>) -> bool {
-    tokens.contains("test") || tokens.contains("torture") || tokens.contains("bench")
+    for t in tokens {
+        if t == "test" || t == "tests" || t == "torture" || t == "bench" || t.starts_with("test_") || t.ends_with("_test") {
+            return true
+        }
+    }
+    false
 }
 
 fn can_back_query(path: str, extra: str, tokens: Vec<str>) -> bool {
@@ -1231,7 +1299,13 @@ fn resolve_item_live_status(
         return ("veto / decision", "")
     }
     if item.kind_code == KIND_TODO_DROPPED {
+        if item.status == "superseded" {
+            return ("superseded", "card marked superseded")
+        }
         return ("dropped", "")
+    }
+    if item.kind_code == KIND_SPEC && item.status == "missing" {
+        return ("missing", "card marked missing")
     }
     let item_toks: Set<str> = Set.new()
     if !signals.is_empty() {
@@ -1744,7 +1818,21 @@ fn apply_item_ranking_priors(
         || (tokens.contains("main") && (tokens.contains("cli") || tokens.contains("command")))
     let sc = base_score
     let asks_test = asks_about_tests(tokens)
+    let base_low = if row.path.is_empty() { "" } else { to_lower_ascii(path_basename(row.path)) }
+    let stem_low = if base_low.is_empty() { "" } else { to_lower_ascii(strip_extension(base_low)) }
+    let ref_low = to_lower_ascii(row.ref_id)
+    let short_low = to_lower_ascii(short_symbol_name(row.ref_id))
+    let exact_sym_or_stem = for qt in tokens {
+        if qt.len() >= 3u64 && (ref_low == qt || short_low == qt || (!base_low.is_empty() && base_low == qt) || (!stem_low.is_empty() && stem_low == qt)) {
+            break true
+        }
+    } else {
+        false
+    }
     if row.extra.starts_with("test|") {
+        if exact_sym_or_stem && asks_test {
+            return sc * 2.25
+        }
         return sc * (if asks_test { 0.85 } else { 0.18 })
     }
     if row.kind_code == KIND_SPEC {
@@ -1826,21 +1914,36 @@ fn apply_item_ranking_priors(
         }
     }
 
-    // Path-hierarchy & file-stem boost (e.g. `memory/docs/archive.md` for `memory`+`archive`, `mcp.blood` for `mcp`, `pr_check.blood` for `pr`+`check`)
+    // Path-hierarchy & exact symbol / file-stem boost (e.g. `test_foo`, `foo.py`, `FooService` outrank incidental substring hits!)
+    if row.kind_code == KIND_SYMBOL {
+        for qt in tokens {
+            if qt.len() >= 3u64 && (ref_low == qt || short_low == qt) {
+                sc = sc * 2.20
+                break
+            }
+        }
+    }
     if !row.path.is_empty() && row.extra != "doc|repo_profile" {
         let path_toks: Set<str> = Set.new()
         for pt in move tokenize_index(row.path) { path_toks.insert(move pt) }
-        let stem_low = to_lower_ascii(strip_extension(path_basename(row.path)))
         let stem_toks: Set<str> = Set.new()
         for st in move tokenize_index(stem_low) { stem_toks.insert(move st) }
         let path_hits: u64 = 0u64
         let stem_hits: u64 = 0u64
+        let exact_file = false
+        let exact_stem = false
         for qt in tokens {
             if qt.len() < 2u64 || is_gap_exempt_word(qt) { continue }
             if path_toks.contains(qt) { path_hits = path_hits + 1u64 }
             if stem_toks.contains(qt) || stem_low == qt { stem_hits = stem_hits + 1u64 }
+            if base_low == qt { exact_file = true }
+            if stem_low.len() >= 3u64 && stem_low == qt { exact_stem = true }
         }
-        if path_hits >= 2u64 {
+        if exact_file {
+            sc = sc * 2.15
+        } else if exact_stem && (row.kind_code == KIND_SYMBOL || row.extra == "doc|module_doc") {
+            sc = sc * 1.85
+        } else if path_hits >= 2u64 {
             sc = sc * 1.32
         } else if stem_hits >= 1u64 && (row.kind_code == KIND_SYMBOL || row.extra == "doc|module_doc") {
             sc = sc * 1.18
@@ -4426,7 +4529,7 @@ priv fn evaluate_query_clause(
         let strong = union_ids.contains(item.id) || is_strong_clause_hit_ex(item, cl, missing_toks, mapped_toks, content_toks, has_strong_lex_cand)
         let relevant = is_relevant_decision(item, strong)
         if relevant || (q_len > 0u64 && item.matched_terms >= q_len) { note_warning(mut b.warn_map, item) }
-        if item.kind_code == KIND_DECISION || item.kind_code == KIND_TODO_DROPPED {
+        if item.kind_code == KIND_DECISION || (item.kind_code == KIND_TODO_DROPPED && item.status != "superseded") {
             if relevant {
                 let (ls, le) = resolve_item_live_status(item, sigs, false)
                 upsert_hit_bucket(mut b.dec_map, move make_query_hit_ex(item, cl.label, ls, le, cl.tokens))
@@ -4616,7 +4719,8 @@ priv fn evaluate_query_clause(
             st.top_line = item.line
         }
         let is_doc_built = item.kind_code == KIND_SPEC && (item.status == "doc" || item.extra.starts_with("doc|"))
-        if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL || is_doc_built {
+        let is_superseded_card = item.kind_code == KIND_TODO_DROPPED && ls == "superseded"
+        if item.kind_code == KIND_TODO_DONE || item.kind_code == KIND_COMMIT || item.kind_code == KIND_SYMBOL || is_doc_built || is_superseded_card {
             if ls == "reverted" { st.has_reverted = true }
             else if ls == "retired / removed" {
                 st.has_retired = true
@@ -4645,12 +4749,26 @@ priv fn evaluate_query_clause(
 }
 
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    for attempt in 1u64..13u64 {
+        match try run_query_once(opts) {
+            .Ok(r) => return r.clone(),
+            .Err(.Db(e)) => {
+                if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail BrainError.Db(bsqlite.Error.Busy)
+}
+
+priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
     }
     defer db.close()
+    let ov = load_worktree_overlay(opts.db_path, opts.fallback_repo)
 
     let cstats = match try read_corpus_stats(mut db) {
         .Ok(cs) => cs,
@@ -4757,7 +4875,7 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
         let cidx: u64 = 0u64
         for cl in move clauses {
             strip_repo_self_tokens(mut cl, repo_names, opts.repo_filter)
-            let (scored, missing_toks, mapped_toks, content_toks, feature_terms) = score_tokens_against_db(
+            let (scored_base, missing_toks_raw, mapped_toks, content_toks, feature_terms) = score_tokens_against_db(
                 mut db,
                 mut st_df,
                 mut st_post,
@@ -4782,6 +4900,35 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
                 cl.intent,
                 cl.is_stack_query,
             )?
+            let scored = merge_overlay_scored(
+                ov,
+                move scored_base,
+                cl.tokens,
+                cl.exact_ids,
+                cl.exact_symbols,
+                repo_scope,
+                KIND_DECISION,
+                cl.intent,
+                cl.is_stack_query,
+            )
+            let missing_toks = missing_toks_raw
+            if ov.active && missing_toks > 0u64 {
+                let ov_covered: Set<str> = Set.new()
+                for si in scored {
+                    if si.match_mode == "overlay" {
+                        for t in move tokenize_index("${si.ref_id} ${si.title} ${si.summary} ${si.path}") { ov_covered.insert(move t) }
+                    }
+                }
+                if !ov_covered.is_empty() {
+                    let still_missing: u64 = 0u64
+                    for qt in cl.tokens {
+                        if !is_gap_exempt_word(qt) && !ov_covered.contains(qt) {
+                            still_missing = still_missing + 1u64
+                        }
+                    }
+                    if still_missing < missing_toks { missing_toks = still_missing }
+                }
+            }
             cl.feature_terms = move feature_terms
             evaluate_query_clause(
                 mut db,
@@ -4817,6 +4964,9 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
     } else {
         max_n
     }
+    let total_built_cand = buckets.built_map.len()
+    let total_flight_cand = buckets.flight_map.len()
+    let total_rel_cand = buckets.related_map.len()
     let already_built = drain_sorted_hits(buckets.built_map, effective_max)
     let in_flight = drain_sorted_hits(buckets.flight_map, effective_max)
     let related = drain_sorted_hits(buckets.related_map, effective_max)
@@ -4824,6 +4974,32 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
     let (warnings, warnings_omitted) = drain_warnings(buckets.warn_map, buckets.clause_results, std.num.max(max_n, MIN_WARNING_CAP))
 
     let (status, summary) = summarize_clauses(buckets.clause_results)
+    let age_s = index_age(cstats.indexed_at_s, opts.now_s)
+    let prov = collect_index_provenance(mut db, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
+    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, status, already_built, in_flight, related, warnings)
+    let omissions: Vec<str> = []
+    let omitted: u64 = warnings_omitted
+    if total_built_cand > already_built.len() {
+        let diff = total_built_cand - already_built.len()
+        omitted = omitted + diff
+        omissions.push("$diff built hits omitted (cap=$effective_max)")
+    }
+    if total_flight_cand > in_flight.len() {
+        let diff = total_flight_cand - in_flight.len()
+        omitted = omitted + diff
+        omissions.push("$diff in-flight hits omitted (cap=$effective_max)")
+    }
+    if total_rel_cand > related.len() {
+        let diff = total_rel_cand - related.len()
+        omitted = omitted + diff
+        omissions.push("$diff related hits omitted (cap=$effective_max)")
+    }
+    if warnings_omitted > 0u64 {
+        omissions.push("$warnings_omitted warnings omitted (raise --max)")
+    }
+    let cov = prov.coverage
+    cov.omitted = omitted
+    if omitted > 0u64 { cov.partial_reason = .Some("capped results/warnings") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
     QueryReport {
@@ -4833,7 +5009,20 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
         repo_filter: opts.repo_filter.trim(),
         stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
         as_of_sha,
-        index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
+        head_rev: prov.head_rev,
+        base_ref: opts.base_ref.trim(),
+        index_age_s: age_s,
+        index_age_ms: prov.index_age_ms,
+        lock_state: if opts.no_refresh { LOCK_SNAPSHOT } else { LOCK_FREE },
+        dirty_files_present: prov.dirty_files_present,
+        dirty_files_count: prov.dirty_files_count,
+        verdict: pv.verdict,
+        verdict_evidence: pv.evidence,
+        dynamic_dispatch_caveat: pv.dynamic_dispatch_caveat,
+        index_sources: prov.index_sources,
+        omissions,
+        omitted,
+        coverage: .Some(coverage_info_from_bsafe(cov)),
         clauses: buckets.clause_results,
         already_built,
         in_flight,
@@ -5020,12 +5209,26 @@ fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
 }
 
 pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    for attempt in 1u64..13u64 {
+        match try run_dupes_once(opts) {
+            .Ok(r) => return r.clone(),
+            .Err(.Db(e)) => {
+                if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail BrainError.Db(bsqlite.Error.Busy)
+}
+
+priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
     }
     defer db.close()
+    let ov = load_worktree_overlay(opts.db_path, opts.fallback_repo)
 
     let cstats = match try read_corpus_stats(mut db) {
         .Ok(cs) => cs,
@@ -5154,10 +5357,21 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
     close_stmt(move st_post, mut db)
     close_stmt(move st_df, mut db)
 
-    let (scored, _missing, mapped_toks, content_toks, _) = match scored_res {
+    let (scored_base, _missing, mapped_toks, content_toks, _) = match scored_res {
         .Ok(quad) => quad,
         .Err(e) => fail BrainError.Db(e),
     }
+    let scored = merge_overlay_scored(
+        ov,
+        move scored_base,
+        q_toks,
+        exact_ids,
+        exact_syms,
+        repo_scope,
+        KIND_COMMIT,
+        "check",
+        false,
+    )
 
     // Collect Done != Live signals for dupe candidates
     let cand_refs: Vec<str> = []
@@ -5173,6 +5387,7 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
 
     let q_len = q_toks.len()
     let by_ref: Map<str, DupeHit> = Map.new()
+    let has_ref_conflict = false
 
     for item in move scored {
         if exclude_set.contains(item.ref_key) {
@@ -5234,6 +5449,14 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
             extra: item.extra,
         }
         if by_ref.get_view(dedup_key) is .Some(prev) {
+            let prev_open = prev.kind == "todo_open" || prev.kind == "todo_doing"
+            let cur_open = hit.kind == "todo_open" || hit.kind == "todo_doing"
+            let prev_done = prev.kind == "todo_done" || prev.kind == "commit"
+            let cur_done = hit.kind == "todo_done" || hit.kind == "commit"
+            if (prev_open && cur_done) || (cur_open && prev_done)
+                || prev.live_status == "superseded" || hit.live_status == "superseded" {
+                has_ref_conflict = true
+            }
             let prev_is_spec = prev.kind == "spec"
             let cur_is_spec = hit.kind == "spec"
             if (prev_is_spec && !cur_is_spec) || (prev_is_spec == cur_is_spec && hit.score > prev.score) {
@@ -5299,6 +5522,18 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
         })
     }
 
+    let age_s = index_age(cstats.indexed_at_s, opts.now_s)
+    let prov = collect_index_provenance(mut db, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
+    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict)
+    let omissions: Vec<str> = []
+    let omitted: u64 = 0u64
+    if matches.len() > capped.len() {
+        omitted = matches.len() - capped.len()
+        omissions.push("$omitted matches omitted (cap=$max_n)")
+    }
+    let cov = prov.coverage
+    cov.omitted = omitted
+    if omitted > 0u64 { cov.partial_reason = .Some("capped matches") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
     DupeReport {
@@ -5306,7 +5541,21 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
         repo_filter: opts.repo_filter.trim(),
         stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
         as_of_sha,
-        index_age_s: index_age(cstats.indexed_at_s, opts.now_s),
+        head_rev: prov.head_rev,
+        base_ref: opts.base_ref.trim(),
+        index_age_s: age_s,
+        index_age_ms: prov.index_age_ms,
+        lock_state: if opts.no_refresh { LOCK_SNAPSHOT } else { LOCK_FREE },
+        dirty_files_present: prov.dirty_files_present,
+        dirty_files_count: prov.dirty_files_count,
+        verdict: pv.verdict,
+        verdict_evidence: pv.evidence,
+        dynamic_dispatch_caveat: pv.dynamic_dispatch_caveat,
+        index_sources: prov.index_sources,
+        omissions,
+        omitted,
+        warnings: [],
+        coverage: .Some(coverage_info_from_bsafe(cov)),
         exclude: opts.excludes.clone(),
         matches: capped,
         auto_indexed: false,
@@ -5318,11 +5567,19 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
 pub fn format_dupes_card(rep: DupeReport) -> str {
     let lines: Vec<str> = []
     let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
+    let v_tag = if rep.verdict.is_empty() { "" } else { " | verdict=${rep.verdict}" }
+    let base_tag = if rep.base_ref.is_empty() { "" } else { ", base=${rep.base_ref}" }
     if rep.matches.is_empty() {
-        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]$stale_tag")
+        lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}$base_tag, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms$v_tag]$stale_tag")
     } else {
         let cnt = rep.matches.len()
-        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms]$stale_tag:")
+        lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}$base_tag, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms$v_tag]$stale_tag:")
+        if !rep.verdict.is_empty() && !rep.verdict_evidence.is_empty() {
+            lines.push("VERDICT: ${rep.verdict} (${rep.verdict_evidence})")
+        }
+        if !rep.dynamic_dispatch_caveat.is_empty() {
+            lines.push("CAVEAT: ${rep.dynamic_dispatch_caveat}")
+        }
         for m in rep.matches {
             let tag = match m.kind {
                 "todo_done" => "DONE",

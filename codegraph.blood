@@ -14,6 +14,7 @@ pub struct CodeSym {
     pub sig: str,
     pub repo: str,
     pub path: str,
+    pub lang: str = "",
     /// First and last line, from 1.
     pub line: u64,
     pub end: u64,
@@ -63,6 +64,18 @@ fn lang_of(path: str, shebang: str) -> Lang {
     if path.ends_with(".go") { return .Go }
     if is_c_header_or_source(path) || is_cpp_file(path) { return .C }
     .Script
+}
+
+pub fn lang_family_name(lang: Lang) -> str {
+    match lang {
+        .Blood => "blood",
+        .Python => "python",
+        .Shell => "shell",
+        .Script => "script",
+        .Rust => "rust",
+        .Go => "go",
+        .C => "c",
+    }
 }
 
 fn at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
@@ -249,7 +262,7 @@ fn blood_test_blocks(raw: Vec<str>, src: SourceFile) -> Vec<CodeSym> {
         let end = l.find_from("\"", 6) ?? l.len()
         let name = "test \"${l[6..end]}\""
         out.push(CodeSym { name: name.clone(), short: name.clone(), kind: "test", sig: name, repo: src.repo_name.clone(), path: src.rel_path.clone(),
-            line: i + 1, end: i + 1, is_test: true, is_public: false })
+            lang: "blood", line: i + 1, end: i + 1, is_test: true, is_public: false })
     }
     out
 }
@@ -261,6 +274,7 @@ fn is_callable_kind(kind: str) -> bool {
 /// Symbols of one file with the extent of their bodies, ordered by line. The first one stands for the file itself.
 fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang: str) -> Vec<CodeSym> {
     let test_file = is_test_path(src.rel_path)
+    let lang_name = lang_family_name(lang)
     let out: Vec<CodeSym> = []
     for it in parse_code_symbols(src, text, shebang) {
         let kind = extract_symbol_kind(it.kind, it.extra)
@@ -269,7 +283,7 @@ fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang:
         if line == 0 || line > masked.len() || masked[line - 1].trim().is_empty() { continue }
         out.push(CodeSym {
             name: it.ref_id.clone(), short: short_symbol_name(it.ref_id), kind, sig: truncate_utf8(it.summary.split(" — ")[0], 160),
-            repo: src.repo_name.clone(), path: src.rel_path.clone(), line, end: line,
+            repo: src.repo_name.clone(), path: src.rel_path.clone(), lang: lang_name.clone(), line, end: line,
             is_test: test_file || short_symbol_name(it.ref_id).starts_with("test_"), is_public: it.extra.starts_with("pub|"),
         })
     }
@@ -278,7 +292,7 @@ fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang:
     for i in 0u64..out.len() { out[i].end = body_end(masked, out[i].line, lang) }
     let base = path_basename(src.rel_path)
     let all: Vec<CodeSym> = [CodeSym { name: "($base)", short: "($base)", kind: "file", sig: "top level of ${src.rel_path}", repo: src.repo_name.clone(),
-        path: src.rel_path.clone(), line: 1, end: masked.len(), is_test: test_file, is_public: false }]
+        path: src.rel_path.clone(), lang: lang_name, line: 1, end: masked.len(), is_test: test_file, is_public: false }]
     for s in move out { all.push(move s) }
     all
 }
@@ -405,17 +419,20 @@ fn is_common_method(name: str) -> bool {
     }
 }
 
-/// Definitions that a use can mean. Several of the same name are kept only while the choice stays small.
-fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>) -> Vec<u64> {
+/// Definitions that a use can mean. Scoped to the caller's language family unless `cross_language` is true.
+fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>, cross_language: bool = false) -> Vec<u64> {
     let all = match by_short.get_view(u.name) { .Some(v) => v, .None => return [] }
     let here = syms[u.from].path.clone()
     let repo = syms[u.from].repo.clone()
+    let src_lang = syms[u.from].lang.clone()
     let owned: Vec<u64> = []
     let free: Vec<u64> = []
     let blood = here.ends_with(".blood")
     for c in all {
         let s = syms[c]
         if c == u.from && !u.call { continue }
+        // Language-scoped trace by default: Python stays in Python, Blood in Blood, TS/JS/Vue in Script, Shell in Shell.
+        if !cross_language && !src_lang.is_empty() && !s.lang.is_empty() && s.lang != src_lang { continue }
         if u.dotted && !u.owner.is_empty() && s.name == "${u.owner}.${u.name}" { return [c] }
         let stem = strip_extension(path_basename(s.path))
         if u.dotted && (u.owner == stem || u.owner == s.repo) { return [c] }
@@ -464,7 +481,7 @@ fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str,
     g.bytes += text.len()
 }
 
-fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>) {
+fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>, cross_language: bool = false) {
     for i in 0u64..g.syms.len() {
         g.calls.push([])
         g.callers.push([])
@@ -476,7 +493,7 @@ fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>) {
     }
     let seen: Set<(u64, u64)> = Set.new()
     for u in uses {
-        for to in resolve_use(u, g.syms, g.by_short) {
+        for to in resolve_use(u, g.syms, g.by_short, cross_language) {
             if to == u.from || !seen.insert((u.from, to)) { continue }
             g.calls[u.from].push(CodeEdge { peer: to, line: u.line, call: u.call })
             g.callers[to].push(CodeEdge { peer: u.from, line: u.line, call: u.call })
@@ -485,7 +502,7 @@ fn link_uses(mut g: CodeGraph, uses: Vec<RawUse>) {
 }
 
 /// Reads the indexed code files of the given repositories, `first_repo` before the others.
-fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str) -> CodeGraph needs { std.sys.Fs } fails { bsqlite.Error } {
+fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str, cross_language: bool = false) -> CodeGraph needs { std.sys.Fs } fails { bsqlite.Error } {
     let g = empty_graph()
     let uses: Vec<RawUse> = []
     for wanted in [true, false] {
@@ -504,7 +521,7 @@ fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str)
             }
         }
     }
-    link_uses(mut g, uses)
+    link_uses(mut g, uses, cross_language)
     g
 }
 
@@ -537,16 +554,18 @@ pub fn walk_graph(g: CodeGraph, start: Vec<u64>, up: bool, max_depth: u64, limit
     out
 }
 
-/// Definitions of `parse`, `Reader.parse` or `parse()`, production code first.
+/// Definitions of `parse`, `Reader.parse` or `parse()`, production non-shell code first.
 pub fn find_definitions(g: CodeGraph, raw: str) -> Vec<u64> {
     let want = raw.trim().replace("()", "").replace("::", ".")
     let short = short_symbol_name(want)
     let out: Vec<u64> = []
     for tests in [false, true] {
-        for i in 0u64..g.syms.len() {
-            let s = g.syms[i]
-            if s.is_test != tests || s.kind == "file" { continue }
-            if s.name == want || (!want.contains(".") && s.short == short) { out.push(i) }
+        for shell_pass in [false, true] {
+            for i in 0u64..g.syms.len() {
+                let s = g.syms[i]
+                if s.is_test != tests || s.kind == "file" || (s.lang == "shell") != shell_pass { continue }
+                if s.name == want || (!want.contains(".") && s.short == short) { out.push(i) }
+            }
         }
     }
     if out.is_empty() {

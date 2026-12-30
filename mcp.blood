@@ -43,13 +43,13 @@ fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
 }
 
 // Every session pays for this text, so shared properties are described once and briefly.
-const MCP_REPO_PROPS: str = r#""repo":{"type":"string","description":"Repository or linked worktree. Refresh its default index when missing or stale."},"repo_filter":{"type":"string","description":"One repository of a multi-repo index"},"db":{"type":"string","description":"Index file, used as given"}"#
+const MCP_REPO_PROPS: str = r#""repo":{"type":"string","description":"Repository or linked worktree. Reuses shared blob store and per-worktree overlay; refreshes when missing or stale unless no_refresh is true."},"repo_filter":{"type":"string","description":"One repository of a multi-repo index"},"db":{"type":"string","description":"Index file, used as given"},"no_refresh":{"type":"boolean","default":false,"description":"Instant lock-free snapshot read; never auto-indexes or refreshes"},"base":{"type":"string","description":"Explicit Git base ref (never hardcoded to main)"}"#
 const MCP_FORMAT_PROP: str = r#""format":{"type":"string","enum":["json","text"],"default":"json"}"#
 
 fn mcp_tools_list_payload() -> str {
-    let query = r#"{"name":"bbrain_query","description":"What is already built, in flight or missing? Offline search over todos, specs, commits, code symbols and vetoes.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Feature or question"},"have":{"type":"array","items":{"type":"string"},"description":"Existing capabilities"},"want":{"type":"array","items":{"type":"string"},"description":"Requested capabilities, also without query"},"max_results":{"type":"integer","default":5},"#
-    let dupes = r#"{"name":"bbrain_dupes","description":"Is there a todo or merged commit for this title already?","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"exclude":{"type":"array","items":{"type":"string"},"description":"Todo IDs to leave out"},"max_results":{"type":"integer","default":3},"#
-    let brief = r#"{"name":"bbrain_investigate","description":"One brief instead of many searches. investigate: code, callers, failures, tests and documents of a ticket or topic. impact: callers and tests of a symbol. trace: call tree of a function. verify: how much is proven.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["investigate","impact","trace","verify"]},"target":{"type":"string","description":"Ticket, topic or symbol"},"exceptions":{"type":"boolean","description":"trace: who handles its failures"},"diff":{"type":"boolean","description":"verify: compare with the working tree"},"format":{"type":"string","enum":["text","json"],"default":"text"},"#
+    let query = r#"{"name":"bbrain_query","description":"Lock-free offline search over code symbols, todos/specs (--todos-dir), commits and vetoes. Returns provenance (index_sources, head_rev, index_age_ms, lock_state) and proof-backed verdicts (VERIFIED_PRESENT, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic_dispatch_caveat.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Feature or question"},"have":{"type":"array","items":{"type":"string"},"description":"Existing capabilities"},"want":{"type":"array","items":{"type":"string"},"description":"Requested capabilities, also without query"},"todos_dirs":{"type":"array","items":{"type":"string"},"description":"Optional external todo/spec directories to include when auto-indexing"},"max_results":{"type":"integer","default":5},"#
+    let dupes = r#"{"name":"bbrain_dupes","description":"Check for duplicate todos/commits/symbols with proof-backed verdicts (VERIFIED_PRESENT requires concrete symbol + reaching test; PARTIAL_OR_UNPROVEN flags dynamic-dispatch uncertainty; CONTRADICTORY; NOT_FOUND).","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"exclude":{"type":"array","items":{"type":"string"},"description":"Todo IDs to leave out"},"todos_dirs":{"type":"array","items":{"type":"string"},"description":"Optional external todo/spec directories to include when auto-indexing"},"max_results":{"type":"integer","default":3},"#
+    let brief = r#"{"name":"bbrain_investigate","description":"One brief instead of many searches. investigate: code, language-scoped callers, failures, tests and docs. impact: language-scoped callers and tests. trace: language-scoped call tree. verify: proof tier against optional base ref.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["investigate","impact","trace","verify"]},"target":{"type":"string","description":"Ticket, topic or symbol"},"exceptions":{"type":"boolean","description":"trace: who handles its failures"},"diff":{"type":"boolean","description":"verify: compare with working tree against base ref"},"cross_language":{"type":"boolean","default":false,"description":"Allow cross-language call-graph edges (default: language-scoped)"},"format":{"type":"string","enum":["text","json"],"default":"text"},"#
     "{\"tools\":[$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}}]}"
 }
 
@@ -100,7 +100,7 @@ pub fn handle_mcp_request_with_home(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { _db, _repo => (false, 0.0) }, { _root => WorkDiff { problem: "Git is not available in this mode" } })
+    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { _db, _repo, _todos => (false, 0.0) }, { _root, _base => WorkDiff { problem: "Git is not available in this mode" } })
 }
 
 /// Same as `handle_mcp_request_with_home`, with worktree-aware auto-index enabled when
@@ -113,12 +113,12 @@ pub fn handle_mcp_request_auto(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { db, repo =>
-        mcp_auto_index_repo(db, repo, now_s)
-    }, { root => read_work_diff(root) })
+    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info, { db, repo, todos =>
+        mcp_auto_index_repo(db, repo, todos, now_s)
+    }, { root, base => read_work_diff(root, base) })
 }
 
-priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if db_path.is_empty() || repo_root.is_empty() || !is_repo_root_dir(repo_root) {
         return (false, 0.0)
     }
@@ -126,7 +126,7 @@ priv fn mcp_auto_index_repo(db_path: str, repo_root: str, now_s: u64) -> (bool, 
         db_path: db_path.clone(),
         shared_default: true,
         repos: [repo_root.clone()],
-        todos_dirs: [],
+        todos_dirs: todos_dirs.clone(),
         decisions_paths: [],
         now_s,
     }) {
@@ -164,8 +164,8 @@ priv fn handle_tracked_ex(
     home_dir: str,
     now_s: u64,
     mut info: CallInfo,
-    try_auto_index: (str, str) -> (bool, f64),
-    read_diff: (str) -> WorkDiff,
+    try_auto_index: (str, str, Vec<str>) -> (bool, f64),
+    read_diff: (str, str) -> WorkDiff,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -273,14 +273,28 @@ priv fn handle_tracked_ex(
 
             let did_auto = false
             let auto_ms: f64 = 0.0
+            let no_refresh = args_c.bool_or("no_refresh", false) ?? false
+            let base_ref = (args_c.str_or("base", "") ?? "").trim()
+            let cross_language = args_c.bool_or("cross_language", false) ?? false
+            let raw_todos = cursor_opt_str_array(args_c, "todos_dirs")
+            let expanded_todos: Vec<str> = []
+            for td in raw_todos {
+                let ep = expand_tilde_with_home(td, home_dir)
+                if std.sys.Fs.exists(ep) ?? false { expanded_todos.push(move ep) }
+            }
             let format = args_c.str_or("format", if tool_name == "bbrain_investigate" { "text" } else { "json" }) ?? "json"
             if format != "json" && format != "text" {
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
             let complete = index_is_complete(db_path)
-            if !complete || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) {
+            if no_refresh {
+                if !complete {
+                    let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+                }
+            } else if !complete || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) {
                 if !explicit_db && !auto_repo.is_empty() {
-                    let (ok_a, ms_a) = try_auto_index(db_path, auto_repo)
+                    let (ok_a, ms_a) = try_auto_index(db_path, auto_repo, expanded_todos)
                     if ok_a {
                         did_auto = true
                         auto_ms = ms_a
@@ -300,15 +314,19 @@ priv fn handle_tracked_ex(
             }
 
             if tool_name == "bbrain_investigate" {
+                let action = (args_c.str_or("action", "") ?? "").trim()
                 let made = try draft_brief(BriefOptions {
-                    db_path, action: (args_c.str_or("action", "") ?? "").trim(), target: args_c.str_or("target", "") ?? "",
-                    repo_filter, fallback_repo: auto_repo, exceptions: args_c.bool_or("exceptions", false) ?? false, now_s,
+                    db_path, action: action.clone(), target: args_c.str_or("target", "") ?? "",
+                    repo_filter, fallback_repo: auto_repo, exceptions: args_c.bool_or("exceptions", false) ?? false,
+                    cross_language, no_refresh, base_ref: base_ref.clone(), now_s,
                 })
                 let draft = match move made {
                     .Ok(d) => d,
                     .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
                 }
-                let work: Option<WorkDiff> = if args_c.bool_or("diff", false) ?? false { .Some(read_diff(draft.root)) } else { .None }
+                if did_auto { draft.brief.lock_state = LOCK_REFRESHED }
+                let want_diff = (args_c.bool_or("diff", false) ?? false) || (action == "verify" && !base_ref.is_empty())
+                let work: Option<WorkDiff> = if want_diff { .Some(read_diff(draft.root, base_ref)) } else { .None }
                 let brief = finish_brief(move draft, work)
                 info.code = 0
                 return .Some(mcp_tool_text_result(id_raw, if format == "text" { format_brief(brief) } else { std.json.encode<Brief>(brief) }, false))
@@ -329,10 +347,13 @@ priv fn handle_tracked_ex(
                     budget_lines: 0u64,
                     fallback_repo: auto_repo,
                     now_s,
+                    no_refresh,
+                    base_ref,
                 }) {
                     .Ok(rep) => {
                         rep.auto_indexed = did_auto
                         rep.auto_index_ms = auto_ms
+                        if did_auto { rep.lock_state = LOCK_REFRESHED }
                         rep.elapsed_ms = round_score_f64(rep.latency_ms + auto_ms)
                         let hits: Set<str> = Set.new()
                         for h in rep.already_built { hits.insert(h.repo.clone()) }
@@ -340,6 +361,7 @@ priv fn handle_tracked_ex(
                         for h in rep.related { hits.insert(h.repo.clone()) }
                         for h in rep.decisions { hits.insert(h.repo.clone()) }
                         rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
+                    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
                         info.code = 0
                         let encoded = if format == "text" { format_query_card(rep, 0u64) } else { std.json.encode<QueryReport>(rep) }
                         .Some(mcp_tool_text_result(id_raw, encoded, false))
@@ -362,14 +384,18 @@ priv fn handle_tracked_ex(
                 max_results,
                 fallback_repo: auto_repo,
                 now_s,
+                no_refresh,
+                base_ref,
             }) {
                 .Ok(rep) => {
                     rep.auto_indexed = did_auto
                     rep.auto_index_ms = auto_ms
+                    if did_auto { rep.lock_state = LOCK_REFRESHED }
                     rep.elapsed_ms = round_score_f64(rep.latency_ms + auto_ms)
                     let hits: Set<str> = Set.new()
                     for h in rep.matches { hits.insert(h.repo.clone()) }
                     rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
+                    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
                     info.code = 0
                     let encoded = if format == "text" { format_dupes_card(rep) } else { std.json.encode<DupeReport>(rep) }
                     .Some(mcp_tool_text_result(id_raw, encoded, false))
@@ -578,9 +604,9 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                         let info = CallInfo {}
                         let start = std.sys.Clock.now()
                         let now_s = unix_seconds()
-                        if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info, { db, repo =>
-                            mcp_auto_index_repo(db, repo, now_s)
-                        }, { root => read_work_diff(root) }) is .Some(resp) {
+                        if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info, { db, repo, todos =>
+                            mcp_auto_index_repo(db, repo, todos, now_s)
+                        }, { root, base => read_work_diff(root, base) }) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)
                             if info.cmd != "" {

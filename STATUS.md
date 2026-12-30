@@ -1,8 +1,14 @@
 # bbrain Status
 
-- **Version** `1.7.0`
-- **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`)
-- **Verification** 52 unit tests and 51 torture checks. Run `blood check && blood lint && blood test`, build the release, then run `./bbrain torture-check --all`.
+- **Version** `1.8.0`
+- **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`, `btelemetry 0.3.0`, `bsafe 0.3.0`)
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, build the release, then run `./bbrain torture-check --all`.
+
+## 1.8.0
+
+- **Lock-free warm reads & worktree overlays:** 10 s `busy_timeout` + transient read retry (`0` SQLite lock errors under 8-way concurrent readers + concurrent refresh), shared immutable `<db>.blobs.db` content-addressed symbol cache, isolated per-worktree `<db>.wt-<hash>.overlay.db` dirty/untracked overlays, and `--no-refresh` instant read-only snapshots.
+- **External `--todos-dir`, stem ranking & provenance:** YAML frontmatter & Markdown card metadata (`id`, `title`, `status`, `tags`, `supersedes`) preserving `open`/`doing`/`done`/`superseded`/`dropped`/`missing`, `todos_dirs` in workspace configs, exact symbol/module-stem ranking (`test_foo`, `foo.py`, `FooService`), and JSON provenance (`index_sources`, `omissions`, `omitted`, `head_rev`, `index_age_ms`, `lock_state`, `dirty_files_present`, `coverage`).
+- **Proof-backed verdicts, `--base REF` & language-scoped trace:** `VERIFIED_PRESENT` (requires concrete symbol + reaching test), `PARTIAL_OR_UNPROVEN`, `CONTRADICTORY`, `NOT_FOUND`, explicit `dynamic_dispatch_caveat`, explicit `--base REF` (never hardcoding `main`), `bbrain check` alias for `verify`, and language-family scoped call-graph edges (with `--cross-language` opt-in).
 
 ## 1.7.0
 

@@ -3,14 +3,14 @@ namespace bbrain
 // Command line contract: one flag table per subcommand. `--help` prints the table and `parse_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BBRAIN_VERSION: str = "1.7.0"
+pub const BBRAIN_VERSION: str = "1.8.0"
 
 const COMMANDS: str = "index query dupes investigate impact trace verify status watch web export-site mcp torture-check stress-test"
 
 const DB_LINE: str = "--db PATH | index file (default: ~/.cache/bbrain/REPO-HASH.db, one per repository)"
 const REPO_LINE: str = "--repo DIR | Git repository (default: current repo, or the indexed repo for --db freshness)"
 const SOURCE_LINES: str = """
---todos-dir DIR* | todo lists (todo.md, done.md, *.tsv, *.json) and T123-*.md specs
+--todos-dir DIR* | external todo lists (todo.md, done.md, *.tsv, *.json) and Markdown cards/specs (T*.md, docs/*.md, YAML frontmatter)
 --decisions PATH* | file or directory with decision records
 --vetoes PATH* | file or directory with vetoes, traps and holds
 """
@@ -18,7 +18,9 @@ const SOURCE_LINES: str = """
 const BRIEF_LINES: str = """
 --repo DIR | Git repository (default: current repo, or the indexed repo for --db freshness)
 --repo-filter NAME | only this repository, for an index with more than one
+--no-refresh | instant lock-free read against current snapshot; never auto-indexes or refreshes
 --no-auto-index | fail instead of building a missing index automatically
+--cross-language | allow cross-language call-graph edges (default: scoped to symbol's language family)
 --json | JSON report
 """
 
@@ -26,10 +28,10 @@ fn takes_words(sub: str) -> bool { sub == "query" || sub == "dupes" || BRIEF_ACT
 
 fn flag_table(sub: str) -> str {
     match sub {
-        "investigate" => "$DB_LINE\n${BRIEF_LINES.trim()}\n"
+        "investigate" => "--base REF | explicit Git base ref for branch comparisons (never hardcoded to main)\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
         "impact" => "$DB_LINE\n${BRIEF_LINES.trim()}\n"
         "trace" => "--exceptions | also list the failures raised below it, and who handles them\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
-        "verify" => "--diff | compare the change since the main branch with the subject and its tests\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
+        "verify" => "--diff | compare the change since --base REF (or default branch) with the subject and its tests\n--base REF | explicit Git base ref to compare against (implies --diff; never hardcoded to main)\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
         "web" => """
 $DB_LINE
 $REPO_LINE
@@ -47,7 +49,7 @@ $DB_LINE
         "index" => """
 --repo DIR* | repository to index (default: the Git repository you are in)
 $DB_LINE
---workspace-config PATH* | TOML or JSON file with repos and jsonl paths
+--workspace-config PATH* | TOML or JSON file with repos, todos_dirs and jsonl paths
 ${SOURCE_LINES.trim()}
 --jsonl PATH* | memory records, one JSON object per line (- for stdin)
 --max-commits N | newest N commits only (default 0: full history)
@@ -60,9 +62,12 @@ $DB_LINE
 $REPO_LINE
 --have TEXT* | something you think exists; repeat for more
 --want TEXT* | something you want to build; repeat for more
+--todos-dir DIR* | external todo/spec cards directory to include when auto-indexing
+--base REF | explicit Git base ref for comparison metadata (never hardcoded to main)
 --repo-filter NAME | only this repository, for an index with more than one
 --max N | hits per section (default 5)
 --budget-lines N | cut the text answer after N lines (default 0: no limit)
+--no-refresh | instant lock-free read against current snapshot; never auto-indexes or refreshes
 --no-auto-index | fail instead of building a missing index automatically
 --json | JSON report
 """
@@ -70,9 +75,12 @@ $REPO_LINE
 --title TEXT | title to compare (or give it without a flag)
 $DB_LINE
 $REPO_LINE
+--todos-dir DIR* | external todo/spec cards directory to include when auto-indexing
+--base REF | explicit Git base ref for comparison metadata (never hardcoded to main)
 --exclude ID* | todo ID to leave out, for example the todo itself
 --repo-filter NAME | only this repository, for an index with more than one
 --max N | matches to show (default 3)
+--no-refresh | instant lock-free read against current snapshot; never auto-indexes or refreshes
 --no-auto-index | fail instead of building a missing index automatically
 --json | JSON report
 """
@@ -110,18 +118,18 @@ ${SOURCE_LINES.trim()}
 /// (use instead of, example, positional arguments)
 fn command_intro(sub: str) -> (str, str, str) {
     match sub {
-        "index" => ("Builds or refreshes the index. Run it once per repository, then again after changes (about 20 ms when nothing changed).", "bbrain index", ""),
-        "query" => ("Use this instead of `grep` and `git log --grep` to ask what is already built. Says ALREADY_BUILT, SYMBOLS_FOUND, CODE_FOUND, PARTIAL, GAP, REVERTED, FLAG_OFF and more, with file and line. A bare name or ticket ID is never reported as shipped without a record that says so. Bug reports with matching features return PARTIAL. Check the cited files to verify the fix.", "bbrain query \"http retry with backoff\"", "\"TEXT\""),
-        "dupes" => ("Use this instead of reading the todo list before you add a todo.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
-        "investigate" => ("Use this instead of a chain of searches before you start on a ticket or a topic: the code it is about, callers, failure paths, similar code, tests, documents and what speaks against it.", "bbrain investigate T42", "\"TICKET OR TOPIC\""),
-        "impact" => ("Use this instead of `grep` for a name before you change it: who calls it, directly or not, and which tests reach it.", "bbrain impact parse_header", "SYMBOL"),
-        "trace" => ("Use this instead of opening file after file: the call tree below a function and the callers above it.", "bbrain trace parse_header --exceptions", "FUNCTION"),
-        "verify" => ("Says how much is proven, and never more: SYMBOLS_FOUND, IMPLEMENTED, TESTED or VERIFIED. bbrain runs no tests; VERIFIED needs a verification that a person recorded in `bbrain web`, for code that has not changed since.", "bbrain verify T42 --diff", "\"TICKET OR TOPIC\""),
+        "index" => ("Builds or refreshes the index with a shared immutable blob cache and per-worktree dirty overlays. Supports --todos-dir (YAML frontmatter & Markdown cards), --workspace-config, and --jsonl.", "bbrain index", ""),
+        "query" => ("Use this instead of `grep` and `git log --grep` to ask what is already built. Lock-free warm WAL reads (--no-refresh for instant snapshot), provenance (index_sources, head_rev, index_age_ms, lock_state), and proof-backed verdicts (VERIFIED_PRESENT requires concrete symbol + reaching test; PARTIAL_OR_UNPROVEN flags dynamic-dispatch caveats; CONTRADICTORY; NOT_FOUND).", "bbrain query \"http retry with backoff\"", "\"TEXT\""),
+        "dupes" => ("Use this instead of reading the todo list before adding a todo. Returns proof-backed verdicts (VERIFIED_PRESENT, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic-dispatch caveats instead of blind ALREADY_BUILT claims.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
+        "investigate" => ("Use this instead of a chain of searches before starting a ticket or topic: code, language-scoped callers, failure paths, similar code, tests, docs, contradictions, and proof-backed verdict.", "bbrain investigate T42", "\"TICKET OR TOPIC\""),
+        "impact" => ("Use this instead of `grep` for a name before changing it: language-scoped callers (pass --cross-language to include other languages) and tests that reach it.", "bbrain impact parse_header", "SYMBOL"),
+        "trace" => ("Use this instead of opening file after file: language-scoped call tree below a function and callers above it (pass --cross-language to cross language families).", "bbrain trace parse_header --exceptions", "FUNCTION"),
+        "verify" => ("Says how much is proven, and never more: SYMBOLS_FOUND, IMPLEMENTED, TESTED or VERIFIED (alias: `bbrain check`). Supports --base REF (never hardcoded to main) and --no-refresh. VERIFIED requires a recorded verification in `bbrain web` on unchanged code; dynamic dispatch is flagged as uncertain.", "bbrain verify T42 --diff --base main", "\"TICKET OR TOPIC\""),
         "web" => ("Opens the index as a local page: search, briefs, call graph, file history and notes. It listens on 127.0.0.1 only and loads nothing from the network.", "bbrain web", ""),
         "export-site" => ("Writes a static, read-only copy of the page for any web host. It holds symbols, calls, commits and documents, and never todos, decisions, vetoes, memory records or notes.", "bbrain export-site --out site", ""),
-        "status" => ("Inspects an existing index without modifying it: as_of_sha, index age, stale HEAD check, repos, and item counts.", "bbrain status", ""),
+        "status" => ("Inspects an existing index without modifying it: as_of_sha, head_rev, index age (s/ms), lock_state, worktree overlay dirty counts, index_sources, stale HEAD check, repos, and item counts.", "bbrain status", ""),
         "watch" => ("Use this instead of running `bbrain index` after each save.", "bbrain watch --once", ""),
-        "mcp" => ("MCP server on stdio with the tools bbrain_query, bbrain_dupes and bbrain_investigate. Without --db, resolves per-call repo or cwd via git-common-dir and refreshes missing or stale indexes. Use format=text for compact cards or format=json (default).", "bbrain mcp", ""),
+        "mcp" => ("MCP server on stdio with tools bbrain_query, bbrain_dupes and bbrain_investigate. Supports repo, repo_filter, db, no_refresh, base, cross_language, todos_dirs and format=json|text. Reports proof-backed verdicts, dynamic-dispatch caveats and provenance.", "bbrain mcp", ""),
         "torture-check" => ("Runs bbrain's own adversarial checks in temporary repositories.", "bbrain torture-check --all", ""),
         "stress-test" => ("Measures concurrent readers and writers.", "bbrain stress-test --queries 100", ""),
         _ => ("", "", ""),
@@ -200,7 +208,7 @@ fn command_help(sub: str) -> str {
     }
     if sub == "index" || sub == "query" { out.push("\n${HELP_INDEXED.trim_start()}\n") }
     if sub == "mcp" {
-        out.push("\nQuery accepts query, have (existing features) or want (requested features). bbrain_investigate takes an action (investigate, impact, trace or verify) and a target, and answers in text. All tools check repo_filter and return SHAs for matched repositories.\n")
+        out.push("\nQuery accepts query, have, want, no_refresh, base, todos_dirs and format=json|text. bbrain_dupes accepts title, exclude, no_refresh, base, todos_dirs and returns proof-backed verdicts (VERIFIED_PRESENT, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic_dispatch_caveat. bbrain_investigate takes action (investigate, impact, trace, verify), target, exceptions, diff, base, cross_language and no_refresh.\n")
         out.push("\nOff switch: BBRAIN_OFF=1 makes every tool answer {\"disabled\":true}.\n")
     }
     out.push("\n${HELP_EXIT.trim_start()}\n")

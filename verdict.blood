@@ -1,0 +1,529 @@
+namespace bbrain
+
+// Proof-backed verdicts (`VERIFIED_PRESENT`, `PARTIAL_OR_UNPROVEN`, `CONTRADICTORY`, `NOT_FOUND`),
+// dynamic-dispatch uncertainty caveats, `--base REF` resolution, and index provenance/coverage metadata.
+
+pub const VERDICT_VERIFIED_PRESENT: str = "VERIFIED_PRESENT"
+pub const VERDICT_PARTIAL_OR_UNPROVEN: str = "PARTIAL_OR_UNPROVEN"
+pub const VERDICT_CONTRADICTORY: str = "CONTRADICTORY"
+pub const VERDICT_NOT_FOUND: str = "NOT_FOUND"
+
+pub const LOCK_FREE: str = "lock_free"
+pub const LOCK_SNAPSHOT: str = "snapshot"
+pub const LOCK_REFRESHED: str = "refreshed"
+
+pub struct ProofVerdict {
+    pub verdict: str,
+    pub evidence: str,
+    pub dynamic_dispatch_caveat: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct CoverageInfo {
+    pub requested_scope: str = "",
+    pub effective_scope: str = "",
+    pub scanned: u64 = 0u64,
+    pub excluded: u64 = 0u64,
+    pub omitted: u64 = 0u64,
+    @std.Json(omit_empty) pub partial_reason: Option<str> = .None,
+    pub complete: bool = true,
+}
+
+pub fn coverage_info_from_bsafe(sc: bsafe.coverage.ScopeCoverage) -> CoverageInfo {
+    let complete = sc.is_complete()
+    CoverageInfo {
+        requested_scope: sc.requested_scope.clone(),
+        effective_scope: sc.effective_scope.clone(),
+        scanned: sc.scanned,
+        excluded: sc.excluded,
+        omitted: sc.omitted,
+        partial_reason: sc.partial_reason.clone(),
+        complete,
+    }
+}
+
+pub struct IndexProvenance {
+    pub index_sources: Vec<str> = [],
+    pub head_rev: str = "",
+    pub index_age_ms: Option<u64> = .None,
+    pub dirty_files_present: bool = false,
+    pub dirty_files_count: u64 = 0u64,
+    pub scanned_files: u64 = 0u64,
+    pub coverage: bsafe.coverage.ScopeCoverage = bsafe.coverage.ScopeCoverage {
+        requested_scope: "",
+        effective_scope: "",
+        scanned: 0u64,
+    },
+}
+
+/// Read compact, public-safe provenance labels for every indexed source root in `db`,
+/// plus current `head_rev` and optional worktree overlay dirty counts.
+pub fn collect_index_provenance(
+    mut db: bsqlite.Database,
+    fallback_repo: str,
+    repo_filter: str,
+    as_of_sha: str,
+    index_age_s: Option<u64>,
+    ov: LoadedOverlay,
+) -> IndexProvenance needs { std.sys.Fs } {
+    let sources: Vec<str> = []
+    let scanned_files: u64 = 0u64
+    let meta = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(_) => Map.new(),
+    }
+    scanned_files = meta_u64(meta, "count_files")
+    if (try db.query("SELECT DISTINCT root FROM sources ORDER BY root")) is .Ok(rows) {
+        for i in 0u64..rows.len() {
+            if sources.len() >= 32u64 { break }
+            let rt = cell_text(rows, i, 0u64)
+            if rt.is_empty() { continue }
+            let label = if rt.starts_with("repo:") {
+                let rpath = rt[5u64..rt.len()].clone()
+                let rname = meta.get("repo_name:$rpath") ?? path_basename(rpath)
+                "repo:$rname"
+            } else if rt.starts_with("todos:") {
+                "todos:${path_basename(rt[6u64..rt.len()].clone())}"
+            } else if rt.starts_with("decisions:") {
+                "decisions:${path_basename(rt[10u64..rt.len()].clone())}"
+            } else if rt.starts_with("vetoes:") {
+                "vetoes:${path_basename(rt[7u64..rt.len()].clone())}"
+            } else if rt.starts_with("jsonl") {
+                "jsonl"
+            } else {
+                rt
+            }
+            if !sources.contains(label) { sources.push(move label) }
+        }
+    }
+    if ov.active {
+        let wt_lbl = if fallback_repo.is_empty() { "overlay:worktree" } else { "overlay:${path_basename(fallback_repo)}" }
+        if !sources.contains(wt_lbl) { sources.push(move wt_lbl) }
+    }
+
+    let head_rev = if !fallback_repo.is_empty() {
+        match read_git_head_fast(fallback_repo) {
+            .Some(h) => truncate_utf8(h, 12u64),
+            .None => as_of_sha.clone(),
+        }
+    } else {
+        as_of_sha.clone()
+    }
+    let age_ms: Option<u64> = match index_age_s {
+        .Some(s) => .Some(s * 1000u64),
+        .None => .None,
+    }
+    let req_scope = if !repo_filter.trim().is_empty() {
+        repo_filter.trim()
+    } else if !fallback_repo.is_empty() {
+        path_basename(fallback_repo)
+    } else {
+        "index"
+    }
+    let cov = bsafe.coverage.ScopeCoverage {
+        requested_scope: req_scope.clone(),
+        effective_scope: req_scope,
+        scanned: scanned_files,
+        excluded: 0u64,
+        omitted: 0u64,
+        partial_reason: .None,
+    }
+    IndexProvenance {
+        index_sources: sources,
+        head_rev,
+        index_age_ms: age_ms,
+        dirty_files_present: ov.active && ov.dirty_count > 0u64,
+        dirty_files_count: ov.dirty_count,
+        scanned_files,
+        coverage: cov,
+    }
+}
+
+/// Detect dynamic dispatch, reflection, or string-keyed registry invocation patterns in a text snippet or file window.
+pub fn find_dynamic_dispatch_pattern(text: str) -> str {
+    let patterns: Vec<(str, str)> = [
+        ("getattr(", "getattr() dynamic attribute lookup"),
+        ("setattr(", "setattr() dynamic attribute mutation"),
+        ("importlib.", "importlib dynamic import"),
+        ("__import__(", "__import__() dynamic import"),
+        ("globals()[", "globals() string dispatch"),
+        ("locals()[", "locals() string dispatch"),
+        ("eval(", "eval() dynamic execution"),
+        ("exec(", "exec() dynamic execution"),
+        ("Reflect.", "Reflect API dynamic dispatch"),
+        ("new Proxy(", "Proxy dynamic interception"),
+        ("new Function(", "Function() dynamic code evaluation"),
+        ("dlsym(", "dlsym() dynamic symbol lookup"),
+        ("dlopen(", "dlopen() dynamic library loading"),
+        ("reflect.ValueOf", "Go reflect dynamic dispatch"),
+        ("HANDLERS[", "table/string-keyed handler dispatch"),
+        ("REGISTRY[", "table/string-keyed registry dispatch"),
+        ("DISPATCH[", "table/string-keyed dispatch table"),
+        ("handlers.get(", "dict-based handler dispatch"),
+        ("registry.get(", "dict-based registry dispatch"),
+        ("dispatch_table[", "dispatch_table string lookup"),
+    ]
+    for (pat, desc) in patterns {
+        if text.contains(pat) { return desc.clone() }
+    }
+    ""
+}
+
+fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: str) -> str {
+    if !repo_name.is_empty() {
+        for k in meta.keys_view() {
+            if !k.starts_with("repo_name:") { continue }
+            if (meta.get_view(k) ?? "") == repo_name {
+                return k[10u64..k.len()].clone()
+            }
+        }
+    }
+    fallback_repo.clone()
+}
+
+/// Inspect a bounded window around `line` in `rel_path` (plus hit text) for dynamic dispatch / reflection patterns.
+pub fn detect_dynamic_dispatch_in_hits(
+    meta: Map<str, str>,
+    fallback_repo: str,
+    symbols: Vec<(str, str, str, i64, str)>, // (ref_id, repo, path, line, summary)
+) -> str needs { std.sys.Fs } {
+    let checked: u64 = 0u64
+    for (_, repo, path, line, summary) in symbols {
+        let in_sum = find_dynamic_dispatch_pattern(summary)
+        if !in_sum.is_empty() {
+            return "dynamic dispatch / reflection ($in_sum) in $path:$line; static analysis cannot prove runtime reachability"
+        }
+        if path.is_empty() || checked >= 3u64 { continue }
+        let root = find_repo_root_for_name(meta, repo, fallback_repo)
+        if root.is_empty() { continue }
+        let full = std.path.join(root, path)
+        if is_secret_fenced_path(full) { continue }
+        checked = checked + 1u64
+        if read_text_bounded(full, 65_536u64) is .Some(txt) {
+            let lines = txt.lines()
+            let start = if line > 5 { (line - 5).to_u64() } else { 0u64 }
+            let end = std.num.min(lines.len(), if line > 0 { line.to_u64() + 35u64 } else { 40u64 })
+            if start < end {
+                let snippet = std.text.join(lines.slice(start, end), "\n")
+                let found = find_dynamic_dispatch_pattern(snippet)
+                if !found.is_empty() {
+                    return "dynamic dispatch / reflection ($found) in $path:$line; static analysis cannot prove runtime reachability"
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Fast (< 2 ms) check whether any indexed test item or test file in `db` reaches one of the concrete
+/// production symbols `(ref_id, repo, path, line)`.
+pub fn find_reaching_test_evidence(
+    mut db: bsqlite.Database,
+    meta: Map<str, str>,
+    fallback_repo: str,
+    symbols: Vec<(str, str, str, i64)>,
+) -> Option<str> needs { std.sys.Fs } {
+    if symbols.is_empty() { return .None }
+    for (ref_id, repo, path, _) in symbols {
+        let short = short_symbol_name(ref_id)
+        if short.len() < 3u64 { continue }
+        let low_short = to_lower_ascii(short)
+        // 1. Check indexed test symbols/files in `postings` referencing `short` directly!
+        let rows_res = try db.query_params(
+            "SELECT i.ref_id, i.path, i.line FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND i.kind_code = 6 AND i.extra LIKE 'test|%' LIMIT 10",
+            [bsqlite.OwnedVal.text(low_short)],
+        )
+        if rows_res is .Ok(rows) {
+            for r in 0u64..rows.len() {
+                let tref = cell_text(rows, r, 0u64)
+                let tpath = cell_text(rows, r, 1u64)
+                let tline = cell_int(rows, r, 2u64)
+                if !tpath.is_empty() {
+                    return .Some("$tpath:$tline ($tref)")
+                }
+            }
+        }
+        // 2. Check at most 2 stem-matching test files on disk (O(1) bounded, zero repo-wide disk scan).
+        let root = find_repo_root_for_name(meta, repo, fallback_repo)
+        if root.is_empty() { continue }
+        let stem = to_lower_ascii(strip_extension(path_basename(path)))
+        if stem.len() < 2u64 { continue }
+        let src_res = try db.query_params(
+            "SELECT path FROM sources WHERE root = ? AND kind = 'code' AND path LIKE ? LIMIT 8",
+            [bsqlite.OwnedVal.text("repo:$root"), bsqlite.OwnedVal.text("%$stem%")],
+        )
+        if src_res is .Ok(srows) {
+            let checked: u64 = 0u64
+            for r in 0u64..srows.len() {
+                if checked >= 2u64 { break }
+                let spath = cell_text(srows, r, 0u64)
+                let srel = rel_path_of(root, spath)
+                if !is_test_path(srel) && !to_lower_ascii(path_basename(srel)).contains("test") { continue }
+                checked = checked + 1u64
+                if read_text_bounded(spath, 65_536u64) is .Some(txt) {
+                    if !txt.contains(short) { continue }
+                    let lang = lang_of(srel, "")
+                    let masked = mask_code(txt, lang)
+                    if masked.contains("$short(") || masked.contains(".$short(") {
+                        let tlines = masked.lines()
+                        for li in 0u64..tlines.len() {
+                            if tlines[li].contains("$short(") || tlines[li].contains(".$short(") {
+                                return .Some("$srel:${li + 1u64}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Look up concrete non-test production symbols in `db` that live in `paths` or share tokens with `title`.
+fn concrete_symbols_for_hits(
+    mut db: bsqlite.Database,
+    hits: Vec<QueryHit>,
+) -> Vec<(str, str, str, i64, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str, i64, str)> = []
+    let seen: Set<str> = Set.new()
+    for h in hits {
+        if h.kind == "symbol" && !h.is_test {
+            let k = "${h.path}:${h.ref_id}"
+            if seen.insert(k) { out.push((h.ref_id.clone(), h.repo.clone(), h.path.clone(), h.line, h.snippet.clone())) }
+        } else if !h.backed_by_path.is_empty() && !is_test_path(h.backed_by_path) {
+            if (try db.query_params(
+                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 4",
+                [bsqlite.OwnedVal.text(h.backed_by_path)],
+            )) is .Ok(rows) {
+                for r in 0u64..rows.len() {
+                    let rid = cell_text(rows, r, 0u64)
+                    let rpath = cell_text(rows, r, 2u64)
+                    if seen.insert("$rpath:$rid") {
+                        out.push((rid, cell_text(rows, r, 1u64), rpath, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compute proof-backed verdict (`VERIFIED_PRESENT`, `PARTIAL_OR_UNPROVEN`, `CONTRADICTORY`, `NOT_FOUND`)
+/// for a `QueryReport`. Never claims `VERIFIED_PRESENT` without a concrete implementation symbol AND reaching test!
+pub fn evaluate_query_proof_verdict(
+    mut db: bsqlite.Database,
+    fallback_repo: str,
+    status: str,
+    built: Vec<QueryHit>,
+    in_flight: Vec<QueryHit>,
+    related: Vec<QueryHit>,
+    warnings: Vec<Warning>,
+) -> ProofVerdict needs { std.sys.Fs } {
+    if status == "GAP" && built.is_empty() && in_flight.is_empty() && related.is_empty() {
+        return ProofVerdict {
+            verdict: VERDICT_NOT_FOUND,
+            evidence: "no matching implementation symbol, todo, spec, or commit",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+    // Check contradictions: conflicting statuses, open+done conflict, or reverted/superseded/excluded with live match
+    let has_done = false
+    let has_open = !in_flight.is_empty()
+    let has_conflict_signal = status == "CONTRADICTED"
+    for h in built {
+        if h.kind == "todo_done" || h.live_status == "shipped & ON" || h.live_status == "done, merged code found" { has_done = true }
+        if h.live_status == "reverted" || h.live_status == "superseded" || h.live_status == "flag OFF"
+            || h.live_status.starts_with("explicitly excluded") || h.live_status == "retired / removed" {
+            has_conflict_signal = true
+        }
+    }
+    let has_veto = false
+    for w in warnings {
+        if w.kind == "veto" || w.kind == "hold" || w.kind == "regression" { has_veto = true }
+    }
+    if status == "CONTRADICTED" || (has_done && has_open) || (has_conflict_signal && has_done) || (has_veto && has_done) {
+        let why = if status == "CONTRADICTED" {
+            "conflicting records or fallback caveats contradict the claim"
+        } else if has_done && has_open {
+            "conflicting open/in-flight and done/shipped records for this subject"
+        } else if has_veto {
+            "live code or done record conflicts with an active veto/hold/regression warning"
+        } else {
+            "live match conflicts with reverted, superseded, excluded, or flag-OFF record"
+        }
+        return ProofVerdict { verdict: VERDICT_CONTRADICTORY, evidence: why, dynamic_dispatch_caveat: "" }
+    }
+    if status == "GAP" {
+        return ProofVerdict {
+            verdict: VERDICT_NOT_FOUND,
+            evidence: "only partial/unrelated matches; requested behavior not found",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+
+    let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
+    let concrete = concrete_symbols_for_hits(mut db, built)
+    let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
+    if !dyn_caveat.is_empty() {
+        return ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "symbol matched under dynamic dispatch / reflection; runtime behavior unproven",
+            dynamic_dispatch_caveat: dyn_caveat,
+        }
+    }
+    if concrete.is_empty() {
+        let why = if !in_flight.is_empty() {
+            "open/in-flight record found without concrete implementation symbol"
+        } else if !built.is_empty() {
+            "record/commit/doc match found without concrete production symbol and reaching test"
+        } else {
+            "only related or partial matches found"
+        }
+        return ProofVerdict { verdict: VERDICT_PARTIAL_OR_UNPROVEN, evidence: why, dynamic_dispatch_caveat: "" }
+    }
+    let sym_tuples: Vec<(str, str, str, i64)> = []
+    for (rid, rp, p, ln, _) in concrete { sym_tuples.push((rid.clone(), rp.clone(), p.clone(), ln)) }
+    if status == "REVERTED" || status == "REMOVED" || status == "PARTIAL_REMOVED" || status == "SUPERSEDED"
+        || status == "FLAG_OFF" || status == "EXCLUDED" || status == "IN_FLIGHT" || status == "PARTIAL" {
+        return ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "symbol ${concrete[0u64].0} matched, but lifecycle status is $status",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples) {
+        .Some(test_ev) => ProofVerdict {
+            verdict: VERDICT_VERIFIED_PRESENT,
+            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",
+            dynamic_dispatch_caveat: "",
+        },
+        .None => ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) found without reaching test evidence",
+            dynamic_dispatch_caveat: "",
+        },
+    }
+}
+
+/// Compute proof-backed verdict for `DupeReport` (replacing naive binary `ALREADY_BUILT` claims).
+pub fn evaluate_dupes_proof_verdict(
+    mut db: bsqlite.Database,
+    fallback_repo: str,
+    title: str,
+    matches: Vec<DupeHit>,
+    has_ref_conflict: bool = false,
+) -> ProofVerdict needs { std.sys.Fs } {
+    if matches.is_empty() {
+        return ProofVerdict {
+            verdict: VERDICT_NOT_FOUND,
+            evidence: "no matching todo, spec, commit, or implementation symbol found",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+    let has_open = false
+    let has_done = false
+    let has_superseded_or_rev = false
+    let cand_paths: Vec<str> = []
+    for m in matches {
+        if m.kind == "todo_open" || m.kind == "todo_doing" { has_open = true }
+        if m.kind == "todo_done" || m.kind == "commit" { has_done = true }
+        if m.live_status == "reverted" || m.live_status == "superseded" || m.live_status == "flag OFF" || m.status == "superseded" {
+            has_superseded_or_rev = true
+        }
+        if !m.path.is_empty() && !cand_paths.contains(m.path) { cand_paths.push(m.path.clone()) }
+    }
+    if has_ref_conflict || (has_open && has_done) || (has_superseded_or_rev && (has_done || has_open)) {
+        return ProofVerdict {
+            verdict: VERDICT_CONTRADICTORY,
+            evidence: "conflicting todo/commit records (e.g. open vs done or superseded/reverted)",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+
+    // Look up concrete non-test production symbols matching the title tokens or matched commit paths!
+    let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
+    let concrete: Vec<(str, str, str, i64, str)> = []
+    let seen: Set<str> = Set.new()
+    for p in cand_paths {
+        if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
+        if (try db.query_params(
+            "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 5",
+            [bsqlite.OwnedVal.text(p)],
+        )) is .Ok(rows) {
+            for r in 0u64..rows.len() {
+                let rid = cell_text(rows, r, 0u64)
+                let rp = cell_text(rows, r, 2u64)
+                if seen.insert("$rp:$rid") {
+                    concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                }
+            }
+        }
+    }
+    // Also probe symbol postings directly for title tokens if commit path didn't yield a symbol
+    if concrete.is_empty() {
+        for tok in dedup_strings(tokenize_query(title)) {
+            if tok.len() < 3u64 || is_stopword(tok) { continue }
+            if (try db.query_params(
+                "SELECT i.ref_id, i.repo, i.path, i.line, i.summary FROM postings p JOIN items i ON p.item_id = i.id WHERE p.term = ? AND p.prio = 0 AND i.kind_code = 6 AND i.extra NOT LIKE 'test|%' LIMIT 5",
+                [bsqlite.OwnedVal.text(tok)],
+            )) is .Ok(rows) {
+                for r in 0u64..rows.len() {
+                    let rid = cell_text(rows, r, 0u64)
+                    let rp = cell_text(rows, r, 2u64)
+                    if seen.insert("$rp:$rid") {
+                        concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    }
+                }
+            }
+            if concrete.len() >= 5u64 { break }
+        }
+    }
+
+    let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
+    if !dyn_caveat.is_empty() {
+        return ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "matched symbol uses dynamic dispatch / reflection; duplicate equivalence unproven",
+            dynamic_dispatch_caveat: dyn_caveat,
+        }
+    }
+    if concrete.is_empty() {
+        return ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "matching todo/spec/commit found without concrete live implementation symbol",
+            dynamic_dispatch_caveat: "",
+        }
+    }
+    let sym_tuples: Vec<(str, str, str, i64)> = []
+    for (rid, rp, p, ln, _) in concrete { sym_tuples.push((rid.clone(), rp.clone(), p.clone(), ln)) }
+    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples) {
+        .Some(test_ev) => ProofVerdict {
+            verdict: VERDICT_VERIFIED_PRESENT,
+            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",
+            dynamic_dispatch_caveat: "",
+        },
+        .None => ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) found without reaching test evidence",
+            dynamic_dispatch_caveat: "",
+        },
+    }
+}
+
+/// Resolve an explicit `--base <REF>` against `repo` without ever silently substituting `main`.
+/// Returns `(resolved_short_sha, changed_paths_since_base)`.
+pub fn resolve_explicit_base_ref(repo: str, base_ref: str) -> (str, Set<str>) needs { std.sys.Process } fails { BrainError } {
+    let trimmed = base_ref.trim()
+    if trimmed.is_empty() { return ("", Set.new()) }
+    if repo.is_empty() { fail BrainError.Usage("--base '$trimmed' requires a Git repository") }
+    let resolved = (git_text(["git", "-C", repo.clone(), "rev-parse", "--verify", "$trimmed^{commit}"]) ?? "").trim()
+    if resolved.is_empty() {
+        fail BrainError.Usage("--base ref '$trimmed' not found in $repo")
+    }
+    let changed: Set<str> = Set.new()
+    let diff_out = git_text(["git", "-C", repo.clone(), "diff", "--name-only", "--no-renames", "-z", "$resolved..HEAD", "--"]) ?? ""
+    for rel in diff_out.split("\x00") {
+        if !rel.is_empty() { changed.insert(rel.clone()) }
+    }
+    (truncate_utf8(resolved, 12u64), changed)
+}
