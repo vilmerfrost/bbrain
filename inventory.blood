@@ -2585,9 +2585,26 @@ priv fn is_non_secret_word_segment(base: str) -> bool {
         || base == "PASSTHROUGH" || base == "PASSENGER" || base == "PASSENGERS"
 }
 
+priv fn is_known_pat_prefix(pref: str) -> bool {
+    pref == "GH" || pref == "GIT" || pref == "GITHUB" || pref == "GITLAB"
+        || pref == "CI" || pref == "NPM" || pref == "API" || pref == "BOT"
+        || pref == "AUTH" || pref == "DEPLOY" || pref == "AZURE" || pref == "ADO"
+        || pref == "DEVOPS" || pref == "SVC" || pref == "APP" || pref == "USER"
+        || pref == "ORG" || pref == "REPO" || pref == "PKG"
+}
+
 priv fn seg_has_sensitive_root(base: str) -> bool {
     if base.is_empty() || is_non_secret_word_segment(base) { return false }
-    if base == "PAT" || base == "PATS" { return true }
+    if base == "PAT" || base == "PATS" || base == "PW"
+        || base == "DBPW" || base == "SSHPW" || base == "PGPW"
+        || base == "USERPW" || base == "ADMINPW" || base == "ROOTPW" {
+        return true
+    }
+    if base.ends_with("PATS") && base.len() > 4u64 {
+        if is_known_pat_prefix(base[0u64..(base.len() - 4u64)].clone()) { return true }
+    } else if base.ends_with("PAT") && base.len() > 3u64 {
+        if is_known_pat_prefix(base[0u64..(base.len() - 3u64)].clone()) { return true }
+    }
     for tok in [
         "PASS", "PWD", "SECRET", "TOKEN", "KEY", "CRED", "AUTH", "PRIV",
         "DSN", "CONN", "CERT", "SALT", "COOKIE", "SESSION", "JWT",
@@ -2767,37 +2784,76 @@ priv fn is_route_http_method_name(m: str) -> bool {
         || m == "all" || m == "use" || m == "route"
 }
 
-/// True for route decorators (`@router.get(...)`, `@app.post(...)`, `@bp.route(...)`, `@login_required`)
-/// and Express/Hono/Fastify route registrations (`app.get(...)`, `router.post(...)`, `app.use(...)`).
+priv fn looks_like_route_path_literal(inner: str) -> bool {
+    let s = inner.trim()
+    if s.is_empty() { return false }
+    s.starts_with("/")
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("^/")
+        || s.starts_with(":")
+}
+
+priv fn first_call_arg_is_route_path(s: str, open_paren: u64) -> bool {
+    let n = s.len()
+    let p = skip_hws(s, open_paren + 1u64)
+    if p >= n { return false }
+    let q = p
+    if is_redact_py_str_prefix(s.byte(q)) && q + 1u64 < n && is_string_quote_start(s, q + 1u64) {
+        q += 1u64
+    }
+    if !is_string_quote_start(s, q) { return false }
+    let (_, inner, _) = scan_string_literal_at(s, q)
+    looks_like_route_path_literal(inner)
+}
+
+/// True ONLY for route decorators (`@router.get("/invoices/{id}", ...)`, `@app.route("/x")`)
+/// and Express/Hono/Fastify route registrations (`app.get('/e-guard', requireAuth, h)`)
+/// whose FIRST string argument looks like a URL route path (`/`, `http://`, `https://`, `^/`, `:`).
+/// Rejects `cache.put("api_key", "...")`, `headers.set("Authorization", "...")`, and
+/// `@click.option("--api-key", default="...")`.
 priv fn is_route_decorator_or_registration(line: str) -> bool {
     let t = line.trim()
     if t.is_empty() { return false }
-    if t.byte(0u64) == '@' { return true }
-    let i: u64 = 0u64
+    let is_dec = t.byte(0u64) == '@'
+    let i: u64 = if is_dec { 1u64 } else { 0u64 }
     let n = t.len()
     let receiver = ""
-    if t.byte(0u64) == '.' {
-        i = 1u64
-    } else if is_ascii_alpha(t.byte(0u64)) || t.byte(0u64) == '_' {
+    let method = ""
+    if i < n && t.byte(i) == '.' {
+        i += 1u64
+        let m0 = i
+        while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
+        method = t[m0..i].clone()
+    } else if i < n && (is_ascii_alpha(t.byte(i)) || t.byte(i) == '_') {
         let r0 = i
         while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
-        receiver = t[r0..i].clone()
-        if i >= n || t.byte(i) != '.' { return false }
-        i += 1u64
+        let first = t[r0..i].clone()
+        if i < n && t.byte(i) == '.' {
+            receiver = first
+            i += 1u64
+            let m0 = i
+            while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
+            method = t[m0..i].clone()
+        } else if is_dec {
+            method = first
+        } else {
+            return false
+        }
     } else {
         return false
     }
+    if method.is_empty() { return false }
     let rlow = to_lower_ascii(receiver)
     if rlow == "environ" || rlow == "env" || rlow == "os" || rlow == "process"
-        || rlow == "settings" || rlow == "config" || rlow == "cfg" || rlow == "dict" {
+        || rlow == "settings" || rlow == "config" || rlow == "cfg" || rlow == "dict"
+        || rlow == "cache" || rlow == "headers" || rlow == "store" || rlow == "map" {
         return false
     }
-    let m0 = i
-    while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
-    if i == m0 || i >= n { return false }
-    if !is_route_http_method_name(to_lower_ascii(t[m0..i].clone())) { return false }
+    if !is_route_http_method_name(to_lower_ascii(method)) { return false }
     let p = skip_hws(t, i)
-    p < n && t.byte(p) == '('
+    if p >= n || t.byte(p) != '(' { return false }
+    first_call_arg_is_route_path(t, p)
 }
 
 /// True when `line` performs an env/config lookup outside string literals (`getenv`, `environ`,
@@ -2841,29 +2897,34 @@ priv fn line_has_env_or_config_lookup(line: str) -> bool {
     false
 }
 
-/// True when `lhs` (text before a top-level `=`) names a sensitive variable, attribute,
-/// subscript key (`cfg["password"]`), or destructuring target (`const { D_PAT = "x" }`).
-priv fn is_sensitive_assignment_lhs(raw_lhs: str) -> bool {
-    let s = raw_lhs.trim()
+/// True when `line` (or the code after ` — `) is a C/C++ `#define <SENSITIVE_NAME> <val>` directive.
+priv fn line_has_sensitive_define(line: str) -> bool {
+    let s = line.trim()
     if (try s.rfind(" — ")) is .Ok(pos) {
         s = s[(pos + 5u64)..s.len()].trim()
     }
-    if (try s.rfind(";")) is .Ok(pos) {
-        s = s[(pos + 1u64)..s.len()].trim()
-    }
-    if s.is_empty() { return false }
-    for bad in [
-        "if ", "elif ", "while ", "for ", "return ", "def ", "async ",
-        "fn ", "pub fn ", "priv fn ", "function ", "class ", "assert ", "raise ", "throw ",
-    ] {
-        if s.starts_with(bad) { return false }
-    }
+    if s.is_empty() || s.byte(0u64) != '#' { return false }
+    let i = skip_hws(s, 1u64)
+    let n = s.len()
+    if i + 6u64 >= n || s[i..(i + 6u64)] != "define" { return false }
+    let after_def = i + 6u64
+    if s.byte(after_def) != ' ' && s.byte(after_def) != '\t' { return false }
+    let m0 = skip_hws(s, after_def)
+    let m1 = m0
+    while m1 < n && is_ident_byte(s.byte(m1)) { m1 += 1u64 }
+    if m1 == m0 { return false }
+    is_sensitive_env_name(s[m0..m1].clone())
+}
+
+priv fn strip_decl_modifiers(raw: str) -> str {
+    let s = raw.trim()
     let changed = true
     while changed {
         changed = false
         for kw in [
-            "export ", "pub ", "priv ", "const ", "let ", "var ",
-            "final ", "static ", "readonly ", "val ", "mut ",
+            "export ", "pub ", "priv ", "private ", "public ", "protected ", "internal ",
+            "const ", "let ", "var ", "final ", "static ", "readonly ", "val ", "mut ",
+            "extern ", "inline ", "constexpr ", "unsigned ", "signed ", "volatile ",
         ] {
             if s.starts_with(kw) {
                 s = s[kw.len()..s.len()].trim()
@@ -2872,7 +2933,21 @@ priv fn is_sensitive_assignment_lhs(raw_lhs: str) -> bool {
             }
         }
     }
+    s
+}
+
+/// True when a single assignment target names a sensitive variable, typed declaration
+/// (`var apiKey string`, `const char *api_key`, `api_key: str`), attribute (`self.api_key`),
+/// subscript key (`cfg["password"]`), or destructuring target (`{ D_PAT = "x" }`).
+priv fn is_sensitive_single_target(raw_target: str) -> bool {
+    let s = strip_decl_modifiers(raw_target)
     if s.is_empty() { return false }
+    for bad in [
+        "if ", "elif ", "while ", "for ", "return ", "def ", "async ",
+        "fn ", "pub fn ", "priv fn ", "function ", "class ", "assert ", "raise ", "throw ",
+    ] {
+        if s.starts_with(bad) { return false }
+    }
     // Destructuring target: `{ D_PAT = "x" }` or `{ apiKey: k = "x" }`
     if s.byte(0u64) == '{' && s.byte(s.len() - 1u64) == '}' {
         let inner = s[1u64..(s.len() - 1u64)]
@@ -2903,7 +2978,7 @@ priv fn is_sensitive_assignment_lhs(raw_lhs: str) -> bool {
             }
         }
     }
-    // Optional type annotation before `=`: `api_key: str`, `db_password: Optional[str]`
+    // Optional colon type annotation / Go short-decl before `=`: `api_key: str`, `apiKey :`
     let target = s.clone()
     let b_d: i64 = 0
     for k in 0u64..s.len() {
@@ -2911,35 +2986,117 @@ priv fn is_sensitive_assignment_lhs(raw_lhs: str) -> bool {
         if c == '[' || c == '(' { b_d += 1 }
         else if (c == ']' || c == ')') && b_d > 0 { b_d -= 1 }
         else if c == ':' && b_d == 0 {
-            target = s[0u64..k].trim()
-            break
+            let next_c = if k + 1u64 < s.len() { s.byte(k + 1u64) } else { 0u8 }
+            if next_c != ':' {
+                target = s[0u64..k].trim()
+                break
+            }
         }
     }
     if target.is_empty() { return false }
-    // Must be a clean identifier or dotted attribute chain (no calls or spaces)
+    // Clean identifier or dotted attribute chain (`api_key`, `self.api_key`)
     let last_dot: u64 = 0u64
     let has_dot = false
-    for k in 0u64..target.len() {
+    let clean_chain = for k in 0u64..target.len() {
         let c = target.byte(k)
         if c == '.' {
             has_dot = true
             last_dot = k
         } else if !is_ident_byte(c) {
-            return false
+            break false
         }
+    } else {
+        true
     }
-    let leaf = if has_dot { target[(last_dot + 1u64)..target.len()].clone() } else { target }
-    is_sensitive_env_name(leaf)
+    if clean_chain {
+        let leaf = if has_dot { target[(last_dot + 1u64)..target.len()].clone() } else { target }
+        return is_sensitive_env_name(leaf)
+    }
+    // Typed variable declarations: Go (`var apiKey string`), C/C++/Java/C# (`const char *api_key`, `String apiKey`)
+    if target.contains("(") { return false }
+    let idents: Vec<str> = []
+    let k: u64 = 0u64
+    while k < target.len() {
+        let c = target.byte(k)
+        if is_ascii_alpha(c) || c == '_' {
+            let st = k
+            while k < target.len() && is_ident_byte(target.byte(k)) { k += 1u64 }
+            idents.push(target[st..k].clone())
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '*' || c == '&' || c == '[' || c == ']'
+            || c == '<' || c == '>' || c == ':' || c == '.' || c == '?' {
+            k += 1u64
+            continue
+        }
+        return false
+    }
+    if idents.is_empty() || idents.len() > 6u64 { return false }
+    is_sensitive_env_name(idents[0u64]) || is_sensitive_env_name(idents[idents.len() - 1u64])
 }
 
-/// True when `line` has a top-level assignment `=` (outside `(...)`, `[...]`, `{...}`) whose
-/// LHS target is sensitive (so keyword args like `load_invoice("x", session=session)` return false).
-priv fn line_has_sensitive_lhs_assignment(line: str) -> bool {
+/// Split `s[lo..hi]` by depth-0 commas into `(elem_lo, elem_hi)` byte spans.
+priv fn split_top_level_comma_spans(s: str, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let cur = lo
+    let i = lo
+    let pd: i64 = 0
+    let bd: i64 = 0
+    let cd: i64 = 0
+    while i < hi {
+        if is_string_quote_start(s, i) {
+            let (_, _, ep) = scan_string_literal_at(s, i)
+            i = std.num.min(ep, hi)
+            continue
+        }
+        let b = s.byte(i)
+        if b == '(' { pd += 1 }
+        else if b == ')' && pd > 0 { pd -= 1 }
+        else if b == '[' { bd += 1 }
+        else if b == ']' && bd > 0 { bd -= 1 }
+        else if b == '{' { cd += 1 }
+        else if b == '}' && cd > 0 { cd -= 1 }
+        else if b == ',' && pd == 0 && bd == 0 && cd == 0 {
+            spans.push((cur, i))
+            cur = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur < hi || !spans.is_empty() {
+        spans.push((cur, hi))
+    }
+    spans
+}
+
+priv fn find_matching_delim(s: str, open_pos: u64, hi: u64) -> Option<u64> {
+    if open_pos >= hi { return .None }
+    let ob = s.byte(open_pos)
+    let cb: u8 = if ob == '(' { ')' } else if ob == '[' { ']' } else if ob == '{' { '}' } else { return .None }
+    let d: i64 = 0
+    let i = open_pos
+    while i < hi {
+        if is_string_quote_start(s, i) {
+            let (_, _, ep) = scan_string_literal_at(s, i)
+            i = std.num.min(ep, hi)
+            continue
+        }
+        let b = s.byte(i)
+        if b == ob { d += 1 }
+        else if b == cb {
+            d -= 1
+            if d == 0 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_top_level_assign_eq(line: str) -> Option<u64> {
     let n = line.len()
     let i: u64 = 0u64
-    let paren_d: i64 = 0
-    let bracket_d: i64 = 0
-    let brace_d: i64 = 0
+    let pd: i64 = 0
+    let bd: i64 = 0
+    let cd: i64 = 0
     while i < n {
         if is_string_quote_start(line, i) {
             let (_, _, end_p) = scan_string_literal_at(line, i)
@@ -2947,22 +3104,141 @@ priv fn line_has_sensitive_lhs_assignment(line: str) -> bool {
             continue
         }
         let b = line.byte(i)
-        if b == '(' { paren_d += 1 }
-        else if b == ')' && paren_d > 0 { paren_d -= 1 }
-        else if b == '[' { bracket_d += 1 }
-        else if b == ']' && bracket_d > 0 { bracket_d -= 1 }
-        else if b == '{' { brace_d += 1 }
-        else if b == '}' && brace_d > 0 { brace_d -= 1 }
-        else if b == '=' && paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+        if b == '(' { pd += 1 }
+        else if b == ')' && pd > 0 { pd -= 1 }
+        else if b == '[' { bd += 1 }
+        else if b == ']' && bd > 0 { bd -= 1 }
+        else if b == '{' { cd += 1 }
+        else if b == '}' && cd > 0 { cd -= 1 }
+        else if b == '=' && pd == 0 && bd == 0 && cd == 0 {
             let prev = if i > 0u64 { line.byte(i - 1u64) } else { 0u8 }
             let next = if i + 1u64 < n { line.byte(i + 1u64) } else { 0u8 }
-            let is_assign = prev != '!' && prev != '=' && prev != '<' && prev != '>'
-                && next != '=' && next != '>'
-            if is_assign {
-                return is_sensitive_assignment_lhs(line[0u64..i])
+            if prev != '!' && prev != '=' && prev != '<' && prev != '>' && next != '=' && next != '>' {
+                return .Some(i)
             }
         }
         i += 1u64
+    }
+    .None
+}
+
+priv fn clean_lhs_before_eq(raw_lhs: str) -> str {
+    let s = raw_lhs.trim()
+    if (try s.rfind(" — ")) is .Ok(pos) {
+        s = s[(pos + 5u64)..s.len()].trim()
+    }
+    if (try s.rfind(";")) is .Ok(pos) {
+        s = s[(pos + 1u64)..s.len()].trim()
+    }
+    s
+}
+
+/// If `line` is a top-level sensitive assignment (single var, typed var `var apiKey string =`,
+/// subscript `cfg["password"] =`, destructuring `const { D_PAT = "x" } =`, or multi-target tuple
+/// `user, password = "u", "x"`), return `.Some(redacted_line)`.
+priv fn try_redact_top_level_assignment(line: str) -> Option<str> {
+    let eq_pos = match find_top_level_assign_eq(line) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let lhs_end = if eq_pos > 0u64 && line.byte(eq_pos - 1u64) == ':' { eq_pos - 1u64 } else { eq_pos }
+    let rhs_start = eq_pos + 1u64
+    let lhs_raw = clean_lhs_before_eq(line[0u64..lhs_end].clone())
+    if lhs_raw.is_empty() { return .None }
+    for bad in [
+        "if ", "elif ", "while ", "for ", "return ", "def ", "async ",
+        "fn ", "pub fn ", "priv fn ", "function ", "class ", "assert ", "raise ", "throw ",
+    ] {
+        if lhs_raw.starts_with(bad) { return .None }
+    }
+    let stripped = strip_decl_modifiers(lhs_raw)
+    if stripped.is_empty() { return .None }
+    if stripped.byte(0u64) == '{' && stripped.byte(stripped.len() - 1u64) == '}' {
+        if is_sensitive_single_target(stripped) {
+            return .Some(redact_strings_in_span(line, 0u64, line.len()))
+        }
+        return .None
+    }
+    // Tuple / multi-target assignment: `user, password = "u", "x"` or `let (user, password) = ("u", "x")`
+    let inner_lhs = stripped.clone()
+    if inner_lhs.len() >= 2u64 {
+        let f = inner_lhs.byte(0u64)
+        let l = inner_lhs.byte(inner_lhs.len() - 1u64)
+        if (f == '(' && l == ')') || (f == '[' && l == ']') {
+            if find_matching_delim(inner_lhs, 0u64, inner_lhs.len()) is .Some(m) {
+                if m == inner_lhs.len() - 1u64 {
+                    inner_lhs = inner_lhs[1u64..(inner_lhs.len() - 1u64)].trim()
+                }
+            }
+        }
+    }
+    let lhs_parts = split_top_level_comma_spans(inner_lhs, 0u64, inner_lhs.len())
+    if lhs_parts.len() >= 2u64 {
+        let flags: Vec<bool> = []
+        let any_sens = false
+        for sp in lhs_parts {
+            let is_s = is_sensitive_single_target(inner_lhs[sp.0..sp.1].clone())
+            if is_s { any_sens = true }
+            flags.push(is_s)
+        }
+        if !any_sens { return .None }
+        // Split RHS elements (unwrapping matching outer `(...)` or `[...]` if present)
+        let r_lo = skip_hws(line, rhs_start)
+        let r_hi = line.len()
+        while r_hi > r_lo && (line.byte(r_hi - 1u64) == ' ' || line.byte(r_hi - 1u64) == '\t' || line.byte(r_hi - 1u64) == ';') {
+            r_hi -= 1u64
+        }
+        let scan_lo = r_lo
+        let scan_hi = r_hi
+        if scan_lo < scan_hi && (line.byte(scan_lo) == '(' || line.byte(scan_lo) == '[') {
+            if find_matching_delim(line, scan_lo, scan_hi) is .Some(mp) {
+                if mp + 1u64 == scan_hi {
+                    scan_lo += 1u64
+                    scan_hi = mp
+                }
+            }
+        }
+        let rhs_spans = split_top_level_comma_spans(line, scan_lo, scan_hi)
+        if rhs_spans.len() == flags.len() {
+            let out = line[0u64..scan_lo].clone()
+            let cur = scan_lo
+            for k in 0u64..rhs_spans.len() {
+                let sp = rhs_spans[k]
+                if sp.0 > cur { out.push(line[cur..sp.0]) }
+                if flags[k] {
+                    out.push(redact_strings_in_span(line, sp.0, sp.1))
+                } else {
+                    out.push(line[sp.0..sp.1])
+                }
+                cur = sp.1
+            }
+            if cur < line.len() { out.push(line[cur..line.len()]) }
+            return .Some(out)
+        }
+        return .Some("${line[0u64..rhs_start]}${redact_strings_in_span(line, rhs_start, line.len())}")
+    }
+    if is_sensitive_single_target(stripped) {
+        return .Some("${line[0u64..rhs_start]}${redact_strings_in_span(line, rhs_start, line.len())}")
+    }
+    .None
+}
+
+/// True when `line` has a top-level sensitive assignment `=` (used by multiline context tracking).
+priv fn line_has_sensitive_lhs_assignment(line: str) -> bool {
+    let eq_pos = match find_top_level_assign_eq(line) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let lhs_end = if eq_pos > 0u64 && line.byte(eq_pos - 1u64) == ':' { eq_pos - 1u64 } else { eq_pos }
+    let lhs_raw = clean_lhs_before_eq(line[0u64..lhs_end].clone())
+    if lhs_raw.is_empty() { return false }
+    let stripped = strip_decl_modifiers(lhs_raw)
+    if is_sensitive_single_target(stripped) { return true }
+    let parts = split_top_level_comma_spans(stripped, 0u64, stripped.len())
+    if parts.len() >= 2u64 {
+        for sp in parts {
+            if is_sensitive_single_target(stripped[sp.0..sp.1].clone()) { return true }
+        }
     }
     false
 }
@@ -3104,9 +3380,279 @@ priv fn redact_sensitive_field_mappings(line: str) -> str {
     out
 }
 
+/// Detect `<ident> [ : <type> ] = <val>` inside a call argument or function parameter list.
+/// Returns `.Some((ident, val_start_offset))`.
+priv fn find_param_or_kwarg_assign(line: str, t_lo: u64, t_hi: u64) -> Option<(str, u64)> {
+    if t_lo >= t_hi { return .None }
+    let b0 = line.byte(t_lo)
+    if !is_ascii_alpha(b0) && b0 != '_' { return .None }
+    let i = t_lo
+    while i < t_hi && is_ident_byte(line.byte(i)) { i += 1u64 }
+    let kw = line[t_lo..i].clone()
+    let p = skip_hws(line, i)
+    if p >= t_hi { return .None }
+    if line.byte(p) == ':' && (p + 1u64 >= t_hi || line.byte(p + 1u64) != '=') {
+        // Skip optional type annotation up to depth-0 `=`
+        let j = p + 1u64
+        let td: i64 = 0
+        while j < t_hi {
+            if is_string_quote_start(line, j) {
+                let (_, _, ep) = scan_string_literal_at(line, j)
+                j = std.num.min(ep, t_hi)
+                continue
+            }
+            let c = line.byte(j)
+            if c == '(' || c == '[' || c == '{' { td += 1 }
+            else if (c == ')' || c == ']' || c == '}') && td > 0 { td -= 1 }
+            else if c == '=' && td == 0 {
+                let prev = line.byte(j - 1u64)
+                let next = if j + 1u64 < t_hi { line.byte(j + 1u64) } else { 0u8 }
+                if prev != '!' && prev != '=' && prev != '<' && prev != '>' && next != '=' && next != '>' {
+                    return .Some((kw, j + 1u64))
+                }
+            }
+            j += 1u64
+        }
+        return .None
+    }
+    if line.byte(p) == '=' {
+        let next = if p + 1u64 < t_hi { line.byte(p + 1u64) } else { 0u8 }
+        if next != '=' && next != '>' {
+            return .Some((kw, p + 1u64))
+        }
+    }
+    .None
+}
+
+priv fn extract_sole_string_inner(line: str, t_lo: u64, t_hi: u64) -> Option<str> {
+    if t_lo >= t_hi { return .None }
+    let q = t_lo
+    if is_redact_py_str_prefix(line.byte(q)) && q + 1u64 < t_hi && is_string_quote_start(line, q + 1u64) {
+        q += 1u64
+    }
+    if !is_string_quote_start(line, q) { return .None }
+    let (_, inner, ep) = scan_string_literal_at(line, q)
+    if ep >= t_hi { .Some(inner) } else { .None }
+}
+
+priv fn is_default_value_kwarg_name(kw: str) -> bool {
+    let low = to_lower_ascii(kw)
+    low == "default" || low == "const" || low == "value" || low == "val"
+        || low == "fallback" || low == "initial"
+}
+
+/// Redact sensitive keyword args (`connect(password="...")`), sensitive default parameters
+/// (`def f(api_key="...")`), and value args / `default=` following a sensitive key/header/flag
+/// string literal (`parser.add_argument("--api-key", default="...")`,
+/// `headers.set("Authorization", "...")`, `cache.put("api_key", "...")`) inside `(...)` groups.
+priv fn redact_parens_in_span(line: str, lo: u64, hi: u64, depth: u64) -> str {
+    if depth > 12u64 || lo >= hi { return line[lo..hi].clone() }
+    let out = ""
+    let i = lo
+    while i < hi {
+        if is_string_quote_start(line, i) {
+            let (_, _, ep) = scan_string_literal_at(line, i)
+            let clamped = std.num.min(ep, hi)
+            out.push(line[i..clamped])
+            i = clamped
+            continue
+        }
+        if line.byte(i) != '(' {
+            let st = i
+            i += 1u64
+            while i < hi && line.byte(i) != '(' && !is_string_quote_start(line, i) {
+                i += 1u64
+            }
+            out.push(line[st..i])
+            continue
+        }
+        let close_p = match find_matching_delim(line, i, hi) {
+            .Some(cp) => cp,
+            .None => hi,
+        }
+        out.push("(")
+        let inner_lo = i + 1u64
+        let args = split_top_level_comma_spans(line, inner_lo, close_p)
+        let saw_sens_key_arg = false
+        let redact_next_pos_arg = false
+        let cur = inner_lo
+        for sp in args {
+            if sp.0 > cur { out.push(line[cur..sp.0]) }
+            let t_lo = skip_hws(line, sp.0)
+            let t_hi = sp.1
+            while t_hi > t_lo && (line.byte(t_hi - 1u64) == ' ' || line.byte(t_hi - 1u64) == '\t') {
+                t_hi -= 1u64
+            }
+            if find_param_or_kwarg_assign(line, t_lo, t_hi) is .Some((kw, val_start)) {
+                redact_next_pos_arg = false
+                if is_sensitive_env_name(kw) || (saw_sens_key_arg && is_default_value_kwarg_name(kw)) {
+                    out.push(line[sp.0..val_start])
+                    out.push(redact_strings_in_span(line, val_start, sp.1))
+                } else {
+                    out.push(redact_parens_in_span(line, sp.0, sp.1, depth + 1u64))
+                }
+            } else if extract_sole_string_inner(line, t_lo, t_hi) is .Some(inner) {
+                if redact_next_pos_arg {
+                    if inner.starts_with("-") && is_key_like_string(inner) {
+                        out.push(line[sp.0..sp.1])
+                    } else {
+                        out.push(redact_strings_in_span(line, sp.0, sp.1))
+                        redact_next_pos_arg = false
+                    }
+                } else if is_key_like_string(inner) && is_sensitive_env_name(inner) {
+                    out.push(line[sp.0..sp.1])
+                    saw_sens_key_arg = true
+                    redact_next_pos_arg = true
+                } else {
+                    out.push(line[sp.0..sp.1])
+                }
+            } else if redact_next_pos_arg {
+                out.push(redact_strings_in_span(line, sp.0, sp.1))
+                redact_next_pos_arg = false
+            } else {
+                out.push(redact_parens_in_span(line, sp.0, sp.1, depth + 1u64))
+            }
+            cur = sp.1
+        }
+        if cur < close_p { out.push(line[cur..close_p]) }
+        if close_p < hi {
+            out.push(")")
+            i = close_p + 1u64
+        } else {
+            i = hi
+        }
+    }
+    out
+}
+
+priv fn redact_sensitive_call_args_and_params(line: str) -> str {
+    if !line.contains("(") { return line.clone() }
+    redact_parens_in_span(line, 0u64, line.len(), 0u64)
+}
+
+/// Redact string-literal fallbacks immediately after a sensitive identifier/expression:
+/// `return api_key or "..."`, `return apiKey || "..."`, `return apiKey ?? "..."`,
+/// `x = self.api_key or "..."`, `return cfg["api_key"] or "..."`.
+priv fn redact_sensitive_fallbacks(line: str) -> str {
+    let n = line.len()
+    let out = ""
+    let i: u64 = 0u64
+    let last_expr_sens = false
+    let skip_next_type_ident = false
+    let prev_was_dot = false
+    while i < n {
+        if is_string_quote_start(line, i) {
+            let (_, inner, ep) = scan_string_literal_at(line, i)
+            if is_key_like_string(inner) && is_sensitive_env_name(inner) {
+                last_expr_sens = true
+            }
+            out.push(line[i..ep])
+            i = ep
+            prev_was_dot = false
+            skip_next_type_ident = false
+            continue
+        }
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push(line[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if (b == '|' && i + 1u64 < n && line.byte(i + 1u64) == '|')
+            || (b == '?' && i + 1u64 < n && line.byte(i + 1u64) == '?') {
+            if last_expr_sens {
+                let val_start = i + 2u64
+                let val_end = find_fallback_expr_end(line, val_start)
+                out.push(line[i..val_start])
+                out.push(redact_strings_in_span(line, val_start, val_end))
+                i = val_end
+                last_expr_sens = false
+                prev_was_dot = false
+                continue
+            }
+            out.push(line[i..(i + 2u64)])
+            i += 2u64
+            last_expr_sens = false
+            prev_was_dot = false
+            continue
+        }
+        if is_ascii_alpha(b) || b == '_' {
+            let st = i
+            while i < n && is_ident_byte(line.byte(i)) { i += 1u64 }
+            let id = line[st..i].clone()
+            if id == "or" && !prev_was_dot && last_expr_sens {
+                let val_end = find_fallback_expr_end(line, i)
+                out.push(id)
+                out.push(redact_strings_in_span(line, i, val_end))
+                i = val_end
+                last_expr_sens = false
+                prev_was_dot = false
+                continue
+            }
+            out.push(id)
+            if id == "as" && last_expr_sens {
+                skip_next_type_ident = true
+            } else if skip_next_type_ident {
+                skip_next_type_ident = false
+            } else if prev_was_dot {
+                last_expr_sens = last_expr_sens || is_sensitive_env_name(id)
+            } else {
+                last_expr_sens = is_sensitive_env_name(id)
+            }
+            prev_was_dot = false
+            continue
+        }
+        if b >= 128u8 {
+            let st = i
+            i += 1u64
+            while i < n && line.byte(i) >= 128u8 { i += 1u64 }
+            out.push(line[st..i])
+            last_expr_sens = false
+            prev_was_dot = false
+            continue
+        }
+        out.push(line[i..(i + 1u64)])
+        if b == '.' {
+            prev_was_dot = true
+        } else if b == '(' || b == ')' || b == '[' || b == ']' || b == '!' {
+            prev_was_dot = false
+        } else {
+            last_expr_sens = false
+            prev_was_dot = false
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_fallback_expr_end(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let j = start
+    let rel_d: i64 = 0
+    while j < n {
+        if is_string_quote_start(line, j) {
+            let (_, _, ep) = scan_string_literal_at(line, j)
+            j = ep
+            continue
+        }
+        let c = line.byte(j)
+        if c == '(' || c == '[' || c == '{' {
+            rel_d += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if rel_d == 0 { break }
+            rel_d -= 1
+        } else if (c == ',' || c == ';') && rel_d == 0 {
+            break
+        }
+        j += 1u64
+    }
+    j
+}
+
 /// Redact string-literal default/fallback values ONLY on lines in a genuine secret-value,
-/// env-default, or config-default context (env/config lookups, top-level sensitive-LHS assignments,
-/// or secret-field object/dict/YAML mappings), while leaving route decorators, route registrations,
+/// env-default, or config-default context (env/config lookups, `#define`, sensitive-LHS / typed /
+/// tuple assignments, secret-field mappings, sensitive kwargs/params, sensitive key/flag call args,
+/// and sensitive `or`/`||`/`??` fallbacks), while leaving route decorators, route registrations,
 /// ordinary function calls (`load_invoice("invoice-kind", session=session)`), sensitive env key names
 /// (`"GITHUB_PAT"`, `"CI_PAT"`, ...), and non-sensitive lines (`LOG_PATH`) readable.
 pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
@@ -3117,10 +3663,185 @@ pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
     if !has_env && is_route_decorator_or_registration(line) {
         return line.clone()
     }
-    if has_env || line_has_sensitive_lhs_assignment(line) {
+    if has_env || line_has_sensitive_define(line) {
         return redact_strings_in_span(line, 0u64, line.len())
     }
-    redact_sensitive_field_mappings(line)
+    if try_redact_top_level_assignment(line) is .Some(red_assign) {
+        return red_assign
+    }
+    let s1 = redact_sensitive_field_mappings(line)
+    let s2 = redact_sensitive_call_args_and_params(s1)
+    redact_sensitive_fallbacks(s2)
+}
+
+/// Multi-line open-delimiter tracking context for redacting secret defaults split across
+/// consecutive lines (e.g. `os.environ.get(\n  "API_KEY2",\n  "leak_multiline"\n)`).
+@derive(Copy)
+pub struct MultilineRedactCtx {
+    pub depth: u64,
+    pub sens_mask: u64,
+    pub paren_mask: u64,
+    pub pending_assign_sens: bool,
+}
+
+pub fn new_multiline_redact_ctx() -> MultilineRedactCtx {
+    MultilineRedactCtx { depth: 0u64, sens_mask: 0u64, paren_mask: 0u64, pending_assign_sens: false }
+}
+
+/// Sanitize one source line while updating `ctx` across consecutive lines of a symbol body.
+pub fn redact_line_in_multiline_ctx(line: str, mut ctx: MultilineRedactCtx) -> str {
+    let s1 = redact_sensitive_env_defaults_in_snippet(line)
+    let n = s1.len()
+    let out = ""
+    let i: u64 = 0u64
+    let line_sens_lhs = line_has_sensitive_lhs_assignment(s1)
+    let seen_assign_eq = false
+    let last_ident_sens = false
+    let pending_next_delim_sens = false
+    let saw_any_code_tok = false
+    while i < n {
+        if is_string_quote_start(s1, i) {
+            saw_any_code_tok = true
+            let (delim, inner, ep) = scan_string_literal_at(s1, i)
+            let is_dict_k = is_key_like_string(inner) && next_non_ws_is_single_colon(s1, ep)
+            let is_sens_key = is_key_like_string(inner) && is_sensitive_env_name(inner)
+            let in_sens_ctx = ctx.sens_mask != 0u64 || ctx.pending_assign_sens
+            let in_open_paren = ctx.depth > 0u64 && ctx.depth <= 64u64
+                && ((ctx.paren_mask & (1u64 << (ctx.depth - 1u64))) != 0u64)
+            if is_sens_key && !is_dict_k && in_open_paren {
+                ctx.sens_mask = ctx.sens_mask | (1u64 << (ctx.depth - 1u64))
+                out.push(s1[i..ep])
+            } else if is_sens_key && is_dict_k {
+                out.push(s1[i..ep])
+                last_ident_sens = true
+            } else if in_sens_ctx {
+                if inner.is_empty() || inner == "<redacted>" || is_pure_upper_sensitive_env_name(inner)
+                    || is_dict_k || (inner.starts_with("-") && is_key_like_string(inner)) {
+                    out.push(s1[i..ep])
+                } else {
+                    out.push("${delim}<redacted>${delim}")
+                }
+            } else {
+                out.push(s1[i..ep])
+            }
+            pending_next_delim_sens = false
+            i = ep
+            continue
+        }
+        let b = s1.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        // Stop delimiter tracking at trailing line comments (`//` or `#` except `#define`)
+        if (b == '/' && i + 1u64 < n && s1.byte(i + 1u64) == '/')
+            || (b == '#' && !line_has_sensitive_define(s1)) {
+            out.push(s1[i..n])
+            break
+        }
+        saw_any_code_tok = true
+        if b == '(' || b == '[' || b == '{' {
+            if ctx.depth < 64u64 {
+                let bit = 1u64 << ctx.depth
+                if b == '(' { ctx.paren_mask = ctx.paren_mask | bit } else { ctx.paren_mask = ctx.paren_mask & (~bit) }
+                if pending_next_delim_sens || ctx.pending_assign_sens || (line_sens_lhs && seen_assign_eq) {
+                    ctx.sens_mask = ctx.sens_mask | bit
+                } else {
+                    ctx.sens_mask = ctx.sens_mask & (~bit)
+                }
+            }
+            ctx.depth += 1u64
+            pending_next_delim_sens = false
+            ctx.pending_assign_sens = false
+            last_ident_sens = false
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if ctx.depth > 0u64 {
+                ctx.depth -= 1u64
+                if ctx.depth < 64u64 {
+                    let bit = 1u64 << ctx.depth
+                    ctx.sens_mask = ctx.sens_mask & (~bit)
+                    ctx.paren_mask = ctx.paren_mask & (~bit)
+                }
+            }
+            pending_next_delim_sens = false
+            last_ident_sens = false
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if b == ',' || b == ';' {
+            ctx.pending_assign_sens = false
+            pending_next_delim_sens = false
+            last_ident_sens = false
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if b == ':' {
+            let next = if i + 1u64 < n { s1.byte(i + 1u64) } else { 0u8 }
+            if last_ident_sens && next != ':' && next != '=' {
+                pending_next_delim_sens = true
+            }
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if b == '=' {
+            let prev = if i > 0u64 { s1.byte(i - 1u64) } else { 0u8 }
+            let next = if i + 1u64 < n { s1.byte(i + 1u64) } else { 0u8 }
+            if prev != '!' && prev != '=' && prev != '<' && prev != '>' && next != '=' && next != '>' {
+                if ctx.depth == 0u64 && line_sens_lhs {
+                    seen_assign_eq = true
+                    pending_next_delim_sens = true
+                } else if last_ident_sens {
+                    pending_next_delim_sens = true
+                }
+            }
+            out.push(s1[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        if (b == '|' && i + 1u64 < n && s1.byte(i + 1u64) == '|')
+            || (b == '?' && i + 1u64 < n && s1.byte(i + 1u64) == '?') {
+            if last_ident_sens { pending_next_delim_sens = true }
+            out.push(s1[i..(i + 2u64)])
+            i += 2u64
+            continue
+        }
+        if is_ascii_alpha(b) || b == '_' {
+            let st = i
+            while i < n && is_ident_byte(s1.byte(i)) { i += 1u64 }
+            let id = s1[st..i].clone()
+            if id == "or" && last_ident_sens {
+                pending_next_delim_sens = true
+            } else if id != "as" {
+                last_ident_sens = is_sensitive_env_name(id)
+                pending_next_delim_sens = false
+            }
+            out.push(id)
+            continue
+        }
+        if b >= 128u8 {
+            let st = i
+            i += 1u64
+            while i < n && s1.byte(i) >= 128u8 { i += 1u64 }
+            out.push(s1[st..i])
+            continue
+        }
+        out.push(s1[i..(i + 1u64)])
+        i += 1u64
+    }
+    if pending_next_delim_sens {
+        ctx.pending_assign_sens = true
+    } else if saw_any_code_tok {
+        ctx.pending_assign_sens = false
+    }
+    out
 }
 
 /// Shared single-line code snippet sanitizer: redacts sensitive env defaults AND pattern-based secrets
@@ -3130,6 +3851,27 @@ pub fn sanitize_code_snippet(raw: str, max_bytes: u64) -> str {
     let one = clean_one_line(raw, std.num.max(max_bytes, 512u64))
     let red = bsafe.redact.redact(redact_sensitive_env_defaults_in_snippet(one))
     clean_one_line(red, max_bytes)
+}
+
+/// Context-aware code snippet sanitizer for displaying a single line from a file:
+/// tracks up to 8 preceding lines so multi-line calls (`os.environ.get(\n  "API_KEY2",\n  "secret"\n)`)
+/// redact continuation lines cleanly too.
+pub fn sanitize_code_line_in_context(lines: [str], line_idx: u64, max_bytes: u64) -> str {
+    if line_idx >= lines.len() { return "" }
+    let raw = lines[line_idx]
+    if line_idx == 0u64 || !line_has_any_quote(raw) {
+        return sanitize_code_snippet(raw.trim(), max_bytes)
+    }
+    let start = if line_idx > 8u64 { line_idx - 8u64 } else { 0u64 }
+    let ctx = new_multiline_redact_ctx()
+    for j in start..line_idx {
+        let lt = lines[j].trim()
+        if lt.is_empty() || lt.starts_with("//") { continue }
+        let _ = redact_line_in_multiline_ctx(lines[j], mut ctx)
+    }
+    let red_line = redact_line_in_multiline_ctx(raw, mut ctx)
+    let one = clean_one_line(red_line.trim(), std.num.max(max_bytes, 512u64))
+    clean_one_line(bsafe.redact.redact(one), max_bytes)
 }
 
 priv fn record_env_site(

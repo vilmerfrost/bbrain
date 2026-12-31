@@ -1119,7 +1119,7 @@ pub fn extract_embedded_python_symbols(
                 raw_name.clone()
             }
             let sname = short_symbol_name(display_name)
-            let sig = clean_one_line(trimmed, 160u64)
+            let sig = sanitize_code_snippet(trimmed, 160u64)
             let summary = if prev_doc.is_empty() {
                 sig.clone()
             } else {
@@ -1279,11 +1279,22 @@ pub fn extract_body_sidecar_tokens(
     let cap_idx = if max_idx > start_idx + 300u64 { start_idx + 300u64 } else { max_idx }
     let comment_lines_added: u64 = 0u64
     let snake_keys_added: u64 = 0u64
+    let ml_ctx = new_multiline_redact_ctx()
 
     for li in start_idx..cap_idx {
         if toks.len() >= 48u64 { break }
-        let line = lines[li]
-        if line.len() > 512u64 { continue }
+        let raw_line = lines[li]
+        if raw_line.len() > 512u64 { continue }
+        let raw_trimmed = raw_line.trim()
+        let is_comment_only = raw_trimmed.starts_with("//")
+            || (!is_c_like && raw_trimmed.starts_with("#") && !raw_trimmed.starts_with("#define"))
+
+        // Sanitize body lines (including multi-line call tracking!) BEFORE extracting any sidecar tokens
+        let line = if is_comment_only {
+            bsafe.redact.redact(redact_sensitive_env_defaults_in_snippet(raw_line))
+        } else {
+            bsafe.redact.redact(redact_line_in_multiline_ctx(raw_line, mut ml_ctx))
+        }
         let trimmed = line.trim()
 
         // Capture concise inline invariant comments inside function bodies (up to 4 lines per symbol)
@@ -1297,7 +1308,11 @@ pub fn extract_body_sidecar_tokens(
             } else {
                 ""
             }
-            if ctxt.len() >= 18u64 && ctxt.len() <= 140u64 && !contains_secret_material(ctxt) {
+            if ctxt.len() >= 18u64 && ctxt.len() <= 140u64
+                && !contains_secret_material(ctxt)
+                && !ctxt.contains("<redacted>")
+                && !ctxt.contains("[REDACTED]")
+            {
                 let low_c = to_lower_ascii(ctxt)
                 let looks_invariant = low_c.contains("only ") || low_c.contains("never ") || low_c.contains("must ")
                     || low_c.contains("refuse") || low_c.contains("cannot ") || low_c.contains("prevent")
@@ -1327,19 +1342,23 @@ pub fn extract_body_sidecar_tokens(
                 if j > s0 && (j - s0) <= 96u64 {
                     let lit_v: view str = line[s0..j]
                     let lit = lit_v.trim()
-                    let keep_lit = is_sidecar_flag_str(lit)
+                    let is_redacted_lit = lit == "<redacted>"
+                        || lit.contains("<redacted>")
+                        || lit == "[REDACTED]"
+                        || lit.contains("[REDACTED]")
+                    let keep_lit = !is_redacted_lit && (is_sidecar_flag_str(lit)
                         || is_sidecar_dotfile(lit)
                         || is_sidecar_env_or_code(lit)
                         || is_sidecar_all_caps_word(lit)
                         || lit.ends_with("-ok:")
                         || lit.ends_with("-ok")
                         || is_sidecar_config_filename(lit)
-                        || is_sidecar_refusal_or_net_literal(lit)
+                        || is_sidecar_refusal_or_net_literal(lit))
                     if keep_lit {
                         if !contains_secret_material(lit) && seen.insert(lit.clone()) {
                             toks.push(move lit)
                         }
-                    } else if snake_keys_added < 8u64 && is_sidecar_snake_key(lit) {
+                    } else if !is_redacted_lit && snake_keys_added < 8u64 && is_sidecar_snake_key(lit) {
                         if !contains_secret_material(lit) && seen.insert(lit.clone()) {
                             toks.push(move lit)
                             snake_keys_added = snake_keys_added + 1u64
@@ -1357,18 +1376,20 @@ pub fn extract_body_sidecar_tokens(
                 if len >= 4u64 && len <= 40u64 {
                     let id_v: view str = line[s0..i]
                     let id_s = id_v.to_owned()
+                    let is_redacted_id = (id_s == "REDACTED" || id_s == "REDACTED_PRIVATE_KEY")
+                        && s0 > 0u64 && line.byte(s0 - 1u64) == 91u8
                     let is_mod_call = i + 2u64 < n && line.byte(i) == 46u8 && is_ascii_alpha(line.byte(i + 1u64))
                         && is_ascii_lower(id_s.byte(0u64))
                         && !is_common_module_prefix(id_s)
                         && (s0 == 0u64 || line.byte(s0 - 1u64) != 46u8)
-                    let keep = (is_c_like && is_sidecar_interesting_c_ident(id_s))
+                    let keep = !is_redacted_id && ((is_c_like && is_sidecar_interesting_c_ident(id_s))
                         || id_s == "SIGWINCH"
                         || id_s == "SIGKILL"
                         || id_s == "SIGTERM"
                         || id_s == "killpg"
                         || id_s == "flock"
                         || (len >= 6u64 && is_sidecar_env_or_code(id_s))
-                        || is_mod_call
+                        || is_mod_call)
                     if keep && seen.insert(id_s.clone()) {
                         toks.push(move id_s)
                     }
