@@ -1484,7 +1484,7 @@ priv fn build_cross_stack_graph(
             || txt.contains("INSERT ") || txt.contains("insert ")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE ") || txt.contains("delete ")
-        let file_cte_names = if file_has_sql { collect_sql_cte_names(txt) } else { Set.new() }
+        let file_cte_spans = if file_has_sql { collect_sql_cte_spans_for_lang(txt, f.lang == .Sql) } else { [] }
         let file_has_queue = txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
             || txt.contains("apply_async(") || txt.contains("emit(") || txt.contains("produce(")
             || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("consume(")
@@ -1552,7 +1552,7 @@ priv fn build_cross_stack_graph(
             if file_has_sql && line_might_have_sql(trimmed) {
                 if detect_sql_effect(trimmed) is .Some((effect, tbl)) {
                     let tbl_low = to_lower_ascii(tbl)
-                    if !file_cte_names.contains(tbl_low) {
+                    if effect == "schema_migration" || !is_sql_cte_at_line(file_cte_spans.view_of(), ln, tbl_low) {
                         let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
                         let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
                         let sql_id = match g.sql_tables.get_view_str(tbl_low) {
@@ -1869,6 +1869,8 @@ priv const TRACE_DEFAULT_MAX_HOPS: u64 = 60u64
 priv const TRACE_MAX_HOPS_PER_DIR: u64 = 600u64
 priv const TRACE_MAX_VISITED_NODES: u64 = 400u64
 pub const TRACE_MAX_TEXT_BYTES: u64 = 24_576u64
+priv const TRACE_TEXT_MAX_SEEDS: u64 = 12u64
+priv const TRACE_TEXT_MAX_SEEDS_BYTES: u64 = 4_096u64
 priv const IMPACT_MAX_HOPS_PER_DIR: u64 = 4_000u64
 priv const IMPACT_MAX_VISITED_NODES: u64 = 1_500u64
 
@@ -2655,8 +2657,26 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
     }
     if !rep.seeds.is_empty() {
         lines.push("SEEDS (${rep.seeds.len()})")
+        let shown_seeds: u64 = 0u64
+        let seed_bytes: u64 = 0u64
         for s in rep.seeds {
-            lines.push("  - [${s.layer}/${s.kind}] ${s.name} ${s.file_path}:${s.line}")
+            if shown_seeds >= TRACE_TEXT_MAX_SEEDS { break }
+            let raw_seed = "  - [${s.layer}/${s.kind}] ${s.name} ${s.file_path}:${s.line}"
+            let seed_line = if raw_seed.len() > TRACE_TEXT_MAX_SEEDS_BYTES {
+                "${truncate_utf8(raw_seed, TRACE_TEXT_MAX_SEEDS_BYTES - 3u64)}..."
+            } else {
+                raw_seed
+            }
+            if shown_seeds > 0u64 && seed_bytes + seed_line.len() + 1u64 > TRACE_TEXT_MAX_SEEDS_BYTES {
+                break
+            }
+            seed_bytes += seed_line.len() + 1u64
+            lines.push(move seed_line)
+            shown_seeds += 1u64
+        }
+        if rep.seeds.len() > shown_seeds {
+            let omitted = rep.seeds.len() - shown_seeds
+            lines.push("  ... (+$omitted more matching seeds; pass file:symbol to narrow)")
         }
     }
     if !rep.upstream_hops.is_empty() {
@@ -2782,9 +2802,9 @@ priv fn fit_trace_report_to_text_budget(
         return
     }
 
-    // Binary search for the largest hop count `k` in `1..(max_count - 1)` whose exact formatted text fits `<= max_text_bytes`.
+    // Binary search for the largest hop count `k` in `1..max_count` whose exact formatted text fits `<= max_text_bytes`.
     let lo: u64 = 1u64
-    let hi: u64 = if max_count > 1u64 { max_count - 1u64 } else { 1u64 }
+    let hi: u64 = max_count
     let best: u64 = 1u64
     while lo <= hi {
         let mid = lo + (hi - lo) / 2u64

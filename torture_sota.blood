@@ -2772,6 +2772,11 @@ CREATE TABLE real_jobs (
 );
 """)?
 
+    write_fixture_file(
+        std.path.join(repo, "migrations/migration.sql"),
+        "CREATE TABLE orders (id integer);\nWITH\n  orders AS (SELECT 1 AS id)\nSELECT id FROM orders;\nSELECT id FROM orders;\n",
+    )?
+
     write_fixture_file(std.path.join(repo, "config/bin/parent-register"), """
 #!/usr/bin/env -S python3 -I
 def verified_child(cid: str) -> bool:
@@ -2954,10 +2959,41 @@ priv fn verify_sota_9plus_pillars_3_4(
         && tr_st.layers_touched.contains("sql")
 
     // Pillar 3b: Zero ghost SQL tables (`SET`, `unnest`, `listMarkets`, `active_jobs`, `has`, multiline CTEs `live`/`waiting`/`batch`)
+    // AND statement-scoped CTE exclusion (`migration.sql`: `CREATE TABLE orders` + `WITH orders AS (...)` + trailing `SELECT id FROM orders;` MUST keep `orders` DDL + line-5 read!)
     let tb_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
     let tb = match try std.json.decode<InventoryReport>(tb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode tables 76") }
     let tb_names: Vec<str> = []
-    for t in tb.tables { tb_names.push(to_lower_ascii(t.table)) }
+    let orders_mig_ok = false
+    let orders_read5_ok = false
+    let orders_cte4_absent = true
+    for t in tb.tables {
+        let low_n = to_lower_ascii(t.table)
+        tb_names.push(low_n.clone())
+        if low_n == "orders" {
+            for m in t.migrations {
+                if m.ends_with("migration.sql") { orders_mig_ok = true }
+            }
+            for rd in t.readers {
+                if rd.contains("migration.sql:5") { orders_read5_ok = true }
+                if rd.contains("migration.sql:4") { orders_cte4_absent = false }
+            }
+        }
+    }
+    let tr_ord_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders", "--json"], home)?
+    let tr_ord = match try std.json.decode<CrossTraceReport>(tr_ord_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace orders 76") }
+    let ord_tr_mig = false
+    let ord_tr_read5 = false
+    let ord_tr_cte4_absent = true
+    for se in tr_ord.storage_effects {
+        if to_lower_ascii(se.table_or_target) == "orders" && se.file_path.ends_with("migration.sql") {
+            if se.effect == "schema_migration" && se.line == 1u64 { ord_tr_mig = true }
+            if se.effect == "read" && se.line == 5u64 { ord_tr_read5 = true }
+            if se.line == 4u64 { ord_tr_cte4_absent = false }
+        }
+    }
+    let orders_scoped_ok = orders_mig_ok && orders_read5_ok && orders_cte4_absent
+        && !tr_ord.seeds.is_empty() && ord_tr_mig && ord_tr_read5 && ord_tr_cte4_absent
+
     let tr_ghost_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "sql_ghost_traps", "--json"], home)?
     let tr_ghost = match try std.json.decode<CrossTraceReport>(tr_ghost_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace ghost 76") }
     let ghost_in_trace = for se in tr_ghost.storage_effects {
@@ -2966,6 +3002,8 @@ priv fn verify_sota_9plus_pillars_3_4(
     } else { false }
     let tables_ok = tb_names.contains("limit_requests")
         && tb_names.contains("real_jobs")
+        && tb_names.contains("orders")
+        && orders_scoped_ok
         && !tb_names.contains("set")
         && !tb_names.contains("unnest")
         && !tb_names.contains("listmarkets")
@@ -3129,6 +3167,79 @@ priv fn verify_sota_9plus_trace_pagination_76(
     (ok, "def=${seen_def.len()}/85(p=$pages_def,dup=$dupes_def,maxB=$max_bytes_def) m500=${seen_500.len()}/85(p=$pages_500,dup=$dupes_500,maxB=$max_bytes_500)")
 }
 
+priv fn collect_buyers_on_page_76(txt: str, mut seen: Set<str>, mut dupes: u64) {
+    for ln in txt.lines() {
+        let t = ln.trim()
+        if !t.starts_with("- d=") { continue }
+        if (try t.find("buyer_")) is .Ok(pos) {
+            let en = pos + 6u64
+            while en < t.len() && t.byte(en) >= '0' && t.byte(en) <= '9' { en += 1u64 }
+            if en > pos + 6u64 {
+                let tag = t[pos..en].clone()
+                if !seen.insert(tag) { dupes += 1u64 }
+            }
+        }
+    }
+}
+
+priv fn verify_sota_9plus_seed_heavy_trace_76(
+    root: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // 120 files `hub_0.py`..`hub_119.py` inside a 195-`a` dir, each defining `fan_target` and `buyer_i`:
+    // Seeds MUST be capped in text output so hops are NEVER clipped/lost and walking --max-hops 500
+    // recovers ALL 120/120 distinct `buyer_*` callers across <= 24,576-byte pages with 0 dupes!
+    let seed_repo = std.path.join(root, "sota76_seed_heavy")
+    let seed_db = std.path.join(root, "sota76_seed_heavy.db")
+    let long_dir = ""
+    for _ in 0u64..195u64 { long_dir.push("a") }
+    let full_dir = std.path.join(seed_repo, long_dir)
+    make_fixture_dir(full_dir)?
+    run_git_cmd(seed_repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(seed_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(seed_repo, ["config", "user.name", "Torture"])?
+    for idx in 0u64..120u64 {
+        write_fixture_file(
+            std.path.join(full_dir, "hub_$idx.py"),
+            "def fan_target():\n    return 1\n\ndef buyer_$idx():\n    return fan_target()\n",
+        )?
+    }
+    run_git_cmd(seed_repo, ["add", "."])?
+    run_git_cmd(seed_repo, ["commit", "-q", "-m", "add 120 long-dir fan_target hubs"])?
+    let _ = dispatch_with_home(["index", "--repo", seed_repo.clone(), "--db", seed_db.clone()], home)?
+
+    let seen: Set<str> = Set.new()
+    let dupes: u64 = 0u64
+    let max_bytes: u64 = 0u64
+    let pages: u64 = 0u64
+    let saw_seed_cap_note = false
+    let cur = ""
+    while pages < 20u64 {
+        let argv: Vec<str> = ["trace", "--repo", seed_repo.clone(), "--db", seed_db.clone(), "--max-hops", "500", "fan_target"]
+        if !cur.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur.clone())
+        }
+        let page = dispatch_with_home(argv, home)?
+        pages += 1u64
+        if page.len() > max_bytes { max_bytes = page.len() }
+        if page.contains("more matching seeds; pass file:symbol to narrow") { saw_seed_cap_note = true }
+        collect_buyers_on_page_76(page, mut seen, mut dupes)
+        match extract_next_cursor_from_text_76(page) {
+            .Some(next_c) => { cur = next_c }
+            .None => break,
+        }
+    }
+
+    let ok = pages >= 2u64
+        && pages < 20u64
+        && max_bytes <= TRACE_MAX_TEXT_BYTES
+        && saw_seed_cap_note
+        && seen.len() == 120u64
+        && dupes == 0u64
+    (ok, "seed120=${seen.len()}/120(p=$pages,dup=$dupes,maxB=$max_bytes,capNote=$saw_seed_cap_note)")
+}
+
 priv fn verify_sota_9plus_pillar_5(
     fp: FixturePaths74,
 ) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
@@ -3178,8 +3289,9 @@ priv fn verify_sota_9plus_pillar_5(
     let multi_ok = mr_cal.contains("call_beta") && mr_map.contains("sota76_repo_b")
 
     let (page_ok, page_det) = verify_sota_9plus_trace_pagination_76(root, home)?
-    let ok = bcode_has_repo && no_bad_fu && no_empty_ma_fu && multi_ok && page_ok
-    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu no_ema=$no_empty_ma_fu multi=$multi_ok pg=($page_det)")
+    let (seed_ok, seed_det) = verify_sota_9plus_seed_heavy_trace_76(root, home)?
+    let ok = bcode_has_repo && no_bad_fu && no_empty_ma_fu && multi_ok && page_ok && seed_ok
+    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu no_ema=$no_empty_ma_fu multi=$multi_ok pg=($page_det) sh=($seed_det)")
 }
 
 priv fn check_sota_real_world_9plus_pillars(
@@ -3205,13 +3317,18 @@ priv fn check_sota_real_world_9plus_pillars(
     )
 }
 
-test "sota torture suite #70-#76 passes cleanly" {
+test "sota torture suite #70-#75 passes cleanly" {
     provide { std.sys.Host, std.os.Libc } {
-        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-")?
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-70-75-")?
         defer { let _ = try tmp.close() }
         let cases: Vec<TortureCaseResult> = []
-        run_sota_torture_checks(tmp.path(), mut cases)?
-        assert cases.len() == 7u64
+        check_sota_no_hang_and_concurrent_lock(tmp.path(), mut cases)?
+        check_sota_auto_refresh_freshness(tmp.path(), mut cases)?
+        check_sota_ask_synthesis_and_flow(tmp.path(), mut cases)?
+        check_sota_map_followups_and_mcp(tmp.path(), mut cases)?
+        check_sota_inventory_and_qa_blockers(tmp.path(), mut cases)?
+        check_sota_qa_recheck_1_regressions(tmp.path(), mut cases)?
+        assert cases.len() == 6u64
         let all_ok = true
         for c in cases {
             if !c.passed {
@@ -3220,6 +3337,20 @@ test "sota torture suite #70-#76 passes cleanly" {
             }
         }
         assert all_ok
+    }
+}
+
+test "sota torture #76 real-world 9plus all 5 pillars passes cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-76-")?
+        defer { let _ = try tmp.close() }
+        let cases: Vec<TortureCaseResult> = []
+        check_sota_real_world_9plus_pillars(tmp.path(), mut cases)?
+        assert cases.len() == 1u64
+        for c in cases {
+            if !c.passed { dbg("${c.name}: ${c.detail}") }
+            assert c.passed
+        }
     }
 }
 
@@ -3293,23 +3424,24 @@ test "multiline CTE collector and empty list routes follow-up suppression" {
         SELECT id FROM batch)
     UPDATE job_items SET status = 'sent' FROM locked WHERE job_items.id = locked.id
     """
-    let ctes = collect_sql_cte_names(sql_multi)
-    assert ctes.contains("live")
-    assert ctes.contains("waiting")
-    assert ctes.contains("batch")
-    assert ctes.contains("locked")
-    assert !ctes.contains("job_items")
+    let ctes_spans = collect_sql_cte_spans_for_lang(sql_multi, true)
+    let upd_ln = sql_multi.lines().len()
+    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "live")
+    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "waiting")
+    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "batch")
+    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "locked")
+    assert !is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "job_items")
 
     let rec_sql = "WITH RECURSIVE\n  -- seed\n  tree (id, parent_id) AS (\n    SELECT id, parent_id FROM nodes\n  ),\n  leaf_rows AS (\n    SELECT id FROM tree\n  )\nSELECT id FROM leaf_rows"
-    let rec_ctes = collect_sql_cte_names(rec_sql)
-    assert rec_ctes.contains("tree")
-    assert rec_ctes.contains("leaf_rows")
-    assert !rec_ctes.contains("nodes")
+    let rec_spans = collect_sql_cte_spans_for_lang(rec_sql, true)
+    assert is_sql_cte_at_line(rec_spans.view_of(), 9u64, "tree")
+    assert is_sql_cte_at_line(rec_spans.view_of(), 9u64, "leaf_rows")
+    assert !is_sql_cte_at_line(rec_spans.view_of(), 9u64, "nodes")
 
     // Python `with ctx as (a, b):` must NEVER be treated as a SQL CTE
     let py_with = "with open_pair as (a, b):\n    pass\n"
-    let py_ctes = collect_sql_cte_names(py_with)
-    assert !py_ctes.contains("open_pair")
+    let py_spans = collect_sql_cte_spans_for_lang(py_with, false)
+    assert py_spans.is_empty()
 
     // Empty `list routes` MUST NOT suggest `list routes --missing-auth`; non-empty MUST suggest it!
     let empty_rep = InventoryReport { kind: INV_ROUTES, total: 0u64, returned: 0u64, routes: [] }
@@ -3325,4 +3457,91 @@ test "multiline CTE collector and empty list routes follow-up suppression" {
     let nonempty_fu = build_list_follow_ups(nonempty_rep, FollowUpCtx {})
     let has_ma = for fu in nonempty_fu { if fu.contains("list routes --missing-auth") { break true } } else { false }
     assert has_ma
+}
+
+test "statement-scoped CTE spans keep DDL and trailing queries" {
+    let mig_sql = "CREATE TABLE orders (id integer);\nWITH\n  orders AS (SELECT 1 AS id)\nSELECT id FROM orders;\nSELECT id FROM orders;\n"
+    let spans = collect_sql_cte_spans_for_lang(mig_sql, true)
+    assert spans.len() == 1u64
+    assert spans[0u64].start_line == 2u64
+    assert spans[0u64].end_line == 4u64
+    assert !is_sql_cte_at_line(spans.view_of(), 1u64, "orders")
+    assert is_sql_cte_at_line(spans.view_of(), 4u64, "orders")
+    assert !is_sql_cte_at_line(spans.view_of(), 5u64, "orders")
+
+    // Embedded Python SQL strings without semicolons must scope CTEs to their string literal only
+    let py_sql = "q1 = \"WITH orders AS (SELECT 1 AS id) SELECT id FROM orders\"\nq2 = \"SELECT id FROM orders\"\nq3 = '''WITH\n  live AS (SELECT id FROM jobs)\nSELECT id FROM live'''\nq4 = \"SELECT id FROM live\"\n"
+    let py_spans = collect_sql_cte_spans_for_lang(py_sql, false)
+    assert py_spans.len() == 2u64
+    assert is_sql_cte_at_line(py_spans.view_of(), 1u64, "orders")
+    assert !is_sql_cte_at_line(py_spans.view_of(), 2u64, "orders")
+    assert is_sql_cte_at_line(py_spans.view_of(), 5u64, "live")
+    assert !is_sql_cte_at_line(py_spans.view_of(), 6u64, "live")
+}
+
+test "seed-heavy trace text formatting caps seeds and preserves hops" {
+    let long_dir = ""
+    for _ in 0u64..195u64 { long_dir.push("a") }
+    let seeds: Vec<TraceSeed> = []
+    for idx in 0u64..120u64 {
+        seeds.push(TraceSeed {
+            name: "fan_target",
+            layer: LAYER_SERVICE,
+            kind: "fn",
+            file_path: "$long_dir/hub_$idx.py",
+            line: 1u64,
+        })
+    }
+    let hops: Vec<TraceHop> = [TraceHop {
+        direction: "up",
+        depth: 1u64,
+        link_kind: "call",
+        from_symbol: "buyer_0",
+        from_layer: LAYER_SERVICE,
+        from_path: "$long_dir/hub_0.py",
+        from_line: 4u64,
+        to_symbol: "fan_target",
+        to_layer: LAYER_SERVICE,
+        to_path: "$long_dir/hub_0.py",
+        to_line: 1u64,
+        evidence: "return fan_target()",
+        in_loop: false,
+        loop_cardinality_hint: "",
+        storage_effect: "",
+        mocked: false,
+        whole_output_assertion: false,
+    }]
+    let rep = CrossTraceReport {
+        target: "fan_target",
+        direction: "both",
+        depth: 4u64,
+        layers_touched: [LAYER_SERVICE],
+        seeds,
+        upstream_hops: hops.clone(),
+        downstream_hops: [],
+        hops,
+        returned_hops: 1u64,
+        total_hops: 120u64,
+        truncated: true,
+        index_truncated: false,
+        next_cursor: .Some("tok_test"),
+        loop_hazards: [],
+        storage_effects: [],
+        reaching_tests: [],
+        mocked_boundaries: [],
+        whole_output_assertions: [],
+        index_source: "bidx",
+        fresh: true,
+        stale: false,
+        refreshed_in_ms: 0.0,
+        files_updated: 0u64,
+        follow_ups: [],
+        latency_ms: 1.0,
+    }
+    let txt = format_cross_trace_text(rep)
+    assert txt.len() <= TRACE_MAX_TEXT_BYTES
+    assert txt.contains("SEEDS (120)")
+    assert txt.contains("(+108 more matching seeds; pass file:symbol to narrow)")
+    assert txt.contains("UPSTREAM (1)")
+    assert txt.contains("buyer_0")
 }

@@ -2204,13 +2204,256 @@ priv fn read_cte_ident_at(low: str, pos: u64) -> Option<(str, u64)> {
     .Some((low[pos..en].clone(), en))
 }
 
-/// Collect lowercase SQL CTE names across single-line and multiline `WITH [RECURSIVE] ... AS [[NOT] MATERIALIZED] (`
-/// chains (including optional column lists, SQL `--`/`/* */` comments, and concatenated host-language string literals).
-pub fn collect_sql_cte_names(txt: str) -> Set<str> {
-    let out: Set<str> = Set.new()
-    if !txt.contains("WITH") && !txt.contains("with") && !txt.contains("With") { return out }
-    if !txt.contains("AS") && !txt.contains("as") && !txt.contains("As") { return out }
+pub struct SqlCteSpan {
+    pub names: Vec<str>,
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+priv fn build_line_starts(s: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '\n' {
+            starts.push(i + 1u64)
+        }
+        i += 1u64
+    }
+    starts
+}
+
+priv fn line_number_at_offset(starts: [u64], pos: u64) -> u64 {
+    if starts.is_empty() { return 1u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len() - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if starts[mid] <= pos {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo + 1u64
+}
+
+priv fn count_non_overlapping_before(s: str, limit: u64, needle: str) -> u64 {
+    let nl = needle.len()
+    if nl == 0u64 || limit < nl { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + nl <= limit {
+        if starts_with_ascii_at(s, i, needle) {
+            count += 1u64
+            i += nl
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn is_escaped_by_backslash(s: str, pos: u64) -> bool {
+    let bs: u64 = 0u64
+    let j = pos
+    while j > 0u64 && s.byte(j - 1u64) == '\\' {
+        bs += 1u64
+        j -= 1u64
+    }
+    bs % 2u64 == 1u64
+}
+
+priv fn try_skip_host_string_concat(low: str, pos: u64, q: u8) -> Option<u64> {
+    let n = low.len()
+    if pos >= n || low.byte(pos) != q { return .None }
+    let j = pos + 1u64
+    let saw_sep = false
+    while j < n {
+        let c = low.byte(j)
+        if is_ascii_ws(c) || c == '+' || c == '\\' {
+            saw_sep = true
+            j += 1u64
+        } else if c == '#' {
+            saw_sep = true
+            while j < n && low.byte(j) != '\n' { j += 1u64 }
+        } else {
+            break
+        }
+    }
+    if saw_sep && j < n && low.byte(j) == q {
+        return .Some(j + 1u64)
+    }
+    .None
+}
+
+priv fn detect_host_delim_before(low: str, wpos: u64) -> str {
+    let i = wpos
+    while i > 0u64 {
+        let b = low.byte(i - 1u64)
+        if is_ascii_ws(b) {
+            i -= 1u64
+            continue
+        }
+        let ls = i
+        while ls > 0u64 && low.byte(ls - 1u64) != '\n' { ls -= 1u64 }
+        let k = ls
+        while k < i && (low.byte(k) == ' ' || low.byte(k) == '\t') { k += 1u64 }
+        if k + 1u64 < i && low.byte(k) == '-' && low.byte(k + 1u64) == '-' {
+            i = ls
+            continue
+        }
+        break
+    }
+    if i >= 3u64 && starts_with_ascii_at(low, i - 3u64, "\"\"\"") { return "\"\"\"" }
+    if i >= 3u64 && starts_with_ascii_at(low, i - 3u64, "'''") { return "'''" }
+    if i >= 1u64 && low.byte(i - 1u64) == '"' { return "\"" }
+    if i >= 1u64 && low.byte(i - 1u64) == '\'' { return "'" }
+    if i >= 1u64 && low.byte(i - 1u64) == '`' { return "`" }
+
+    // Fallback: check same-line unclosed single/double quote before `wpos`, then multiline triple-quotes/backticks
+    let line_start = wpos
+    while line_start > 0u64 && low.byte(line_start - 1u64) != '\n' { line_start -= 1u64 }
+    let dq: u64 = 0u64
+    let sq: u64 = 0u64
+    let j = line_start
+    while j < wpos {
+        if j + 3u64 <= wpos && (starts_with_ascii_at(low, j, "\"\"\"") || starts_with_ascii_at(low, j, "'''")) {
+            j += 3u64
+            continue
+        }
+        let c = low.byte(j)
+        if c == '"' && !is_escaped_by_backslash(low, j) { dq += 1u64 }
+        else if c == '\'' && !is_escaped_by_backslash(low, j) { sq += 1u64 }
+        j += 1u64
+    }
+    if dq % 2u64 == 1u64 { return "\"" }
+    if sq % 2u64 == 1u64 { return "'" }
+    if count_non_overlapping_before(low, wpos, "\"\"\"") % 2u64 == 1u64 { return "\"\"\"" }
+    if count_non_overlapping_before(low, wpos, "'''") % 2u64 == 1u64 { return "'''" }
+    if count_non_overlapping_before(low, wpos, "`") % 2u64 == 1u64 { return "`" }
+    ""
+}
+
+priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_sql_file: bool) -> u64 {
+    let host_delim = if is_sql_file { "" } else { detect_host_delim_before(low, wpos) }
+    let n = low.len()
+    let i = after_last_cte
+    let depth: u64 = 0u64
+    let at_line_start = false
+    let prev_line_end = after_last_cte
+
+    while i < n {
+        let b = low.byte(i)
+        if at_line_start && depth == 0u64 {
+            if b == ' ' || b == '\t' || b == '\r' {
+                i += 1u64
+                continue
+            }
+            if b == '\n' {
+                prev_line_end = if i > 0u64 { i - 1u64 } else { 0u64 }
+                i += 1u64
+                continue
+            }
+            if starts_with_ascii_at(low, i, "create table ")
+                || starts_with_ascii_at(low, i, "alter table ")
+                || starts_with_ascii_at(low, i, "drop table ") {
+                return prev_line_end
+            }
+            if !is_sql_file && host_delim.is_empty() && (
+                starts_with_ascii_at(low, i, "def ")
+                || starts_with_ascii_at(low, i, "async def ")
+                || starts_with_ascii_at(low, i, "class ")
+                || starts_with_ascii_at(low, i, "fn ")
+                || starts_with_ascii_at(low, i, "pub fn ")
+                || starts_with_ascii_at(low, i, "priv fn ")
+                || starts_with_ascii_at(low, i, "function ")
+            ) {
+                return prev_line_end
+            }
+            at_line_start = false
+        }
+        if b == '\n' {
+            prev_line_end = if i > 0u64 { i - 1u64 } else { 0u64 }
+            at_line_start = true
+            i += 1u64
+            continue
+        }
+        if b == '-' && i + 1u64 < n && low.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && low.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && low.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(low.byte(i) == '*' && low.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if host_delim == "\"\"\"" && starts_with_ascii_at(low, i, "\"\"\"") { return i }
+        if host_delim == "'''" && starts_with_ascii_at(low, i, "'''") { return i }
+        if host_delim == "`" && b == '`' { return i }
+        if host_delim == "\"" && b == '"' {
+            if is_escaped_by_backslash(low, i) { i += 1u64; continue }
+            if try_skip_host_string_concat(low, i, '"') is .Some(next_i) { i = next_i; continue }
+            return i
+        }
+        if host_delim == "'" && b == '\'' {
+            if is_escaped_by_backslash(low, i) { i += 1u64; continue }
+            if try_skip_host_string_concat(low, i, '\'') is .Some(next_i) { i = next_i; continue }
+            return i
+        }
+        // Skip SQL single-quoted string literals (unless `'` itself is the host delimiter)
+        if b == '\'' && host_delim != "'" {
+            i += 1u64
+            while i < n {
+                if host_delim == "'''" && starts_with_ascii_at(low, i, "'''") { return i }
+                let c = low.byte(i)
+                if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+                if c == '\'' {
+                    if i + 1u64 < n && low.byte(i + 1u64) == '\'' { i += 2u64; continue }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // Skip SQL double-quoted identifiers when `"` is not the host delimiter
+        if b == '"' && host_delim != "\"" && host_delim != "\"\"\"" {
+            i += 1u64
+            while i < n {
+                let c = low.byte(i)
+                if c == '"' {
+                    if i + 1u64 < n && low.byte(i + 1u64) == '"' { i += 2u64; continue }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if b == ';' && depth == 0u64 {
+            return i
+        }
+        i += 1u64
+    }
+    if n > 0u64 { n - 1u64 } else { 0u64 }
+}
+
+/// Collect statement-scoped SQL CTE spans (`WITH [RECURSIVE] ... AS [[NOT] MATERIALIZED] (` through the
+/// terminating `;` or closing host-language string delimiter) so CTEs only suppress DML references inside
+/// their own `WITH` statement and NEVER hide `CREATE TABLE` DDL or later standalone queries.
+pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCteSpan> {
+    let spans: Vec<SqlCteSpan> = []
+    if !txt.contains("WITH") && !txt.contains("with") && !txt.contains("With") { return spans }
+    if !txt.contains("AS") && !txt.contains("as") && !txt.contains("As") { return spans }
     let low = to_lower_ascii(txt)
+    let line_starts = build_line_starts(low)
     let n = low.len()
     let scan: u64 = 0u64
     while scan < n {
@@ -2228,6 +2471,8 @@ pub fn collect_sql_cte_names(txt: str) -> Set<str> {
             p = skip_sql_ws_and_comments(low, after_rec)
         }
 
+        let span_names: Vec<str> = []
+        let last_end_pos = p
         let cte_count: u64 = 0u64
         while p < n && cte_count < 64u64 {
             let .Some((cte_name, after_name)) = read_cte_ident_at(low, p) else { break }
@@ -2265,8 +2510,12 @@ pub fn collect_sql_cte_names(txt: str) -> Set<str> {
                 .None => false,
             }
             if is_python_with { break }
-            out.insert(cte_name)
+            push_unique_str(mut span_names, cte_name)
             cte_count += 1u64
+            last_end_pos = match next_after_body {
+                .Some(after_close) => after_close,
+                .None => p,
+            }
 
             let .Some(after_close) = next_after_body else { break }
             p = skip_sql_ws_and_comments(low, after_close)
@@ -2276,8 +2525,25 @@ pub fn collect_sql_cte_names(txt: str) -> Set<str> {
             }
             break
         }
+        if !span_names.is_empty() {
+            let end_pos = find_sql_cte_statement_end(low, wpos, last_end_pos, is_sql_file)
+            let start_line = line_number_at_offset(line_starts.view_of(), wpos)
+            let end_line = std.num.max(start_line, line_number_at_offset(line_starts.view_of(), end_pos))
+            spans.push(SqlCteSpan { names: move span_names, start_line, end_line })
+        }
     }
-    out
+    spans
+}
+
+pub fn is_sql_cte_at_line(spans: [SqlCteSpan], line: u64, table_low: str) -> bool {
+    for sp in spans {
+        if line >= sp.start_line && line <= sp.end_line {
+            for nm in sp.names {
+                if nm == table_low { return true }
+            }
+        }
+    }
+    false
 }
 
 priv fn extract_repo_tables(
@@ -2311,8 +2577,9 @@ priv fn extract_repo_tables(
         if !has_ddl && !has_dml { continue }
 
         let lines = txt.lines()
-        // Pre-scan single-line & multiline CTE names so CTEs are NEVER reported as tables!
-        let cte_names = collect_sql_cte_names(txt)
+        // Pre-scan statement-scoped single-line & multiline CTE spans so CTEs are excluded ONLY
+        // within their defining `WITH ...` statement (never hiding DDL or later standalone queries!)
+        let cte_spans = collect_sql_cte_spans_for_lang(txt, f.lang == .Sql)
         let current_class = ""
         let in_corpus_const = false
         for idx in 0u64..lines.len() {
@@ -2344,7 +2611,7 @@ priv fn extract_repo_tables(
                             if !args.is_empty() {
                                 if extract_quoted_allow_empty(args[0u64], 0u64) is .Some((tbl, _)) {
                                     let tbl_t = tbl.trim()
-                                    if is_valid_sql_table_name(tbl_t) && !cte_names.contains(to_lower_ascii(tbl_t)) {
+                                    if is_valid_sql_table_name(tbl_t) {
                                         let key = to_lower_ascii(tbl_t)
                                         let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl_t.clone(), file_path: f.rel_path.clone(), line: ln }
                                         push_unique_str(mut cur.migrations, f.rel_path)
@@ -2379,7 +2646,7 @@ priv fn extract_repo_tables(
                 if detect_sql_effect(t) is .Some((eff, tbl)) {
                     if !is_valid_sql_table_name(tbl) { continue }
                     let key = to_lower_ascii(tbl)
-                    if cte_names.contains(key) { continue }
+                    if eff != "schema_migration" && is_sql_cte_at_line(cte_spans.view_of(), ln, key) { continue }
                     if eff == "schema_migration" {
                         let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
                         if f.lang == .Sql || to_lower_ascii(f.rel_path).contains("migration") {
