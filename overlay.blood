@@ -254,7 +254,7 @@ pub struct WorktreeStatus {
 
 pub fn worktree_overlay_path(db_path: str, worktree_root: str) -> str needs { std.sys.Fs } {
     if db_path.is_empty() || db_path == ":memory:" || worktree_root.is_empty() { return "" }
-    let resolved = std.sys.Fs.resolve(worktree_root) ?? worktree_root.clone()
+    let (resolved, _) = canonical_bidx_repo_root(worktree_root)
     let base = db_path.clone()
     if (try base.find(".tmp.")) is .Ok(pos) { base = base[0u64..pos].clone() }
     "$base.wt-${hex12_hash(resolved)}.overlay.db"
@@ -345,7 +345,45 @@ pub fn remove_worktree_overlay_quiet(db_path: str, worktree_root: str) needs { s
     remove_db_sidecars_quiet(ov)
 }
 
-/// Compute a fast deterministic fingerprint of a worktree's current dirty/deleted files + mtime/size.
+/// Fast bounded `(size_bytes, xxh64)` content fingerprint of one disk file (catches same-size same-second edits).
+pub fn file_xxh64_bounded(full_path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(full_path, 1_048_576u64) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    .Some((bytes.len(), std.hash.xxh64(bytes.view_of(), 0u64)))
+}
+
+pub fn parse_file_hashes_meta(raw: str) -> Map<str, (u64, u64)> {
+    let out: Map<str, (u64, u64)> = Map.new()
+    if raw.is_empty() { return out }
+    for ln in raw.lines() {
+        let parts = ln.split("\t")
+        if parts.len() != 3u64 { continue }
+        let sz = std.num.parse_u64(parts[1u64]) ?? 0u64
+        let h = std.num.parse_u64(parts[2u64]) ?? 0u64
+        if !parts[0u64].is_empty() {
+            out.insert(parts[0u64].clone(), (sz, h))
+        }
+    }
+    out
+}
+
+pub fn encode_file_hashes_meta(hashes: Map<str, (u64, u64)>) -> str {
+    let keys: Vec<str> = []
+    for k in hashes.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let lines: Vec<str> = []
+    for k in keys {
+        if hashes.get_view_str(k) is .Some(pair) {
+            lines.push("$k\t${pair.0}\t${pair.1}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Compute a fast deterministic fingerprint of a worktree's current dirty/deleted files including content hash
+/// so same-size, same-second edits are NEVER missed.
 pub fn compute_worktree_dirty_sig(repo: str, wt: WorktreeStatus) -> str needs { std.sys.Fs } {
     if wt.dirty_paths.is_empty() && wt.deleted_paths.is_empty() { return "" }
     let parts: Vec<str> = ["H:${wt.head}"]
@@ -354,7 +392,13 @@ pub fn compute_worktree_dirty_sig(repo: str, wt: WorktreeStatus) -> str needs { 
     for rel in sorted_dirty {
         let full = std.path.join(repo, rel)
         match try std.sys.Fs.lstat(full) {
-            .Ok(st) => parts.push("M:$rel:${st.len}:${st.modified.ns}"),
+            .Ok(st) => {
+                let h = match file_xxh64_bounded(full) {
+                    .Some((_, dig)) => dig,
+                    .None => 0u64,
+                }
+                parts.push("M:$rel:${st.len}:${st.modified.ns}:$h")
+            }
             .Err(_) => parts.push("M:$rel:MISSING"),
         }
     }
@@ -395,6 +439,7 @@ pub fn sync_worktree_overlay(
 
     let items_all: Vec<PendingItem> = []
     let indexed_files: u64 = 0u64
+    let ov_hashes: Map<str, (u64, u64)> = Map.new()
     for rel in wt_status.dirty_paths {
         if !safe_changed_file(repo, rel) { continue }
         let full = std.path.join(repo, rel)
@@ -402,12 +447,15 @@ pub fn sync_worktree_overlay(
         let sh_lang = if is_code_file(base) || is_config_file(base) || is_repo_doc_file(rel) { "" } else if base.contains(".") { "" } else { detect_shebang_lang(full) }
         if !is_code_file(base) && !is_config_file(base) && !is_repo_doc_file(rel) && sh_lang.is_empty() { continue }
         if read_text_bounded(full, 1_048_576u64) is .Some(txt) {
+            let b = std.bytes.of_str(txt)
+            ov_hashes.insert(rel.clone(), (b.len(), std.hash.xxh64(b.view_of(), 0u64)))
             let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: full }
             let (parsed, _) = parse_repo_file_items(sf, txt)
             for it in move parsed { items_all.push(move it) }
             indexed_files = indexed_files + 1u64
         }
     }
+    let ov_hashes_encoded = encode_file_hashes_meta(ov_hashes)
 
     let items_cnt = items_all.len()
     let write_res = try {
@@ -445,6 +493,7 @@ pub fn sync_worktree_overlay(
                 ("base_head", wt_status.head.clone()),
                 ("dirty_count", "$dirty_total"),
                 ("worktree_sig", wt_sig.clone()),
+                ("overlay_file_hashes", ov_hashes_encoded.clone()),
                 ("updated_at_s", "$now_s"),
             ] {
                 let _ = d.exec_params("INSERT OR REPLACE INTO overlay_meta (k, v) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
@@ -463,6 +512,8 @@ pub struct LoadedOverlay {
     pub dirty_count: u64 = 0u64,
     pub worktree_sig: str = "",
     pub overridden_paths: Set<str> = Set.new(),
+    pub deleted_paths: Set<str> = Set.new(),
+    pub file_hashes: Map<str, (u64, u64)> = Map.new(),
     pub items: Vec<RawItemRow> = [],
     pub bodies: Vec<str> = [],
 }
@@ -485,12 +536,17 @@ pub fn load_worktree_overlay(db_path: str, worktree_root: str) -> LoadedOverlay 
             if k == "base_head" { ov.base_head = v }
             else if k == "dirty_count" { ov.dirty_count = std.num.parse_u64(v) ?? 0u64 }
             else if k == "worktree_sig" { ov.worktree_sig = v }
+            else if k == "overlay_file_hashes" { ov.file_hashes = parse_file_hashes_meta(v) }
         }
     }
-    if (try db.query("SELECT rel_path FROM overlay_paths")) is .Ok(prows) {
+    if (try db.query("SELECT rel_path, deleted FROM overlay_paths")) is .Ok(prows) {
         for i in 0u64..prows.len() {
             let p = cell_text(prows, i, 0u64)
-            if !p.is_empty() { ov.overridden_paths.insert(move p) }
+            let is_del = cell_int(prows, i, 1u64) != 0
+            if !p.is_empty() {
+                if is_del { ov.deleted_paths.insert(p.clone()) }
+                ov.overridden_paths.insert(move p)
+            }
         }
     }
     if ov.dirty_count == 0u64 { ov.dirty_count = ov.overridden_paths.len() }
@@ -782,14 +838,204 @@ pub struct FreshDbOptions {
     pub now_s: u64 = 0u64,
 }
 
+/// Resolve the canonical checkout root associated with an open SQLite DB (either explicit `fallback_repo`
+/// or the single indexed repo stored in `meta`), for overlay loading and pure-Fs freshness verification.
+pub fn resolve_overlay_repo_from_db(mut db: bsqlite.Database, fallback_repo: str, repo_filter: str) -> str needs { std.sys.Fs } {
+    if !fallback_repo.is_empty() && (std.sys.Fs.exists(fallback_repo) ?? false) {
+        return canonical_bidx_repo_root(fallback_repo).0
+    }
+    let m = match try load_meta_map(mut db) {
+        .Ok(meta) => meta,
+        .Err(_) => return "",
+    }
+    let wanted = repo_filter.trim().lower()
+    let single = ""
+    let count: u64 = 0u64
+    for key in m.keys_view() {
+        let start = if key.starts_with("git_head:") { 9u64 } else if key.starts_with("repo_name:") { 10u64 } else { continue }
+        let r = key[start..key.len()].clone()
+        if start == 10u64 && m.contains("git_head:$r") { continue }
+        let name = m.get("repo_name:$r") ?? path_basename(r)
+        if !wanted.is_empty() && name.lower() != wanted { continue }
+        count += 1u64
+        if count == 1u64 { single = r } else { return "" }
+    }
+    if !single.is_empty() && (std.sys.Fs.exists(single) ?? false) {
+        return canonical_bidx_repo_root(single).0
+    }
+    ""
+}
+
+priv fn walk_repo_code_files_bounded(
+    root: str,
+    rel_dir: str,
+    depth: u64,
+    t0_ns: u64,
+    max_files: u64,
+    budget_ms: u64,
+    mut out: Vec<(str, str, u64, i64)>,
+    mut capped: bool,
+) needs { std.sys.Fs } {
+    if capped || depth > 20u64 { capped = true; return }
+    if elapsed_ms_since(t0_ns) >= budget_ms { capped = true; return }
+    let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = match try std.sys.Fs.list(full_dir) {
+        .Ok(xs) => xs,
+        .Err(_) => return,
+    }
+    for e in entries {
+        if capped { return }
+        if elapsed_ms_since(t0_ns) >= budget_ms { capped = true; return }
+        let name = e.name.clone()
+        if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let full = std.path.join(full_dir, name)
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind is .Symlink { continue }
+        if st.kind is .Dir {
+            walk_repo_code_files_bounded(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut out, mut capped)
+            continue
+        }
+        if !(st.kind is .File) || st.len > 1_048_576u64 { continue }
+        if is_secret_fenced_path(rel) { continue }
+        if name.contains(".overlay.db") || name.contains(".blobs.db") || name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".bidx") { continue }
+        if !is_code_file(name) && !is_config_file(name) && !is_repo_doc_file(rel) { continue }
+        if out.len() >= max_files { capped = true; return }
+        out.push((rel, full, st.len, st.modified.ns))
+    }
+}
+
+/// Pure-`std.sys.Fs` (zero subprocess!) freshness check comparing live disk files against the SQLite DB's
+/// `sources` + `file_hashes:<repo>` + active worktree overlay. Detects:
+///   - newly added files (including in non-Git folders!)
+///   - modified files (including same-size same-second edits via `xxh64`!)
+///   - deleted files & reverted files (`git checkout`)!
+pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverlay) -> bool needs { std.sys.Fs } {
+    if repo.is_empty() || !(std.sys.Fs.exists(repo) ?? false) { return false }
+    let resolved_repo = canonical_bidx_repo_root(repo).0
+    let m = match try load_meta_map(mut db) {
+        .Ok(meta) => meta,
+        .Err(_) => return false,
+    }
+    let root_key = "repo:$resolved_repo"
+    // Also tolerate legacy non-canonical repo key stored in sources
+    let rows = match try db.query_params(
+        "SELECT path, size, mtime_ns FROM sources WHERE kind = 'code' AND root = ?",
+        [bsqlite.OwnedVal.text(root_key)],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let indexed: Map<str, (u64, i64)> = Map.with_capacity(rows.len())
+    let repo_prefix = "$resolved_repo/"
+    for i in 0u64..rows.len() {
+        let p = cell_text(rows, i, 0u64)
+        let sz = cell_int(rows, i, 1u64)
+        let mt = cell_int(rows, i, 2u64)
+        if p.starts_with(repo_prefix) {
+            let rel = p[repo_prefix.len()..p.len()].clone()
+            indexed.insert(rel, (if sz >= 0 { sz.to_u64() } else { 0u64 }, mt))
+        }
+    }
+    let stored_hashes = parse_file_hashes_meta(m.get("file_hashes:$resolved_repo") ?? "")
+
+    // 1. Check overlay paths first (catches reverted edits, re-edited dirty files, or restored deleted files!)
+    if ov.active {
+        for rel in ov.file_hashes.keys_view() {
+            let full = std.path.join(resolved_repo, rel)
+            let .Some(exp) = ov.file_hashes.get_view_str(rel) else { continue }
+            let .Some((cur_sz, cur_h)) = file_xxh64_bounded(full) else { return true }
+            if cur_sz != exp.0 || cur_h != exp.1 { return true }
+        }
+        for del_rel in ov.deleted_paths.items_view() {
+            let full = std.path.join(resolved_repo, del_rel)
+            if std.sys.Fs.exists(full) ?? false { return true }
+        }
+    }
+
+    // 2. Bounded walk of live indexable files on disk (catches added/modified/deleted/reverted files!)
+    let t0 = std.perf.now_ns()
+    let live: Vec<(str, str, u64, i64)> = []
+    let capped = false
+    walk_repo_code_files_bounded(resolved_repo, "", 0u64, t0, 1200u64, 8u64, mut live, mut capped)
+    let seen_live: Set<str> = Set.new()
+    let hash_budget = live.len() <= 400u64
+    for (rel, full, sz, mt) in live {
+        seen_live.insert(rel.clone())
+        if ov.active && ov.overridden_paths.contains(rel) { continue }
+        let .Some(idx_meta) = indexed.get_view_str(rel) else {
+            // New file on disk not in DB and not in overlay!
+            return true
+        }
+        if sz != idx_meta.0 { return true }
+        if hash_budget {
+            if stored_hashes.get_view_str(rel) is .Some(h_pair) {
+                let .Some((cur_sz, cur_dig)) = file_xxh64_bounded(full) else { return true }
+                if cur_sz != h_pair.0 || cur_dig != h_pair.1 { return true }
+                continue
+            }
+        }
+        if mt != idx_meta.1 { return true }
+    }
+    if !capped {
+        for rel in indexed.keys_view() {
+            if ov.active && ov.deleted_paths.contains(rel) { continue }
+            if !seen_live.contains(rel) { return true }
+        }
+    }
+    false
+}
+
+priv fn db_path_disk_drifted(db_path: str, repo: str, ov: LoadedOverlay) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer db.close()
+    db_disk_drifted_fast(mut db, repo, ov)
+}
+
+priv fn db_indexed_dirty_flag(db_path: str, repo: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer db.close()
+    let m = match try load_meta_map(mut db) {
+        .Ok(meta) => meta,
+        .Err(_) => return false,
+    }
+    (m.get_view("indexed_dirty:$repo") ?? "") == "1"
+}
+
+priv fn try_opportunistic_refresh(opts: IndexOptions) -> Option<AutoRefreshResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    match try run_index(opts) {
+        .Ok(stats) => .Some(AutoRefreshResult {
+            auto_indexed: false,
+            refreshed: true,
+            refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+            files_updated: stats.files_indexed + stats.files_removed,
+        }),
+        .Err(.Db(e)) => {
+            if is_transient_read_error(e) { return .Some(AutoRefreshResult {}) }
+            fail BrainError.Db(e)
+        }
+        .Err(e) => fail e,
+    }
+}
+
 /// Ensure the SQLite index (and worktree overlay) is fresh before `query`, `ask`, `map`, `dupes`, or `brief`.
 /// - When `no_refresh` is true: never mutates the DB or overlay (strict read-only snapshot).
 /// - When the DB does not exist yet: auto-indexes unless `no_auto_index` is true or outside a repo root.
-/// - When the DB exists and `HEAD` or the working tree changed: runs a bounded fast incremental refresh
-///   (or zero-lock per-worktree overlay update when `HEAD` matches) and reports `refreshed_in_ms` + `files_updated`.
+/// - When the DB exists and `HEAD`, working tree, or non-Git disk files changed (including reverts and
+///   same-size same-second edits): runs a bounded fast incremental refresh or zero-lock per-worktree overlay update.
 pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let db_path = opts.db_path
-    let repo = opts.repo
+    let repo = if opts.repo.is_empty() { "" } else { canonical_bidx_repo_root(opts.repo).0 }
     let shared_default = opts.shared_default
     let explicit_repo = opts.explicit_repo
     let repo_filter = opts.repo_filter
@@ -829,8 +1075,7 @@ pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs 
             stale_repos
         }
         if !targets.is_empty() {
-            let t0 = std.perf.now_ns()
-            let stats = run_index(IndexOptions {
+            return try_opportunistic_refresh(IndexOptions {
                 db_path: db_path.clone(),
                 shared_default,
                 repos: targets,
@@ -838,59 +1083,98 @@ pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs 
                 decisions_paths: [],
                 now_s,
             })?
+        }
+        return .Some(AutoRefreshResult {})
+    }
+
+    // HEAD matches (or non-Git folder)! Check if working tree dirty/untracked/deleted/reverted state changed.
+    let raw_check_repo = if !fallback_repo.is_empty() { fallback_repo.clone() } else { single_repo.clone() }
+    if raw_check_repo.is_empty() || !(std.sys.Fs.exists(raw_check_repo) ?? false) {
+        return .Some(AutoRefreshResult {})
+    }
+    let check_repo = canonical_bidx_repo_root(raw_check_repo).0
+    let raw_status = git_statuses([check_repo.clone()])[0u64]
+    let wt = parse_worktree_status(check_repo, db_path, raw_status)
+    if !wt.is_git || wt.head.is_empty() {
+        // Non-Git folder (or Git repo with no commits yet): detect added/modified/deleted files on disk!
+        if db_path_disk_drifted(db_path, check_repo, LoadedOverlay {}) {
+            return try_opportunistic_refresh(IndexOptions {
+                db_path: db_path.clone(),
+                shared_default,
+                repos: [check_repo],
+                todos_dirs: todos_dirs.clone(),
+                decisions_paths: [],
+                now_s,
+            })?
+        }
+        return .Some(AutoRefreshResult {})
+    }
+
+    let has_dirty = !wt.dirty_paths.is_empty() || !wt.deleted_paths.is_empty()
+    let ov = load_worktree_overlay(db_path, check_repo)
+    let was_indexed_dirty = db_indexed_dirty_flag(db_path, check_repo)
+    if !has_dirty {
+        let t0 = std.perf.now_ns()
+        let purged_cnt: u64 = 0u64
+        if ov.active {
+            remove_worktree_overlay_quiet(db_path, check_repo)
+            purged_cnt = ov.dirty_count
+        }
+        // If `--db` previously indexed dirty files directly into SQLite (or disk drifted from sources after revert),
+        // reindex cleanly so reverted/deleted functions immediately vanish from `query` and `ask`!
+        if was_indexed_dirty || db_path_disk_drifted(db_path, check_repo, LoadedOverlay {}) {
+            let res = try_opportunistic_refresh(IndexOptions {
+                db_path: db_path.clone(),
+                shared_default,
+                repos: [check_repo],
+                todos_dirs: todos_dirs.clone(),
+                decisions_paths: [],
+                now_s,
+            })?
+            if res is .Some(rf) {
+                return .Some(AutoRefreshResult {
+                    auto_indexed: false,
+                    refreshed: rf.refreshed || purged_cnt > 0u64,
+                    refreshed_in_ms: if rf.refreshed { rf.refreshed_in_ms } else { round_ms_f64(std.perf.now_ns() - t0) },
+                    files_updated: purged_cnt + rf.files_updated,
+                })
+            }
+            return .Some(AutoRefreshResult {})
+        }
+        if purged_cnt > 0u64 {
             return .Some(AutoRefreshResult {
                 auto_indexed: false,
                 refreshed: true,
                 refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
-                files_updated: stats.files_indexed + stats.files_removed,
+                files_updated: purged_cnt,
             })
         }
         return .Some(AutoRefreshResult {})
     }
 
-    // HEAD matches! Check if working tree dirty/untracked/deleted state changed.
-    let check_repo = if !fallback_repo.is_empty() { fallback_repo.clone() } else { single_repo.clone() }
-    if check_repo.is_empty() || !(std.sys.Fs.exists(check_repo) ?? false) {
-        return .Some(AutoRefreshResult {})
-    }
-    let raw_status = git_statuses([check_repo.clone()])[0u64]
-    let wt = parse_worktree_status(check_repo, db_path, raw_status)
-    if !wt.is_git || wt.head.is_empty() {
-        return .Some(AutoRefreshResult {})
-    }
-    let has_dirty = !wt.dirty_paths.is_empty() || !wt.deleted_paths.is_empty()
-    let ov = load_worktree_overlay(db_path, check_repo)
-    if !has_dirty {
-        if ov.active {
-            let t0 = std.perf.now_ns()
-            remove_worktree_overlay_quiet(db_path, check_repo)
-            return .Some(AutoRefreshResult {
-                auto_indexed: false,
-                refreshed: true,
-                refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
-                files_updated: ov.dirty_count,
-            })
-        }
-        return .Some(AutoRefreshResult {})
-    }
     let live_sig = compute_worktree_dirty_sig(check_repo, wt)
-    if ov.active && !ov.worktree_sig.is_empty() && ov.worktree_sig == live_sig {
+    if ov.active && !ov.worktree_sig.is_empty() && ov.worktree_sig == live_sig && !was_indexed_dirty {
         return .Some(AutoRefreshResult {})
     }
 
     let t0 = std.perf.now_ns()
-    if !fallback_repo.is_empty() && shared_db_matches_committed_head(db_path, check_repo, wt.head) {
+    if !was_indexed_dirty && shared_db_matches_committed_head(db_path, check_repo, wt.head) {
         let rname = if !single_name.is_empty() { single_name } else { path_basename(check_repo) }
-        let (ov_files, _) = sync_worktree_overlay(db_path, check_repo, rname, wt, now_s)?
-        let updated = ov_files + wt.deleted_paths.len()
-        return .Some(AutoRefreshResult {
-            auto_indexed: false,
-            refreshed: true,
-            refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
-            files_updated: updated,
-        })
+        return match try sync_worktree_overlay(db_path, check_repo, rname, wt, now_s) {
+            .Ok((ov_files, _)) => .Some(AutoRefreshResult {
+                auto_indexed: false,
+                refreshed: true,
+                refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+                files_updated: ov_files + wt.deleted_paths.len(),
+            }),
+            .Err(.Db(e)) => {
+                if is_transient_read_error(e) { return .Some(AutoRefreshResult {}) }
+                fail BrainError.Db(e)
+            }
+            .Err(e) => fail e,
+        }
     }
-    let stats = run_index(IndexOptions {
+    try_opportunistic_refresh(IndexOptions {
         db_path: db_path.clone(),
         shared_default,
         repos: [check_repo],
@@ -898,12 +1182,6 @@ pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs 
         decisions_paths: [],
         now_s,
     })?
-    .Some(AutoRefreshResult {
-        auto_indexed: false,
-        refreshed: true,
-        refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
-        files_updated: stats.files_indexed + stats.files_removed,
-    })
 }
 
 

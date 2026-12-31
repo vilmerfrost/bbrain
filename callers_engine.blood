@@ -24,6 +24,7 @@ pub const DELETE_DYNAMIC_RISK: str = "DYNAMIC_DISPATCH_RISK"
 pub const DELETE_TEST_ONLY: str = "TEST_ONLY_REFS"
 pub const DELETE_NOT_FOUND: str = "NOT_FOUND"
 pub const DELETE_STALE: str = "STALE_INDEX"
+pub const DELETE_TRUNCATED: str = "TRUNCATED_INDEX"
 
 @derive(std.Json, std.Show)
 pub struct CallerEdgeInfo {
@@ -112,6 +113,8 @@ pub struct CanDeleteReport {
     pub index_source: str = "",
     pub fresh: bool = true,
     pub stale: bool = false,
+    pub truncated: bool = false,
+    @std.Json(omit_empty) pub truncated_reason: str = "",
     pub refreshed_in_ms: f64 = 0.0,
     pub files_updated: u64 = 0u64,
     pub follow_ups: Vec<str> = [],
@@ -1431,9 +1434,8 @@ priv fn count_edge_evidence(edges: Vec<CallerEdgeInfo>) -> Vec<EdgeEvidenceCount
     out
 }
 
-/// F43: Complete paginated callers with V14 opaque read-revalidated cursors and rich edge evidence.
-pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+/// F43: Complete paginated callers over an already-loaded `.bidx` view (avoids redundant disk/git loads).
+pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) -> CallersReport needs { std.sys.Fs } fails { BrainError } {
     let sym = opts.symbol.trim().replace("()", "").replace("::", ".")
     if sym.is_empty() { fail BrainError.Usage("callers: specify a symbol name, for example: bbrain callers parse_header") }
     if opts.depth == 0u64 || opts.depth > 5u64 {
@@ -1443,7 +1445,6 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         fail BrainError.Usage("callers: --limit must be between 1 and 500, got ${opts.limit}")
     }
 
-    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let lang_f = normalize_lang_filter(opts.lang_filter)
     let path_f = opts.path_filter.trim()
     let scope = bsafe.handle.scope_hash([
@@ -1520,8 +1521,8 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
     let end = std.num.min(start + page_limit, total)
     let page = all_edges.slice(start, end)
     let returned = page.len()
-    let truncated = end < total
-    let next_cursor: Option<str> = if truncated {
+    let truncated = end < total || loaded.truncated
+    let next_cursor: Option<str> = if end < total {
         let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end, page_limit, short_symbol_name(sym))
         .Some(bsafe.handle.encode_cursor(tok))
     } else {
@@ -1542,8 +1543,8 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         next_cursor,
         edge_evidence_counts: evidence_counts,
         tree_fingerprint: tree_fp,
-        index_source: loaded.source,
-        fresh: !loaded.stale,
+        index_source: loaded.source.clone(),
+        fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
@@ -1552,6 +1553,21 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
     }
     report.follow_ups = build_callers_follow_ups(report)
     report
+}
+
+/// F43: Complete paginated callers with V14 opaque read-revalidated cursors and rich edge evidence.
+pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let sym = opts.symbol.trim().replace("()", "").replace("::", ".")
+    if sym.is_empty() { fail BrainError.Usage("callers: specify a symbol name, for example: bbrain callers parse_header") }
+    if opts.depth == 0u64 || opts.depth > 5u64 {
+        fail BrainError.Usage("callers: --depth must be between 1 and 5, got ${opts.depth}")
+    }
+    if opts.limit == 0u64 || opts.limit > 500u64 {
+        fail BrainError.Usage("callers: --limit must be between 1 and 500, got ${opts.limit}")
+    }
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
+    run_callers_with_view(opts, loaded, t0)?
 }
 
 priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>, sym: str) -> bool needs { std.sys.Fs } {
@@ -1567,14 +1583,12 @@ priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>,
     false
 }
 
-/// F43: Safe deletion analysis classifying production callers, imports/re-exports, aliased calls,
-/// test-only refs, dynamic dispatch, missing symbols (`NOT_FOUND`), and stale snapshots (`STALE_INDEX`).
-pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh: bool) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+/// F43: Safe deletion analysis over an already-loaded `.bidx` view.
+/// NEVER returns `SAFE_TO_DELETE` from a stale or truncated snapshot!
+pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) -> CanDeleteReport needs { std.sys.Fs } fails { BrainError } {
     let sym = raw_symbol.trim().replace("()", "").replace("::", ".")
     if sym.is_empty() { fail BrainError.Usage("can-delete: specify a symbol name, for example: bbrain can-delete legacy_helper") }
 
-    let loaded = load_bidx_view_opts(repo, db_path, no_refresh)?
     if loaded.stale {
         let why = if loaded.stale_reason.is_empty() { "snapshot is stale" } else { loaded.stale_reason.clone() }
         let stale_rep = CanDeleteReport {
@@ -1583,9 +1597,11 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
             safe_to_delete: false,
             reason: "refusing to evaluate deletion on stale index ($why); re-run without --no-refresh or run `bbrain index`",
             is_exported: false,
-            index_source: loaded.source,
+            index_source: loaded.source.clone(),
             fresh: false,
             stale: true,
+            truncated: loaded.truncated,
+            truncated_reason: loaded.truncated_reason.clone(),
             refreshed_in_ms: loaded.refreshed_in_ms,
             files_updated: loaded.files_updated,
             follow_ups: [],
@@ -1637,14 +1653,17 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
     let is_exported = has_reexport || check_symbol_exported_in_files(loaded.repo_root, defs, short)
     let export_note = if is_exported { "symbol is public/exported; confirm no external package depends on it" } else { "" }
 
-    let (verdict, reason) = if defs.is_empty() {
-        if !prod.is_empty() || !test_only.is_empty() || !dynamic_hits.is_empty() {
+    let (verdict, reason) = if !prod.is_empty() {
+        (DELETE_HAS_CALLERS, "${prod.len()} production caller/import reference(s) to '$sym'")
+    } else if loaded.truncated {
+        let why = if loaded.truncated_reason.is_empty() { "index hit file/time cap" } else { loaded.truncated_reason.clone() }
+        (DELETE_TRUNCATED, "UNCERTAIN: refusing to certify deletion from a truncated index ($why); unscanned files may still reference '$sym'")
+    } else if defs.is_empty() {
+        if !test_only.is_empty() || !dynamic_hits.is_empty() {
             (DELETE_NOT_FOUND, "symbol '$sym' is not defined in this repository (${prod.len()} production, ${dynamic_hits.len()} dynamic, ${test_only.len()} test ref(s) found)")
         } else {
             (DELETE_NOT_FOUND, "symbol '$sym' was not found in this repository; refusing to approve deletion of an unknown symbol")
         }
-    } else if !prod.is_empty() {
-        (DELETE_HAS_CALLERS, "${prod.len()} production caller/import reference(s) to '$sym'")
     } else if !dynamic_hits.is_empty() {
         (DELETE_DYNAMIC_RISK, "${dynamic_hits.len()} string/dynamic dispatch reference(s) to '$sym' found")
     } else if !test_only.is_empty() {
@@ -1656,7 +1675,7 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
     let report = CanDeleteReport {
         symbol: sym,
         verdict: verdict.clone(),
-        safe_to_delete: verdict == DELETE_SAFE,
+        safe_to_delete: !loaded.truncated && verdict == DELETE_SAFE,
         reason,
         is_exported,
         export_note,
@@ -1667,9 +1686,11 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
         production_callers: prod,
         test_only_callers: test_only,
         dynamic_dispatch_hits: dynamic_hits,
-        index_source: loaded.source,
-        fresh: !loaded.stale,
+        index_source: loaded.source.clone(),
+        fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
+        truncated: loaded.truncated,
+        truncated_reason: loaded.truncated_reason.clone(),
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
         follow_ups: [],
@@ -1677,6 +1698,17 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
     }
     report.follow_ups = build_can_delete_follow_ups(report)
     report
+}
+
+/// F43: Safe deletion analysis classifying production callers, imports/re-exports, aliased calls,
+/// test-only refs, dynamic dispatch, missing symbols (`NOT_FOUND`), stale snapshots (`STALE_INDEX`),
+/// and truncated indexes (`TRUNCATED_INDEX`).
+pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh: bool) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let sym = raw_symbol.trim().replace("()", "").replace("::", ".")
+    if sym.is_empty() { fail BrainError.Usage("can-delete: specify a symbol name, for example: bbrain can-delete legacy_helper") }
+    let loaded = load_bidx_view_opts(repo, db_path, no_refresh)?
+    run_can_delete_with_view(loaded, sym, t0)?
 }
 
 pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -1714,6 +1746,8 @@ pub fn format_callers_text(rep: CallersReport) -> str {
 pub fn format_can_delete_text(rep: CanDeleteReport) -> str {
     let fresh_tag = if rep.stale {
         "STALE"
+    } else if rep.truncated {
+        "TRUNCATED"
     } else if rep.refreshed_in_ms > 0.0 {
         "fresh, refreshed ${rep.refreshed_in_ms} ms"
     } else {

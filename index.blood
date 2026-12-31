@@ -5268,8 +5268,9 @@ pub fn run_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
                 return stats.clone()
             }
             .Err(.Db(.Busy)) => {
-                if attempts >= 4u64 { fail BrainError.Db(bsqlite.Error.Busy) }
+                if attempts >= 8u64 { fail BrainError.Db(bsqlite.Error.Busy) }
                 attempts = attempts + 1u64
+                sleep_while_busy(attempts)
             }
             .Err(e) => fail e,
         }
@@ -5345,6 +5346,75 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
     run_index_inner(opts, obsolete)?
 }
 
+priv fn repo_indexed_dirty_value(opts: IndexOptions, repo: str, use_overlay: bool) -> str needs { std.sys.Process } {
+    if opts.git_only || use_overlay || opts.shared_default { return "0" }
+    let st_raw = git_statuses([repo.clone()])[0u64]
+    let wt_local = parse_worktree_status(repo, opts.db_path, st_raw)
+    if wt_local.is_git && (!wt_local.dirty_paths.is_empty() || !wt_local.deleted_paths.is_empty()) { "1" } else { "0" }
+}
+
+priv fn unchanged_code_file_same_content(
+    fp: str,
+    rel: str,
+    track_hashes: bool,
+    prev_hashes: Map<str, (u64, u64)>,
+    mut cur_hashes: Map<str, (u64, u64)>,
+) -> bool needs { std.sys.Fs } {
+    if !track_hashes { return true }
+    if prev_hashes.get_view_str(rel) is .Some(prev_p) {
+        return match file_xxh64_bounded(fp) {
+            .Some((csz, ch)) => {
+                cur_hashes.insert(rel.clone(), (csz, ch))
+                csz == prev_p.0 && ch == prev_p.1
+            }
+            .None => false,
+        }
+    }
+    if file_xxh64_bounded(fp) is .Some((csz, ch)) { cur_hashes.insert(rel.clone(), (csz, ch)) }
+    true
+}
+
+priv fn finalize_repo_profile_and_hashes(
+    repo: str,
+    repo_name: str,
+    root_key: str,
+    profile_files_snapshot: Vec<str>,
+    plan_incremental: bool,
+    force: bool,
+    track_hashes: bool,
+    existing_sources: Map<str, SourceMeta>,
+    meta_map: Map<str, str>,
+    cur_hashes: Map<str, (u64, u64)>,
+    mut seen_paths: Set<str>,
+    mut pending_items_cnt: u64,
+    mut updates: Vec<FileUpdate>,
+    mut meta_updates: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    let profile_key = "profile:$repo"
+    seen_paths.insert(profile_key.clone())
+    if !plan_incremental && (force || !existing_sources.contains(profile_key)) {
+        if build_repo_profile_item(repo, repo_name, profile_files_snapshot) is .Some(prof_item) {
+            pending_items_cnt = pending_items_cnt + 1u64
+            updates.push(FileUpdate {
+                source_path: profile_key,
+                root: root_key.clone(),
+                kind: "profile",
+                mtime_ns: 0,
+                size: 1,
+                append_only: false,
+                items: [prof_item],
+                signals: [],
+            })
+        }
+    }
+    if track_hashes {
+        let enc_h = encode_file_hashes_meta(cur_hashes)
+        if (meta_map.get_view("file_hashes:$repo") ?? "") != enc_h {
+            meta_updates.push(("file_hashes:$repo", enc_h))
+        }
+    }
+}
+
 fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
@@ -5407,8 +5477,14 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
         if opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() {
             pending_overlays.push((repo.clone(), repo_name.clone(), wt_st.clone()))
         }
+        let dirty_val = repo_indexed_dirty_value(opts, repo, use_overlay)
+        if (meta_map.get_view("indexed_dirty:$repo") ?? "") != dirty_val {
+            meta_updates.push(("indexed_dirty:$repo", dirty_val))
+        }
         let force = opts.full || plan.renamed
         if !opts.git_only {
+            let prev_hashes = parse_file_hashes_meta(meta_map.get("file_hashes:$repo") ?? "")
+            let cur_hashes: Map<str, (u64, u64)> = if plan.incremental { prev_hashes.clone() } else { Map.new() }
             let code_files: Vec<str> = []
             if plan.incremental {
                 for fp in plan.paths {
@@ -5432,6 +5508,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                 if use_overlay && untracked_set.contains(rel_p) { continue }
                 profile_files_snapshot.push(fp.clone())
             }
+            let track_hashes = code_files.len() <= 1000u64
             for fp in move code_files {
                 let rel = rel_path_of(repo, fp)
                 if use_overlay && untracked_set.contains(rel) { continue }
@@ -5443,7 +5520,8 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                 let mtime_ns = st.modified.ns
                 let size = st.len.to_i64()
                 if existing_sources.get_view(fp) is .Some(prev) {
-                    if !force && !plan.incremental && !use_overlay && prev.mtime_ns == mtime_ns && prev.size == size {
+                    if !force && !plan.incremental && !use_overlay && prev.mtime_ns == mtime_ns && prev.size == size
+                        && unchanged_code_file_same_content(fp, rel, track_hashes, prev_hashes, mut cur_hashes) {
                         seen_paths.insert(fp.clone())
                         files_skipped = files_skipped + 1u64
                         continue
@@ -5455,6 +5533,10 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                     read_text_bounded(fp, 1_048_576u64)
                 }
                 if txt_opt is .Some(txt) {
+                    if track_hashes {
+                        let tb = std.bytes.of_str(txt)
+                        cur_hashes.insert(rel.clone(), (tb.len(), std.hash.xxh64(tb.view_of(), 0u64)))
+                    }
                     seen_paths.insert(fp.clone())
                     let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
                     let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
@@ -5501,6 +5583,10 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                     let del_fp = std.path.join(repo, del_rel)
                     if seen_paths.contains(del_fp) { continue }
                     if read_committed_file_text(repo, del_rel) is .Some(txt) {
+                        if track_hashes {
+                            let tb = std.bytes.of_str(txt)
+                            cur_hashes.insert(del_rel.clone(), (tb.len(), std.hash.xxh64(tb.view_of(), 0u64)))
+                        }
                         seen_paths.insert(del_fp.clone())
                         let sf = SourceFile { repo_name: repo_name.clone(), rel_path: del_rel.clone(), source_path: del_fp.clone() }
                         let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
@@ -5537,23 +5623,10 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
             }
 
             // Synthetic `repo_profile` item summarizing manifests + language ratios (never bumps files_scanned/files_indexed!)
-            let profile_key = "profile:$repo"
-            seen_paths.insert(profile_key.clone())
-            if !plan.incremental && (force || !existing_sources.contains(profile_key)) {
-                if build_repo_profile_item(repo, repo_name, profile_files_snapshot) is .Some(prof_item) {
-                    pending_items_cnt = pending_items_cnt + 1u64
-                    updates.push(FileUpdate {
-                        source_path: profile_key,
-                        root: root_key.clone(),
-                        kind: "profile",
-                        mtime_ns: 0,
-                        size: 1,
-                        append_only: false,
-                        items: [prof_item],
-                        signals: [],
-                    })
-                }
-            }
+            finalize_repo_profile_and_hashes(
+                repo, repo_name, root_key, profile_files_snapshot, plan.incremental, force, track_hashes,
+                existing_sources, meta_map, cur_hashes, mut seen_paths, mut pending_items_cnt, mut updates, mut meta_updates,
+            )
         }
 
         // Resolve once, even for full or capped history.

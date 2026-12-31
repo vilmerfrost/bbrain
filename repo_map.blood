@@ -362,34 +362,40 @@ priv fn build_stack_ascii_diagram(subsystems: Vec<SubsystemInfo>, entrypoints: V
     std.text.join(diagram, "\n")
 }
 
-pub fn build_map_follow_ups(rep: RepoMapReport) -> Vec<str> {
+pub fn build_map_follow_ups_ctx(rep: RepoMapReport, fctx: FollowUpCtx) -> Vec<str> {
     let out: Vec<str> = []
+    let rf = bbrain_ctx_flags(fctx)
     if !rep.central_hubs.is_empty() {
         let hub = rep.central_hubs[0u64]
         let short = short_symbol_name(hub.symbol)
-        push_unique_followup(mut out, "bbrain ask ${shell_word("how does $short work?")}", 5u64)
-        push_unique_followup(mut out, "bbrain trace ${shell_word(short)} --direction both", 5u64)
-        push_unique_followup(mut out, "bbrain callers ${shell_word(short)} --depth 2", 5u64)
+        push_unique_followup(mut out, "bbrain ask ${shell_word("how does $short work?")}$rf", 5u64)
+        push_unique_followup(mut out, "bbrain trace ${shell_word(short)} --direction both$rf", 5u64)
+        push_unique_followup(mut out, "bbrain callers ${shell_word(short)} --depth 2$rf", 5u64)
     } else if !rep.entrypoints.is_empty() {
         let ep = rep.entrypoints[0u64]
-        push_unique_followup(mut out, "bbrain trace ${shell_word(ep.name)} --direction both", 5u64)
+        push_unique_followup(mut out, "bbrain trace ${shell_word(ep.name)} --direction both$rf", 5u64)
     }
+    push_unique_followup(mut out, "bbrain list routes$rf", 5u64)
     if rep.focus.is_empty() {
         for ss in rep.subsystems {
             if ss.path != "(root)" && ss.layer != LAYER_TEST {
-                push_unique_followup(mut out, "bbrain map --focus ${shell_word(ss.path)}", 5u64)
+                push_unique_followup(mut out, "bbrain map --focus ${shell_word(ss.path)}$rf", 5u64)
                 break
             }
         }
     }
     if !rep.hotspots.is_empty() {
         let hs = rep.hotspots[0u64]
-        push_unique_followup(mut out, "bbrain ask ${shell_word("what breaks if I change ${path_basename(hs.file_path)}?")}", 5u64)
+        push_unique_followup(mut out, "bbrain ask ${shell_word("what breaks if I change ${path_basename(hs.file_path)}?")}$rf", 5u64)
     } else if !rep.central_hubs.is_empty() {
         let hub = rep.central_hubs[0u64]
-        push_unique_followup(mut out, bcode_read_cmd(hub.file_path, hub.line, hub.end_line), 5u64)
+        push_unique_followup(mut out, bcode_read_cmd_ctx(fctx, hub.file_path, hub.line, hub.end_line), 5u64)
     }
     out
+}
+
+pub fn build_map_follow_ups(rep: RepoMapReport) -> Vec<str> {
+    build_map_follow_ups_ctx(rep, FollowUpCtx {})
 }
 
 priv struct SubAcc {
@@ -437,7 +443,10 @@ priv fn is_generic_hub_name(raw_name: str) -> bool {
 /// Build an instant polyglot architecture map of `opts.repo` (optionally scoped to `--focus`).
 pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
-    let depth = if opts.depth == 0u64 { 2u64 } else { std.num.min(opts.depth, 6u64) }
+    if opts.depth == 0u64 || opts.depth > 6u64 {
+        fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
+    }
+    let depth = opts.depth
     let max_items = if opts.max_items == 0u64 { 8u64 } else { std.num.min(opts.max_items, 25u64) }
     let focus = strip_trailing_slash(opts.focus.trim())
 
@@ -667,7 +676,8 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
         }
         if layer == LAYER_TEST || to_lower_ascii(fp_s).ends_with(".md") { continue }
         if churn_map.get_view_str(fp_s) is .Some(cs) {
-            if cs.commits == 0u64 { continue }
+            // Trim single-commit noise: only files touched in >= 2 commits qualify as churn hotspots!
+            if cs.commits < 2u64 { continue }
             let risk = if cs.commits >= 5u64 && syms_cnt >= 10u64 {
                 "high churn + dense symbol surface"
             } else if cs.commits >= 5u64 {

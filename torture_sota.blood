@@ -1,10 +1,11 @@
 namespace bbrain
 
-// Adversarial torture checks #70–#73 for the Golden-Boy SOTA upgrade:
+// Adversarial torture checks #70–#74 for the Golden-Boy SOTA upgrade:
 //   #70: P0 non-hanging extraction of complex TS/Vue/SQL (bsafe df3439f4) + concurrent lock coalescing
 //   #71: P1 incremental auto-refresh on HEAD move & dirty working-tree edits + freshness metadata
 //   #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, churn, gaps & onboarding
 //   #73: `bbrain map`/`onboard`, `--focus`, progressive `follow_ups[]` across all commands & MCP parity
+//   #74: Fixed-inventory acceptance (all 7 kinds + MCP + ask inventory + missing-auth) + all 5 QA blockers & should-fixes
 
 pub fn run_sota_torture_checks(
     root: str,
@@ -14,6 +15,7 @@ pub fn run_sota_torture_checks(
     check_sota_auto_refresh_freshness(root, mut cases)?
     check_sota_ask_synthesis_and_flow(root, mut cases)?
     check_sota_map_followups_and_mcp(root, mut cases)?
+    check_sota_inventory_and_qa_blockers(root, mut cases)?
 }
 
 // ============================================================================
@@ -470,13 +472,489 @@ priv fn check_sota_map_followups_and_mcp(
     )
 }
 
-test "sota torture suite #70-#73 passes cleanly" {
+// ============================================================================
+// Torture #74: Fixed-Inventory Acceptance + All 5 QA Blockers & Should-Fixes
+// ============================================================================
+
+priv fn setup_polyglot_inventory_fixture(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    for sub in [
+        "backend/models", "backend/api", "backend/auth", "backend/workers",
+        "backend/config", "express/routes", "frontend", "migrations", "cli", "tests",
+    ] {
+        make_fixture_dir(std.path.join(repo, sub))?
+    }
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    write_fixture_file(std.path.join(repo, "backend/auth/guards.py"), """
+def require_auth(token: str = ""):
+    return bool(token)
+
+def require_admin(token: str = ""):
+    return bool(token)
+
+def get_db():
+    return None
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/models/order.py"), """
+class Order:
+    __tablename__ = "orders"
+    id: int = 0
+
+def save_order(order_id: str) -> bool:
+    sql = "INSERT INTO orders (id) VALUES (%s)"
+    return bool(sql and order_id)
+
+def load_order(order_id: str) -> dict:
+    sql = "SELECT id FROM orders WHERE id = %s"
+    return {"id": order_id, "q": sql}
+
+def create_order(order_id: str) -> bool:
+    return save_order(order_id)
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/orders_router.py"), """
+from fastapi import APIRouter, Depends
+from backend.auth.guards import require_auth
+from backend.models.order import load_order, create_order
+from backend.workers.tasks import send_invoice_email
+
+router = APIRouter(
+    prefix="/orders",
+    dependencies=[Depends(require_auth)],
+)
+
+@router.get("")
+def list_orders():
+    return [load_order("1")]
+
+@router.get("/{order_id}")
+def get_order_by_id(order_id: str):
+    return load_order(order_id)
+
+@router.post("")
+def post_order(order_id: str):
+    ok = create_order(order_id)
+    send_invoice_email.delay(order_id)
+    return {"ok": ok}
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/sub_orders.py"), """
+from fastapi import APIRouter
+
+sub_router = APIRouter(prefix="/order")
+
+@sub_router.get("/orders")
+def list_legacy_orders():
+    return []
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/main_app.py"), """
+from fastapi import FastAPI, Depends
+from backend.auth.guards import get_db, require_admin
+from backend.api.orders_router import router as orders_router
+from backend.api.sub_orders import sub_router
+
+app = FastAPI()
+app.include_router(
+    orders_router,
+    prefix="/api/v1/billing",
+)
+app.include_router(sub_router)
+
+@app.on_event("startup")
+async def warm_caches():
+    return True
+
+@app.get("/api/v1/health")
+def health_check(db = Depends(get_db)):
+    return {"ok": db is not None}
+
+@app.post("/api/v1/billing/orders/webhook")
+def handle_order_webhook(payload: dict):
+    return {"received": bool(payload)}
+
+@app.delete("/api/v1/admin/purge")
+def admin_purge(_adm = Depends(require_admin)):
+    return {"purged": True}
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/workers/tasks.py"), """
+@celery.task
+def send_invoice_email(order_id: str):
+    return order_id
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/config/settings.py"), """
+import os
+from pydantic_settings import BaseSettings
+
+DATABASE_URL = os.environ["DATABASE_URL"]
+LOG_LEVEL = os.getenv("LOG_LEVEL", "info")
+
+class AppSettings(BaseSettings):
+    stripe_webhook_secret: str
+    cache_ttl: int = 60
+""")?
+
+    write_fixture_file(std.path.join(repo, "express/routes/profile.ts"), """
+import { Router } from 'express'
+const router = Router()
+export function getProfile(_req: any, res: any) { return res.json({ ok: true }) }
+router.get('/profile', getProfile)
+export default router
+""")?
+
+    write_fixture_file(std.path.join(repo, "express/routes/public.ts"), """
+import { Router } from 'express'
+const router = Router()
+export function getPublicStatus(_req: any, res: any) { return res.json({ ok: true }) }
+router.get('/status', getPublicStatus)
+export default router
+""")?
+
+    write_fixture_file(std.path.join(repo, "express/server.ts"), """
+import express from 'express'
+import profileRouter from './routes/profile'
+import publicRouter from './routes/public'
+const API_HOST = process.env.PUBLIC_API_HOST ?? "localhost"
+export function verifySession(_req: any, _res: any, next: any) { return next() }
+const app = express()
+app.use('/api/v2', verifySession, profileRouter)
+app.use('/public', publicRouter)
+export { app, API_HOST }
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/OrdersView.vue"), """
+<template><button @click="loadOrders">Orders</button></template>
+<script setup lang="ts">
+export async function loadOrders() {
+  return api.get('/api/v1/billing/orders')
+}
+export async function sendOrderWebhook() {
+  return api.post('/api/v1/billing/orders/webhook')
+}
+</script>
+""")?
+
+    write_fixture_file(std.path.join(repo, "migrations/001_orders.sql"), """
+CREATE TABLE orders (
+  id TEXT PRIMARY KEY,
+  total_cents BIGINT NOT NULL
+);
+""")?
+
+    write_fixture_file(std.path.join(repo, "migrations/002_alter_orders.sql"), """
+ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'open';
+""")?
+
+    write_fixture_file(std.path.join(repo, "cli/arg_tool.py"), """
+import argparse
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers()
+p_sync = sub.add_parser("sync")
+p_sync.add_argument("--dry-run")
+""")?
+
+    write_fixture_file(std.path.join(repo, "cli/click_tool.py"), """
+import click
+@click.group()
+def cli(): pass
+
+@cli.command("export")
+@click.option("--format")
+def export_cmd(format): return format
+""")?
+
+    write_fixture_file(std.path.join(repo, "cli/blood_cli.blood"), """
+namespace sample
+const COMMANDS: str = "deploy verify"
+fn flag_table(sub: str) -> str {
+    match sub {
+        "deploy" => \"\"\"
+--force | force deployment
+--json | JSON output
+\"\"\"
+        "verify" => \"\"\"
+--json | JSON output
+\"\"\"
+        _ => "",
+    }
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "tests/test_orders.py"), """
+from backend.models.order import save_order, create_order
+
+def test_save_order_direct():
+    assert save_order("ord_1") is True
+
+def test_create_order_indirect():
+    assert create_order("ord_2") is True
+""")?
+
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat: add full polyglot inventory fixture"])?
+}
+
+priv fn verify_inventory_recall_74(
+    repo: str,
+    db: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // 1. Routes: 100% recall of all 9 routes, exact full prefixed paths, auth guards, AND pagination totals!
+    let r_raw = dispatch_with_home(["list", "routes", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let r_rep = match try std.json.decode<InventoryReport>(r_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode list routes json"),
+    }
+    let want_routes: Vec<(str, str, str)> = [
+        ("GET", "/api/v1/billing/orders", "require_auth"),
+        ("GET", "/api/v1/billing/orders/{order_id}", "require_auth"),
+        ("POST", "/api/v1/billing/orders", "require_auth"),
+        ("GET", "/order/orders", "none"),
+        ("GET", "/api/v1/health", "none"),
+        ("POST", "/api/v1/billing/orders/webhook", "none"),
+        ("DELETE", "/api/v1/admin/purge", "require_admin"),
+        ("GET", "/api/v2/profile", "verifySession"),
+        ("GET", "/public/status", "none"),
+    ]
+    let routes_all_ok = r_rep.total == 9u64 && r_rep.returned == 9u64 && !r_rep.truncated
+        && !r_rep.frameworks_scanned.is_empty()
+    for (wm, wp, wa) in want_routes {
+        let hit = for r in r_rep.routes {
+            if r.method == wm && r.full_path == wp && r.auth_guard == wa { break true }
+        } else { false }
+        if !hit { routes_all_ok = false }
+    }
+
+    // Pagination check: `--max 2` keeps exact `total == 9`, `returned == 2`, `truncated == true`, valid cursor!
+    let p_raw = dispatch_with_home(["list", "routes", "--max", "2", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let p_rep = match try std.json.decode<InventoryReport>(p_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode paged list routes json"),
+    }
+    let page_ok = p_rep.total == 9u64 && p_rep.returned == 2u64 && p_rep.truncated && p_rep.next_cursor.is_some()
+
+    // 2. Missing-auth detection via BOTH `bbrain list routes --missing-auth` AND `bbrain ask "which routes are missing auth?"`!
+    let ma_raw = dispatch_with_home(["list", "routes", "--missing-auth", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let ma_rep = match try std.json.decode<InventoryReport>(ma_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode missing-auth json"),
+    }
+    let ask_ma_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "which routes are missing auth?", "--json"], home)?
+    let ask_ma = match try std.json.decode<AskReport>(ask_ma_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask missing-auth json"),
+    }
+    let ask_ma_inv_total = match ask_ma.inventory { .Some(inv) => inv.total, .None => 0u64 }
+    let ma_ok = ma_rep.total == 4u64 && ask_ma.intent == "inventory" && ask_ma.confidence == "high" && ask_ma_inv_total == 4u64
+
+    // 3. Tables (deduplicated, model + 2 migrations + readers + writers)
+    let t_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let t_rep = match try std.json.decode<InventoryReport>(t_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode list tables json"),
+    }
+    let tables_ok = t_rep.total == 1u64
+        && t_rep.tables[0u64].table == "orders"
+        && t_rep.tables[0u64].model == "Order"
+        && t_rep.tables[0u64].migrations.len() == 2u64
+        && !t_rep.tables[0u64].readers.is_empty()
+        && !t_rep.tables[0u64].writers.is_empty()
+
+    // 4. CLI (argparse + click + Blood CLI)
+    let c_raw = dispatch_with_home(["list", "cli", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let c_rep = match try std.json.decode<InventoryReport>(c_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode list cli json"),
+    }
+    let has_sync = for c in c_rep.cli_commands { if c.command == "sync" && c.flags.contains("--dry-run") { break true } } else { false }
+    let has_export = for c in c_rep.cli_commands { if c.command == "export" && c.flags.contains("--format") { break true } } else { false }
+    let has_deploy = for c in c_rep.cli_commands { if c.command == "deploy" && c.flags.contains("--force") { break true } } else { false }
+    let cli_ok = has_sync && has_export && has_deploy
+
+    // 5. Auth + Env + Jobs + Tests (direct vs indirect, zero `(top-level)`!) + MCP `bbrain_list`
+    let auth_raw = dispatch_with_home(["list", "auth", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let auth_rep = match try std.json.decode<InventoryReport>(auth_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode auth") }
+    let auth_ok = auth_rep.protected_routes_count == 5u64 && auth_rep.unprotected_routes.len() == 4u64
+
+    let env_raw = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let env_rep = match try std.json.decode<InventoryReport>(env_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode env") }
+    let has_db_url = for e in env_rep.env_vars { if e.name == "DATABASE_URL" && e.required { break true } } else { false }
+    let has_log_lvl = for e in env_rep.env_vars { if e.name == "LOG_LEVEL" && e.default_val == "info" { break true } } else { false }
+    let has_api_host = for e in env_rep.env_vars { if e.name == "PUBLIC_API_HOST" { break true } } else { false }
+    let has_pyd = for e in env_rep.env_vars { if e.name == "STRIPE_WEBHOOK_SECRET" { break true } } else { false }
+    let env_ok = has_db_url && has_log_lvl && has_api_host && has_pyd
+
+    let job_raw = dispatch_with_home(["list", "jobs", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let job_rep = match try std.json.decode<InventoryReport>(job_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode jobs") }
+    let has_celery = for j in job_rep.jobs { if j.name == "send_invoice_email" && j.trigger == "queue" && !j.producers.is_empty() { break true } } else { false }
+    let has_startup = for j in job_rep.jobs { if j.name == "warm_caches" && j.trigger == "startup" { break true } } else { false }
+    let has_webhook = for j in job_rep.jobs { if j.trigger == "webhook" { break true } } else { false }
+    let jobs_ok = has_celery && has_startup && has_webhook
+
+    let tst_raw = dispatch_with_home(["list", "tests", "--target", "save_order", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let tst_rep = match try std.json.decode<InventoryReport>(tst_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode tests") }
+    let has_direct = for t in tst_rep.test_items { if t.test_name == "test_save_order_direct" && t.coverage_kind == "direct" { break true } } else { false }
+    let has_indirect = for t in tst_rep.test_items { if t.test_name == "test_create_order_indirect" && t.coverage_kind == "indirect" { break true } } else { false }
+    let no_top_lvl = for t in tst_rep.test_items { if t.test_name == "(top-level)" { break false } } else { true }
+    let tests_ok = has_direct && has_indirect && no_top_lvl
+
+    let mcp_list = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_list\",\"arguments\":{\"kind\":\"routes\",\"missing_auth\":true,\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let mcp_ok = !mcp_list.contains("\"isError\":true") && mcp_list.contains("/order/orders")
+
+    let ok = routes_all_ok && page_ok && ma_ok && tables_ok && cli_ok && auth_ok && env_ok && jobs_ok && tests_ok && mcp_ok
+    (ok, "routes=$routes_all_ok(${r_rep.total}) page=$page_ok ma=$ma_ok tables=$tables_ok cli=$cli_ok auth=$auth_ok env=$env_ok jobs=$jobs_ok tests=$tests_ok mcp=$mcp_ok")
+}
+
+priv struct FixturePaths74 {
+    root: str,
+    repo: str,
+    db: str,
+    home: str,
+}
+
+priv fn verify_qa_blockers_and_shouldfixes_74(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let root = fp.root
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+    // Blocker 1: Truncated snapshot NEVER persisted & `can-delete` NEVER returns `SAFE_TO_DELETE`!
+    let trunc_repo = std.path.join(root, "sota74_trunc")
+    let trunc_db = std.path.join(root, "sota74_trunc.db")
+    make_fixture_dir(std.path.join(trunc_repo, "aaa"))?
+    make_fixture_dir(std.path.join(trunc_repo, "zzz"))?
+    run_git_cmd(trunc_repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(trunc_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(trunc_repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(trunc_repo, "aaa/def_mod.py"), "def target_fn():\n    return 1\n")?
+    write_fixture_file(std.path.join(trunc_repo, "aaa/mid_mod.py"), "def mid_fn():\n    return 2\n")?
+    write_fixture_file(std.path.join(trunc_repo, "zzz/last.py"), "from aaa.def_mod import target_fn\ndef run():\n    return target_fn()\n")?
+    run_git_cmd(trunc_repo, ["add", "."])?
+    run_git_cmd(trunc_repo, ["commit", "-q", "-m", "init trunc test"])?
+    let trunc_loaded = load_bidx_view_with_limits(trunc_repo, trunc_db, false, 2u64, 30_000u64)?
+    let trunc_cd = run_can_delete_with_view(trunc_loaded, "target_fn", std.perf.now_ns())?
+    let bdir = bidx_dir_for(trunc_repo, trunc_db)
+    let snap_not_persisted = (try bsafe.index.read_snapshot(bdir)).is_err()
+    let b1_ok = trunc_loaded.truncated && trunc_cd.verdict == DELETE_TRUNCATED && !trunc_cd.safe_to_delete && snap_not_persisted
+
+    // Blocker 2: Subdirectory `--repo` NEVER poisons the shared whole-repo snapshot!
+    let sub_dir = std.path.join(repo, "backend/models")
+    let sub_cd_raw = dispatch_with_home(["can-delete", "save_order", "--repo", sub_dir, "--db", db.clone(), "--json"], home)?
+    let sub_cd = match try std.json.decode<CanDeleteReport>(sub_cd_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode sub cd") }
+    let root_cd_raw = dispatch_with_home(["can-delete", "save_order", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let root_cd = match try std.json.decode<CanDeleteReport>(root_cd_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode root cd") }
+    let b2_ok = sub_cd.verdict == DELETE_HAS_CALLERS && root_cd.verdict == DELETE_HAS_CALLERS
+
+    // Blocker 3: `ask` headlines exact target `save_order` (NOT `Order`!), deduplicated, & propagates `--repo`/`--db` without `HEAD~1` in 1-commit repo!
+    let a3_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "what breaks if I change save_order?", "--json"], home)?
+    let a3 = match try std.json.decode<AskReport>(a3_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode a3") }
+    let save_order_count: u64 = 0u64
+    for vc in a3.verified_code {
+        if short_symbol_name(vc.symbol) == "save_order" { save_order_count += 1u64 }
+    }
+    let has_repo_flag = for fu in a3.follow_ups { if fu.contains("--repo") && fu.contains("--db") { break true } } else { false }
+    let no_head1_in_1commit = for fu in a3.follow_ups { if fu.contains("HEAD~1") { break false } } else { true }
+    let b3_ok = !a3.verified_code.is_empty()
+        && short_symbol_name(a3.verified_code[0u64].symbol) == "save_order"
+        && a3.summary.contains("save_order")
+        && save_order_count == 1u64
+        && has_repo_flag
+        && no_head1_in_1commit
+
+    // Blocker 4: Missing symbol & missing feature honesty + filler-word stripping in GAPS!
+    let a4a_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is acquire_bidx_lock?", "--json"], home)?
+    let a4a = match try std.json.decode<AskReport>(a4a_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode a4a") }
+    let a4b_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "Does this app support dark mode?", "--json"], home)?
+    let a4b = match try std.json.decode<AskReport>(a4b_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode a4b") }
+    let b4_ok = a4a.confidence == "low" && a4a.evidence_tier == "NOT_FOUND" && a4a.verified_code.is_empty()
+        && a4a.summary.contains("acquire_bidx_lock") && !a4a.gaps.is_empty()
+        && a4b.confidence == "low" && a4b.evidence_tier == "NOT_FOUND" && a4b.verified_code.is_empty()
+        && !a4b.summary.contains("Order")
+
+    // Blocker 5: `--db` revert purges deleted fn, `--no-refresh` reports `fresh: false`, non-Git folder + same-size same-second edit detected!
+    let order_file = std.path.join(repo, "backend/models/order.py")
+    let orig_order = read_text_bounded(order_file, 65_536u64) ?? ""
+    write_fixture_file(order_file, "$orig_order\ndef ephemeral_dirty_fn():\n    return 99\n")?
+    let nr_dirty_raw = dispatch_with_home(["query", "--no-refresh", "--repo", repo.clone(), "--db", db.clone(), "ephemeral_dirty_fn", "--json"], home)?
+    let nr_dirty = match try std.json.decode<QueryReport>(nr_dirty_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode nr dirty") }
+    let dirty_q_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "ephemeral_dirty_fn", "--json"], home)?
+    let dirty_q = match try std.json.decode<QueryReport>(dirty_q_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode dirty q") }
+    run_git_cmd(repo, ["checkout", "--", "backend/models/order.py"])?
+    let rev_q_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "ephemeral_dirty_fn", "--json"], home)?
+    let rev_q = match try std.json.decode<QueryReport>(rev_q_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode rev q") }
+
+    // Non-Git folder: add new file + same-size same-second edit!
+    let nogit_dir = std.path.join(root, "sota74_nogit")
+    let nogit_db = std.path.join(root, "sota74_nogit.db")
+    make_fixture_dir(nogit_dir)?
+    write_fixture_file(std.path.join(nogit_dir, "alpha.py"), "def fn_aaa111():\n    return 1\n")?
+    let _ = dispatch_with_home(["index", "--repo", nogit_dir.clone(), "--db", nogit_db.clone()], home)?
+    write_fixture_file(std.path.join(nogit_dir, "beta.py"), "def nogit_new_fn():\n    return 2\n")?
+    let ng_add_raw = dispatch_with_home(["query", "--repo", nogit_dir.clone(), "--db", nogit_db.clone(), "nogit_new_fn", "--json"], home)?
+    let ng_add = match try std.json.decode<QueryReport>(ng_add_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ng add") }
+    // Same byte length edit in same second!
+    write_fixture_file(std.path.join(nogit_dir, "alpha.py"), "def fn_bbb222():\n    return 1\n")?
+    let ng_same_raw = dispatch_with_home(["query", "--repo", nogit_dir.clone(), "--db", nogit_db.clone(), "fn_bbb222", "--json"], home)?
+    let ng_same = match try std.json.decode<QueryReport>(ng_same_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ng same") }
+    let b5_ok = !nr_dirty.fresh && nr_dirty.stale
+        && dirty_q.fresh && !dirty_q.already_built.is_empty()
+        && rev_q.fresh && rev_q.status == "GAP"
+        && ng_add.fresh && !ng_add.already_built.is_empty()
+        && ng_same.fresh && !ng_same.already_built.is_empty()
+
+    // Should-fixes: zero false `{order_id}` link for `/webhook`, zero route-decorator `ui_to_api`, `--depth 0`/`9` rejected, 1-commit hotspots trimmed!
+    let tr_wh_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "handle_order_webhook", "--json"], home)?
+    let tr_wh = match try std.json.decode<CrossTraceReport>(tr_wh_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode tr wh") }
+    let no_false_route_link = for h in tr_wh.hops {
+        if h.from_symbol.contains("{order_id}") || h.to_symbol.contains("{order_id}") { break false }
+        if h.link_kind == "ui_to_api" && h.from_path.contains("orders_router.py") { break false }
+    } else { true }
+    let d0_rejected = (try dispatch_with_home(["ask", "--depth", "0", "--repo", repo.clone(), "--db", db.clone(), "save_order"], home)).is_err()
+    let d9_rejected = (try dispatch_with_home(["ask", "--depth", "9", "--repo", repo.clone(), "--db", db.clone(), "save_order"], home)).is_err()
+    let map_1c_raw = dispatch_with_home(["map", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let map_1c = match try std.json.decode<RepoMapReport>(map_1c_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode map 1c") }
+    let sf_ok = no_false_route_link && d0_rejected && d9_rejected && map_1c.hotspots.is_empty()
+
+    let ok = b1_ok && b2_ok && b3_ok && b4_ok && b5_ok && sf_ok
+    (ok, "b1=$b1_ok b2=$b2_ok b3=$b3_ok b4=$b4_ok b5=$b5_ok sf=$sf_ok")
+}
+
+priv fn check_sota_inventory_and_qa_blockers(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota74_inv")
+    let db = std.path.join(root, "sota74_inv.db")
+    let home = std.path.join(root, "sota74_home")
+    make_fixture_dir(home)?
+    setup_polyglot_inventory_fixture(repo)?
+
+    let (inv_ok, inv_detail) = verify_inventory_recall_74(repo, db, home)?
+    let (qa_ok, qa_detail) = verify_qa_blockers_and_shouldfixes_74(FixturePaths74 { root: root.clone(), repo, db, home })?
+    check_case(
+        mut cases,
+        "sota_inventory_acceptance_and_all_qa_blockers",
+        inv_ok && qa_ok,
+        "inv=($inv_detail) qa=($qa_detail)",
+    )
+}
+
+test "sota torture suite #70-#74 passes cleanly" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-")?
         defer { let _ = try tmp.close() }
         let cases: Vec<TortureCaseResult> = []
         run_sota_torture_checks(tmp.path(), mut cases)?
-        assert cases.len() == 4u64
+        assert cases.len() == 5u64
         let all_ok = true
         for c in cases {
             if !c.passed {
@@ -485,5 +963,56 @@ test "sota torture suite #70-#73 passes cleanly" {
             }
         }
         assert all_ok
+    }
+}
+
+test "bidx truncation guard refuses SAFE_TO_DELETE on watchdog and 25102 tracked files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-trunc25k-")?
+        defer { let _ = try tmp.close() }
+        let repo = std.path.join(tmp.path(), "huge")
+        let db = std.path.join(tmp.path(), "huge.db")
+        let manifest = std.path.join(tmp.path(), "index_info.txt")
+        make_fixture_dir(std.path.join(repo, "aaa"))?
+        make_fixture_dir(std.path.join(repo, "zzz"))?
+        run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+        run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+        run_git_cmd(repo, ["config", "user.name", "Unit"])?
+
+        // Create 25,102 tracked Python files rapidly via shared Git blob + `git update-index --index-info`
+        // (only caller of `lonely_fn` lives in `zzz/last.py`, well past the 25,000-file cap!).
+        write_fixture_file(std.path.join(repo, "aaa/def_lonely.py"), "def lonely_fn():\n    return 1\n")?
+        write_fixture_file(std.path.join(repo, "zzz/last.py"), "from aaa.def_lonely import lonely_fn\ndef go():\n    return lonely_fn()\n")?
+        let seed_file = std.path.join(tmp.path(), "seed.py")
+        write_fixture_file(seed_file, "x=1\n")?
+        let blob_sha = (git_text(["git", "-C", repo.clone(), "hash-object", "-w", seed_file]) ?? "").trim()
+        assert !blob_sha.is_empty()
+        let lines_b: Vec<str> = []
+        for bucket in 0u64..100u64 {
+            for i in 0u64..251u64 {
+                lines_b.push("100644 $blob_sha\tb$bucket/f$i.py")
+            }
+        }
+        write_fixture_file(manifest, "${std.text.join(lines_b, "\n")}\n")?
+        let sh_cmd = std.sys.argv_command(["sh", "-c", "git -C \"$$1\" update-index --index-info < \"$$2\"", "sh", repo.clone(), manifest])
+        let _ = std.sys.Process.run(sh_cmd)?
+        run_git_cmd(repo, ["add", "aaa/def_lonely.py", "zzz/last.py"])?
+        run_git_cmd(repo, ["commit", "-q", "-m", "25102 files"])?
+        run_git_cmd(repo, ["checkout", "-f", "HEAD"])?
+
+        // Production default limits (25,000 cap): MUST detect truncation, NEVER save complete snapshot, NEVER return SAFE_TO_DELETE!
+        let cd = run_can_delete_opts(repo, db, "lonely_fn", false)?
+        assert cd.verdict == DELETE_TRUNCATED
+        assert !cd.safe_to_delete
+        assert cd.truncated
+        let bdir = bidx_dir_for(repo, db)
+        assert (try bsafe.index.read_snapshot(bdir)).is_err()
+
+        // Watchdog timeout (0 ms budget) MUST also refuse persistence & return TRUNCATED_INDEX!
+        let loaded_wd = load_bidx_view_with_limits(repo, db, false, BIDX_MAX_FILES, 0u64)?
+        assert loaded_wd.truncated
+        let cd_wd = run_can_delete_with_view(loaded_wd, "lonely_fn", std.perf.now_ns())?
+        assert cd_wd.verdict == DELETE_TRUNCATED
+        assert !cd_wd.safe_to_delete
     }
 }

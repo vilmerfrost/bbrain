@@ -119,22 +119,31 @@ fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.
     if question.is_empty() {
         fail BrainError.Usage("ask: provide a question, for example: bbrain ask \"how does user access control work?\"")
     }
+    let depth = flag_number(args, "--depth", 4u64)
+    if depth == 0u64 || depth > 8u64 {
+        fail BrainError.Usage("ask: --depth must be between 1 and 8, got $depth")
+    }
     let target = command_target(args, home)?
     let no_refresh = has_flag(args, "--no-refresh")
-    let rf = auto_refresh_if_needed(args, target, home)?
-    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
+    let inv_fast = is_inventory_ask_question(question)
+    let rf = if inv_fast { AutoRefreshResult {} } else { auto_refresh_if_needed(args, target, home)? }
+    if !inv_fast {
+        require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
+    }
     let budget_lines = flag_number(args, "--budget-lines", 0u64)
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let report = match try run_ask(AskOptions {
         repo: target.repo.clone(),
         db_path: target.db.clone(),
         question,
         repo_filter: flag_value(args, "--repo-filter"),
         max_results: flag_number(args, "--max", 6u64),
-        depth: flag_number(args, "--depth", 4u64),
+        depth,
         budget_lines,
         fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         now_s: unix_seconds(),
         no_refresh,
+        fctx,
     }) {
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
@@ -151,15 +160,20 @@ fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.
 
 fn cmd_map(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t_cmd = std.perf.now_ns()
+    let depth = flag_number(args, "--depth", 2u64)
+    if depth == 0u64 || depth > 6u64 {
+        fail BrainError.Usage("map: --depth must be between 1 and 6, got $depth")
+    }
     let target = command_target(args, home)?
     let no_refresh = has_flag(args, "--no-refresh")
     let rf = auto_refresh_if_needed(args, target, home)?
     let budget_lines = flag_number(args, "--budget-lines", 0u64)
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let report = run_repo_map(RepoMapOptions {
         repo: target.repo.clone(),
         db_path: target.db.clone(),
         focus: flag_value(args, "--focus"),
-        depth: flag_number(args, "--depth", 2u64),
+        depth,
         max_items: flag_number(args, "--max", 8u64),
         budget_lines,
         now_s: unix_seconds(),
@@ -169,9 +183,32 @@ fn cmd_map(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.
         report.refreshed_in_ms = round_score_f64(report.refreshed_in_ms + rf.refreshed_in_ms)
         report.files_updated = report.files_updated + rf.files_updated
     }
+    report.follow_ups = build_map_follow_ups_ctx(report, fctx)
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     if has_flag(args, "--json") { return "${std.json.encode<RepoMapReport>(report)}\n" }
     format_repo_map_text(report, budget_lines)
+}
+
+fn cmd_list(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let kind = std.text.join(args.words, " ").trim()
+    if kind.is_empty() {
+        fail BrainError.Usage("list: specify an inventory kind: routes, tables, cli, auth, env, jobs, or tests")
+    }
+    let target = command_target(args, home)?
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
+    let rep = run_inventory(InventoryOptions {
+        repo: target.repo,
+        db_path: target.db,
+        kind,
+        focus: flag_value(args, "--focus"),
+        target: flag_value(args, "--target"),
+        missing_auth: has_flag(args, "--missing-auth"),
+        max: flag_number(args, "--max", 50u64),
+        cursor: flag_value(args, "--cursor"),
+        no_refresh: has_flag(args, "--no-refresh"),
+    }, fctx)?
+    if has_flag(args, "--json") { return "${std.json.encode<InventoryReport>(rep)}\n" }
+    format_inventory_text(rep)
 }
 
 fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -213,6 +250,8 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         report.files_updated = rf.files_updated
         report.lock_state = LOCK_REFRESHED
     }
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
+    report.follow_ups = build_query_follow_ups_ctx(report, fctx)
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     if has_flag(args, "--json") { return "${std.json.encode<QueryReport>(report)}\n" }
@@ -299,6 +338,7 @@ fn cmd_callers(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, 
         fail BrainError.Usage("callers: specify a symbol name, for example: bbrain callers parse_header")
     }
     let target = command_target(args, home)?
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let rep = run_callers(CallersOptions {
         repo: target.repo,
         db_path: target.db,
@@ -310,6 +350,7 @@ fn cmd_callers(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, 
         cursor: flag_value(args, "--cursor"),
         no_refresh: has_flag(args, "--no-refresh"),
     })?
+    rep.follow_ups = build_callers_follow_ups_ctx(rep, fctx)
     if has_flag(args, "--json") { return "${std.json.encode<CallersReport>(rep)}\n" }
     format_callers_text(rep)
 }
@@ -320,7 +361,9 @@ fn cmd_can_delete(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.F
         fail BrainError.Usage("can-delete: specify a symbol name, for example: bbrain can-delete legacy_helper")
     }
     let target = command_target(args, home)?
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let rep = run_can_delete_opts(target.repo, target.db, symbol, has_flag(args, "--no-refresh"))?
+    rep.follow_ups = build_can_delete_follow_ups_ctx(rep, fctx)
     if has_flag(args, "--json") { return "${std.json.encode<CanDeleteReport>(rep)}\n" }
     format_can_delete_text(rep)
 }
@@ -334,6 +377,7 @@ fn cmd_trace(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         fail BrainError.Usage("trace: specify a field, route, table, queue, or symbol to trace, for example: bbrain trace discount_cents")
     }
     let target = command_target(args, home)?
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let dir = flag_value(args, "--direction")
     let rep = run_cross_trace(CrossTraceOptions {
         repo: target.repo,
@@ -343,6 +387,7 @@ fn cmd_trace(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         depth: flag_number(args, "--depth", 4u64),
         no_refresh: has_flag(args, "--no-refresh"),
     })?
+    rep.follow_ups = build_trace_follow_ups_ctx(rep, fctx)
     if has_flag(args, "--json") { return "${std.json.encode<CrossTraceReport>(rep)}\n" }
     format_cross_trace_text(rep)
 }
@@ -352,6 +397,7 @@ fn cmd_impact(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, s
         return cmd_brief(args, home)?
     }
     let target = command_target(args, home)?
+    let fctx = build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db"))
     let rep = run_changed_impact(ImpactOptions {
         repo: target.repo,
         db_path: target.db,
@@ -360,6 +406,7 @@ fn cmd_impact(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, s
         cursor: flag_value(args, "--cursor"),
         no_refresh: has_flag(args, "--no-refresh"),
     })?
+    rep.follow_ups = build_impact_follow_ups_ctx(rep, fctx)
     if has_flag(args, "--json") { return "${std.json.encode<ImpactReport>(rep)}\n" }
     format_impact_text(rep)
 }
@@ -472,6 +519,7 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         "index" => cmd_index(args, home)?,
         "ask" => cmd_ask(args, home)?,
         "map" => cmd_map(args, home)?,
+        "list" => cmd_list(args, home)?,
         "query" => cmd_query(args, home)?,
         "dupes" => cmd_dupes(args, home)?,
         "callers" => cmd_callers(args, home)?,

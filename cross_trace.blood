@@ -386,65 +386,98 @@ priv fn resolve_imported_module_file(file_by_base: Map<str, str>, spec: str) -> 
     .None
 }
 
-priv fn route_paths_match(a: str, b: str) -> bool {
+priv fn route_match_specificity(a: str, b: str) -> Option<(u64, u64)> {
+    // Returns `.Some((literal_matches, wildcard_matches))` or `.None` if incompatible.
     let na = normalize_route_url(a)
     let nb = normalize_route_url(b)
-    if na.is_empty() || nb.is_empty() { return false }
-    if na == nb { return true }
+    if na.is_empty() || nb.is_empty() { return .None }
+    if na == nb {
+        let segs = na.split("/").len()
+        return .Some((segs, 0u64))
+    }
     let pa = na.split("/")
     let pb = nb.split("/")
-    if pa.len() != pb.len() { return false }
+    if pa.len() != pb.len() { return .None }
+    let lit: u64 = 0u64
+    let wild: u64 = 0u64
     for i in 0u64..pa.len() {
         let sa = pa[i]
         let sb = pb[i]
-        if sa == sb { continue }
+        if sa == sb {
+            lit += 1u64
+            continue
+        }
         let param_a = sa.starts_with("{") || sa.starts_with(":") || sa.starts_with("$") || sa.starts_with("<")
         let param_b = sb.starts_with("{") || sb.starts_with(":") || sb.starts_with("$") || sb.starts_with("<")
-        if !param_a && !param_b { return false }
+        if !param_a && !param_b { return .None }
+        wild += 1u64
     }
-    true
+    .Some((lit, wild))
 }
 
-priv fn detect_route_decorator_url(trimmed: str) -> Option<str> {
+priv fn route_paths_match(a: str, b: str) -> bool {
+    route_match_specificity(a, b).is_some()
+}
+
+priv fn is_route_definition_line(trimmed: str) -> bool {
     let low = to_lower_ascii(trimmed)
-    let markers: Vec<str> = [
-        "@app.get(", "@app.post(", "@app.put(", "@app.delete(", "@app.patch(", "@app.route(",
-        "@router.get(", "@router.post(", "@router.put(", "@router.delete(", "@router.patch(", "@router.route(",
-        "app.get(", "app.post(", "app.put(", "app.delete(", "app.patch(",
-        "router.get(", "router.post(", "router.put(", "router.delete(", "router.patch(",
-    ]
-    for m in markers {
-        if (try low.find(m)) is .Ok(at) {
-            if extract_quoted_string_after(trimmed, at + m.len()) is .Some(url) {
-                let norm = normalize_route_url(url)
-                if norm.starts_with("/") { return .Some(norm) }
-            }
+    if low.starts_with("@") { return true }
+    for m in [
+        "app.get(", "app.post(", "app.put(", "app.delete(", "app.patch(", "app.route(", "app.use(", "app.all(",
+        "router.get(", "router.post(", "router.put(", "router.delete(", "router.patch(", "router.route(", "router.use(", "router.all(",
+        "bp.route(", "blueprint(", "apirouter(", "include_router(", "register_blueprint(",
+    ] {
+        if low.contains(m) { return true }
+    }
+    // Also detect custom router vars like `ordersRouter.get('/...', handler)`
+    if (try low.find("router.")) is .Ok(rp) {
+        let tail = low[(rp + 7u64)..low.len()].clone()
+        if tail.starts_with("get(") || tail.starts_with("post(") || tail.starts_with("put(")
+            || tail.starts_with("delete(") || tail.starts_with("patch(") || tail.starts_with("use(") {
+            return true
         }
     }
-    .None
+    false
 }
 
-priv fn detect_http_client_url(trimmed: str) -> Option<str> {
+/// Detect an HTTP client call on `trimmed`, returning `.Some((http_method, normalized_url))`.
+/// NEVER treats server-side route decorators/definitions (`@router.get`, `app.post`, `router.get`) as UI client calls!
+priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
+    if is_route_definition_line(trimmed) { return .None }
     let low = to_lower_ascii(trimmed)
-    let markers: Vec<str> = [
-        "fetch(", "axios.get(", "axios.post(", "axios.put(", "axios.delete(", "axios.patch(",
-        "http.get(", "http.post(", "client.get(", "client.post(", "client.put(", "client.delete(",
-        "api.get(", "api.post(", "api.put(", "api.delete(", "$$fetch(", "usefetch(",
-        ".get(", ".post(", ".put(", ".delete(", ".patch(", ".request(",
-        ".get<", ".post<", ".put<", ".delete<", ".patch<", ".request<",
+    if trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.starts_with("*") { return .None }
+    let markers: Vec<(str, str)> = [
+        ("axios.get(", "GET"), ("axios.post(", "POST"), ("axios.put(", "PUT"),
+        ("axios.delete(", "DELETE"), ("axios.patch(", "PATCH"),
+        ("http.get(", "GET"), ("http.post(", "POST"), ("http.put(", "PUT"), ("http.delete(", "DELETE"), ("http.patch(", "PATCH"),
+        ("client.get(", "GET"), ("client.post(", "POST"), ("client.put(", "PUT"), ("client.delete(", "DELETE"), ("client.patch(", "PATCH"),
+        ("api.get(", "GET"), ("api.post(", "POST"), ("api.put(", "PUT"), ("api.delete(", "DELETE"), ("api.patch(", "PATCH"),
+        ("fetch(", "ANY"), ("$$fetch(", "ANY"), ("usefetch(", "ANY"),
+        (".get(", "GET"), (".post(", "POST"), (".put(", "PUT"), (".delete(", "DELETE"), (".patch(", "PATCH"), (".request(", "ANY"),
+        (".get<", "GET"), (".post<", "POST"), (".put<", "PUT"), (".delete<", "DELETE"), (".patch<", "PATCH"), (".request<", "ANY"),
     ]
-    for m in markers {
+    for (m, base_method) in markers {
         if (try low.find(m)) is .Ok(at) {
             let search_from = at + m.len()
             if m.ends_with("<") {
-                // Skip generic type args `client.get<User[]>('/api/users')`
                 if (try trimmed[search_from..trimmed.len()].find("(")) is .Ok(rel_p) {
                     search_from = search_from + rel_p + 1u64
                 } else { continue }
             }
             if extract_quoted_string_after(trimmed, search_from) is .Some(url) {
                 let norm = normalize_route_url(url)
-                if norm.starts_with("/") && norm.len() >= 2u64 { return .Some(norm) }
+                if norm.starts_with("/") && norm.len() >= 2u64 {
+                    let method = if base_method == "ANY" {
+                        if low.contains("'post'") || low.contains("\"post\"") { "POST" }
+                        else if low.contains("'put'") || low.contains("\"put\"") { "PUT" }
+                        else if low.contains("'delete'") || low.contains("\"delete\"") { "DELETE" }
+                        else if low.contains("'patch'") || low.contains("\"patch\"") { "PATCH" }
+                        else { "ANY" }
+                    } else {
+                        base_method.clone()
+                    }
+                    return .Some((method, norm))
+                }
             }
         }
     }
@@ -627,6 +660,7 @@ priv struct CsGraph {
     down: Map<str, Vec<CsEdge>>,
     up: Map<str, Vec<CsEdge>>,
     routes_by_url: Map<str, Vec<str>>,
+    route_methods: Map<str, str>,
     queue_nodes: Map<str, str>,
     sql_tables: Map<str, str>,
     sql_columns: Map<str, Vec<str>>,
@@ -723,10 +757,105 @@ priv fn line_might_have_sql(trimmed: str) -> bool {
         || trimmed.contains("DELETE ") || trimmed.contains("delete ")
 }
 
+priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_test: bool, seed_variants: Vec<str>) -> bool {
+    if lang == .Sql || lang == .Vue { return true }
+    for v in seed_variants {
+        if !v.is_empty() && txt.contains(v) { return true }
+    }
+    if txt.contains("/") && (txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
+        || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
+        || txt.contains(".get<") || txt.contains(".post<") || txt.contains("useFetch")) {
+        return true
+    }
+    if txt.contains("Depends(") || txt.contains("__tablename__")
+        || txt.contains("TABLE ") || txt.contains("table ")
+        || txt.contains("SELECT ") || txt.contains("select ")
+        || txt.contains("INSERT ") || txt.contains("insert ")
+        || txt.contains("UPDATE ") || txt.contains("update ")
+        || txt.contains("DELETE ") || txt.contains("delete ")
+        || txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
+        || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("on_event(")
+        || txt.contains(".task") {
+        return true
+    }
+    if (lang == .TypeScript || lang == .JavaScript) && txt.contains("import ") { return true }
+    if is_test && (txt.contains("patch(") || txt.contains("mock") || txt.contains("Mock")
+        || txt.contains("Snapshot") || txt.contains("assert")) {
+        return true
+    }
+    false
+}
+
+priv fn seed_cross_stack_routes(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    mut g: CsGraph,
+) needs { std.sys.Fs } {
+    let (extracted_routes, _) = extract_repo_routes(repo_root, view, "")
+    for rt in extracted_routes {
+        let r_url = rt.full_path.clone()
+        let route_id = "route:${rt.method}:$r_url"
+        cs_add_node(mut g, CsNode {
+            id: route_id.clone(),
+            name: "${rt.method} $r_url",
+            layer: LAYER_API_ROUTE,
+            kind: "route",
+            file_path: rt.file_path.clone(),
+            line: rt.line,
+        })
+        g.route_methods.insert(route_id.clone(), rt.method.clone())
+        let rlist = g.routes_by_url.remove(r_url) ?? []
+        if !rlist.contains(route_id) { rlist.push(route_id.clone()) }
+        g.routes_by_url.insert(r_url.clone(), move rlist)
+
+        let handler_opt: Option<CsNode> = if !rt.handler.is_empty() && rt.handler != "(inline)" && rt.handler != "(anonymous)" {
+            let found_h: Option<CsNode> = .None
+            for s in view.file_symbols(rt.file_path) {
+                if s.name == rt.handler || short_symbol_name(s.qualified_name) == rt.handler {
+                    found_h = .Some(CsNode {
+                        id: "sym:${rt.file_path}:${s.qualified_name}",
+                        name: s.qualified_name.clone(),
+                        layer: LAYER_API_ROUTE,
+                        kind: index_symbol_kind_name(s.kind),
+                        file_path: rt.file_path.clone(),
+                        line: s.start_line,
+                    })
+                    break
+                }
+            }
+            if found_h.is_some() { found_h } else { next_symbol_after_line(view, rt.file_path, rt.line) }
+        } else {
+            next_symbol_after_line(view, rt.file_path, rt.line)
+        }
+        if handler_opt is .Some(handler) {
+            if g.nodes.remove(handler.id) is .Some(existing) {
+                let promoted = existing
+                promoted.layer = LAYER_API_ROUTE
+                g.nodes.insert(promoted.id.clone(), move promoted)
+            } else {
+                cs_add_node(mut g, handler)
+            }
+            cs_add_edge(mut g, CsEdge {
+                from_id: route_id,
+                to_id: handler.id.clone(),
+                link_kind: "api_to_service",
+                line: rt.line,
+                evidence: "${rt.method} ${rt.full_path} -> ${rt.handler}",
+                in_loop: false,
+                loop_hint: "",
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
+    }
+}
+
 priv fn build_cross_stack_graph(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
     extra_nodes: Vec<CsNode>,
+    seed_variants: Vec<str>,
     mut file_texts: Map<str, Vec<str>>,
     mut storage_all: Vec<StorageEffectInfo>,
     mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
@@ -737,6 +866,7 @@ priv fn build_cross_stack_graph(
         down: Map.new(),
         up: Map.new(),
         routes_by_url: Map.new(),
+        route_methods: Map.new(),
         queue_nodes: Map.new(),
         sql_tables: Map.new(),
         sql_columns: Map.new(),
@@ -770,8 +900,11 @@ priv fn build_cross_stack_graph(
         cs_add_node(mut g, en)
     }
 
-    // 2. Scan files for routes, HTTP clients, SQL ops/columns, queues, loops, mocks, whole-output assertions
-    let pending_http_calls: Vec<(str, str, u64, str, bool)> = []
+    // 1c. Seed mounted API routes from the shared polyglot route extractor.
+    seed_cross_stack_routes(repo_root, view, mut g)
+
+    // 2. Scan files for HTTP clients, SQL ops/columns, queues, loops, mocks, whole-output assertions
+    let pending_http_calls: Vec<(str, str, str, u64, str, bool)> = []
     let pending_queue_ops: Vec<(bool, str, str, u64, str, bool)> = []
     let pending_sql_ops: Vec<(str, str, str, u64, str, bool)> = []
     let pending_depends: Vec<(str, str, u64, str)> = []
@@ -786,19 +919,18 @@ priv fn build_cross_stack_graph(
             .Some(t) => t,
             .None => continue,
         }
+        if !seed_variants.is_empty() && !file_has_cross_stack_interest(txt, f.lang, f.is_test, seed_variants) {
+            continue
+        }
         let lines = txt.lines()
         file_texts.insert(rel.clone(), lines.clone())
         let active_sql_table = ""
-        let router_prefix = ""
 
         for idx in 0u64..lines.len() {
             let ln = idx + 1u64
             let raw = lines[idx]
             let trimmed = raw.trim()
             if trimmed.is_empty() { continue }
-            if router_prefix.is_empty() && (trimmed.contains("APIRouter") || trimmed.contains("Blueprint")) {
-                if detect_router_prefix(trimmed) is .Some(pref) { router_prefix = pref }
-            }
             if f.lang == .Vue || f.lang == .TypeScript || f.lang == .JavaScript {
                 if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
                     if resolve_imported_module_file(file_by_base, spec) is .Some(target_rel) {
@@ -841,48 +973,12 @@ priv fn build_cross_stack_graph(
             let has_paren_slash = trimmed.contains("(") && trimmed.contains("/")
             let has_paren_quote = trimmed.contains("(") && (trimmed.contains("\"") || trimmed.contains("'"))
 
-            // Route decorator -> link route URL to handler symbol (both bare and router-prefixed)
+            // HTTP client calls (strictly excludes server route decorators/definitions!)
             if has_paren_slash {
-                if detect_route_decorator_url(trimmed) is .Some(url) {
-                    let urls: Vec<str> = [url.clone()]
-                    if !router_prefix.is_empty() {
-                        let full_url = combine_route_prefix(router_prefix, url)
-                        if !full_url.is_empty() && !urls.contains(full_url) { urls.push(full_url) }
-                    }
-                    let handler_opt = next_symbol_after_line(view, rel, ln)
-                    for r_url in urls {
-                        let route_id = "route:$r_url"
-                        cs_add_node(mut g, CsNode { id: route_id.clone(), name: r_url.clone(), layer: LAYER_API_ROUTE, kind: "route", file_path: rel.clone(), line: ln })
-                        let rlist = g.routes_by_url.remove(r_url) ?? []
-                        if !rlist.contains(route_id) { rlist.push(route_id.clone()) }
-                        g.routes_by_url.insert(r_url.clone(), move rlist)
-                        if handler_opt is .Some(handler) {
-                            if g.nodes.remove(handler.id) is .Some(existing) {
-                                let promoted = existing
-                                promoted.layer = LAYER_API_ROUTE
-                                g.nodes.insert(promoted.id.clone(), move promoted)
-                            } else {
-                                cs_add_node(mut g, handler)
-                            }
-                            cs_add_edge(mut g, CsEdge {
-                                from_id: route_id,
-                                to_id: handler.id.clone(),
-                                link_kind: "api_to_service",
-                                line: ln,
-                                evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
-                                in_loop: false,
-                                loop_hint: "",
-                                storage_effect: "",
-                                mocked: false,
-                                whole_output: false,
-                            })
-                        }
-                    }
-                }
-                if detect_http_client_url(trimmed) is .Some(url) {
+                if detect_http_client_call(trimmed) is .Some((call_method, url)) {
                     let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
                     let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
-                    pending_http_calls.push((caller_id, url, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                    pending_http_calls.push((caller_id, call_method, url, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
                 }
             }
 
@@ -988,25 +1084,51 @@ priv fn build_cross_stack_graph(
         }
     }
 
-    // 3. Wire deferred HTTP, SQL, Queue edges
-    for (caller_id, url, ln, ev, in_loop) in pending_http_calls {
+    // 3. Wire deferred HTTP, SQL, Queue edges (matching HTTP methods + preferring exact literal segments over `{param}` wildcards!)
+    for (caller_id, call_method, url, ln, ev, in_loop) in pending_http_calls {
+        let exact_matches: Vec<str> = []
+        let wildcard_matches: Vec<str> = []
+        let has_exact_any_method = false
+        let norm_call = normalize_route_url(url)
         for rurl in g.routes_by_url.keys_view() {
-            if route_paths_match(url, rurl) {
+            if route_match_specificity(norm_call, rurl) is .Some((_, wild)) {
+                if wild == 0u64 { has_exact_any_method = true }
                 for rid in g.routes_by_url.get_view_str(rurl) ?? [] {
-                    cs_add_edge(mut g, CsEdge {
-                        from_id: caller_id.clone(),
-                        to_id: rid.clone(),
-                        link_kind: "ui_to_api",
-                        line: ln,
-                        evidence: ev.clone(),
-                        in_loop,
-                        loop_hint: if in_loop { "potential_n_plus_1: HTTP/API call inside loop" } else { "" },
-                        storage_effect: "",
-                        mocked: false,
-                        whole_output: false,
-                    })
+                    let r_method = match g.route_methods.get_view_str(rid) {
+                        .Some(m) => m.to_owned(),
+                        .None => "ANY",
+                    }
+                    let method_ok = call_method == "ANY" || r_method == "ANY" || call_method == r_method
+                    if !method_ok { continue }
+                    if wild == 0u64 {
+                        if !exact_matches.contains(rid) { exact_matches.push(rid.clone()) }
+                    } else {
+                        if !wildcard_matches.contains(rid) { wildcard_matches.push(rid.clone()) }
+                    }
                 }
             }
+        }
+        // If an exact literal route exists (even under another method), NEVER fall back to a `{param}` wildcard like `/{order_id}`!
+        let chosen = if !exact_matches.is_empty() {
+            exact_matches
+        } else if has_exact_any_method {
+            []
+        } else {
+            wildcard_matches
+        }
+        for rid in chosen {
+            cs_add_edge(mut g, CsEdge {
+                from_id: caller_id.clone(),
+                to_id: rid.clone(),
+                link_kind: "ui_to_api",
+                line: ln,
+                evidence: ev.clone(),
+                in_loop,
+                loop_hint: if in_loop { "potential_n_plus_1: HTTP/API call inside loop" } else { "" },
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
         }
     }
     for (caller_id, sql_id, effect, ln, ev, in_loop) in move pending_sql_ops {
@@ -1270,9 +1392,12 @@ priv fn walk_cs_direction(
     (hops, total_found, was_truncated)
 }
 
-/// F46: Bidirectional cross-stack tracer linking UI <-> API routes <-> service <-> SQL <-> queues <-> tests/mocks.
-pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+/// F46: Bidirectional cross-stack tracer over an already-loaded `.bidx` view (avoids redundant disk/git loads).
+pub fn run_cross_trace_with_view(
+    opts: CrossTraceOptions,
+    loaded: LoadedBidx,
+    t0: u64,
+) -> CrossTraceReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let target = opts.target.trim()
     if target.is_empty() { fail BrainError.Usage("trace: specify a field, route, table, queue, or symbol to trace") }
     let dir = to_lower_ascii(opts.direction.trim())
@@ -1284,13 +1409,13 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
         fail BrainError.Usage("trace: --depth must be between 1 and 8, got ${opts.depth}")
     }
 
-    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let file_texts: Map<str, Vec<str>> = Map.new()
     let storage_all: Vec<StorageEffectInfo> = []
     let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
     let whole_asserts: Vec<WholeOutputAssertionInfo> = []
 
-    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+    let seed_vars = field_variants(target)
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], seed_vars, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
     let seed_ids = find_cross_trace_seeds(g, loaded.view, file_texts, target)
 
     let seeds: Vec<TraceSeed> = []
@@ -1433,8 +1558,8 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
         reaching_tests,
         mocked_boundaries,
         whole_output_assertions: whole_out_list,
-        index_source: loaded.source,
-        fresh: !loaded.stale,
+        index_source: loaded.source.clone(),
+        fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
@@ -1443,6 +1568,23 @@ pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.
     }
     report.follow_ups = build_trace_follow_ups(report)
     report
+}
+
+/// F46: Bidirectional cross-stack tracer linking UI <-> API routes <-> service <-> SQL <-> queues <-> tests/mocks.
+pub fn run_cross_trace(opts: CrossTraceOptions) -> CrossTraceReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let target = opts.target.trim()
+    if target.is_empty() { fail BrainError.Usage("trace: specify a field, route, table, queue, or symbol to trace") }
+    let dir = to_lower_ascii(opts.direction.trim())
+    if dir.is_empty() { dir = "both" }
+    if dir != "both" && dir != "up" && dir != "down" {
+        fail BrainError.Usage("trace: --direction must be both, up, or down, got '${opts.direction}'")
+    }
+    if opts.depth == 0u64 || opts.depth > 8u64 {
+        fail BrainError.Usage("trace: --depth must be between 1 and 8, got ${opts.depth}")
+    }
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
+    run_cross_trace_with_view(opts, loaded, t0)?
 }
 
 // ============================================================================
@@ -1671,7 +1813,7 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     let storage_all: Vec<StorageEffectInfo> = []
     let mocks_by_test: Map<str, Vec<MockBoundaryInfo>> = Map.new()
     let whole_asserts: Vec<WholeOutputAssertionInfo> = []
-    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, deleted_nodes, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, deleted_nodes, [], mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts)
 
     let seed_ids: Vec<str> = []
     for cs in changed_syms {
