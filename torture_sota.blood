@@ -2710,7 +2710,16 @@ def sql_ghost_traps(arr):
     msg = "select a market from listMarkets()"
     q2 = "WITH active_jobs AS (SELECT id FROM real_jobs) SELECT id FROM active_jobs"
     q3 = "UPDATE real_jobs SET status = 'ok' WHERE id = 1"
-    return (q1, msg, q2, q3)
+    q4 = '''WITH live AS (
+        SELECT job_id, count(*) AS held FROM real_jobs
+        WHERE status = 'queued'
+        GROUP BY job_id),
+      waiting AS (
+        SELECT id FROM real_jobs LEFT JOIN live ON live.job_id = real_jobs.id),
+      batch AS MATERIALIZED (
+        SELECT id FROM waiting ORDER BY id LIMIT 10)
+      SELECT id FROM batch'''
+    return (q1, msg, q2, q3, q4)
 """)?
 
     write_fixture_file(std.path.join(repo, "api/config.py"), """
@@ -2944,18 +2953,28 @@ priv fn verify_sota_9plus_pillars_3_4(
         && tr_st.layers_touched.contains("api_route")
         && tr_st.layers_touched.contains("sql")
 
-    // Pillar 3b: Zero ghost SQL tables (`SET`, `unnest`, `listMarkets`, `active_jobs`, `has`)
+    // Pillar 3b: Zero ghost SQL tables (`SET`, `unnest`, `listMarkets`, `active_jobs`, `has`, multiline CTEs `live`/`waiting`/`batch`)
     let tb_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
     let tb = match try std.json.decode<InventoryReport>(tb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode tables 76") }
     let tb_names: Vec<str> = []
     for t in tb.tables { tb_names.push(to_lower_ascii(t.table)) }
+    let tr_ghost_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "sql_ghost_traps", "--json"], home)?
+    let tr_ghost = match try std.json.decode<CrossTraceReport>(tr_ghost_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace ghost 76") }
+    let ghost_in_trace = for se in tr_ghost.storage_effects {
+        let low_t = to_lower_ascii(se.table_or_target)
+        if low_t == "waiting" || low_t == "live" || low_t == "batch" || low_t == "active_jobs" { break true }
+    } else { false }
     let tables_ok = tb_names.contains("limit_requests")
         && tb_names.contains("real_jobs")
         && !tb_names.contains("set")
         && !tb_names.contains("unnest")
         && !tb_names.contains("listmarkets")
         && !tb_names.contains("active_jobs")
+        && !tb_names.contains("live")
+        && !tb_names.contains("waiting")
+        && !tb_names.contains("batch")
         && !tb_names.contains("has")
+        && !ghost_in_trace
 
     // Pillar 4a: Extensionless shebang script `config/bin/parent-register` indexed in callers & CLI
     let sh_cal_raw = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "verified_child", "--json"], home)?
@@ -2999,6 +3018,117 @@ priv fn verify_sota_9plus_pillars_3_4(
     (ok, "st=$stitch_ok tb=$tables_ok sh=$shebang_ok jb=$jobs_ok cli=$cli_ok env=$env_ok cm=$c_map_ok")
 }
 
+priv fn extract_next_cursor_from_text_76(txt: str) -> Option<str> {
+    for ln in txt.lines() {
+        let t = ln.trim()
+        if t.starts_with("NEXT_CURSOR ") {
+            let cur = t[12u64..t.len()].trim()
+            if !cur.is_empty() { return .Some(cur) }
+        }
+    }
+    .None
+}
+
+priv fn collect_fan_clients_on_page_76(txt: str, mut seen: Set<str>, mut dupes: u64) {
+    for ln in txt.lines() {
+        let t = ln.trim()
+        if !t.starts_with("- d=") { continue }
+        if (try t.find("fan_client_")) is .Ok(pos) {
+            let en = pos + 14u64
+            if en <= t.len() {
+                let tag = t[pos..en].clone()
+                if !seen.insert(tag) { dupes += 1u64 }
+            }
+        }
+    }
+}
+
+priv fn verify_sota_9plus_trace_pagination_76(
+    root: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // 85 long-name callers (`fan_client_000_`..`fan_client_084_`, 210 `x` chars each) in a 195-`a` dir:
+    // Every text page MUST stay <= 24,576 bytes (including --max-hops 500) AND walking --cursor recovers 85/85 with 0 gaps & 0 dupes!
+    let fan_repo = std.path.join(root, "sota76_fan_cap")
+    let fan_db = std.path.join(root, "sota76_fan_cap.db")
+    let long_dir = ""
+    for _ in 0u64..195u64 { long_dir.push("a") }
+    let x_pad = ""
+    for _ in 0u64..210u64 { x_pad.push("x") }
+    make_fixture_dir(std.path.join(fan_repo, long_dir))?
+    run_git_cmd(fan_repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(fan_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(fan_repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(fan_repo, "hub.py"), "def target_fan_hub():\n    return 1\n")?
+
+    let callers_src: Vec<str> = ["from hub import target_fan_hub\n"]
+    for idx in 0u64..85u64 {
+        let num = if idx < 10u64 { "00$idx" } else { "0$idx" }
+        callers_src.push("def fan_client_${num}_${x_pad}():\n    return target_fan_hub()\n")
+    }
+    write_fixture_file(
+        std.path.join(std.path.join(fan_repo, long_dir), "callers.py"),
+        std.text.join(callers_src, "\n"),
+    )?
+    run_git_cmd(fan_repo, ["add", "."])?
+    run_git_cmd(fan_repo, ["commit", "-q", "-m", "add 85 long-name callers"])?
+    let _ = dispatch_with_home(["index", "--repo", fan_repo.clone(), "--db", fan_db.clone()], home)?
+
+    // Walk default text pagination
+    let seen_def: Set<str> = Set.new()
+    let dupes_def: u64 = 0u64
+    let max_bytes_def: u64 = 0u64
+    let pages_def: u64 = 0u64
+    let cur = ""
+    while pages_def < 10u64 {
+        let argv: Vec<str> = ["trace", "--repo", fan_repo.clone(), "--db", fan_db.clone(), "target_fan_hub"]
+        if !cur.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur.clone())
+        }
+        let page = dispatch_with_home(argv, home)?
+        pages_def += 1u64
+        if page.len() > max_bytes_def { max_bytes_def = page.len() }
+        collect_fan_clients_on_page_76(page, mut seen_def, mut dupes_def)
+        match extract_next_cursor_from_text_76(page) {
+            .Some(next_c) => { cur = next_c }
+            .None => break,
+        }
+    }
+
+    // Walk `--max-hops 500` text pagination
+    let seen_500: Set<str> = Set.new()
+    let dupes_500: u64 = 0u64
+    let max_bytes_500: u64 = 0u64
+    let pages_500: u64 = 0u64
+    let cur500 = ""
+    while pages_500 < 10u64 {
+        let argv: Vec<str> = ["trace", "--repo", fan_repo.clone(), "--db", fan_db.clone(), "--max-hops", "500", "target_fan_hub"]
+        if !cur500.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur500.clone())
+        }
+        let page = dispatch_with_home(argv, home)?
+        pages_500 += 1u64
+        if page.len() > max_bytes_500 { max_bytes_500 = page.len() }
+        collect_fan_clients_on_page_76(page, mut seen_500, mut dupes_500)
+        match extract_next_cursor_from_text_76(page) {
+            .Some(next_c) => { cur500 = next_c }
+            .None => break,
+        }
+    }
+
+    let ok = pages_def >= 2u64
+        && max_bytes_def <= TRACE_MAX_TEXT_BYTES
+        && seen_def.len() == 85u64
+        && dupes_def == 0u64
+        && pages_500 >= 2u64
+        && max_bytes_500 <= TRACE_MAX_TEXT_BYTES
+        && seen_500.len() == 85u64
+        && dupes_500 == 0u64
+    (ok, "def=${seen_def.len()}/85(p=$pages_def,dup=$dupes_def,maxB=$max_bytes_def) m500=${seen_500.len()}/85(p=$pages_500,dup=$dupes_500,maxB=$max_bytes_500)")
+}
+
 priv fn verify_sota_9plus_pillar_5(
     fp: FixturePaths74,
 ) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
@@ -3033,6 +3163,11 @@ priv fn verify_sota_9plus_pillar_5(
         if fu.contains("list routes") || fu.contains("--focus docs") { break false }
     } else { true }
 
+    // 0-route repo `list routes` MUST NOT suggest `list routes --missing-auth` in text or JSON follow_ups!
+    let empty_rt_txt = dispatch_with_home(["list", "routes", "--repo", cli_repo.clone(), "--db", cli_db.clone()], home)?
+    let empty_rt_json = dispatch_with_home(["list", "routes", "--repo", cli_repo.clone(), "--db", cli_db.clone(), "--json"], home)?
+    let no_empty_ma_fu = !empty_rt_txt.contains("--missing-auth") && !empty_rt_json.contains("--missing-auth")
+
     // Pillar 5c: Multi-repo DB `--repo-filter` resolves `.bidx` from filtered repo's stored root path in DB!
     let repo_b = std.path.join(root, "sota76_repo_b")
     let multi_db = std.path.join(root, "sota76_multi.db")
@@ -3042,8 +3177,9 @@ priv fn verify_sota_9plus_pillar_5(
     let mr_map = dispatch_with_home(["map", "--db", multi_db.clone(), "--repo-filter", "sota76_repo_b", "--json"], home)?
     let multi_ok = mr_cal.contains("call_beta") && mr_map.contains("sota76_repo_b")
 
-    let ok = bcode_has_repo && no_bad_fu && multi_ok
-    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu multi=$multi_ok")
+    let (page_ok, page_det) = verify_sota_9plus_trace_pagination_76(root, home)?
+    let ok = bcode_has_repo && no_bad_fu && no_empty_ma_fu && multi_ok && page_ok
+    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu no_ema=$no_empty_ma_fu multi=$multi_ok pg=($page_det)")
 }
 
 priv fn check_sota_real_world_9plus_pillars(
@@ -3136,4 +3272,57 @@ test "bidx truncation guard refuses SAFE_TO_DELETE on watchdog and 25102 tracked
         assert cd_wd.verdict == DELETE_TRUNCATED
         assert !cd_wd.safe_to_delete
     }
+}
+
+test "multiline CTE collector and empty list routes follow-up suppression" {
+    let sql_multi = """
+    WITH live AS (
+        SELECT job_id, count(*) AS held FROM job_items
+        WHERE (status = 'queued' OR status = 'running')
+        GROUP BY job_id),
+      -- chained CTE across newline + comment
+      waiting (
+        id,
+        turn
+      ) AS (
+        SELECT id, 1 FROM job_items LEFT JOIN live ON live.job_id = job_items.id),
+      /* materialized PostgreSQL CTE */
+      batch AS MATERIALIZED (
+        SELECT id FROM waiting ORDER BY turn LIMIT 10),
+      locked AS NOT MATERIALIZED (
+        SELECT id FROM batch)
+    UPDATE job_items SET status = 'sent' FROM locked WHERE job_items.id = locked.id
+    """
+    let ctes = collect_sql_cte_names(sql_multi)
+    assert ctes.contains("live")
+    assert ctes.contains("waiting")
+    assert ctes.contains("batch")
+    assert ctes.contains("locked")
+    assert !ctes.contains("job_items")
+
+    let rec_sql = "WITH RECURSIVE\n  -- seed\n  tree (id, parent_id) AS (\n    SELECT id, parent_id FROM nodes\n  ),\n  leaf_rows AS (\n    SELECT id FROM tree\n  )\nSELECT id FROM leaf_rows"
+    let rec_ctes = collect_sql_cte_names(rec_sql)
+    assert rec_ctes.contains("tree")
+    assert rec_ctes.contains("leaf_rows")
+    assert !rec_ctes.contains("nodes")
+
+    // Python `with ctx as (a, b):` must NEVER be treated as a SQL CTE
+    let py_with = "with open_pair as (a, b):\n    pass\n"
+    let py_ctes = collect_sql_cte_names(py_with)
+    assert !py_ctes.contains("open_pair")
+
+    // Empty `list routes` MUST NOT suggest `list routes --missing-auth`; non-empty MUST suggest it!
+    let empty_rep = InventoryReport { kind: INV_ROUTES, total: 0u64, returned: 0u64, routes: [] }
+    let empty_fu = build_list_follow_ups(empty_rep, FollowUpCtx {})
+    for fu in empty_fu { assert !fu.contains("--missing-auth") }
+
+    let nonempty_rep = InventoryReport {
+        kind: INV_ROUTES,
+        total: 1u64,
+        returned: 1u64,
+        routes: [RouteInventoryItem { method: "GET", full_path: "/health", handler: "health", auth_guard: "", file_path: "api.py", line: 1u64, framework: "FastAPI" }],
+    }
+    let nonempty_fu = build_list_follow_ups(nonempty_rep, FollowUpCtx {})
+    let has_ma = for fu in nonempty_fu { if fu.contains("list routes --missing-auth") { break true } } else { false }
+    assert has_ma
 }

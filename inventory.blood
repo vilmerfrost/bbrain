@@ -2076,6 +2076,210 @@ pub fn extract_repo_routes(
 // Tables Inventory Extractor (SQL Migrations + SQLAlchemy + Embedded SQL)
 // ============================================================================
 
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_sql_ws_and_comments(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        // SQL `-- ...` line comment
+        if b == '-' && i + 1u64 < n && s.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && s.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        // SQL `/* ... */` block comment
+        if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(s.byte(i) == '*' && s.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        // Host-language concatenated string boundary across lines (e.g. `"\n  "` or `' + '`)
+        if (b == '"' || b == '\'') && i + 1u64 < n {
+            let j = i + 1u64
+            let saw_sep = false
+            while j < n {
+                let c = s.byte(j)
+                if is_ascii_ws(c) || c == '+' || c == '\\' {
+                    saw_sep = true
+                    j += 1u64
+                } else if c == '#' {
+                    saw_sep = true
+                    while j < n && s.byte(j) != '\n' { j += 1u64 }
+                } else {
+                    break
+                }
+            }
+            if saw_sep && j < n && s.byte(j) == b {
+                i = j + 1u64
+                continue
+            }
+        }
+        break
+    }
+    i
+}
+
+priv fn match_sql_kw_at(low: str, pos: u64, kw: str) -> Option<u64> {
+    if !starts_with_ascii_at(low, pos, kw) { return .None }
+    let after = pos + kw.len()
+    if after < low.len() && is_ident_byte(low.byte(after)) { return .None }
+    .Some(after)
+}
+
+priv fn skip_balanced_sql_parens(s: str, open_pos: u64, max_span: u64) -> Option<u64> {
+    if open_pos >= s.len() || s.byte(open_pos) != '(' { return .None }
+    let limit = std.num.min(s.len(), open_pos + max_span)
+    let depth: u64 = 1u64
+    let i = open_pos + 1u64
+    while i < limit {
+        let b = s.byte(i)
+        if b == '-' && i + 1u64 < limit && s.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < limit && s.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < limit && s.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < limit && !(s.byte(i) == '*' && s.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < limit { i += 2u64 } else { i = limit }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < limit {
+                let c = s.byte(i)
+                if c == '\\' && i + 1u64 < limit {
+                    i += 2u64
+                    continue
+                }
+                if c == '\'' {
+                    if i + 1u64 < limit && s.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn read_cte_ident_at(low: str, pos: u64) -> Option<(str, u64)> {
+    let n = low.len()
+    if pos >= n { return .None }
+    let b = low.byte(pos)
+    if b == '"' || b == '`' {
+        let q = b
+        let st = pos + 1u64
+        let en = st
+        while en < n && is_ident_byte(low.byte(en)) { en += 1u64 }
+        if en > st && en < n && low.byte(en) == q {
+            return .Some((low[st..en].clone(), en + 1u64))
+        }
+        return .None
+    }
+    if !(b >= 'a' && b <= 'z') && b != '_' { return .None }
+    let en = pos + 1u64
+    while en < n && is_ident_byte(low.byte(en)) { en += 1u64 }
+    .Some((low[pos..en].clone(), en))
+}
+
+/// Collect lowercase SQL CTE names across single-line and multiline `WITH [RECURSIVE] ... AS [[NOT] MATERIALIZED] (`
+/// chains (including optional column lists, SQL `--`/`/* */` comments, and concatenated host-language string literals).
+pub fn collect_sql_cte_names(txt: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if !txt.contains("WITH") && !txt.contains("with") && !txt.contains("With") { return out }
+    if !txt.contains("AS") && !txt.contains("as") && !txt.contains("As") { return out }
+    let low = to_lower_ascii(txt)
+    let n = low.len()
+    let scan: u64 = 0u64
+    while scan < n {
+        let rel = match try low[scan..n].find("with") {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        let wpos = scan + rel
+        scan = wpos + 4u64
+        if wpos > 0u64 && is_ident_byte(low.byte(wpos - 1u64)) { continue }
+        if scan < n && is_ident_byte(low.byte(scan)) { continue }
+
+        let p = skip_sql_ws_and_comments(low, scan)
+        if match_sql_kw_at(low, p, "recursive") is .Some(after_rec) {
+            p = skip_sql_ws_and_comments(low, after_rec)
+        }
+
+        let cte_count: u64 = 0u64
+        while p < n && cte_count < 64u64 {
+            let .Some((cte_name, after_name)) = read_cte_ident_at(low, p) else { break }
+            if cte_name == "select" || cte_name == "from" || cte_name == "where" || cte_name == "values"
+                || cte_name == "table" || cte_name == "as" || cte_name == "recursive" || cte_name == "time"
+                || cte_name == "no" || cte_name == "local" || cte_name == "check" || cte_name == "ties"
+                || cte_name == "ordinality" {
+                break
+            }
+            p = skip_sql_ws_and_comments(low, after_name)
+            // Optional CTE column list: `name (col1, col2)`
+            if p < n && low.byte(p) == '(' {
+                let .Some(after_cols) = skip_balanced_sql_parens(low, p, 4_096u64) else { break }
+                p = skip_sql_ws_and_comments(low, after_cols)
+            }
+            let .Some(after_as) = match_sql_kw_at(low, p, "as") else { break }
+            p = skip_sql_ws_and_comments(low, after_as)
+            // Optional PostgreSQL `NOT MATERIALIZED` / `MATERIALIZED`
+            if match_sql_kw_at(low, p, "not") is .Some(after_not) {
+                let p2 = skip_sql_ws_and_comments(low, after_not)
+                let .Some(after_mat) = match_sql_kw_at(low, p2, "materialized") else { break }
+                p = skip_sql_ws_and_comments(low, after_mat)
+            } else if match_sql_kw_at(low, p, "materialized") is .Some(after_mat) {
+                p = skip_sql_ws_and_comments(low, after_mat)
+            }
+            if p >= n || low.byte(p) != '(' { break }
+
+            // Walk balanced CTE body `(...)` to skip Python `with ctx as (a, b):` and advance to `,` for next CTE
+            let next_after_body = skip_balanced_sql_parens(low, p, 32_768u64)
+            let is_python_with = match next_after_body {
+                .Some(after_close) => {
+                    let q = skip_sql_ws_and_comments(low, after_close)
+                    q < n && low.byte(q) == ':' && !(q + 1u64 < n && low.byte(q + 1u64) == ':')
+                }
+                .None => false,
+            }
+            if is_python_with { break }
+            out.insert(cte_name)
+            cte_count += 1u64
+
+            let .Some(after_close) = next_after_body else { break }
+            p = skip_sql_ws_and_comments(low, after_close)
+            if p < n && low.byte(p) == ',' {
+                p = skip_sql_ws_and_comments(low, p + 1u64)
+                continue
+            }
+            break
+        }
+    }
+    out
+}
+
 priv fn extract_repo_tables(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -2107,29 +2311,8 @@ priv fn extract_repo_tables(
         if !has_ddl && !has_dml { continue }
 
         let lines = txt.lines()
-        // Pre-scan CTE names (`WITH [RECURSIVE] <name> AS (` and `, <name> AS (`) so CTEs are NEVER reported as tables!
-        let cte_names: Set<str> = Set.new()
-        for raw_c in lines {
-            let low_c = to_lower_ascii(raw_c.trim())
-            if !low_c.contains(" as (") && !low_c.contains(" as(") { continue }
-            for pat in ["with recursive ", "with ", ", "] {
-                let p: u64 = 0u64
-                while p < low_c.len() {
-                    let rel = match try low_c[p..low_c.len()].find(pat) { .Ok(r) => r, .Err(_) => break }
-                    let st = p + rel + pat.len()
-                    while st < low_c.len() && (low_c.byte(st) == ' ' || low_c.byte(st) == '\t') { st += 1u64 }
-                    let en = st
-                    while en < low_c.len() && is_ident_byte(low_c.byte(en)) { en += 1u64 }
-                    if en > st {
-                        let after = skip_hws(low_c, en)
-                        if starts_with_ascii_at(low_c, after, "as (") || starts_with_ascii_at(low_c, after, "as(") {
-                            cte_names.insert(low_c[st..en].clone())
-                        }
-                    }
-                    p = st + 1u64
-                }
-            }
-        }
+        // Pre-scan single-line & multiline CTE names so CTEs are NEVER reported as tables!
+        let cte_names = collect_sql_cte_names(txt)
         let current_class = ""
         let in_corpus_const = false
         for idx in 0u64..lines.len() {
@@ -5159,7 +5342,7 @@ pub fn build_list_follow_ups(rep: InventoryReport, fctx: FollowUpCtx) -> Vec<str
         push_unique_followup(mut out, "bbrain list ${rep.kind}$ma$fo$rf --cursor ${shell_word(cur)}", 5u64)
     }
     if rep.kind == INV_ROUTES {
-        if !rep.missing_auth_only {
+        if !rep.missing_auth_only && rep.total > 0u64 && !rep.routes.is_empty() {
             push_unique_followup(mut out, "bbrain list routes --missing-auth$rf", 5u64)
         }
         if !rep.routes.is_empty() {

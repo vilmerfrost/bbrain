@@ -20,6 +20,8 @@ pub struct CrossTraceOptions {
     pub cursor: str = "",
     pub no_refresh: bool = false,
     pub fast_mode: bool = false,
+    pub max_text_bytes: u64 = 0u64,
+    pub fctx: FollowUpCtx = FollowUpCtx {},
 }
 
 @derive(std.Json, std.Show)
@@ -1482,6 +1484,7 @@ priv fn build_cross_stack_graph(
             || txt.contains("INSERT ") || txt.contains("insert ")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE ") || txt.contains("delete ")
+        let file_cte_names = if file_has_sql { collect_sql_cte_names(txt) } else { Set.new() }
         let file_has_queue = txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
             || txt.contains("apply_async(") || txt.contains("emit(") || txt.contains("produce(")
             || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("consume(")
@@ -1548,28 +1551,30 @@ priv fn build_cross_stack_graph(
             // SQL migration & query ops
             if file_has_sql && line_might_have_sql(trimmed) {
                 if detect_sql_effect(trimmed) is .Some((effect, tbl)) {
-                    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
                     let tbl_low = to_lower_ascii(tbl)
-                    let sql_id = match g.sql_tables.get_view_str(tbl_low) {
-                        .Some(v) => v.to_owned(),
-                        .None => "sql:$tbl_low",
-                    }
-                    if !g.nodes.contains(sql_id) {
-                        cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
-                        g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
-                    }
-                    if effect == "schema_migration" { active_sql_table = sql_id.clone() }
-                    storage_all.push(StorageEffectInfo {
-                        symbol: caller,
-                        file_path: rel.clone(),
-                        line: ln,
-                        table_or_target: tbl.clone(),
-                        effect: effect.clone(),
-                        evidence: trimmed.clone(),
-                    })
-                    if f.lang != .Sql {
-                        pending_sql_ops.push((caller_id, sql_id, effect, ln, trimmed.clone(), in_loop))
+                    if !file_cte_names.contains(tbl_low) {
+                        let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                        let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                        let sql_id = match g.sql_tables.get_view_str(tbl_low) {
+                            .Some(v) => v.to_owned(),
+                            .None => "sql:$tbl_low",
+                        }
+                        if !g.nodes.contains(sql_id) {
+                            cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
+                            g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
+                        }
+                        if effect == "schema_migration" { active_sql_table = sql_id.clone() }
+                        storage_all.push(StorageEffectInfo {
+                            symbol: caller,
+                            file_path: rel.clone(),
+                            line: ln,
+                            table_or_target: tbl.clone(),
+                            effect: effect.clone(),
+                            evidence: trimmed.clone(),
+                        })
+                        if f.lang != .Sql {
+                            pending_sql_ops.push((caller_id, sql_id, effect, ln, trimmed.clone(), in_loop))
+                        }
                     }
                 }
             } else if f.lang == .Sql && !active_sql_table.is_empty() {
@@ -1863,7 +1868,7 @@ priv fn find_cross_trace_seeds(
 priv const TRACE_DEFAULT_MAX_HOPS: u64 = 60u64
 priv const TRACE_MAX_HOPS_PER_DIR: u64 = 600u64
 priv const TRACE_MAX_VISITED_NODES: u64 = 400u64
-priv const TRACE_MAX_TEXT_BYTES: u64 = 24_576u64
+pub const TRACE_MAX_TEXT_BYTES: u64 = 24_576u64
 priv const IMPACT_MAX_HOPS_PER_DIR: u64 = 4_000u64
 priv const IMPACT_MAX_VISITED_NODES: u64 = 1_500u64
 
@@ -2196,7 +2201,22 @@ pub fn run_cross_trace_with_view(
         follow_ups: [],
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
-    report.follow_ups = build_trace_follow_ups(report)
+    report.follow_ups = build_trace_follow_ups_ctx(report, opts.fctx)
+    if opts.max_text_bytes > 0u64 {
+        fit_trace_report_to_text_budget(
+            mut report,
+            all_combined,
+            start_h,
+            page_max_hops,
+            up_trunc || down_trunc,
+            loaded.truncated,
+            scope,
+            tree_fp,
+            short_symbol_name(target),
+            opts.fctx,
+            opts.max_text_bytes,
+        )
+    }
     report
 }
 
@@ -2603,7 +2623,18 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     run_changed_impact_with_view(opts, loaded, t0)?
 }
 
-pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
+priv fn format_trace_hop_line(h: TraceHop) -> str {
+    let extra = if h.in_loop {
+        " [LOOP: ${h.loop_cardinality_hint}]"
+    } else if h.direction != "up" && !h.storage_effect.is_empty() {
+        " [sql:${h.storage_effect}]"
+    } else {
+        ""
+    }
+    "  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra"
+}
+
+priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: bool) -> (str, str) {
     let layers = if rep.layers_touched.is_empty() { "(none)" } else { std.text.join(rep.layers_touched, " -> ") }
     let idx_trunc = rep.index_truncated || (!rep.fresh && rep.truncated)
     let fresh_tag = if rep.stale {
@@ -2615,7 +2646,7 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
     } else {
         ", fresh"
     }
-    let trunc_tag = if rep.truncated { ", truncated=${rep.hops.len()}/${rep.total_hops}" } else { "" }
+    let trunc_tag = if rep.truncated || force_trunc_notice { ", truncated=${rep.hops.len()}/${rep.total_hops}" } else { "" }
     let lines: Vec<str> = [
         "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, hops=${rep.total_hops}$trunc_tag, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
     ]
@@ -2631,15 +2662,13 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
     if !rep.upstream_hops.is_empty() {
         lines.push("UPSTREAM (${rep.upstream_hops.len()})")
         for h in rep.upstream_hops {
-            let extra = if h.in_loop { " [LOOP: ${h.loop_cardinality_hint}]" } else { "" }
-            lines.push("  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra")
+            lines.push(format_trace_hop_line(h))
         }
     }
     if !rep.downstream_hops.is_empty() {
         lines.push("DOWNSTREAM (${rep.downstream_hops.len()})")
         for h in rep.downstream_hops {
-            let extra = if h.in_loop { " [LOOP: ${h.loop_cardinality_hint}]" } else if !h.storage_effect.is_empty() { " [sql:${h.storage_effect}]" } else { "" }
-            lines.push("  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra")
+            lines.push(format_trace_hop_line(h))
         }
     }
     if !rep.loop_hazards.is_empty() {
@@ -2664,19 +2693,133 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
         }
     }
     let body = std.text.join(lines, "\n")
-    let byte_capped = false
-    if body.len() > TRACE_MAX_TEXT_BYTES {
-        body = truncate_utf8(body, TRACE_MAX_TEXT_BYTES)
-        byte_capped = true
-    }
+    let footer = ""
     if rep.next_cursor is .Some(cur) {
-        body.push("\nNEXT_CURSOR $cur")
+        footer.push("\nNEXT_CURSOR $cur")
     }
-    if rep.truncated || byte_capped {
-        body.push("\n(truncated: showing ${rep.hops.len()} of ${rep.total_hops} total hops; pass --max-hops N or --cursor TOKEN to drill down)")
+    if rep.truncated || force_trunc_notice {
+        footer.push("\n(truncated: showing ${rep.hops.len()} of ${rep.total_hops} total hops; pass --max-hops N or --cursor TOKEN to drill down)")
     }
     let follow = format_follow_ups_block(rep.follow_ups)
-    "$body$follow\n"
+    footer.push(follow)
+    footer.push("\n")
+    (body, footer)
+}
+
+priv fn apply_trace_page_slice(
+    mut rep: CrossTraceReport,
+    all_combined: Vec<TraceHop>,
+    start_h: u64,
+    count: u64,
+    page_max_hops: u64,
+    walk_trunc: bool,
+    index_trunc: bool,
+    scope: str,
+    tree_fp: str,
+    cursor_hint: str,
+    fctx: FollowUpCtx,
+) {
+    let end_h = std.num.min(start_h + count, all_combined.len())
+    let combined = all_combined.slice(start_h, end_h)
+    let up_hops: Vec<TraceHop> = []
+    let down_hops: Vec<TraceHop> = []
+    for h in combined {
+        if h.direction == "up" { up_hops.push(h.clone()) } else { down_hops.push(h.clone()) }
+    }
+    rep.upstream_hops = move up_hops
+    rep.downstream_hops = move down_hops
+    rep.returned_hops = combined.len()
+    rep.hops = move combined
+    rep.truncated = end_h < all_combined.len() || walk_trunc || index_trunc
+    rep.next_cursor = if end_h < all_combined.len() {
+        let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end_h, page_max_hops, cursor_hint)
+        .Some(bsafe.handle.encode_cursor(tok))
+    } else {
+        .None
+    }
+    rep.follow_ups = build_trace_follow_ups_ctx(rep, fctx)
+}
+
+priv fn trace_text_len(rep: CrossTraceReport) -> u64 {
+    let (b, f) = build_trace_body_and_footer(rep, false)
+    b.len() + f.len()
+}
+
+/// Strictly fits `rep` within `max_text_bytes` (including header, seeds, hops, auxiliary sections,
+/// `NEXT_CURSOR`, truncation notice, and `Explore deeper:` follow-ups) while computing `next_cursor`
+/// from the EXACT number of hops rendered on this page so pagination never drops or duplicates a hop.
+priv fn fit_trace_report_to_text_budget(
+    mut rep: CrossTraceReport,
+    all_combined: Vec<TraceHop>,
+    start_h: u64,
+    page_max_hops: u64,
+    walk_trunc: bool,
+    index_trunc: bool,
+    scope: str,
+    tree_fp: str,
+    cursor_hint: str,
+    fctx: FollowUpCtx,
+    max_text_bytes: u64,
+) {
+    if trace_text_len(rep) <= max_text_bytes { return }
+    let max_count = rep.hops.len()
+    if max_count == 0u64 { return }
+
+    // If non-hop auxiliary sections alone starve even 1 hop, shed auxiliary summary rows first (never hops!)
+    apply_trace_page_slice(mut rep, all_combined, start_h, 1u64, page_max_hops, walk_trunc, index_trunc, scope, tree_fp, cursor_hint, fctx)
+    while trace_text_len(rep) > max_text_bytes
+        && (!rep.reaching_tests.is_empty() || !rep.storage_effects.is_empty() || !rep.loop_hazards.is_empty()) {
+        if !rep.reaching_tests.is_empty() {
+            rep.reaching_tests = rep.reaching_tests.slice(0u64, rep.reaching_tests.len() - 1u64)
+        } else if !rep.storage_effects.is_empty() {
+            rep.storage_effects = rep.storage_effects.slice(0u64, rep.storage_effects.len() - 1u64)
+        } else if !rep.loop_hazards.is_empty() {
+            rep.loop_hazards = rep.loop_hazards.slice(0u64, rep.loop_hazards.len() - 1u64)
+        }
+    }
+    if trace_text_len(rep) > max_text_bytes {
+        // Keep 1 hop so cursor always advances cleanly; `format_cross_trace_text` enforces the hard byte cap.
+        return
+    }
+
+    // Binary search for the largest hop count `k` in `1..(max_count - 1)` whose exact formatted text fits `<= max_text_bytes`.
+    let lo: u64 = 1u64
+    let hi: u64 = if max_count > 1u64 { max_count - 1u64 } else { 1u64 }
+    let best: u64 = 1u64
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2u64
+        apply_trace_page_slice(mut rep, all_combined, start_h, mid, page_max_hops, walk_trunc, index_trunc, scope, tree_fp, cursor_hint, fctx)
+        if trace_text_len(rep) <= max_text_bytes {
+            best = mid
+            if mid == hi { break }
+            lo = mid + 1u64
+        } else {
+            if mid <= lo { break }
+            hi = mid - 1u64
+        }
+    }
+    apply_trace_page_slice(mut rep, all_combined, start_h, best, page_max_hops, walk_trunc, index_trunc, scope, tree_fp, cursor_hint, fctx)
+    while best > 1u64 && trace_text_len(rep) > max_text_bytes {
+        best -= 1u64
+        apply_trace_page_slice(mut rep, all_combined, start_h, best, page_max_hops, walk_trunc, index_trunc, scope, tree_fp, cursor_hint, fctx)
+    }
+}
+
+pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
+    let (body, footer) = build_trace_body_and_footer(rep, false)
+    if body.len() + footer.len() <= TRACE_MAX_TEXT_BYTES {
+        return "$body$footer"
+    }
+    let (body2, footer2) = build_trace_body_and_footer(rep, true)
+    if footer2.len() >= TRACE_MAX_TEXT_BYTES {
+        return "${truncate_utf8("$body2$footer2", TRACE_MAX_TEXT_BYTES - 1u64)}\n"
+    }
+    let avail = TRACE_MAX_TEXT_BYTES - footer2.len()
+    let clipped = truncate_utf8(body2, avail)
+    if (try clipped.rfind("\n")) is .Ok(nl) && nl > 0u64 {
+        clipped = clipped[0u64..nl].clone()
+    }
+    "$clipped$footer2"
 }
 
 pub fn format_impact_text(rep: ImpactReport) -> str {
