@@ -398,6 +398,9 @@ struct PyStrFrame {
     triple: bool,
     is_f: bool,
     brace_depth: u64,
+    paren_depth: u64,
+    bracket_depth: u64,
+    in_format_spec: bool,
 }
 
 priv fn is_py_str_prefix_byte(b: u8) -> bool {
@@ -434,43 +437,63 @@ priv fn advance_py_str_stack(line: str, lim: u64, mut stack: Vec<PyStrFrame>) ->
     let stop = std.num.min(lim, line.len())
     while i < stop {
         let b = line.byte(i)
-        if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
+        if !stack.is_empty() {
             let top_idx = stack.len() - 1u64
             let top = stack[top_idx]
-            if b == '\\' {
-                i += 2u64
-                continue
-            }
-            if b == top.quote {
-                if top.triple {
-                    if i + 2u64 < line.len() && line.byte(i + 1u64) == top.quote && line.byte(i + 2u64) == top.quote {
-                        stack.truncate(top_idx)
-                        i += 3u64
-                        continue
-                    }
-                } else {
-                    stack.truncate(top_idx)
-                    i += 1u64
-                    continue
-                }
-            }
-            if top.is_f {
-                if b == '{' {
-                    if i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
-                        i += 2u64
-                        continue
-                    }
-                    stack[top_idx].brace_depth = 1u64
-                    i += 1u64
-                    continue
-                }
-                if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+            if top.brace_depth == 0u64 {
+                if b == '\\' {
                     i += 2u64
                     continue
                 }
+                if b == top.quote {
+                    if top.triple {
+                        if i + 2u64 < line.len() && line.byte(i + 1u64) == top.quote && line.byte(i + 2u64) == top.quote {
+                            stack.truncate(top_idx)
+                            i += 3u64
+                            continue
+                        }
+                    } else {
+                        stack.truncate(top_idx)
+                        i += 1u64
+                        continue
+                    }
+                }
+                if top.is_f {
+                    if b == '{' {
+                        if i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
+                            i += 2u64
+                            continue
+                        }
+                        stack[top_idx].brace_depth = 1u64
+                        stack[top_idx].paren_depth = 0u64
+                        stack[top_idx].bracket_depth = 0u64
+                        stack[top_idx].in_format_spec = false
+                        i += 1u64
+                        continue
+                    }
+                    if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+                        i += 2u64
+                        continue
+                    }
+                }
+                i += 1u64
+                continue
             }
-            i += 1u64
-            continue
+            // Inside an f-string `:format_spec` (e.g. `{n:#x}`, `{n:#010b}`, `{n:'^10}`, `{n:{width_fn()}x}`):
+            // `#`, `'`, `"` are format-spec characters, NOT comments or string delimiters;
+            // `{` opens a nested replacement expression and `}` closes the outer `{...}`.
+            if top.brace_depth == 1u64 && top.in_format_spec {
+                if b == '}' {
+                    stack[top_idx].brace_depth = 0u64
+                    stack[top_idx].paren_depth = 0u64
+                    stack[top_idx].bracket_depth = 0u64
+                    stack[top_idx].in_format_spec = false
+                } else if b == '{' {
+                    stack[top_idx].brace_depth = 2u64
+                }
+                i += 1u64
+                continue
+            }
         }
 
         if b == '#' {
@@ -479,16 +502,40 @@ priv fn advance_py_str_stack(line: str, lim: u64, mut stack: Vec<PyStrFrame>) ->
         if b == '\'' || b == '"' {
             let is_f = is_py_fstring_prefix_before(line, i)
             let triple = i + 2u64 < line.len() && line.byte(i + 1u64) == b && line.byte(i + 2u64) == b
-            stack.push(PyStrFrame { quote: b, triple, is_f, brace_depth: 0u64 })
+            stack.push(PyStrFrame {
+                quote: b,
+                triple,
+                is_f,
+                brace_depth: 0u64,
+                paren_depth: 0u64,
+                bracket_depth: 0u64,
+                in_format_spec: false,
+            })
             i += if triple { 3u64 } else { 1u64 }
             continue
         }
         if !stack.is_empty() {
             let top_idx = stack.len() - 1u64
-            if b == '{' {
+            if b == '(' {
+                stack[top_idx].paren_depth += 1u64
+            } else if b == ')' && stack[top_idx].paren_depth > 0u64 {
+                stack[top_idx].paren_depth -= 1u64
+            } else if b == '[' {
+                stack[top_idx].bracket_depth += 1u64
+            } else if b == ']' && stack[top_idx].bracket_depth > 0u64 {
+                stack[top_idx].bracket_depth -= 1u64
+            } else if b == '{' {
                 stack[top_idx].brace_depth += 1u64
             } else if b == '}' && stack[top_idx].brace_depth > 0u64 {
                 stack[top_idx].brace_depth -= 1u64
+                if stack[top_idx].brace_depth == 0u64 {
+                    stack[top_idx].paren_depth = 0u64
+                    stack[top_idx].bracket_depth = 0u64
+                    stack[top_idx].in_format_spec = false
+                }
+            } else if b == ':' && stack[top_idx].brace_depth == 1u64
+                && stack[top_idx].paren_depth == 0u64 && stack[top_idx].bracket_depth == 0u64 {
+                stack[top_idx].in_format_spec = true
             }
         }
         i += 1u64
@@ -498,7 +545,7 @@ priv fn advance_py_str_stack(line: str, lim: u64, mut stack: Vec<PyStrFrame>) ->
 
 /// Classify whether `pos` in a Python line is executable code (including single- and multi-line
 /// `{ ... }` inside `f"..."` / `f'...'` / `f"""..."""` / `f'''...'''` / `rf"""..."""` / `fr"""..."""`),
-/// a passive string/docstring literal, or a comment.
+/// a passive string/docstring/format-spec literal, or a comment.
 priv fn python_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> TokenPosContext {
     let stack: Vec<PyStrFrame> = []
     if line_idx < lines.len() {
@@ -517,8 +564,11 @@ priv fn python_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -
     if advance_py_str_stack(line, pos, mut stack) {
         return .Comment
     }
-    if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
-        return .PassiveString
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1u64]
+        if top.brace_depth == 0u64 || (top.brace_depth == 1u64 && top.in_format_spec) {
+            return .PassiveString
+        }
     }
     .Code
 }
@@ -571,15 +621,10 @@ priv fn is_vue_directive_attr_before(line: str, quote_pos: u64) -> bool {
     if i > 0u64 && line.byte(i - 1u64) != ' ' && line.byte(i - 1u64) != '\t' { return false }
     let attr = to_lower_ascii(line[i..end].clone())
     if attr.len() >= 2u64 && (attr.byte(0u64) == '@' || attr.byte(0u64) == ':') { return true }
-    if attr == "v-on" || attr.starts_with("v-on:") || attr == "v-bind" || attr.starts_with("v-bind:") { return true }
-    if attr == "v-if" || attr == "v-else-if" || attr == "v-show" || attr == "v-for"
-        || attr == "v-text" || attr == "v-html" || attr == "v-memo" { return true }
-    if attr == "v-model" || attr.starts_with("v-model:") || attr.starts_with("v-model.") { return true }
-    if attr == "v-slot" || attr.starts_with("v-slot:") { return true }
+    if attr.len() >= 3u64 && attr.starts_with("v-") { return true }
     false
 }
 
-@derive(Copy)
 struct VueScanState {
     in_script: bool,
     in_style: bool,
@@ -589,11 +634,41 @@ struct VueScanState {
     in_block_comment: bool,
     in_tag: bool,
     in_mustache: bool,
+    mustache_brace_depth: u64,
     in_attr_expr: bool,
     in_static_attr: bool,
     attr_quote: u8,
     in_sq: bool,
     in_dq: bool,
+    tpl_braces: Vec<u64>,
+}
+
+priv fn vue_in_tpl_text(st: VueScanState) -> bool {
+    !st.tpl_braces.is_empty() && st.tpl_braces[st.tpl_braces.len() - 1u64] == 0u64
+}
+
+priv fn step_vue_js_string_or_tpl(line: str, i: u64, mut st: VueScanState) -> Option<u64> {
+    let b = line.byte(i)
+    if st.in_sq || st.in_dq {
+        if b == '\\' { return .Some(i + 2u64) }
+        if st.in_sq && b == '\'' { st.in_sq = false }
+        else if st.in_dq && b == '"' { st.in_dq = false }
+        return .Some(i + 1u64)
+    }
+    if vue_in_tpl_text(st) {
+        let top_idx = st.tpl_braces.len() - 1u64
+        if b == '\\' { return .Some(i + 2u64) }
+        if b == '`' {
+            st.tpl_braces.truncate(top_idx)
+            return .Some(i + 1u64)
+        }
+        if b == '$' && i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
+            st.tpl_braces[top_idx] = 1u64
+            return .Some(i + 2u64)
+        }
+        return .Some(i + 1u64)
+    }
+    .None
 }
 
 priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
@@ -612,9 +687,10 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
             continue
         }
         if st.in_script {
-            if !st.in_sq && !st.in_dq && !st.in_block_comment && match_vue_tag_ci(line, i, "</script", false) {
+            if !st.in_sq && !st.in_dq && !st.in_block_comment && !vue_in_tpl_text(st) && match_vue_tag_ci(line, i, "</script", false) {
                 let gt = find_tag_close_gt(line, i + 8u64)
                 st.in_script = false
+                st.tpl_braces.truncate(0u64)
                 i = if gt < line.len() { gt + 1u64 } else { line.len() }
                 continue
             }
@@ -627,11 +703,8 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
                 i += 1u64
                 continue
             }
-            if st.in_sq || st.in_dq {
-                if b == '\\' { i += 2u64; continue }
-                if st.in_sq && b == '\'' { st.in_sq = false }
-                else if st.in_dq && b == '"' { st.in_dq = false }
-                i += 1u64
+            if step_vue_js_string_or_tpl(line, i, mut st) is .Some(next_i) {
+                i = next_i
                 continue
             }
             if b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' {
@@ -642,8 +715,14 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
                 i += 2u64
                 continue
             }
-            if b == '\'' { st.in_sq = true; i += 1u64; continue }
-            if b == '"' { st.in_dq = true; i += 1u64; continue }
+            if b == '\'' { st.in_sq = true }
+            else if b == '"' { st.in_dq = true }
+            else if b == '`' { st.tpl_braces.push(0u64) }
+            else if !st.tpl_braces.is_empty() {
+                let top_idx = st.tpl_braces.len() - 1u64
+                if b == '{' { st.tpl_braces[top_idx] += 1u64 }
+                else if b == '}' && st.tpl_braces[top_idx] > 0u64 { st.tpl_braces[top_idx] -= 1u64 }
+            }
             i += 1u64
             continue
         }
@@ -658,21 +737,25 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
             continue
         }
         if st.in_attr_expr {
-            if !st.in_sq && !st.in_dq {
-                if b == st.attr_quote {
-                    st.in_attr_expr = false
-                    st.attr_quote = 0u8
-                } else if b == '\'' {
-                    st.in_sq = true
-                } else if b == '"' {
-                    st.in_dq = true
-                }
-                i += 1u64
+            if step_vue_js_string_or_tpl(line, i, mut st) is .Some(next_i) {
+                i = next_i
                 continue
             }
-            if b == '\\' { i += 2u64; continue }
-            if st.in_sq && b == '\'' { st.in_sq = false }
-            else if st.in_dq && b == '"' { st.in_dq = false }
+            if b == st.attr_quote {
+                st.in_attr_expr = false
+                st.attr_quote = 0u8
+                st.tpl_braces.truncate(0u64)
+            } else if b == '\'' {
+                st.in_sq = true
+            } else if b == '"' {
+                st.in_dq = true
+            } else if b == '`' {
+                st.tpl_braces.push(0u64)
+            } else if !st.tpl_braces.is_empty() {
+                let top_idx = st.tpl_braces.len() - 1u64
+                if b == '{' { st.tpl_braces[top_idx] += 1u64 }
+                else if b == '}' && st.tpl_braces[top_idx] > 0u64 { st.tpl_braces[top_idx] -= 1u64 }
+            }
             i += 1u64
             continue
         }
@@ -685,20 +768,26 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
             continue
         }
         if st.in_mustache {
-            if !st.in_sq && !st.in_dq {
-                if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+            if step_vue_js_string_or_tpl(line, i, mut st) is .Some(next_i) {
+                i = next_i
+                continue
+            }
+            if st.tpl_braces.is_empty() {
+                if b == '}' && st.mustache_brace_depth == 0u64 && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
                     st.in_mustache = false
                     i += 2u64
                     continue
                 }
-                if b == '\'' { st.in_sq = true }
-                else if b == '"' { st.in_dq = true }
-                i += 1u64
-                continue
+                if b == '{' { st.mustache_brace_depth += 1u64 }
+                else if b == '}' && st.mustache_brace_depth > 0u64 { st.mustache_brace_depth -= 1u64 }
+            } else {
+                let top_idx = st.tpl_braces.len() - 1u64
+                if b == '{' { st.tpl_braces[top_idx] += 1u64 }
+                else if b == '}' && st.tpl_braces[top_idx] > 0u64 { st.tpl_braces[top_idx] -= 1u64 }
             }
-            if b == '\\' { i += 2u64; continue }
-            if st.in_sq && b == '\'' { st.in_sq = false }
-            else if st.in_dq && b == '"' { st.in_dq = false }
+            if b == '\'' { st.in_sq = true }
+            else if b == '"' { st.in_dq = true }
+            else if b == '`' { st.tpl_braces.push(0u64) }
             i += 1u64
             continue
         }
@@ -765,6 +854,7 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
         }
         if b == '{' && i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
             st.in_mustache = true
+            st.mustache_brace_depth = 0u64
             i += 2u64
             continue
         }
@@ -779,8 +869,9 @@ priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
 }
 
 /// Classify whether `pos` in a `.vue` line sits inside a Vue template expression
-/// (`@event="..."`, `v-on:...="..."`, `:prop="..."`, `v-bind:...="..."`, `v-if="..."`,
-/// `v-for="..."`, `{{ ... }}`), plain template text, a passive string/attribute, a comment, or `<script>` code.
+/// (`@event="..."`, `v-on:...="..."`, `:prop="..."`, `v-bind:...="..."`, `v-*="..."`,
+/// `{{ ... }}`, including backtick `` `...${...}` `` template literals), plain template text,
+/// a passive string/attribute, a comment, or `<script>` code.
 priv fn vue_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> TokenPosContext {
     let st = VueScanState {
         in_script: false,
@@ -791,11 +882,13 @@ priv fn vue_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> T
         in_block_comment: false,
         in_tag: false,
         in_mustache: false,
+        mustache_brace_depth: 0u64,
         in_attr_expr: false,
         in_static_attr: false,
         attr_quote: 0u8,
         in_sq: false,
         in_dq: false,
+        tpl_braces: [],
     }
     if line_idx < lines.len() {
         for k in 0u64..line_idx {
@@ -809,11 +902,12 @@ priv fn vue_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> T
         return .Comment
     }
     if st.in_style || st.in_html_comment || st.in_block_comment { return .Comment }
+    let in_tpl = vue_in_tpl_text(st)
     if st.in_script {
-        if st.in_sq || st.in_dq { return .PassiveString }
+        if st.in_sq || st.in_dq || in_tpl { return .PassiveString }
         return .Code
     }
-    if st.in_static_attr || st.in_sq || st.in_dq { return .PassiveString }
+    if st.in_static_attr || st.in_sq || st.in_dq || in_tpl { return .PassiveString }
     if st.in_attr_expr || st.in_mustache { return .TemplateExpr }
     .TemplateText
 }
