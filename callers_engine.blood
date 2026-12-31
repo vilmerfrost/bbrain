@@ -387,6 +387,7 @@ priv fn is_in_quotes(line: str, pos: u64) -> bool {
 enum TokenPosContext {
     Code,
     TemplateExpr,
+    TemplateText,
     PassiveString,
     Comment,
 }
@@ -418,13 +419,20 @@ priv fn is_py_fstring_prefix_before(line: str, quote_pos: u64) -> bool {
     start == 0u64 || !is_ident_byte(line.byte(start - 1u64))
 }
 
-/// Classify whether `pos` in a Python line is executable code (including `{ ... }` inside
-/// `f"..."` / `f'...'` / `rf"..."` / `fr"..."` f-strings), a passive string literal, or a comment.
-priv fn python_token_context(line: str, pos: u64) -> TokenPosContext {
-    let stack: Vec<PyStrFrame> = []
+priv fn line_ends_with_continuation_backslash(line: str) -> bool {
+    let i = line.len()
+    let count: u64 = 0u64
+    while i > 0u64 && line.byte(i - 1u64) == '\\' {
+        count += 1u64
+        i -= 1u64
+    }
+    (count % 2u64) == 1u64
+}
+
+priv fn advance_py_str_stack(line: str, lim: u64, mut stack: Vec<PyStrFrame>) -> bool {
     let i: u64 = 0u64
-    let lim = std.num.min(pos, line.len())
-    while i < lim {
+    let stop = std.num.min(lim, line.len())
+    while i < stop {
         let b = line.byte(i)
         if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
             let top_idx = stack.len() - 1u64
@@ -436,12 +444,12 @@ priv fn python_token_context(line: str, pos: u64) -> TokenPosContext {
             if b == top.quote {
                 if top.triple {
                     if i + 2u64 < line.len() && line.byte(i + 1u64) == top.quote && line.byte(i + 2u64) == top.quote {
-                        stack = stack.slice(0u64, top_idx)
+                        stack.truncate(top_idx)
                         i += 3u64
                         continue
                     }
                 } else {
-                    stack = stack.slice(0u64, top_idx)
+                    stack.truncate(top_idx)
                     i += 1u64
                     continue
                 }
@@ -465,8 +473,8 @@ priv fn python_token_context(line: str, pos: u64) -> TokenPosContext {
             continue
         }
 
-        if stack.is_empty() && b == '#' {
-            return .Comment
+        if b == '#' {
+            return true
         }
         if b == '\'' || b == '"' {
             let is_f = is_py_fstring_prefix_before(line, i)
@@ -485,10 +493,66 @@ priv fn python_token_context(line: str, pos: u64) -> TokenPosContext {
         }
         i += 1u64
     }
+    false
+}
+
+/// Classify whether `pos` in a Python line is executable code (including single- and multi-line
+/// `{ ... }` inside `f"..."` / `f'...'` / `f"""..."""` / `f'''...'''` / `rf"""..."""` / `fr"""..."""`),
+/// a passive string/docstring literal, or a comment.
+priv fn python_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> TokenPosContext {
+    let stack: Vec<PyStrFrame> = []
+    if line_idx < lines.len() {
+        for k in 0u64..line_idx {
+            let prev = lines[k]
+            let _ = advance_py_str_stack(prev, prev.len(), mut stack)
+            if !line_ends_with_continuation_backslash(prev) {
+                while !stack.is_empty() {
+                    let top_idx = stack.len() - 1u64
+                    if stack[top_idx].triple || stack[top_idx].brace_depth > 0u64 { break }
+                    stack.truncate(top_idx)
+                }
+            }
+        }
+    }
+    if advance_py_str_stack(line, pos, mut stack) {
+        return .Comment
+    }
     if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
         return .PassiveString
     }
     .Code
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn match_vue_tag_ci(line: str, pos: u64, tag_lower: str, allow_slash: bool) -> bool {
+    let n = tag_lower.len()
+    if pos + n > line.len() { return false }
+    for k in 0u64..n {
+        if ascii_lower_byte(line.byte(pos + k)) != tag_lower.byte(k) { return false }
+    }
+    if pos + n == line.len() { return true }
+    let next = line.byte(pos + n)
+    next == ' ' || next == '\t' || next == '>' || (allow_slash && next == '/')
+}
+
+priv fn find_tag_close_gt(line: str, from: u64) -> u64 {
+    let i = from
+    let q: u8 = 0u8
+    while i < line.len() {
+        let b = line.byte(i)
+        if q != 0u8 {
+            if b == q { q = 0u8 }
+        } else if b == '"' || b == '\'' {
+            q = b
+        } else if b == '>' {
+            return i
+        }
+        i += 1u64
+    }
+    line.len()
 }
 
 priv fn is_vue_attr_name_byte(b: u8) -> bool {
@@ -515,91 +579,243 @@ priv fn is_vue_directive_attr_before(line: str, quote_pos: u64) -> bool {
     false
 }
 
-/// Classify whether `pos` in a `.vue` line sits inside a Vue template expression
-/// (`@event="..."`, `v-on:...="..."`, `:prop="..."`, `v-bind:...="..."`, `v-if="..."`,
-/// `v-for="..."`, `{{ ... }}`), a passive string/attribute, a comment, or `<script>` code.
-priv fn vue_token_context(line: str, pos: u64) -> TokenPosContext {
-    let in_html_comment = false
-    let in_attr_expr = false
-    let attr_quote: u8 = 0u8
-    let in_sq = false
-    let in_dq = false
-    let in_mustache = false
+@derive(Copy)
+struct VueScanState {
+    in_script: bool,
+    in_style: bool,
+    pending_script: bool,
+    pending_style: bool,
+    in_html_comment: bool,
+    in_block_comment: bool,
+    in_tag: bool,
+    in_mustache: bool,
+    in_attr_expr: bool,
+    in_static_attr: bool,
+    attr_quote: u8,
+    in_sq: bool,
+    in_dq: bool,
+}
+
+priv fn advance_vue_state(line: str, lim: u64, mut st: VueScanState) -> bool {
     let i: u64 = 0u64
-    let lim = std.num.min(pos, line.len())
-    while i < lim {
+    let stop = std.num.min(lim, line.len())
+    while i < stop {
         let b = line.byte(i)
-        if in_html_comment {
+        if st.in_style {
+            if match_vue_tag_ci(line, i, "</style", false) {
+                let gt = find_tag_close_gt(line, i + 7u64)
+                st.in_style = false
+                i = if gt < line.len() { gt + 1u64 } else { line.len() }
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if st.in_script {
+            if !st.in_sq && !st.in_dq && !st.in_block_comment && match_vue_tag_ci(line, i, "</script", false) {
+                let gt = find_tag_close_gt(line, i + 8u64)
+                st.in_script = false
+                i = if gt < line.len() { gt + 1u64 } else { line.len() }
+                continue
+            }
+            if st.in_block_comment {
+                if b == '*' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' {
+                    st.in_block_comment = false
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if st.in_sq || st.in_dq {
+                if b == '\\' { i += 2u64; continue }
+                if st.in_sq && b == '\'' { st.in_sq = false }
+                else if st.in_dq && b == '"' { st.in_dq = false }
+                i += 1u64
+                continue
+            }
+            if b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' {
+                return true
+            }
+            if b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '*' {
+                st.in_block_comment = true
+                i += 2u64
+                continue
+            }
+            if b == '\'' { st.in_sq = true; i += 1u64; continue }
+            if b == '"' { st.in_dq = true; i += 1u64; continue }
+            i += 1u64
+            continue
+        }
+
+        if st.in_html_comment {
             if i + 2u64 < line.len() && b == '-' && line.byte(i + 1u64) == '-' && line.byte(i + 2u64) == '>' {
-                in_html_comment = false
+                st.in_html_comment = false
                 i += 3u64
                 continue
             }
             i += 1u64
             continue
         }
-        if in_attr_expr {
-            if !in_sq && !in_dq {
-                if b == attr_quote {
-                    in_attr_expr = false
-                    attr_quote = 0u8
+        if st.in_attr_expr {
+            if !st.in_sq && !st.in_dq {
+                if b == st.attr_quote {
+                    st.in_attr_expr = false
+                    st.attr_quote = 0u8
                 } else if b == '\'' {
-                    in_sq = true
+                    st.in_sq = true
                 } else if b == '"' {
-                    in_dq = true
+                    st.in_dq = true
                 }
                 i += 1u64
                 continue
             }
             if b == '\\' { i += 2u64; continue }
-            if in_sq && b == '\'' { in_sq = false }
-            else if in_dq && b == '"' { in_dq = false }
+            if st.in_sq && b == '\'' { st.in_sq = false }
+            else if st.in_dq && b == '"' { st.in_dq = false }
             i += 1u64
             continue
         }
-        if in_sq || in_dq {
+        if st.in_static_attr {
+            if b == st.attr_quote {
+                st.in_static_attr = false
+                st.attr_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if st.in_mustache {
+            if !st.in_sq && !st.in_dq {
+                if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+                    st.in_mustache = false
+                    i += 2u64
+                    continue
+                }
+                if b == '\'' { st.in_sq = true }
+                else if b == '"' { st.in_dq = true }
+                i += 1u64
+                continue
+            }
             if b == '\\' { i += 2u64; continue }
-            if in_sq && b == '\'' { in_sq = false }
-            else if in_dq && b == '"' { in_dq = false }
+            if st.in_sq && b == '\'' { st.in_sq = false }
+            else if st.in_dq && b == '"' { st.in_dq = false }
             i += 1u64
             continue
         }
+        if st.in_tag {
+            if b == '>' {
+                let self_close = i > 0u64 && line.byte(i - 1u64) == '/'
+                st.in_tag = false
+                if st.pending_script {
+                    st.pending_script = false
+                    if !self_close { st.in_script = true }
+                } else if st.pending_style {
+                    st.pending_style = false
+                    if !self_close { st.in_style = true }
+                }
+                i += 1u64
+                continue
+            }
+            if b == '"' || b == '\'' {
+                if !st.pending_script && !st.pending_style && is_vue_directive_attr_before(line, i) {
+                    st.in_attr_expr = true
+                    st.attr_quote = b
+                } else {
+                    st.in_static_attr = true
+                    st.attr_quote = b
+                }
+                i += 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        // Plain HTML/Vue template text: `'`, `"`, and `//` are ordinary prose characters!
         if i + 3u64 < line.len() && b == '<' && line.byte(i + 1u64) == '!' && line.byte(i + 2u64) == '-' && line.byte(i + 3u64) == '-' {
-            in_html_comment = true
+            st.in_html_comment = true
             i += 4u64
             continue
         }
-        if !in_mustache && b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' {
-            return .Comment
-        }
-        if !in_mustache && b == '{' && i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
-            in_mustache = true
-            i += 2u64
-            continue
-        }
-        if in_mustache && b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
-            in_mustache = false
-            i += 2u64
-            continue
-        }
-        if b == '"' || b == '\'' {
-            if !in_mustache && is_vue_directive_attr_before(line, i) {
-                in_attr_expr = true
-                attr_quote = b
-            } else if b == '\'' {
-                in_sq = true
-            } else {
-                in_dq = true
+        if match_vue_tag_ci(line, i, "<script", true) {
+            let gt = find_tag_close_gt(line, i + 7u64)
+            if gt < line.len() && gt < stop {
+                let self_close = gt > 0u64 && line.byte(gt - 1u64) == '/'
+                if !self_close { st.in_script = true }
+                i = gt + 1u64
+                continue
             }
+            st.in_tag = true
+            st.pending_script = true
+            i += 7u64
+            continue
+        }
+        if match_vue_tag_ci(line, i, "<style", true) {
+            let gt = find_tag_close_gt(line, i + 6u64)
+            if gt < line.len() && gt < stop {
+                let self_close = gt > 0u64 && line.byte(gt - 1u64) == '/'
+                if !self_close { st.in_style = true }
+                i = gt + 1u64
+                continue
+            }
+            st.in_tag = true
+            st.pending_style = true
+            i += 6u64
+            continue
+        }
+        if b == '{' && i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
+            st.in_mustache = true
+            i += 2u64
+            continue
+        }
+        if b == '<' && i + 1u64 < line.len() && (is_ascii_alpha(line.byte(i + 1u64)) || line.byte(i + 1u64) == '/') {
+            st.in_tag = true
             i += 1u64
             continue
         }
         i += 1u64
     }
-    if in_html_comment { return .Comment }
-    if in_sq || in_dq { return .PassiveString }
-    if in_attr_expr || in_mustache { return .TemplateExpr }
-    .Code
+    false
+}
+
+/// Classify whether `pos` in a `.vue` line sits inside a Vue template expression
+/// (`@event="..."`, `v-on:...="..."`, `:prop="..."`, `v-bind:...="..."`, `v-if="..."`,
+/// `v-for="..."`, `{{ ... }}`), plain template text, a passive string/attribute, a comment, or `<script>` code.
+priv fn vue_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> TokenPosContext {
+    let st = VueScanState {
+        in_script: false,
+        in_style: false,
+        pending_script: false,
+        pending_style: false,
+        in_html_comment: false,
+        in_block_comment: false,
+        in_tag: false,
+        in_mustache: false,
+        in_attr_expr: false,
+        in_static_attr: false,
+        attr_quote: 0u8,
+        in_sq: false,
+        in_dq: false,
+    }
+    if line_idx < lines.len() {
+        for k in 0u64..line_idx {
+            let prev = lines[k]
+            let _ = advance_vue_state(prev, prev.len(), mut st)
+            st.in_sq = false
+            st.in_dq = false
+        }
+    }
+    if advance_vue_state(line, pos, mut st) {
+        return .Comment
+    }
+    if st.in_style || st.in_html_comment || st.in_block_comment { return .Comment }
+    if st.in_script {
+        if st.in_sq || st.in_dq { return .PassiveString }
+        return .Code
+    }
+    if st.in_static_attr || st.in_sq || st.in_dq { return .PassiveString }
+    if st.in_attr_expr || st.in_mustache { return .TemplateExpr }
+    .TemplateText
 }
 
 priv fn is_comment_before(line: str, pos: u64, lang: bsafe.index.IndexLang) -> bool {
@@ -693,6 +909,8 @@ priv fn line_is_writer(line: str, pos: u64, sym_len: u64, trimmed: str) -> bool 
 /// Classify a single source line referencing `target_sym` into an explicit F43 edge-evidence label.
 priv fn classify_line_evidence(
     line: str,
+    lines: [str],
+    line_idx: u64,
     target_sym: str,
     lang: bsafe.index.IndexLang,
     caller_sym: str,
@@ -726,8 +944,8 @@ priv fn classify_line_evidence(
     while find_ident_pos(line, target_sym, search_from) is .Some(pos) {
         search_from = pos + target_sym.len()
         let ctx = match lang {
-            .Python => python_token_context(line, pos),
-            .Vue => vue_token_context(line, pos),
+            .Python => python_token_context(line, lines, line_idx, pos),
+            .Vue => vue_token_context(line, lines, line_idx, pos),
             _ => if is_comment_before(line, pos, lang) {
                 TokenPosContext.Comment
             } else if is_in_quotes(line, pos) {
@@ -737,7 +955,7 @@ priv fn classify_line_evidence(
             },
         }
         match ctx {
-            .Comment => continue,
+            .Comment | .TemplateText => continue,
             .TemplateExpr => return .Some(EDGE_TEMPLATE_BINDING),
             .PassiveString => {
                 if hint_edge is .Some(.StringDispatch)
@@ -915,7 +1133,7 @@ priv fn collect_import_and_alias_edges(
                 let caller_name = enclosing_bidx_symbol(view, rel, ln)
                 let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
                 let in_fin = is_in_finally_block(lines, ln, file_lang)
-                if classify_line_evidence(raw_line, alias, file_lang, caller_name, is_test, callable, in_fin, .None) is .Some(ev) {
+                if classify_line_evidence(raw_line, lines.view_of(), idx, alias, file_lang, caller_name, is_test, callable, in_fin, .None) is .Some(ev) {
                     let final_ev = if ev == EDGE_STRING_DISPATCH { EDGE_STRING_DISPATCH } else { EDGE_ALIASED_CALL }
                     let key = "$rel:$ln:$caller_name:$short:$alias"
                     if !seen_edges.insert(key) { continue }
@@ -966,11 +1184,12 @@ priv fn collect_level_callers(
         if !matches_path_filter(rel, path_filter) { continue }
         let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
         let ln = ce.line
-        let raw_line = if ln >= 1u64 && ln <= lines.len() { lines[ln - 1u64].clone() } else { ce.callee_name.clone() }
+        let line_idx = if ln >= 1u64 && ln <= lines.len() { ln - 1u64 } else { lines.len() }
+        let raw_line = if line_idx < lines.len() { lines[line_idx].clone() } else { ce.callee_name.clone() }
         let caller_name = if ce.caller_sym.is_empty() { enclosing_bidx_symbol(view, rel, ln) } else { ce.caller_sym.clone() }
         let is_test = bsafe.index.is_test_path(rel) || to_lower_ascii(caller_name).contains("test_")
         let in_fin = is_in_finally_block(lines, ln, file_lang)
-        let ev = classify_line_evidence(raw_line, short, file_lang, caller_name, is_test, callable, in_fin, .Some(ce.edge_kind))
+        let ev = classify_line_evidence(raw_line, lines.view_of(), line_idx, short, file_lang, caller_name, is_test, callable, in_fin, .Some(ce.edge_kind))
             ?? match ce.edge_kind {
                 .Method => EDGE_METHOD,
                 .StringDispatch => EDGE_STRING_DISPATCH,
@@ -1046,7 +1265,7 @@ priv fn collect_level_callers(
             }
             if indexed_lines.contains("$rel:$ln") { continue }
             let in_fin = is_in_finally_block(lines, ln, file_lang)
-            let ev_opt = classify_line_evidence(raw_line, short, file_lang, caller_name, is_test, callable, in_fin, .None)
+            let ev_opt = classify_line_evidence(raw_line, lines.view_of(), idx, short, file_lang, caller_name, is_test, callable, in_fin, .None)
             if ev_opt is .Some(ev) {
                 let key = "$rel:$ln:$caller_name:$short"
                 if !seen_edges.insert(key) { continue }
