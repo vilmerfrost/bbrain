@@ -2343,17 +2343,17 @@ priv fn detect_host_delim_before(low: str, wpos: u64) -> str {
     ""
 }
 
-priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_sql_file: bool) -> u64 {
+priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_sql_file: bool, base_depth: u64) -> u64 {
     let host_delim = if is_sql_file { "" } else { detect_host_delim_before(low, wpos) }
     let n = low.len()
     let i = after_last_cte
-    let depth: u64 = 0u64
+    let depth: u64 = base_depth
     let at_line_start = false
     let prev_line_end = after_last_cte
 
     while i < n {
         let b = low.byte(i)
-        if at_line_start && depth == 0u64 {
+        if at_line_start && depth == base_depth {
             if b == ' ' || b == '\t' || b == '\r' {
                 i += 1u64
                 continue
@@ -2444,8 +2444,13 @@ priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_
         if b == '(' {
             depth += 1u64
         } else if b == ')' {
-            if depth > 0u64 { depth -= 1u64 }
-        } else if b == ';' && depth == 0u64 {
+            if depth > 0u64 {
+                depth -= 1u64
+                if depth < base_depth {
+                    return i
+                }
+            }
+        } else if b == ';' && depth == base_depth {
             return i
         }
         i += 1u64
@@ -2453,18 +2458,211 @@ priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_
     if n > 0u64 { n - 1u64 } else { 0u64 }
 }
 
+priv fn find_host_string_end_after(low: str, content_start: u64, delim: str) -> Option<u64> {
+    let n = low.len()
+    let i = content_start
+    if delim == "\"\"\"" || delim == "'''" {
+        while i + 3u64 <= n {
+            if starts_with_ascii_at(low, i, delim) { return .Some(i) }
+            if low.byte(i) == '\\' && i + 1u64 < n { i += 2u64; continue }
+            i += 1u64
+        }
+        return .None
+    }
+    if delim.len() != 1u64 { return .None }
+    let q = delim.byte(0u64)
+    while i < n {
+        let c = low.byte(i)
+        if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+        if c == q { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn match_host_string_open_at(low: str, pos: u64) -> Option<(str, u64)> {
+    let n = low.len()
+    let p = pos
+    // Optional Python/JS string prefix (`f`, `r`, `b`, `fr`, `rf`)
+    if p + 2u64 < n && (starts_with_ascii_at(low, p, "fr") || starts_with_ascii_at(low, p, "rf"))
+        && (low.byte(p + 2u64) == '"' || low.byte(p + 2u64) == '\'') {
+        p += 2u64
+    } else if p + 1u64 < n && (low.byte(p) == 'f' || low.byte(p) == 'r' || low.byte(p) == 'b')
+        && (low.byte(p + 1u64) == '"' || low.byte(p + 1u64) == '\'') {
+        p += 1u64
+    }
+    if p + 3u64 <= n && starts_with_ascii_at(low, p, "\"\"\"") { return .Some(("\"\"\"", p + 3u64)) }
+    if p + 3u64 <= n && starts_with_ascii_at(low, p, "'''") { return .Some(("'''", p + 3u64)) }
+    if p < n && low.byte(p) == '`' { return .Some(("`", p + 1u64)) }
+    if p < n && low.byte(p) == '"' { return .Some(("\"", p + 1u64)) }
+    if p < n && low.byte(p) == '\'' { return .Some(("'", p + 1u64)) }
+    .None
+}
+
+priv fn parse_cte_names_from_fragment(body_low: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let n = body_low.len()
+    let p = skip_sql_ws_and_comments(body_low, 0u64)
+    if match_sql_kw_at(body_low, p, "with") is .Some(after_w) {
+        p = skip_sql_ws_and_comments(body_low, after_w)
+        if match_sql_kw_at(body_low, p, "recursive") is .Some(after_r) {
+            p = skip_sql_ws_and_comments(body_low, after_r)
+        }
+    }
+    let count: u64 = 0u64
+    while p < n && count < 32u64 {
+        let .Some((cte_name, after_name)) = read_cte_ident_at(body_low, p) else { break }
+        if cte_name == "select" || cte_name == "from" || cte_name == "where" || cte_name == "values"
+            || cte_name == "table" || cte_name == "as" || cte_name == "recursive" || cte_name == "time"
+            || cte_name == "no" || cte_name == "local" || cte_name == "check" || cte_name == "ties"
+            || cte_name == "ordinality" {
+            break
+        }
+        p = skip_sql_ws_and_comments(body_low, after_name)
+        if p < n && body_low.byte(p) == '(' {
+            let .Some(after_cols) = skip_balanced_sql_parens(body_low, p, 4_096u64) else { break }
+            p = skip_sql_ws_and_comments(body_low, after_cols)
+        }
+        let .Some(after_as) = match_sql_kw_at(body_low, p, "as") else { break }
+        p = skip_sql_ws_and_comments(body_low, after_as)
+        if match_sql_kw_at(body_low, p, "not") is .Some(after_not) {
+            let p2 = skip_sql_ws_and_comments(body_low, after_not)
+            let .Some(after_mat) = match_sql_kw_at(body_low, p2, "materialized") else { break }
+            p = skip_sql_ws_and_comments(body_low, after_mat)
+        } else if match_sql_kw_at(body_low, p, "materialized") is .Some(after_mat) {
+            p = skip_sql_ws_and_comments(body_low, after_mat)
+        }
+        if p >= n || body_low.byte(p) != '(' { break }
+        let next_after = skip_balanced_sql_parens(body_low, p, 32_768u64)
+        push_unique_str(mut names, cte_name)
+        count += 1u64
+        let .Some(after_close) = next_after else { break }
+        p = skip_sql_ws_and_comments(body_low, after_close)
+        if p < n && body_low.byte(p) == ',' {
+            p = skip_sql_ws_and_comments(body_low, p + 1u64)
+            continue
+        }
+        break
+    }
+    names
+}
+
+/// Extract host-language string constants defining SQL CTE fragments (e.g. `_PERIODS = "period(...) AS (...)"`
+/// or `_EVENTS = "WITH events AS (...)"`) into `cte_vars` keyed by lowercased variable name.
+priv fn extract_cte_const_defs_from_txt(txt: str, mut cte_vars: Map<str, Vec<str>>) {
+    if !txt.contains("AS (") && !txt.contains("as (") && !txt.contains("AS(") && !txt.contains("as(") {
+        return
+    }
+    let low = to_lower_ascii(txt)
+    let n = low.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Scan at start of each line for `[const|let|var ]<ident> = <string>`
+        let ls = i
+        while i < n && low.byte(i) != '\n' { i += 1u64 }
+        let line_end = i
+        if i < n { i += 1u64 }
+        let p = ls
+        while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
+        if p >= line_end { continue }
+        if starts_with_ascii_at(low, p, "const ") { p += 6u64 }
+        else if starts_with_ascii_at(low, p, "let ") { p += 4u64 }
+        else if starts_with_ascii_at(low, p, "var ") { p += 4u64 }
+        while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
+        let name_start = p
+        while p < line_end && is_ident_byte(low.byte(p)) { p += 1u64 }
+        if p <= name_start { continue }
+        let var_name = low[name_start..p].clone()
+        while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
+        if p >= line_end || low.byte(p) != '=' || (p + 1u64 < line_end && low.byte(p + 1u64) == '=') { continue }
+        p += 1u64
+        while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
+        let .Some((delim, content_start)) = match_host_string_open_at(low, p) else { continue }
+        let .Some(content_end) = find_host_string_end_after(low, content_start, delim) else { continue }
+        let body = low[content_start..content_end].clone()
+        let parsed = parse_cte_names_from_fragment(body)
+        if !parsed.is_empty() {
+            let existing = cte_vars.remove(var_name) ?? []
+            for nm in parsed { push_unique_str(mut existing, nm) }
+            cte_vars.insert(var_name, move existing)
+        }
+        // Advance `i` past the end of multiline string literal
+        let next_i = content_end + delim.len()
+        if next_i > i {
+            i = next_i
+            while i < n && low.byte(i) != '\n' { i += 1u64 }
+            if i < n { i += 1u64 }
+        }
+    }
+}
+
+priv fn txt_needs_repo_cte_vars(txt: str) -> bool {
+    txt.contains("WITH {") || txt.contains("with {") || txt.contains("WITH $${") || txt.contains("with $${")
+}
+
+priv fn load_repo_cte_vars(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    mut cte_vars: Map<str, Vec<str>>,
+) needs { std.sys.Fs } {
+    for f in view.files() {
+        if f.is_test || f.lang == .Markdown || f.lang == .Other || f.lang == .Sql { continue }
+        let full = std.path.join(repo_root, f.rel_path)
+        if read_text_bounded(full, 1_048_576u64) is .Some(t) {
+            extract_cte_const_defs_from_txt(t, mut cte_vars)
+        }
+    }
+}
+
+priv fn read_ident_before_plus(low: str, plus_pos: u64) -> str {
+    let j = plus_pos
+    while j > 0u64 && (low.byte(j - 1u64) == ' ' || low.byte(j - 1u64) == '\t') { j -= 1u64 }
+    let en = j
+    while j > 0u64 && is_ident_byte(low.byte(j - 1u64)) { j -= 1u64 }
+    if en > j { low[j..en].clone() } else { "" }
+}
+
+priv fn lookup_cte_var_names(
+    key: str,
+    local_vars: Map<str, Vec<str>>,
+    shared_vars: Map<str, Vec<str>>,
+) -> Vec<str> {
+    if (try local_vars.get(key)) is .Ok(v) { return v }
+    if (try shared_vars.get(key)) is .Ok(v) { return v }
+    []
+}
+
 /// Collect statement-scoped SQL CTE spans (`WITH [RECURSIVE] ... AS [[NOT] MATERIALIZED] (` through the
-/// terminating `;` or closing host-language string delimiter) with exact byte offsets and per-CTE
-/// `visible_from_byte` so CTEs only suppress `read` references inside their own visible scope and
-/// NEVER hide commented `WITH`s, DDL, DML writes/deletes, non-recursive self-reads, or trailing statements.
+/// terminating `;`, enclosing `)` below `base_depth`, or closing host-language string delimiter) with exact
+/// byte offsets and per-CTE `visible_from_byte` so CTEs only suppress `read` references inside their own
+/// visible scope and NEVER hide commented `WITH`s, DDL, DML writes/deletes, non-recursive self-reads,
+/// outer queries after `(WITH ...)`, or trailing statements. Also resolves host-language CTE template
+/// interpolation (`WITH {VAR}` / `WITH {mod.VAR}, ...`) and concatenation (`VAR + "..."`).
 pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCteSpan> {
+    let empty_vars: Map<str, Vec<str>> = Map.new()
+    collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, empty_vars)
+}
+
+priv fn collect_sql_cte_spans_for_lang_with_vars(
+    txt: str,
+    is_sql_file: bool,
+    shared_cte_vars: Map<str, Vec<str>>,
+) -> Vec<SqlCteSpan> {
     let spans: Vec<SqlCteSpan> = []
-    if !txt.contains("WITH") && !txt.contains("with") && !txt.contains("With") { return spans }
-    if !txt.contains("AS") && !txt.contains("as") && !txt.contains("As") { return spans }
+    let has_with = txt.contains("WITH") || txt.contains("with") || txt.contains("With")
+    let has_as = txt.contains("AS") || txt.contains("as") || txt.contains("As")
+    let local_cte_vars: Map<str, Vec<str>> = Map.new()
+    if !is_sql_file && has_as {
+        extract_cte_const_defs_from_txt(txt, mut local_cte_vars)
+    }
+    let has_cte_vars = !local_cte_vars.is_empty() || !shared_cte_vars.is_empty()
+    if !has_with && !has_cte_vars { return spans }
+    if !has_as && !has_cte_vars { return spans }
     let low = to_lower_ascii(txt)
     let line_starts = build_line_starts(low)
     let n = low.len()
     let scan: u64 = 0u64
+    let paren_depth: u64 = 0u64
     while scan < n {
         let b = low.byte(scan)
         // Skip SQL `-- ...` line comments BEFORE matching `WITH` (avoiding JS/C `x--` in non-SQL files)
@@ -2479,13 +2677,26 @@ pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCte
         }
         // Skip `/* ... */` block comments BEFORE matching `WITH` (avoiding path globs like `src/*.py` in non-SQL files)
         if b == '/' && scan + 1u64 < n && low.byte(scan + 1u64) == '*' {
-            let is_glob = !is_sql_file && scan > 0u64
-                && (is_ident_byte(low.byte(scan - 1u64)) || low.byte(scan - 1u64) == '.' || low.byte(scan - 1u64) == '*')
+            let is_glob = !is_sql_file && (
+                (scan > 0u64 && (is_ident_byte(low.byte(scan - 1u64)) || low.byte(scan - 1u64) == '.' || low.byte(scan - 1u64) == '*'))
+                || (scan + 2u64 < n && (low.byte(scan + 2u64) == '.' || low.byte(scan + 2u64) == '"' || low.byte(scan + 2u64) == '\''))
+            )
             if !is_glob {
                 let j = scan + 2u64
-                while j + 1u64 < n && !(low.byte(j) == '*' && low.byte(j + 1u64) == '/') { j += 1u64 }
-                if j + 1u64 < n {
-                    scan = j + 2u64
+                let cdepth: u64 = 1u64
+                while j + 1u64 < n && cdepth > 0u64 {
+                    if is_sql_file && low.byte(j) == '/' && low.byte(j + 1u64) == '*' {
+                        cdepth += 1u64
+                        j += 2u64
+                    } else if low.byte(j) == '*' && low.byte(j + 1u64) == '/' {
+                        cdepth -= 1u64
+                        j += 2u64
+                    } else {
+                        j += 1u64
+                    }
+                }
+                if cdepth == 0u64 {
+                    scan = j
                     continue
                 } else if is_sql_file {
                     break
@@ -2510,7 +2721,7 @@ pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCte
                 continue
             }
         }
-        // In pure `.sql` files, skip single-quoted string literals `'...'`
+        // In pure `.sql` files, skip single-quoted string literals `'...'` and double-quoted identifiers `"..."`
         if is_sql_file && b == '\'' {
             scan += 1u64
             while scan < n {
@@ -2523,6 +2734,62 @@ pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCte
                 }
                 scan += 1u64
             }
+            continue
+        }
+        if is_sql_file && b == '"' {
+            scan += 1u64
+            while scan < n {
+                let c = low.byte(scan)
+                if c == '"' {
+                    if scan + 1u64 < n && low.byte(scan + 1u64) == '"' { scan += 2u64; continue }
+                    scan += 1u64
+                    break
+                }
+                scan += 1u64
+            }
+            continue
+        }
+        if b == '(' {
+            paren_depth += 1u64
+            scan += 1u64
+            continue
+        }
+        if b == ')' {
+            if paren_depth > 0u64 { paren_depth -= 1u64 }
+            scan += 1u64
+            continue
+        }
+        // Host-language CTE prefix concatenation: `_EVENTS + f"SELECT ... FROM events ..."`
+        if !is_sql_file && has_cte_vars && b == '+' {
+            let vkey = read_ident_before_plus(low, scan)
+            if !vkey.is_empty() {
+                let vnames = lookup_cte_var_names(vkey, local_cte_vars, shared_cte_vars)
+                if !vnames.is_empty() {
+                    let q = scan + 1u64
+                    while q < n && (low.byte(q) == ' ' || low.byte(q) == '\t') { q += 1u64 }
+                    if match_host_string_open_at(low, q) is .Some((delim, cstart)) {
+                        if find_host_string_end_after(low, cstart, delim) is .Some(cend) {
+                            let s_defs: Vec<SqlCteDef> = []
+                            let s_names: Vec<str> = []
+                            for nm in vnames {
+                                push_unique_str(mut s_names, nm)
+                                s_defs.push(SqlCteDef { name: nm.clone(), visible_from_byte: cstart })
+                            }
+                            let sl = line_number_at_offset(line_starts.view_of(), cstart)
+                            let el = std.num.max(sl, line_number_at_offset(line_starts.view_of(), cend))
+                            spans.push(SqlCteSpan {
+                                names: move s_names,
+                                defs: move s_defs,
+                                start_byte: cstart,
+                                end_byte: cend,
+                                start_line: sl,
+                                end_line: el,
+                            })
+                        }
+                    }
+                }
+            }
+            scan += 1u64
             continue
         }
         if b != 'w' {
@@ -2552,6 +2819,35 @@ pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCte
         let last_end_pos = p
         let cte_count: u64 = 0u64
         while p < n && cte_count < 64u64 {
+            // Host-language template interpolation inside `WITH {_CTE_SQL}, next_cte AS (...)` or `WITH {mod._VAR}`
+            if !is_sql_file && (low.byte(p) == '{' || (low.byte(p) == '$' && p + 1u64 < n && low.byte(p + 1u64) == '{')) {
+                let expr_start = if low.byte(p) == '$' { p + 2u64 } else { p + 1u64 }
+                let rb = expr_start
+                while rb < n && low.byte(rb) != '}' && low.byte(rb) != '\n' { rb += 1u64 }
+                if rb < n && low.byte(rb) == '}' {
+                    let expr_txt = low[expr_start..rb].trim()
+                    let vkey = if (try expr_txt.rfind(".")) is .Ok(dot) {
+                        expr_txt[(dot + 1u64)..expr_txt.len()].trim()
+                    } else {
+                        expr_txt
+                    }
+                    let after_brace = rb + 1u64
+                    let vnames = lookup_cte_var_names(vkey, local_cte_vars, shared_cte_vars)
+                    for nm in vnames {
+                        push_unique_str(mut span_names, nm)
+                        span_defs.push(SqlCteDef { name: nm.clone(), visible_from_byte: after_brace })
+                    }
+                    cte_count += 1u64
+                    last_end_pos = after_brace
+                    p = skip_sql_ws_and_comments(low, after_brace)
+                    if p < n && low.byte(p) == ',' {
+                        p = skip_sql_ws_and_comments(low, p + 1u64)
+                        continue
+                    }
+                    break
+                }
+                break
+            }
             let .Some((cte_name, after_name)) = read_cte_ident_at(low, p) else { break }
             if cte_name == "select" || cte_name == "from" || cte_name == "where" || cte_name == "values"
                 || cte_name == "table" || cte_name == "as" || cte_name == "recursive" || cte_name == "time"
@@ -2613,7 +2909,7 @@ pub fn collect_sql_cte_spans_for_lang(txt: str, is_sql_file: bool) -> Vec<SqlCte
             break
         }
         if !span_names.is_empty() {
-            let end_pos = find_sql_cte_statement_end(low, wpos, last_end_pos, is_sql_file)
+            let end_pos = find_sql_cte_statement_end(low, wpos, last_end_pos, is_sql_file, paren_depth)
             let start_line = line_number_at_offset(line_starts.view_of(), wpos)
             let end_line = std.num.max(start_line, line_number_at_offset(line_starts.view_of(), end_pos))
             spans.push(SqlCteSpan {
@@ -2680,6 +2976,8 @@ priv fn extract_repo_tables(
 ) -> (Vec<TableInventoryItem>, Vec<str>) needs { std.sys.Fs } {
     let by_key: Map<str, TableInventoryItem> = Map.new()
     let model_to_table: Map<str, str> = Map.new()
+    let repo_cte_vars: Map<str, Vec<str>> = Map.new()
+    let repo_cte_vars_loaded = false
     let frameworks: Vec<str> = ["SQL/Migrations", "SQLAlchemy", "Alembic", "SQLite/Embedded SQL"]
 
     // Pass 1: Discover table definitions from `.sql`, SQLAlchemy `__tablename__`, Alembic `op.create_table`, and embedded `CREATE TABLE`
@@ -2697,18 +2995,35 @@ priv fn extract_repo_tables(
         let has_ddl = has_alembic || txt.contains("CREATE TABLE") || txt.contains("create table")
             || txt.contains("ALTER TABLE") || txt.contains("alter table")
             || txt.contains("__tablename__") || txt.contains("db_table")
-        let has_dml = txt.contains("SELECT ") || txt.contains("select ")
+        let is_sql_file = f.lang == .Sql
+        let has_dml = is_sql_file || txt.contains("SELECT ") || txt.contains("select ")
+            || txt.contains("SELECT\n") || txt.contains("select\n")
+            || txt.contains("SELECT\r") || txt.contains("select\r")
             || txt.contains("INSERT INTO") || txt.contains("insert into")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE FROM") || txt.contains("delete from")
+            || txt.contains("DELETE\n") || txt.contains("delete\n")
         if !has_ddl && !has_dml { continue }
 
         let lines = txt.lines()
         let line_starts = build_line_starts(txt)
+        let masked_txt = mask_sql_comments_preserve_offsets(txt, is_sql_file)
+        let masked_lines = masked_txt.lines()
+        let sql_ctx = SqlScanCtx {
+            allow_backtick: f.lang == .TypeScript || f.lang == .JavaScript || f.lang == .Vue || f.rel_path.ends_with(".go"),
+        }
+        if !is_sql_file && !repo_cte_vars_loaded && txt_needs_repo_cte_vars(txt) {
+            load_repo_cte_vars(repo_root, view, mut repo_cte_vars)
+            repo_cte_vars_loaded = true
+        }
         // Pre-scan statement-scoped single-line & multiline CTE spans so CTEs are excluded ONLY
         // for `read` references within their visible byte span (never hiding DDL, writes/deletes,
-        // non-recursive self-reads, or trailing statements!)
-        let cte_spans = collect_sql_cte_spans_for_lang(txt, f.lang == .Sql)
+        // non-recursive self-reads, outer queries after `(WITH ...)`, or trailing statements!)
+        let cte_spans = if is_sql_file || repo_cte_vars.is_empty() {
+            collect_sql_cte_spans_for_lang(txt, is_sql_file)
+        } else {
+            collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, repo_cte_vars)
+        }
         let current_class = ""
         let in_corpus_const = false
         for idx in 0u64..lines.len() {
@@ -2759,32 +3074,31 @@ priv fn extract_repo_tables(
                     }
                 }
             }
-            if line_might_have_sql(t) {
-                for (eff, tbl, ref_byte) in detect_sql_effects_with_offsets(raw_line, line_start_byte) {
-                    if !is_valid_sql_table_name(tbl) { continue }
-                    let key = to_lower_ascii(tbl)
-                    if eff == "read" && is_sql_cte_at_byte(cte_spans.view_of(), ref_byte, key) { continue }
-                    if eff == "schema_migration" {
-                        let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
-                        if f.lang == .Sql || to_lower_ascii(f.rel_path).contains("migration") {
-                            push_unique_str(mut cur.migrations, f.rel_path)
-                        }
-                        if cur.file_path.is_empty() {
-                            cur.file_path = f.rel_path.clone()
-                            cur.line = ln
-                        }
-                        by_key.insert(key, move cur)
-                    } else if eff == "read" || eff == "write" || eff == "delete" {
-                        let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
-                        let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
-                        let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
-                        if eff == "read" {
-                            if cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
-                        } else {
-                            if cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
-                        }
-                        by_key.insert(key, move cur)
+            let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw_line }
+            for (eff, tbl, ref_byte) in detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx) {
+                if !is_valid_sql_table_name(tbl) { continue }
+                let key = to_lower_ascii(tbl)
+                if eff == "read" && is_sql_cte_at_byte(cte_spans.view_of(), ref_byte, key) { continue }
+                if eff == "schema_migration" {
+                    let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
+                    if is_sql_file || to_lower_ascii(f.rel_path).contains("migration") {
+                        push_unique_str(mut cur.migrations, f.rel_path)
                     }
+                    if cur.file_path.is_empty() {
+                        cur.file_path = f.rel_path.clone()
+                        cur.line = ln
+                    }
+                    by_key.insert(key, move cur)
+                } else if eff == "read" || eff == "write" || eff == "delete" {
+                    let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
+                    let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
+                    let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
+                    if eff == "read" {
+                        if cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                    } else {
+                        if cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
+                    }
+                    by_key.insert(key, move cur)
                 }
             }
         }

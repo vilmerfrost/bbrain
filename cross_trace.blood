@@ -612,54 +612,131 @@ priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
-/// Mask inline `/* ... */` and trailing `-- ...` SQL comments with spaces of identical byte length
-/// so every surviving SQL identifier keeps its exact byte offset in the source file.
-priv fn mask_sql_line_comments_preserve_offsets(raw_line: str) -> str {
-    let n = raw_line.len()
-    if !raw_line.contains("/*") && !raw_line.contains("--") {
-        return raw_line.clone()
+/// Mask `/* ... */` block comments (including multiline!) and `-- ...` line comments across the whole
+/// file buffer with ASCII spaces while preserving every `\n` / `\r` and exact byte offsets.
+/// In pure `.sql` files, string literals (`'...'`) and quoted identifiers (`"..."`) are preserved
+/// verbatim so `--` or `/*` inside SQL literals never starts a comment.
+priv fn mask_sql_comments_preserve_offsets(txt: str, is_sql_file: bool) -> str {
+    let n = txt.len()
+    if !txt.contains("/*") && !txt.contains("--") {
+        return txt.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
     while i < n {
-        let b = raw_line.byte(i)
-        if b == '/' && i + 1u64 < n && raw_line.byte(i + 1u64) == '*' {
-            let is_glob = i > 0u64
-                && (is_ident_byte(raw_line.byte(i - 1u64)) || raw_line.byte(i - 1u64) == '.' || raw_line.byte(i - 1u64) == '*')
+        let b = txt.byte(i)
+        if is_sql_file && b == '\'' {
+            out.push_byte(b)
+            i += 1u64
+            while i < n {
+                let c = txt.byte(i)
+                out.push_byte(c)
+                i += 1u64
+                if c == '\\' && i < n {
+                    out.push_byte(txt.byte(i))
+                    i += 1u64
+                    continue
+                }
+                if c == '\'' {
+                    if i < n && txt.byte(i) == '\'' {
+                        out.push_byte('\'')
+                        i += 1u64
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if is_sql_file && b == '"' {
+            out.push_byte(b)
+            i += 1u64
+            while i < n {
+                let c = txt.byte(i)
+                out.push_byte(c)
+                i += 1u64
+                if c == '"' {
+                    if i < n && txt.byte(i) == '"' {
+                        out.push_byte('"')
+                        i += 1u64
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && txt.byte(i + 1u64) == '*' {
+            let is_glob = !is_sql_file && (
+                (i > 0u64 && (is_ident_byte(txt.byte(i - 1u64)) || txt.byte(i - 1u64) == '.' || txt.byte(i - 1u64) == '*'))
+                || (i + 2u64 < n && (txt.byte(i + 2u64) == '.' || txt.byte(i + 2u64) == '"' || txt.byte(i + 2u64) == '\''))
+            )
             if !is_glob {
                 let j = i + 2u64
-                while j + 1u64 < n && !(raw_line.byte(j) == '*' && raw_line.byte(j + 1u64) == '/') { j += 1u64 }
-                let end_c = if j + 1u64 < n { j + 2u64 } else { n }
-                while i < end_c {
-                    out.push_byte(' ')
+                let cdepth: u64 = 1u64
+                while j + 1u64 < n && cdepth > 0u64 {
+                    if is_sql_file && txt.byte(j) == '/' && txt.byte(j + 1u64) == '*' {
+                        cdepth += 1u64
+                        j += 2u64
+                    } else if txt.byte(j) == '*' && txt.byte(j + 1u64) == '/' {
+                        cdepth -= 1u64
+                        j += 2u64
+                    } else {
+                        j += 1u64
+                    }
+                }
+                if cdepth == 0u64 {
+                    let end_c = j
+                    while i < end_c {
+                        let cb = txt.byte(i)
+                        out.push_byte(if cb == '\n' || cb == '\r' { cb } else { ' ' })
+                        i += 1u64
+                    }
+                    continue
+                } else if is_sql_file {
+                    while i < n {
+                        let cb = txt.byte(i)
+                        out.push_byte(if cb == '\n' || cb == '\r' { cb } else { ' ' })
+                        i += 1u64
+                    }
+                    break
+                }
+            }
+        }
+        if b == '-' && i + 1u64 < n && txt.byte(i + 1u64) == '-' {
+            let is_dec = !is_sql_file && i > 0u64
+                && (is_ident_byte(txt.byte(i - 1u64)) || txt.byte(i - 1u64) == ')' || txt.byte(i - 1u64) == ']')
+            let is_quoted_dash = i > 0u64 && i + 2u64 < n
+                && ((txt.byte(i - 1u64) == '\'' && txt.byte(i + 2u64) == '\'')
+                    || (txt.byte(i - 1u64) == '"' && txt.byte(i + 2u64) == '"'))
+            if !is_dec && !is_quoted_dash {
+                while i < n && txt.byte(i) != '\n' {
+                    let cb = txt.byte(i)
+                    out.push_byte(if cb == '\r' { cb } else { ' ' })
                     i += 1u64
                 }
                 continue
             }
         }
-        if b == '-' && i + 1u64 < n && raw_line.byte(i + 1u64) == '-' {
-            let is_dec = i > 0u64
-                && (is_ident_byte(raw_line.byte(i - 1u64)) || raw_line.byte(i - 1u64) == ')' || raw_line.byte(i - 1u64) == ']')
-            let is_quoted_dash = i > 0u64 && i + 2u64 < n
-                && ((raw_line.byte(i - 1u64) == '\'' && raw_line.byte(i + 2u64) == '\'')
-                    || (raw_line.byte(i - 1u64) == '"' && raw_line.byte(i + 2u64) == '"'))
-            if !is_dec && !is_quoted_dash {
-                while i < n {
-                    out.push_byte(' ')
-                    i += 1u64
-                }
-                break
-            }
-        }
         out.push_byte(b)
         i += 1u64
     }
-    out.to_str() ?? raw_line.clone()
+    out.to_str() ?? txt.clone()
+}
+
+priv fn to_lower_ascii_tabs_as_spaces(s: str) -> str {
+    let low = to_lower_ascii(s)
+    if !low.contains("\t") { return low }
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for b in std.bytes.of_str(low).view_of() {
+        out.push_byte(if b == '\t' { ' ' } else { b })
+    }
+    out.to_str() ?? low
 }
 
 priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
-    let low = to_lower_ascii(line)
+    let low = to_lower_ascii_tabs_as_spaces(line)
     let kw_starts_ws = !kw.is_empty() && kw.byte(0u64) == ' '
     let search_from: u64 = 0u64
     while search_from < line.len() {
@@ -668,14 +745,19 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
             .Err(_) => break,
         }
         let at = search_from + rel
-        if !kw_starts_ws && at > 0u64 && is_ident_byte(low.byte(at - 1u64)) {
-            search_from = at + 1u64
-            continue
+        if !kw_starts_ws && at > 0u64 {
+            let pb = low.byte(at - 1u64)
+            if is_ident_byte(pb) || pb == '.' || pb == '-' {
+                search_from = at + 1u64
+                continue
+            }
         }
-        // Skip `DELETE FROM`, `EXTRACT(... FROM col)`, and English `"without FROM"` prose!
-        if kw == " from " {
-            if at >= 6u64 && starts_with_ascii_at(low, at - 6u64, "delete")
-                && (at == 6u64 || !is_ident_byte(low.byte(at - 7u64))) {
+        // Skip `DELETE FROM`, `EXTRACT/TRIM/SUBSTRING(... FROM col)`, and English `"without FROM"` prose!
+        if kw == "from " {
+            let p_end = at
+            while p_end > 0u64 && low.byte(p_end - 1u64) == ' ' { p_end -= 1u64 }
+            if p_end >= 6u64 && starts_with_ascii_at(low, p_end - 6u64, "delete")
+                && (p_end == 6u64 || !is_ident_byte(low.byte(p_end - 7u64))) {
                 search_from = at + kw.len()
                 continue
             }
@@ -684,13 +766,29 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
                 .Err(_) => 0u64,
             }
             let before_low = low[stmt_start..at]
-            if before_low.contains("extract(") && !before_low.contains(")") {
+            let in_sql_fn_from = for fn_kw in ["extract(", "trim(", "substring("] {
+                if (try before_low.rfind(fn_kw)) is .Ok(fp) {
+                    if !before_low[(fp + fn_kw.len())..before_low.len()].contains(")") {
+                        break true
+                    }
+                }
+            } else { false }
+            if in_sql_fn_from {
                 search_from = at + kw.len()
                 continue
             }
-            if before_low.ends_with("without") {
+            let before_trim = before_low.trim()
+            if before_trim.ends_with("without") {
                 search_from = at + kw.len()
                 continue
+            }
+            // Skip SQL `IS [NOT] DISTINCT FROM <expr>` comparison operator (not a table FROM clause!)
+            if before_trim.ends_with("distinct") {
+                let dlen = before_trim.len()
+                if dlen == 8u64 || !is_ident_byte(before_trim.byte(dlen - 9u64)) {
+                    search_from = at + kw.len()
+                    continue
+                }
             }
         }
         if kw == "update " {
@@ -704,19 +802,20 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
         while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '"' || line.byte(i) == '`') {
             i += 1u64
         }
-        // Skip `IF NOT EXISTS` or `IF EXISTS`
-        let rest_low = to_lower_ascii(line[i..line.len()].clone())
+        // Skip `IF NOT EXISTS`, `IF EXISTS`, or PostgreSQL `FROM ONLY tbl`
+        let rest_low = to_lower_ascii_tabs_as_spaces(line[i..line.len()].clone())
         if rest_low.starts_with("if not exists ") { i += 14u64 }
         else if rest_low.starts_with("if exists ") { i += 10u64 }
+        else if (kw == "from " || kw == "join ") && rest_low.starts_with("only ") { i += 5u64 }
         while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '"' || line.byte(i) == '`') {
             i += 1u64
         }
         let start = i
         while i < line.len() && (is_ident_byte(line.byte(i)) || line.byte(i) == '.') { i += 1u64 }
         if i > start {
-            // Reject function calls like `unnest(...)`, `listMarkets()`, `generate_series(...)` after FROM
+            // Reject function calls like `unnest(...)`, `listMarkets()`, `generate_series(...)` after FROM/JOIN
             // (ONLY when `(` immediately touches the identifier with NO space, NEVER rejecting `CREATE TABLE orders (` or `INSERT INTO orders (`!).
-            if kw == " from " && i < line.len() && line.byte(i) == '(' {
+            if (kw == "from " || kw == "join ") && i < line.len() && line.byte(i) == '(' {
                 search_from = i
                 continue
             }
@@ -730,59 +829,316 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
     out
 }
 
+priv struct SqlScanCtx {
+    stmt_kind: str = "",
+    host_ml_delim: str = "",
+    allow_backtick: bool = false,
+}
+
+priv fn count_non_overlapping_token(s: str, tok: str) -> u64 {
+    let tl = tok.len()
+    let n = s.len()
+    if tl == 0u64 || n < tl { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + tl <= n {
+        if starts_with_ascii_at(s, i, tok) {
+            if tl == 1u64 && is_escaped_by_backslash(s, i) {
+                i += 1u64
+                continue
+            }
+            count += 1u64
+            i += tl
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn find_last_sql_select_pos(low: str) -> Option<u64> {
+    let n = low.len()
+    let last: Option<u64> = .None
+    let from: u64 = 0u64
+    while from + 6u64 <= n {
+        let rel = match try low[from..n].find("select") {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        let at = from + rel
+        let prev_ok = at == 0u64 || {
+            let pb = low.byte(at - 1u64)
+            !is_ident_byte(pb) && pb != '.' && pb != '-'
+        }
+        let end = at + 6u64
+        let next_ok = end == n || low.byte(end) == ' ' || low.byte(end) == '\r'
+        if prev_ok && next_ok {
+            let k = end
+            while k < n && (low.byte(k) == ' ' || low.byte(k) == '\r') { k += 1u64 }
+            let arg_ok = k == n || {
+                let nb = low.byte(k)
+                nb != '=' && nb != ':' && nb != ';' && nb != ')' && nb != ']' && nb != '}' && nb != ','
+            }
+            if arg_ok {
+                last = .Some(at)
+            }
+        }
+        from = at + 6u64
+    }
+    last
+}
+
+priv fn find_last_sql_semicolon(low: str, is_sql_file: bool) -> Option<u64> {
+    if !is_sql_file {
+        return match try low.rfind(";") { .Ok(p) => .Some(p), .Err(_) => .None }
+    }
+    let n = low.len()
+    let last: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b = low.byte(i)
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let c = low.byte(i)
+                if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+                if c == '\'' {
+                    if i + 1u64 < n && low.byte(i + 1u64) == '\'' { i += 2u64; continue }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == ';' { last = .Some(i) }
+        i += 1u64
+    }
+    last
+}
+
+priv fn strip_leading_host_sql_prefix(low_trim: str) -> Option<str> {
+    let s = low_trim.clone()
+    if s.starts_with("+") {
+        s = s[1u64..s.len()].trim()
+    }
+    if s.starts_with("f\"") || s.starts_with("r\"") || s.starts_with("b\"")
+        || s.starts_with("f'") || s.starts_with("r'") || s.starts_with("b'") {
+        return .Some(s[2u64..s.len()].trim())
+    }
+    if s.starts_with("\"") || s.starts_with("'") || s.starts_with("`") {
+        return .Some(s[1u64..s.len()].trim())
+    }
+    .None
+}
+
+priv fn is_quoted_sql_clause_start(low_trim: str, kw: str) -> bool {
+    let .Some(inner) = strip_leading_host_sql_prefix(low_trim) else { return false }
+    if kw == "from " {
+        return inner.starts_with("from ")
+    }
+    if kw == "join " {
+        return inner.starts_with("join ")
+            || inner.starts_with("left join ") || inner.starts_with("left outer join ")
+            || inner.starts_with("right join ") || inner.starts_with("right outer join ")
+            || inner.starts_with("inner join ") || inner.starts_with("cross join ")
+            || inner.starts_with("full join ") || inner.starts_with("full outer join ")
+            || inner.starts_with("natural join ")
+    }
+    false
+}
+
 /// Detect ALL SQL storage effects (`schema_migration`, `read`, `write`, `delete`) + table name + exact
-/// file byte offset on `raw_line`. Strictly ignores comments, `EXTRACT(... FROM ...)`, Postgres builtins,
-/// function calls, and SQL keywords while supporting multiple statements or CTE+trailing queries on one line.
-priv fn detect_sql_effects_with_offsets(raw_line: str, line_start_byte: u64) -> Vec<(str, str, u64)> {
+/// file byte offset on `masked_line`, tracking multiline SQL statement context (`SELECT`/`DELETE`/`UPDATE`
+/// across lines and multiline host-language SQL strings) while strictly ignoring comments, Python/JS
+/// `import`/`from ... import`, `EXTRACT(... FROM ...)`, Postgres builtins, function calls, and SQL keywords.
+priv fn detect_sql_effects_with_ctx(
+    masked_line: str,
+    line_start_byte: u64,
+    is_sql_file: bool,
+    mut ctx: SqlScanCtx,
+) -> Vec<(str, str, u64)> {
     let out: Vec<(str, str, u64)> = []
-    let raw_trim = raw_line.trim()
-    if raw_trim.is_empty() || raw_trim.starts_with("#") || raw_trim.starts_with("//")
-        || raw_trim.starts_with("--") || raw_trim.starts_with("*") {
+    let raw_trim = masked_line.trim()
+    if raw_trim.is_empty() {
         return out
     }
-    let masked = mask_sql_line_comments_preserve_offsets(raw_line)
+
+    let in_ml_str = false
+    let closes_ml_on_line = false
+    if !is_sql_file {
+        let is_host_comment = ctx.host_ml_delim.is_empty()
+            && (raw_trim.starts_with("#") || raw_trim.starts_with("//") || raw_trim.starts_with("*"))
+        if is_host_comment {
+            return out
+        }
+        if !ctx.host_ml_delim.is_empty() {
+            in_ml_str = true
+            if count_non_overlapping_token(masked_line, ctx.host_ml_delim) % 2u64 == 1u64 {
+                closes_ml_on_line = true
+            }
+        } else {
+            if count_non_overlapping_token(masked_line, "\"\"\"") % 2u64 == 1u64 {
+                ctx.host_ml_delim = "\"\"\""
+                in_ml_str = true
+            } else if count_non_overlapping_token(masked_line, "'''") % 2u64 == 1u64 {
+                ctx.host_ml_delim = "'''"
+                in_ml_str = true
+            } else if ctx.allow_backtick && count_non_overlapping_token(masked_line, "`") % 2u64 == 1u64 {
+                ctx.host_ml_delim = "`"
+                in_ml_str = true
+            }
+        }
+    }
+
+    if ctx.stmt_kind.is_empty() && !line_might_have_sql(raw_trim) {
+        if closes_ml_on_line {
+            ctx.host_ml_delim = ""
+            ctx.stmt_kind = ""
+        }
+        return out
+    }
+
+    let masked = if masked_line.contains("/*") || masked_line.contains("--") {
+        mask_sql_comments_preserve_offsets(masked_line, is_sql_file)
+    } else {
+        masked_line
+    }
     let trimmed = masked.trim()
-    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//")
-        || trimmed.starts_with("--") || trimmed.starts_with("*") {
+    if trimmed.is_empty() || (!is_sql_file && !in_ml_str && (trimmed.starts_with("#") || trimmed.starts_with("//") || trimmed.starts_with("*"))) {
+        if closes_ml_on_line {
+            ctx.host_ml_delim = ""
+            ctx.stmt_kind = ""
+        }
         return out
     }
-    let low = to_lower_ascii(masked)
+
+    let low = to_lower_ascii_tabs_as_spaces(masked)
+    let low_trim = low.trim()
+
+    if !is_sql_file && !in_ml_str {
+        if low_trim.starts_with("def ") || low_trim.starts_with("async def ")
+            || low_trim.starts_with("class ") || low_trim.starts_with("import ")
+            || low_trim.starts_with("export ") || low_trim.starts_with("fn ")
+            || low_trim.starts_with("pub fn ") || low_trim.starts_with("priv fn ")
+            || low_trim.starts_with("function ")
+            || (low_trim.starts_with("from ") && low_trim.contains(" import ")) {
+            ctx.stmt_kind = ""
+            return out
+        }
+    }
+
+    let saw_ddl_or_insert = false
     if low.contains("create table ") {
+        saw_ddl_or_insert = true
         for (tbl, pos) in move extract_sql_words_after(masked, "create table ") {
             out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("alter table ") {
+        saw_ddl_or_insert = true
         for (tbl, pos) in move extract_sql_words_after(masked, "alter table ") {
             out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("drop table ") {
+        saw_ddl_or_insert = true
         for (tbl, pos) in move extract_sql_words_after(masked, "drop table ") {
             out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("insert into ") {
+        saw_ddl_or_insert = true
         for (tbl, pos) in move extract_sql_words_after(masked, "insert into ") {
             out.push(("write", move tbl, line_start_byte + pos))
         }
     }
-    if low.contains("update ") && (low.contains(" set ") || low.ends_with(" set")) {
+    let has_update_set = low.contains("update ") && (low.contains(" set ") || low.ends_with(" set"))
+    if has_update_set {
         for (tbl, pos) in move extract_sql_words_after(masked, "update ") {
             out.push(("write", move tbl, line_start_byte + pos))
         }
     }
-    if low.contains("delete from ") {
+    let has_delete_from = low.contains("delete from ")
+    if has_delete_from {
         for (tbl, pos) in move extract_sql_words_after(masked, "delete from ") {
             out.push(("delete", move tbl, line_start_byte + pos))
         }
     }
-    if low.contains("select ") && low.contains(" from ") {
-        for (tbl, pos) in move extract_sql_words_after(masked, " from ") {
-            out.push(("read", move tbl, line_start_byte + pos))
+
+    let sel_pos = find_last_sql_select_pos(low)
+    let has_select = sel_pos.is_some()
+    let has_standalone_delete = !has_delete_from && (is_sql_file || in_ml_str)
+        && (low_trim == "delete" || low_trim.starts_with("delete "))
+
+    let is_import_line = !is_sql_file && (low.contains(" import ") || low_trim.starts_with("import ") || low_trim.starts_with("export "))
+    let line_has_from = !is_import_line && low.contains("from ")
+    let line_has_join = !is_import_line && low.contains("join ")
+
+    if line_has_from {
+        let allow_from_read = has_select
+            || ((ctx.stmt_kind == "select" || ctx.stmt_kind == "update")
+                && (is_sql_file || in_ml_str || is_quoted_sql_clause_start(low_trim, "from ")))
+        let allow_from_delete = !has_select && ctx.stmt_kind == "delete"
+            && (is_sql_file || in_ml_str || is_quoted_sql_clause_start(low_trim, "from "))
+        if allow_from_read || allow_from_delete {
+            let eff_kind = if allow_from_delete { "delete" } else { "read" }
+            for (tbl, pos) in move extract_sql_words_after(masked, "from ") {
+                out.push((eff_kind.clone(), move tbl, line_start_byte + pos))
+            }
         }
     }
+    if line_has_join {
+        let allow_join_read = has_select
+            || ((ctx.stmt_kind == "select" || ctx.stmt_kind == "update")
+                && (is_sql_file || in_ml_str || is_quoted_sql_clause_start(low_trim, "join ")))
+        if allow_join_read {
+            for (tbl, pos) in move extract_sql_words_after(masked, "join ") {
+                out.push(("read", move tbl, line_start_byte + pos))
+            }
+        }
+    }
+
+    let last_semi = find_last_sql_semicolon(low, is_sql_file)
+    let verb_pos: Option<u64> = .None
+    if sel_pos is .Some(sp) {
+        ctx.stmt_kind = "select"
+        verb_pos = .Some(sp)
+    } else if has_standalone_delete {
+        ctx.stmt_kind = "delete"
+        verb_pos = .Some(0u64)
+    } else if has_delete_from {
+        ctx.stmt_kind = "delete"
+        verb_pos = match try low.rfind("delete from ") { .Ok(p) => .Some(p), .Err(_) => .Some(0u64) }
+    } else if has_update_set {
+        ctx.stmt_kind = "update"
+        verb_pos = match try low.rfind("update ") { .Ok(p) => .Some(p), .Err(_) => .Some(0u64) }
+    } else if saw_ddl_or_insert {
+        ctx.stmt_kind = ""
+    } else if !is_sql_file && !in_ml_str && strip_leading_host_sql_prefix(low_trim).is_none() {
+        ctx.stmt_kind = ""
+    }
+
+    if last_semi is .Some(sc) {
+        let verb_after_semi = match verb_pos {
+            .Some(vp) => vp > sc,
+            .None => false,
+        }
+        if !verb_after_semi {
+            ctx.stmt_kind = ""
+        }
+    }
+    if closes_ml_on_line {
+        ctx.host_ml_delim = ""
+        ctx.stmt_kind = ""
+    }
     out
+}
+
+/// Single-line convenience wrapper around `detect_sql_effects_with_ctx`.
+priv fn detect_sql_effects_with_offsets(raw_line: str, line_start_byte: u64) -> Vec<(str, str, u64)> {
+    let ctx = SqlScanCtx {}
+    detect_sql_effects_with_ctx(raw_line, line_start_byte, true, mut ctx)
 }
 
 /// Detect queue/event publish or consume topic on a line: returns `.Some((is_consumer, topic))`.
@@ -999,9 +1355,14 @@ priv fn ensure_caller_node_in(
 priv fn line_might_have_sql(trimmed: str) -> bool {
     trimmed.contains("TABLE ") || trimmed.contains("table ")
         || trimmed.contains("SELECT ") || trimmed.contains("select ")
+        || trimmed.contains("SELECT\t") || trimmed.contains("select\t")
+        || trimmed == "SELECT" || trimmed == "select"
+        || trimmed.ends_with(" SELECT") || trimmed.ends_with(" select")
+        || trimmed.ends_with("\"SELECT") || trimmed.ends_with("'SELECT")
         || trimmed.contains("INSERT ") || trimmed.contains("insert ")
         || trimmed.contains("UPDATE ") || trimmed.contains("update ")
         || trimmed.contains("DELETE ") || trimmed.contains("delete ")
+        || trimmed == "DELETE" || trimmed == "delete"
 }
 
 priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_test: bool, seed_variants: Vec<str>) -> bool {
@@ -1027,9 +1388,11 @@ priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_
         || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
         || txt.contains("TABLE ") || txt.contains("table ")
         || txt.contains("SELECT ") || txt.contains("select ")
+        || txt.contains("SELECT\n") || txt.contains("select\n")
         || txt.contains("INSERT ") || txt.contains("insert ")
         || txt.contains("UPDATE ") || txt.contains("update ")
         || txt.contains("DELETE ") || txt.contains("delete ")
+        || txt.contains("DELETE\n") || txt.contains("delete\n")
         || txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
         || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("on_event(")
         || txt.contains(".task") {
@@ -1572,6 +1935,8 @@ priv fn build_cross_stack_graph(
     let pending_depends: Vec<(str, str, u64, str)> = []
     let pending_vue_imports: Vec<(str, str, Vec<str>, u64, str)> = []
     let file_by_base = build_file_basename_index(view)
+    let repo_cte_vars: Map<str, Vec<str>> = Map.new()
+    let repo_cte_vars_loaded = false
     let files_scanned_disk: u64 = 0u64
     let disk_scan_cap: u64 = if fast_mode && view.files().len() > 400u64 { 200u64 } else { std.u64.MAX }
 
@@ -1605,12 +1970,29 @@ priv fn build_cross_stack_graph(
             || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
             || txt.contains(".get<") || txt.contains(".post<") || txt.contains(".request(")
             || txt.contains("apiFetch") || txt.contains("api_fetch") || txt.contains("useFetch") || txt.contains("fetchJson"))
-        let file_has_sql = f.lang == .Sql || txt.contains("TABLE ") || txt.contains("table ")
+        let is_sql_file = f.lang == .Sql
+        let file_has_sql = is_sql_file || txt.contains("TABLE ") || txt.contains("table ")
             || txt.contains("SELECT ") || txt.contains("select ")
+            || txt.contains("SELECT\n") || txt.contains("select\n")
+            || txt.contains("SELECT\r") || txt.contains("select\r")
             || txt.contains("INSERT ") || txt.contains("insert ")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE ") || txt.contains("delete ")
-        let file_cte_spans = if file_has_sql { collect_sql_cte_spans_for_lang(txt, f.lang == .Sql) } else { [] }
+            || txt.contains("DELETE\n") || txt.contains("delete\n")
+        let file_cte_spans = if file_has_sql {
+            if !is_sql_file && !repo_cte_vars_loaded && txt_needs_repo_cte_vars(txt) {
+                load_repo_cte_vars(repo_root, view, mut repo_cte_vars)
+                repo_cte_vars_loaded = true
+            }
+            if is_sql_file || repo_cte_vars.is_empty() {
+                collect_sql_cte_spans_for_lang(txt, is_sql_file)
+            } else {
+                collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, repo_cte_vars)
+            }
+        } else { [] }
+        let masked_txt = if file_has_sql { mask_sql_comments_preserve_offsets(txt, is_sql_file) } else { "" }
+        let masked_lines = if file_has_sql { masked_txt.lines() } else { [] }
+        let sql_ctx = SqlScanCtx { allow_backtick: file_is_js || rel.ends_with(".go") }
         let file_has_queue = txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
             || txt.contains("apply_async(") || txt.contains("emit(") || txt.contains("produce(")
             || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("consume(")
@@ -1668,40 +2050,48 @@ priv fn build_cross_stack_graph(
                 }
             }
 
-            // SQL migration & query ops (byte-offset CTE check suppresses ONLY `read` references inside CTE scope!)
-            if file_has_sql && line_might_have_sql(trimmed) {
-                let line_seen_eff: Set<str> = Set.new()
-                for (effect, tbl, ref_byte) in detect_sql_effects_with_offsets(raw, line_start_byte) {
-                    let tbl_low = to_lower_ascii(tbl)
-                    if effect == "read" && is_sql_cte_at_byte(file_cte_spans.view_of(), ref_byte, tbl_low) {
-                        continue
+            // SQL migration & query ops (whole-file comment masking + multiline SQL context + byte-offset CTE check!)
+            if file_has_sql {
+                let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw }
+                let sql_trimmed = sql_line.trim()
+                let sql_effs = detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx)
+                if !sql_effs.is_empty() {
+                    let line_seen_eff: Set<str> = Set.new()
+                    for (effect, tbl, ref_byte) in move sql_effs {
+                        let tbl_low = to_lower_ascii(tbl)
+                        if effect == "read" && is_sql_cte_at_byte(file_cte_spans.view_of(), ref_byte, tbl_low) {
+                            continue
+                        }
+                        if !line_seen_eff.insert("$effect:$tbl_low") { continue }
+                        let in_loop = !is_sql_file && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                        let ev = if sql_trimmed.is_empty() { trimmed } else { sql_trimmed }
+                        let sql_id = record_sql_table_effect(
+                            mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                            tbl, effect, ev, in_loop, mut storage_all, mut pending_sql_ops,
+                        )
+                        if effect == "schema_migration" {
+                            active_sql_table = if sql_trimmed.contains(";") { "" } else { sql_id }
+                        }
                     }
-                    if !line_seen_eff.insert("$effect:$tbl_low") { continue }
-                    let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
-                    let sql_id = record_sql_table_effect(
-                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
-                        tbl, effect, trimmed, in_loop, mut storage_all, mut pending_sql_ops,
-                    )
-                    if effect == "schema_migration" { active_sql_table = sql_id }
-                }
-            } else if f.lang == .Sql && !active_sql_table.is_empty() {
-                let low_t = to_lower_ascii(trimmed)
-                if trimmed.starts_with(")") || trimmed.starts_with(";") {
-                    active_sql_table = ""
-                } else {
-                    let col_src = if (try low_t.find("add column ")) is .Ok(ac) {
-                        trimmed[(ac + 11u64)..trimmed.len()].trim()
+                } else if is_sql_file && !active_sql_table.is_empty() && !sql_trimmed.is_empty() && !line_might_have_sql(sql_trimmed) {
+                    let low_t = to_lower_ascii(sql_trimmed)
+                    if sql_trimmed.starts_with(")") || sql_trimmed.starts_with(";") {
+                        active_sql_table = ""
                     } else {
-                        trimmed.clone()
-                    }
-                    let ci: u64 = 0u64
-                    while ci < col_src.len() && is_ident_byte(col_src.byte(ci)) { ci += 1u64 }
-                    if ci >= 2u64 {
-                        let col = to_lower_ascii(col_src[0u64..ci].clone())
-                        if col != "primary" && col != "foreign" && col != "constraint" && col != "unique" && col != "index" && col != "create" && col != "alter" {
-                            let col_list = g.sql_columns.remove(col) ?? []
-                            if !col_list.contains(active_sql_table) { col_list.push(active_sql_table.clone()) }
-                            g.sql_columns.insert(col, move col_list)
+                        let col_src = if (try low_t.find("add column ")) is .Ok(ac) {
+                            sql_trimmed[(ac + 11u64)..sql_trimmed.len()].trim()
+                        } else {
+                            sql_trimmed.clone()
+                        }
+                        let ci: u64 = 0u64
+                        while ci < col_src.len() && is_ident_byte(col_src.byte(ci)) { ci += 1u64 }
+                        if ci >= 2u64 {
+                            let col = to_lower_ascii(col_src[0u64..ci].clone())
+                            if col != "primary" && col != "foreign" && col != "constraint" && col != "unique" && col != "index" && col != "create" && col != "alter" {
+                                let col_list = g.sql_columns.remove(col) ?? []
+                                if !col_list.contains(active_sql_table) { col_list.push(active_sql_table.clone()) }
+                                g.sql_columns.insert(col, move col_list)
+                            }
                         }
                     }
                 }

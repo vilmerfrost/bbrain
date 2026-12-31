@@ -3240,14 +3240,29 @@ priv fn verify_sota_9plus_seed_heavy_trace_76(
     (ok, "seed120=${seen.len()}/120(p=$pages,dup=$dupes,maxB=$max_bytes,capNote=$saw_seed_cap_note)")
 }
 
-priv fn has_storage_effect_76(rep: CrossTraceReport, tbl: str, want_eff: str) -> bool {
+priv fn count_storage_effect_76(rep: CrossTraceReport, tbl: str, want_eff: str) -> u64 {
     let want_t = to_lower_ascii(tbl)
+    let count: u64 = 0u64
     for se in rep.storage_effects {
         if to_lower_ascii(se.table_or_target) == want_t && se.effect == want_eff {
-            return true
+            count += 1u64
         }
     }
-    false
+    count
+}
+
+priv fn has_storage_effect_76(rep: CrossTraceReport, tbl: str, want_eff: str) -> bool {
+    count_storage_effect_76(rep, tbl, want_eff) > 0u64
+}
+
+priv fn table_reader_count_76(tb: InventoryReport, tbl: str) -> u64 {
+    let want_t = to_lower_ascii(tbl)
+    for item in tb.tables {
+        if to_lower_ascii(item.table) == want_t {
+            return item.readers.len()
+        }
+    }
+    0u64
 }
 
 priv fn verify_sota_9plus_cte_and_alembic_edges_76(
@@ -3286,6 +3301,29 @@ priv fn verify_sota_9plus_cte_and_alembic_edges_76(
         std.path.join(repo, "sql/ghosts.sql"),
         "WITH ghost_cte AS (SELECT 1) SELECT * FROM ghost_cte;\nWITH RECURSIVE ghost_rec AS (SELECT 1 UNION ALL SELECT * FROM ghost_rec) SELECT * FROM ghost_rec;\n",
     )?
+    // Repro 1: Nested CTE paren-depth scoping (outer FROM survives; inner CTE-only suppressed!)
+    write_fixture_file(
+        std.path.join(repo, "sql/nested_cte.sql"),
+        "CREATE TABLE orders_nest (id INT);\nSELECT (WITH orders_nest AS (SELECT 1) SELECT * FROM orders_nest) FROM orders_nest;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/nested_cte_ghost.sql"),
+        "CREATE TABLE orders_nest_ghost (id INT);\nSELECT (WITH orders_nest_ghost AS (SELECT 1) SELECT * FROM orders_nest_ghost);\n",
+    )?
+    // Repro 2: Multiline SELECT *\nFROM orders; + JOIN (and Python multiline SQL without false-matching `from pkg import x`)
+    write_fixture_file(
+        std.path.join(repo, "sql/multiline_select.sql"),
+        "CREATE TABLE orders_ml (id INT);\nCREATE TABLE customers_ml (id INT);\nSELECT *\nFROM orders_ml\nLEFT JOIN customers_ml ON customers_ml.id = orders_ml.id;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "queries.py"),
+        "from fake_import_tbl import helper\ndef load_py_orders(conn):\n    return conn.execute(\"\"\"\n        SELECT *\n        FROM orders_py_ml\n    \"\"\")\n",
+    )?
+    // Repro 3: Multiline /* ... */ SQL block comment (0 reads in both list tables and trace!)
+    write_fixture_file(
+        std.path.join(repo, "sql/multiline_block_comment.sql"),
+        "CREATE TABLE orders_mbc (id INT);\n/*\nSELECT * FROM orders_mbc;\n*/\n",
+    )?
     write_fixture_file(
         std.path.join(repo, "migrations/versions/one.py"),
         "# migrations/versions/one.py\nop.create_table(\"orders_alembic\", sa.Column(\"id\", sa.Integer()))\nop.execute(\"\"\"WITH orders_alembic AS (SELECT 1) SELECT * FROM orders_alembic\"\"\")\n",
@@ -3306,6 +3344,13 @@ priv fn verify_sota_9plus_cte_and_alembic_edges_76(
         && tnames.contains("orders_ins") && tnames.contains("orders_del")
         && tnames.contains("orders_sr") && tnames.contains("orders_alembic")
         && tnames.contains("orders_plain")
+        && tnames.contains("orders_nest") && table_reader_count_76(tb, "orders_nest") == 1u64
+        && tnames.contains("orders_nest_ghost") && table_reader_count_76(tb, "orders_nest_ghost") == 0u64
+        && tnames.contains("orders_ml") && table_reader_count_76(tb, "orders_ml") == 1u64
+        && tnames.contains("customers_ml") && table_reader_count_76(tb, "customers_ml") == 1u64
+        && tnames.contains("orders_py_ml") && table_reader_count_76(tb, "orders_py_ml") == 1u64
+        && tnames.contains("orders_mbc") && table_reader_count_76(tb, "orders_mbc") == 0u64
+        && !tnames.contains("fake_import_tbl")
         && !tnames.contains("ghost_cte") && !tnames.contains("ghost_rec")
 
     let tr_lc = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_lc", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode lc") }
@@ -3317,6 +3362,12 @@ priv fn verify_sota_9plus_cte_and_alembic_edges_76(
     let tr_sr = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_sr", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode sr") }
     let tr_al = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_alembic", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode al") }
     let tr_pl = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_plain", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode pl") }
+    let tr_nest = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_nest", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode nest") }
+    let tr_ng = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_nest_ghost", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ng") }
+    let tr_ml = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_ml", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ml") }
+    let tr_cml = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "customers_ml", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode cml") }
+    let tr_pyml = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_py_ml", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode pyml") }
+    let tr_mbc = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_mbc", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode mbc") }
 
     let lc_ok = has_storage_effect_76(tr_lc, "orders_lc", "read")
     let bc_ok = has_storage_effect_76(tr_bc, "orders_bc", "read")
@@ -3328,9 +3379,17 @@ priv fn verify_sota_9plus_cte_and_alembic_edges_76(
     let al_ok = has_storage_effect_76(tr_al, "orders_alembic", "schema_migration")
         && !has_storage_effect_76(tr_al, "orders_alembic", "read")
         && has_storage_effect_76(tr_pl, "orders_plain", "schema_migration")
+    let nest_ok = count_storage_effect_76(tr_nest, "orders_nest", "read") == 1u64
+        && has_storage_effect_76(tr_nest, "orders_nest", "schema_migration")
+        && count_storage_effect_76(tr_ng, "orders_nest_ghost", "read") == 0u64
+    let ml_ok = count_storage_effect_76(tr_ml, "orders_ml", "read") == 1u64
+        && count_storage_effect_76(tr_cml, "customers_ml", "read") == 1u64
+        && count_storage_effect_76(tr_pyml, "orders_py_ml", "read") == 1u64
+    let mbc_ok = has_storage_effect_76(tr_mbc, "orders_mbc", "schema_migration")
+        && count_storage_effect_76(tr_mbc, "orders_mbc", "read") == 0u64
 
-    let ok = list_ok && lc_ok && bc_ok && sl_ok && dml_ok && sr_ok && al_ok
-    (ok, "list=$list_ok lc=$lc_ok bc=$bc_ok sl=$sl_ok dml=$dml_ok sr=$sr_ok al=$al_ok")
+    let ok = list_ok && lc_ok && bc_ok && sl_ok && dml_ok && sr_ok && al_ok && nest_ok && ml_ok && mbc_ok
+    (ok, "list=$list_ok lc=$lc_ok bc=$bc_ok sl=$sl_ok dml=$dml_ok sr=$sr_ok al=$al_ok nest=$nest_ok ml=$ml_ok mbc=$mbc_ok")
 }
 
 @derive(std.Json)
@@ -3916,4 +3975,82 @@ test "seed-heavy trace text formatting caps seeds and preserves hops" {
     assert txt.contains("(+108 more matching seeds; pass file:symbol to narrow)")
     assert txt.contains("UPSTREAM (1)")
     assert txt.contains("buyer_0")
+}
+
+test "sql nested CTE paren depth, multiline SELECT/FROM/JOIN, and multiline block comments" {
+    // 1. Nested CTE inside subquery `(WITH orders AS (SELECT 1) SELECT * FROM orders) FROM orders;`
+    let nested_sql = "CREATE TABLE orders (id INT);\nSELECT (WITH orders AS (SELECT 1) SELECT * FROM orders) FROM orders;\n"
+    let nested_spans = collect_sql_cte_spans_for_lang(nested_sql, true)
+    assert nested_spans.len() == 1u64
+    let nested_lines = nested_sql.lines()
+    let nested_starts = build_line_starts(nested_sql)
+    let nested_effs = detect_sql_effects_with_offsets(nested_lines[1u64], nested_starts[1u64])
+    assert nested_effs.len() == 2u64
+    assert is_sql_cte_at_byte(nested_spans.view_of(), nested_effs[0u64].2, "orders")
+    assert !is_sql_cte_at_byte(nested_spans.view_of(), nested_effs[1u64].2, "orders")
+
+    // 2. Multiline `SELECT *\nFROM orders;\n` + `JOIN` + multiline Python SQL without `from pkg import x` false matches
+    let ml_sql = "CREATE TABLE orders (id INT);\nSELECT *\nFROM orders\nLEFT JOIN users ON users.id = orders.user_id;\n"
+    let ml_masked = mask_sql_comments_preserve_offsets(ml_sql, true)
+    let ml_lines = ml_masked.lines()
+    let ml_starts = build_line_starts(ml_sql)
+    let ml_ctx = SqlScanCtx {}
+    let ml_reads: Vec<str> = []
+    for idx in 0u64..ml_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(ml_lines[idx], ml_starts[idx], true, mut ml_ctx) {
+            if eff == "read" { ml_reads.push(tbl.clone()) }
+        }
+    }
+    assert ml_reads.len() == 2u64
+    assert ml_reads[0u64] == "orders" && ml_reads[1u64] == "users"
+
+    let py_src = "from fake_pkg import thing\ndef q(conn):\n    return conn.execute(\"\"\"\n        SELECT *\n        FROM orders\n    \"\"\")\nfrom another_pkg import other\n"
+    let py_masked = mask_sql_comments_preserve_offsets(py_src, false)
+    let py_lines = py_masked.lines()
+    let py_starts = build_line_starts(py_src)
+    let py_ctx = SqlScanCtx {}
+    let py_reads: Vec<str> = []
+    for idx in 0u64..py_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(py_lines[idx], py_starts[idx], false, mut py_ctx) {
+            if eff == "read" { py_reads.push(tbl.clone()) }
+        }
+    }
+    assert py_reads.len() == 1u64
+    assert py_reads[0u64] == "orders"
+
+    // 3. Multiline `/* ... */` SQL block comment masks all lines while preserving `\n` and exact byte offsets
+    let mbc_sql = "CREATE TABLE orders (id INT);\n/*\nSELECT * FROM orders;\n*/\n"
+    let mbc_masked = mask_sql_comments_preserve_offsets(mbc_sql, true)
+    assert mbc_masked.len() == mbc_sql.len()
+    let mbc_lines = mbc_masked.lines()
+    assert mbc_lines.len() == mbc_sql.lines().len()
+    let mbc_starts = build_line_starts(mbc_sql)
+    let mbc_ctx = SqlScanCtx {}
+    let mbc_reads: u64 = 0u64
+    let mbc_ddl: u64 = 0u64
+    for idx in 0u64..mbc_lines.len() {
+        for (eff, _, _) in detect_sql_effects_with_ctx(mbc_lines[idx], mbc_starts[idx], true, mut mbc_ctx) {
+            if eff == "read" { mbc_reads += 1u64 }
+            if eff == "schema_migration" { mbc_ddl += 1u64 }
+        }
+    }
+    assert mbc_ddl == 1u64
+    assert mbc_reads == 0u64
+
+    // 4. `IS [NOT] DISTINCT FROM <col>` is a SQL comparison operator, never a table read
+    let dist_effs = detect_sql_effects_with_offsets("SELECT a.id FROM orders a JOIN limits l ON l.user_id IS NOT DISTINCT FROM a.user_id;", 0u64)
+    assert dist_effs.len() == 2u64
+    assert dist_effs[0u64].1 == "orders" && dist_effs[1u64].1 == "limits"
+
+    // 5. Host-language CTE template interpolation (`WITH {VAR}, ...`) & prefix concat (`VAR + "..."`) suppress CTE ghosts
+    let py_tpl = "_SNAP = \"\"\"\nsnap AS (SELECT 1)\n\"\"\"\n_Q = f\"\"\"WITH {_SNAP}, page AS (SELECT 1)\nSELECT * FROM page JOIN snap\"\"\"\n_EV = \"\"\"WITH ev AS (SELECT 1)\"\"\"\n_R = _EV + \"\"\"SELECT * FROM ev JOIN orders ON orders.id = ev.id\"\"\"\n"
+    let tpl_spans = collect_sql_cte_spans_for_lang(py_tpl, false)
+    let page_pos = match try py_tpl.rfind("FROM page") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let snap_pos = match try py_tpl.rfind("JOIN snap") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let ev_pos = match try py_tpl.rfind("FROM ev") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let ord_pos = match try py_tpl.rfind("JOIN orders") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    assert is_sql_cte_at_byte(tpl_spans.view_of(), page_pos, "page")
+    assert is_sql_cte_at_byte(tpl_spans.view_of(), snap_pos, "snap")
+    assert is_sql_cte_at_byte(tpl_spans.view_of(), ev_pos, "ev")
+    assert !is_sql_cte_at_byte(tpl_spans.view_of(), ord_pos, "orders")
 }
