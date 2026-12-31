@@ -60,14 +60,16 @@ priv fn bidx_read_disk_file(full_path: str) -> Option<(std.bytes.Bytes, i64)> ne
     }
 }
 
-priv fn bidx_walk_nogit(root: str, rel_dir: str, depth: u64, mut facts: Vec<bsafe.index.FileFacts>) needs { std.sys.Fs } {
-    if depth > 24u64 || facts.len() >= 12000u64 { return }
+priv fn bidx_walk_nogit(root: str, rel_dir: str, depth: u64, t0_ns: u64, mut facts: Vec<bsafe.index.FileFacts>) needs { std.sys.Fs } {
+    if depth > 24u64 || facts.len() >= BIDX_MAX_FILES { return }
+    if elapsed_ms_since(t0_ns) >= BIDX_TOTAL_BUDGET_MS { return }
     let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
     let entries = match try std.sys.Fs.list(full_dir) {
         .Ok(xs) => xs,
         .Err(_) => return,
     }
     for e in entries {
+        if facts.len() >= BIDX_MAX_FILES || elapsed_ms_since(t0_ns) >= BIDX_TOTAL_BUDGET_MS { return }
         let name = e.name.clone()
         if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
         let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
@@ -78,7 +80,7 @@ priv fn bidx_walk_nogit(root: str, rel_dir: str, depth: u64, mut facts: Vec<bsaf
         }
         if st.kind is .Symlink { continue }
         if st.kind is .Dir {
-            bidx_walk_nogit(root, rel, depth + 1u64, mut facts)
+            bidx_walk_nogit(root, rel, depth + 1u64, t0_ns, mut facts)
             continue
         }
         if !(st.kind is .File) || !bsafe.index.is_indexable(rel) { continue }
@@ -91,16 +93,18 @@ priv fn bidx_walk_nogit(root: str, rel_dir: str, depth: u64, mut facts: Vec<bsaf
     }
 }
 
-priv fn build_nogit_snapshot(repo: str, now_ms: u64) -> bsafe.index.CodeSnapshot needs { std.sys.Fs } {
+priv fn build_nogit_snapshot(repo: str, now_ms: u64) -> (bsafe.index.CodeSnapshot, u64) needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
     let facts: Vec<bsafe.index.FileFacts> = []
-    bidx_walk_nogit(repo, "", 0u64, mut facts)
+    bidx_walk_nogit(repo, "", 0u64, t0, mut facts)
+    let count = facts.len()
     let h = std.crypto.Sha256.new()
     h.update("bbrain.nogit.tree")
     for ff in facts {
         h.update("\0${ff.file.rel_path}\0${ff.file.content_hash}")
     }
     let tree_hash = std.enc.hex_str(h.finish()[0u64..16u64])
-    bsafe.index.CodeSnapshot.from_facts("nogit", tree_hash, now_ms, move facts)
+    (bsafe.index.CodeSnapshot.from_facts("nogit", tree_hash, now_ms, move facts), count)
 }
 
 priv struct BidxCommitCtx {
@@ -112,6 +116,44 @@ priv struct BidxCommitCtx {
 }
 
 priv const MAX_COMMIT_SNAPSHOTS: u64 = 16u64
+priv const BIDX_TOTAL_BUDGET_MS: u64 = 30_000u64
+priv const BIDX_LOCK_WAIT_MS: u64 = 15_000u64
+priv const BIDX_MAX_FILES: u64 = 25_000u64
+
+priv fn elapsed_ms_since(t0_ns: u64) -> u64 {
+    (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000u64
+}
+
+/// Bounded-wait exclusive flock for `.bidx` snapshot/overlay sync so concurrent `bbrain` calls
+/// on the same repo coalesce cleanly instead of burning multiple CPU cores doing duplicate work.
+/// Kernel-managed flock is automatically released on process exit or SIGKILL (zero stale lockfiles).
+priv fn release_bidx_lock(move opt: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(l) => std.sys.Fs.Lock.release(move l),
+        .None => (),
+    }
+}
+
+priv fn acquire_bidx_lock(dir: str, max_wait_ms: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Clock, std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .None }
+    let target = std.path.join(dir, ".bidx.sync")
+    let t0 = std.perf.now_ns()
+    let attempt: u64 = 0u64
+    while true {
+        match try std.sys.Fs.try_lock_path(target) {
+            .Ok(.Some(lock)) => return .Some(move lock),
+            .Ok(.None) => {
+                if elapsed_ms_since(t0) >= max_wait_ms { return .None }
+                let step_ms = if attempt < 4u64 { 20u64 } else if attempt < 12u64 { 50u64 } else { 100u64 }
+                let jitter_ms = (std.perf.now_ns() % 17u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: ((step_ms + jitter_ms) * 1_000_000u64).to_i64() })
+                attempt += 1u64
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
 
 priv fn is_valid_commit_sha(sha: str) -> bool {
     if sha.len() < 12u64 || sha.len() > 64u64 { return false }
@@ -322,7 +364,8 @@ priv fn nogit_matches_snapshot(repo: str, snap: bsafe.index.CodeSnapshot) -> boo
 priv fn build_committed_bidx_snapshot(
     ctx: BidxCommitCtx,
     wt: WorktreeStatus,
-) -> bsafe.index.CodeSnapshot needs { std.sys.Fs, std.sys.Process } {
+) -> (bsafe.index.CodeSnapshot, u64) needs { std.sys.Fs, std.sys.Process } {
+    let t0 = std.perf.now_ns()
     let dirty_set: Set<str> = Set.new()
     for p in wt.dirty_paths { dirty_set.insert(p.clone()) }
     for p in wt.deleted_paths { dirty_set.insert(p.clone()) }
@@ -330,6 +373,7 @@ priv fn build_committed_bidx_snapshot(
     let listed = git_text(["git", "-C", ctx.repo.clone(), "ls-tree", "-r", "--name-only", "-z", "HEAD"]) ?? ""
     let facts: Vec<bsafe.index.FileFacts> = []
     for rel in listed.split("\x00") {
+        if facts.len() >= BIDX_MAX_FILES || elapsed_ms_since(t0) >= BIDX_TOTAL_BUDGET_MS { break }
         if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, ctx.repo, ctx.db_path) { continue }
         if dirty_set.contains(rel) {
             // Read the exact committed version from Git so dirty/deleted edits stay isolated to this worktree's overlay!
@@ -351,7 +395,8 @@ priv fn build_committed_bidx_snapshot(
             }
         }
     }
-    bsafe.index.CodeSnapshot.from_facts(ctx.head, ctx.tree_hash, ctx.now_ms, move facts)
+    let count = facts.len()
+    (bsafe.index.CodeSnapshot.from_facts(ctx.head, ctx.tree_hash, ctx.now_ms, move facts), count)
 }
 
 priv fn build_bidx_overlay(
@@ -361,10 +406,11 @@ priv fn build_bidx_overlay(
     snap: bsafe.index.CodeSnapshot,
     wt: WorktreeStatus,
     now_ms: u64,
-) -> bsafe.index.WorktreeOverlay needs { std.sys.Fs } {
+) -> (bsafe.index.WorktreeOverlay, u64) needs { std.sys.Fs } {
     if wt.dirty_paths.is_empty() && wt.deleted_paths.is_empty() {
-        return bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
+        return (bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha), 0u64)
     }
+    let t0 = std.perf.now_ns()
     let snap_paths: Set<str> = Set.new()
     for f in snap.files { snap_paths.insert(f.rel_path.clone()) }
 
@@ -374,6 +420,7 @@ priv fn build_bidx_overlay(
     let seen: Set<str> = Set.new()
 
     for rel in wt.dirty_paths {
+        if elapsed_ms_since(t0) >= BIDX_TOTAL_BUDGET_MS { break }
         if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
         if !seen.insert(rel.clone()) { continue }
         let full = std.path.join(repo, rel)
@@ -390,12 +437,13 @@ priv fn build_bidx_overlay(
         if rel.is_empty() || !seen.insert(rel.clone()) { continue }
         if bsafe.index.is_indexable(rel) { deleted.push(rel.clone()) }
     }
-    bsafe.index.WorktreeOverlay.from_facts(wt_hash, snap.commit_sha, now_ms, move added, move modified, move deleted)
+    let updated = added.len() + modified.len() + deleted.len()
+    (bsafe.index.WorktreeOverlay.from_facts(wt_hash, snap.commit_sha, now_ms, move added, move modified, move deleted), updated)
 }
 
 /// Sync the shared V06 `.bidx` snapshot (keyed by commit SHA) + per-worktree overlay for `repo`.
-/// Reuses an existing commit snapshot whenever `HEAD` matches, so linked worktrees on different
-/// commits never overwrite or see each other's code!
+/// Uses a bounded-wait exclusive flock with double-check coalescing so concurrent `bbrain` calls
+/// on the same repo do not burn multiple CPU cores duplicating snapshot extraction.
 pub fn sync_bidx_for_repo(repo: str, db_path: str, now_s: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if repo.is_empty() || !(std.sys.Fs.exists(repo) ?? false) { return }
     let resolved = std.sys.Fs.resolve(repo) ?? repo.clone()
@@ -405,22 +453,31 @@ pub fn sync_bidx_for_repo(repo: str, db_path: str, now_s: u64) needs { std.sys.C
 
     let raw_status = git_statuses([resolved.clone()])[0u64]
     let wt = parse_worktree_status(resolved, db_path, raw_status)
+    let lock_opt = acquire_bidx_lock(dir, BIDX_LOCK_WAIT_MS)
+    defer release_bidx_lock(move lock_opt)
     if wt.is_git && !wt.head.is_empty() {
         let snap = match read_snapshot_for_commit(dir, wt.head) {
             .Some(existing) => existing,
             .None => {
                 let tree_hash = (git_text(["git", "-C", resolved.clone(), "rev-parse", "HEAD^{tree}"]) ?? "").trim()
-                let fresh = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
+                let (fresh, _) = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
                 let _ = write_commit_snapshot_quiet(dir, fresh)
                 fresh
             }
         }
-        let ov = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
+        // Double-check if another writer already synced the exact same overlay while we waited.
+        if (try bsafe.index.read_overlay(dir, wt_hash)) is .Ok(existing_ov) {
+            if overlay_matches_worktree(resolved, db_path, snap, existing_ov, wt) { return }
+        }
+        let (ov, _) = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
         let _ = write_overlay_quiet(dir, ov)
         return
     }
 
-    let snap = build_nogit_snapshot(resolved, ts_ms)
+    if (try bsafe.index.read_snapshot(dir)) is .Ok(existing_nogit) {
+        if existing_nogit.commit_sha == "nogit" && nogit_matches_snapshot(resolved, existing_nogit) { return }
+    }
+    let (snap, _) = build_nogit_snapshot(resolved, ts_ms)
     let ov = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
     let _ = write_snapshot_quiet(dir, snap)
     let _ = write_overlay_quiet(dir, ov)
@@ -439,6 +496,8 @@ pub struct LoadedBidx {
     pub source: str,
     pub stale: bool = false,
     pub stale_reason: str = "",
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
 }
 
 priv fn merge_bidx_or_fail(
@@ -449,9 +508,20 @@ priv fn merge_bidx_or_fail(
     source: str,
     stale: bool,
     stale_reason: str,
+    refreshed_in_ms: f64,
+    files_updated: u64,
 ) -> LoadedBidx fails { BrainError } {
     match try bsafe.index.merge_snapshot_and_overlay(move snap, move ov) {
-        .Ok(view) => LoadedBidx { view, repo_root: resolved.clone(), bidx_dir: dir.clone(), source: source.clone(), stale, stale_reason: stale_reason.clone() },
+        .Ok(view) => LoadedBidx {
+            view,
+            repo_root: resolved.clone(),
+            bidx_dir: dir.clone(),
+            source: source.clone(),
+            stale,
+            stale_reason: stale_reason.clone(),
+            refreshed_in_ms,
+            files_updated,
+        },
         .Err(e) => fail BrainError.Usage("failed to merge bidx index: ${e.message()}"),
     }
 }
@@ -459,7 +529,8 @@ priv fn merge_bidx_or_fail(
 /// Verified warm loader for `callers`, `trace`, `impact`, and `can-delete`.
 /// Always verifies the commit-keyed snapshot against current `HEAD` AND checks live working-tree
 /// dirty/untracked/deleted state before serving cached `.bidx` data.
-/// When stale: refreshes automatically unless `no_refresh` is true (in which case `stale: true` is reported).
+/// When stale: acquires the `.bidx` coalescing lock, re-checks freshness, and refreshes incrementally
+/// unless `no_refresh` is true (in which case `stale: true` is reported).
 pub fn load_bidx_view_opts(repo: str, db_path: str, no_refresh: bool) -> LoadedBidx needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let resolved = std.sys.Fs.resolve(repo) ?? repo.clone()
     let dir = bidx_dir_for(resolved, db_path)
@@ -469,19 +540,20 @@ pub fn load_bidx_view_opts(repo: str, db_path: str, no_refresh: bool) -> LoadedB
     let raw_status = git_statuses([resolved.clone()])[0u64]
     let wt = parse_worktree_status(resolved, db_path, raw_status)
     if wt.is_git && !wt.head.is_empty() {
+        // Fast lock-free warm check first!
         if read_snapshot_for_commit(dir, wt.head) is .Some(snap) {
             let ov_res = try bsafe.index.read_overlay(dir, wt_hash)
             match move ov_res {
                 .Ok(ov) => {
                     if overlay_matches_worktree(resolved, db_path, snap, ov, wt) {
-                        return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_snapshot_overlay", false, "")?
+                        return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_snapshot_overlay", false, "", 0.0, 0u64)?
                     }
                     if no_refresh {
                         if ov.base_commit_sha == snap.commit_sha {
-                            return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_snapshot_stale", true, "working tree changed since .bidx overlay was written")?
+                            return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_snapshot_stale", true, "working tree changed since .bidx overlay was written", 0.0, 0u64)?
                         }
                         let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree changed since .bidx overlay was written")?
+                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree changed since .bidx overlay was written", 0.0, 0u64)?
                     }
                 }
                 .Err(_) => {
@@ -489,18 +561,27 @@ pub fn load_bidx_view_opts(repo: str, db_path: str, no_refresh: bool) -> LoadedB
                     if exp_present.is_empty() && exp_del.is_empty() {
                         let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
                         if !no_refresh { let _ = write_overlay_quiet(dir, empty) }
-                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot", false, "")?
+                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot", false, "", 0.0, 0u64)?
                     }
                     if no_refresh {
                         let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree has uncommitted changes not yet indexed in .bidx overlay")?
+                        return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree has uncommitted changes not yet indexed in .bidx overlay", 0.0, 0u64)?
                     }
                 }
             }
-            // Snapshot matches HEAD; refresh ONLY this worktree's overlay!
-            let fresh_ov = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
+            // Snapshot matches HEAD; refresh ONLY this worktree's overlay under coalescing lock!
+            let t_ref = std.perf.now_ns()
+            let lock_opt = acquire_bidx_lock(dir, BIDX_LOCK_WAIT_MS)
+            defer release_bidx_lock(move lock_opt)
+            if (try bsafe.index.read_overlay(dir, wt_hash)) is .Ok(ov2) {
+                if overlay_matches_worktree(resolved, db_path, snap, ov2, wt) {
+                    return merge_bidx_or_fail(move snap, move ov2, resolved, dir, "bidx_snapshot_overlay", false, "", 0.0, 0u64)?
+                }
+            }
+            let (fresh_ov, updated) = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
             let _ = write_overlay_quiet(dir, fresh_ov)
-            return merge_bidx_or_fail(move snap, move fresh_ov, resolved, dir, "bidx_snapshot_overlay", false, "")?
+            let ref_ms = round_ms_f64(std.perf.now_ns() - t_ref)
+            return merge_bidx_or_fail(move snap, move fresh_ov, resolved, dir, "bidx_snapshot_overlay", false, "", ref_ms, updated)?
         }
 
         // No snapshot exists for current HEAD commit.
@@ -509,17 +590,34 @@ pub fn load_bidx_view_opts(repo: str, db_path: str, no_refresh: bool) -> LoadedB
                 let old_sha = old_snap.commit_sha.clone()
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, old_sha)
                 let reason = "snapshot commit ${truncate_utf8(old_sha, 12u64)} does not match HEAD ${truncate_utf8(wt.head, 12u64)}"
-                return merge_bidx_or_fail(move old_snap, move empty, resolved, dir, "bidx_snapshot_stale", true, reason)?
+                return merge_bidx_or_fail(move old_snap, move empty, resolved, dir, "bidx_snapshot_stale", true, reason, 0.0, 0u64)?
             }
             fail BrainError.Usage("no .bidx snapshot yet for $resolved (--no-refresh); run `bbrain index --repo $resolved` or omit --no-refresh")
         }
 
+        // Acquire coalescing lock and re-check so parallel callers wait & share one extraction.
+        let t_ref = std.perf.now_ns()
+        let lock_opt = acquire_bidx_lock(dir, BIDX_LOCK_WAIT_MS)
+        defer release_bidx_lock(move lock_opt)
+        if read_snapshot_for_commit(dir, wt.head) is .Some(snap_ready) {
+            if (try bsafe.index.read_overlay(dir, wt_hash)) is .Ok(ov_ready) {
+                if overlay_matches_worktree(resolved, db_path, snap_ready, ov_ready, wt) {
+                    return merge_bidx_or_fail(move snap_ready, move ov_ready, resolved, dir, "bidx_snapshot_overlay", false, "", 0.0, 0u64)?
+                }
+            }
+            let (ov_new, ov_upd) = build_bidx_overlay(resolved, db_path, wt_hash, snap_ready, wt, ts_ms)
+            let _ = write_overlay_quiet(dir, ov_new)
+            let ref_ms = round_ms_f64(std.perf.now_ns() - t_ref)
+            return merge_bidx_or_fail(move snap_ready, move ov_new, resolved, dir, "bidx_snapshot_overlay", false, "", ref_ms, ov_upd)?
+        }
+
         let tree_hash = (git_text(["git", "-C", resolved.clone(), "rev-parse", "HEAD^{tree}"]) ?? "").trim()
-        let snap = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
-        let ov = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
+        let (snap, snap_files) = build_committed_bidx_snapshot(BidxCommitCtx { repo: resolved.clone(), db_path: db_path.clone(), head: wt.head.clone(), tree_hash, now_ms: ts_ms }, wt)
+        let (ov, ov_files) = build_bidx_overlay(resolved, db_path, wt_hash, snap, wt, ts_ms)
         let _ = write_commit_snapshot_quiet(dir, snap)
         let _ = write_overlay_quiet(dir, ov)
-        return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_in_memory", false, "")?
+        let ref_ms = round_ms_f64(std.perf.now_ns() - t_ref)
+        return merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_in_memory", false, "", ref_ms, snap_files + ov_files)?
     }
 
     // Non-Git repository (or Git repo with no commits yet).
@@ -528,25 +626,35 @@ pub fn load_bidx_view_opts(repo: str, db_path: str, no_refresh: bool) -> LoadedB
             let fresh_ok = nogit_matches_snapshot(resolved, snap)
             if fresh_ok {
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-                return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot", false, "")?
+                return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot", false, "", 0.0, 0u64)?
             }
             if no_refresh {
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-                return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree files changed since .bidx snapshot was written")?
+                return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "working tree files changed since .bidx snapshot was written", 0.0, 0u64)?
             }
         } else if no_refresh {
             let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-            return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "snapshot commit does not match current working tree")?
+            return merge_bidx_or_fail(move snap, move empty, resolved, dir, "bidx_snapshot_stale", true, "snapshot commit does not match current working tree", 0.0, 0u64)?
         }
     } else if no_refresh {
         fail BrainError.Usage("no .bidx snapshot yet for $resolved (--no-refresh); run `bbrain index --repo $resolved` or omit --no-refresh")
     }
 
-    let snap = build_nogit_snapshot(resolved, ts_ms)
+    let t_ref = std.perf.now_ns()
+    let lock_opt = acquire_bidx_lock(dir, BIDX_LOCK_WAIT_MS)
+    defer release_bidx_lock(move lock_opt)
+    if (try bsafe.index.read_snapshot(dir)) is .Ok(snap2) {
+        if snap2.commit_sha == "nogit" && nogit_matches_snapshot(resolved, snap2) {
+            let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap2.commit_sha)
+            return merge_bidx_or_fail(move snap2, move empty, resolved, dir, "bidx_snapshot", false, "", 0.0, 0u64)?
+        }
+    }
+    let (snap, snap_files) = build_nogit_snapshot(resolved, ts_ms)
     let ov = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
     let _ = write_snapshot_quiet(dir, snap)
     let _ = write_overlay_quiet(dir, ov)
-    merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_in_memory", false, "")?
+    let ref_ms = round_ms_f64(std.perf.now_ns() - t_ref)
+    merge_bidx_or_fail(move snap, move ov, resolved, dir, "bidx_in_memory", false, "", ref_ms, snap_files)?
 }
 
 pub fn load_bidx_view(repo: str, db_path: str) -> LoadedBidx needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {

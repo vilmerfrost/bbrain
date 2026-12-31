@@ -91,29 +91,87 @@ fn explain_db_error(e: BrainError, target: Target, home: str) -> BrainError need
     }
 }
 
-fn auto_index_if_needed(args: Args, target: Target, home: str) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    if has_flag(args, "--no-refresh") {
-        require_index(target, home)?
-        return (false, 0.0)
-    }
-    if index_is_complete(target.db) {
-        return (false, 0.0)
-    }
+fn auto_refresh_if_needed(args: Args, target: Target, home: str) -> AutoRefreshResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let explicit_repo = !flag_value(args, "--repo").is_empty()
-    if has_flag(args, "--no-auto-index") || (!explicit_repo && !is_repo_root_dir(target.repo)) {
-        require_index(target, home)?
-        return (false, 0.0)
-    }
     let todos_dirs = existing_paths(args, "--todos-dir", home)?
-    let stats = run_index(IndexOptions {
+    match ensure_fresh_db(FreshDbOptions {
         db_path: target.db.clone(),
+        repo: target.repo.clone(),
         shared_default: !has_flag(args, "--db"),
-        repos: [target.repo.clone()],
+        explicit_repo,
+        repo_filter: flag_value(args, "--repo-filter"),
         todos_dirs,
-        decisions_paths: [],
+        no_refresh: has_flag(args, "--no-refresh"),
+        no_auto_index: has_flag(args, "--no-auto-index"),
         now_s: unix_seconds(),
+    })? {
+        .Some(res) => res,
+        .None => {
+            require_index(target, home)?
+            AutoRefreshResult {}
+        }
+    }
+}
+
+fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t_cmd = std.perf.now_ns()
+    let question = std.text.join(args.words, " ").trim()
+    if question.is_empty() {
+        fail BrainError.Usage("ask: provide a question, for example: bbrain ask \"how does user access control work?\"")
+    }
+    let target = command_target(args, home)?
+    let no_refresh = has_flag(args, "--no-refresh")
+    let rf = auto_refresh_if_needed(args, target, home)?
+    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
+    let budget_lines = flag_number(args, "--budget-lines", 0u64)
+    let report = match try run_ask(AskOptions {
+        repo: target.repo.clone(),
+        db_path: target.db.clone(),
+        question,
+        repo_filter: flag_value(args, "--repo-filter"),
+        max_results: flag_number(args, "--max", 6u64),
+        depth: flag_number(args, "--depth", 4u64),
+        budget_lines,
+        fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
+        now_s: unix_seconds(),
+        no_refresh,
+    }) {
+        .Ok(r) => r,
+        .Err(e) => fail explain_db_error(e, target, home),
+    }
+    report.auto_indexed = rf.auto_indexed
+    if rf.refreshed {
+        report.refreshed_in_ms = round_score_f64(report.refreshed_in_ms + rf.refreshed_in_ms)
+        report.files_updated = report.files_updated + rf.files_updated
+    }
+    report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
+    if has_flag(args, "--json") { return "${std.json.encode<AskReport>(report)}\n" }
+    format_ask_brief(report, budget_lines)
+}
+
+fn cmd_map(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t_cmd = std.perf.now_ns()
+    let target = command_target(args, home)?
+    let no_refresh = has_flag(args, "--no-refresh")
+    let rf = auto_refresh_if_needed(args, target, home)?
+    let budget_lines = flag_number(args, "--budget-lines", 0u64)
+    let report = run_repo_map(RepoMapOptions {
+        repo: target.repo.clone(),
+        db_path: target.db.clone(),
+        focus: flag_value(args, "--focus"),
+        depth: flag_number(args, "--depth", 2u64),
+        max_items: flag_number(args, "--max", 8u64),
+        budget_lines,
+        now_s: unix_seconds(),
+        no_refresh,
     })?
-    (true, stats.elapsed_ms)
+    if rf.refreshed {
+        report.refreshed_in_ms = round_score_f64(report.refreshed_in_ms + rf.refreshed_in_ms)
+        report.files_updated = report.files_updated + rf.files_updated
+    }
+    report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
+    if has_flag(args, "--json") { return "${std.json.encode<RepoMapReport>(report)}\n" }
+    format_repo_map_text(report, budget_lines)
 }
 
 fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -130,7 +188,7 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         let _ = resolve_explicit_base_ref(target.repo, base_ref)?
     }
     let no_refresh = has_flag(args, "--no-refresh")
-    let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
+    let rf = auto_refresh_if_needed(args, target, home)?
     let budget_lines = flag_number(args, "--budget-lines", 0)
     let report = match try run_query(QueryOptions {
         fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
@@ -148,9 +206,13 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
-    report.auto_indexed = auto_indexed
-    report.auto_index_ms = auto_index_ms
-    if auto_indexed { report.lock_state = LOCK_REFRESHED }
+    report.auto_indexed = rf.auto_indexed
+    report.auto_index_ms = if rf.auto_indexed { rf.refreshed_in_ms } else { 0.0 }
+    if rf.refreshed {
+        report.refreshed_in_ms = rf.refreshed_in_ms
+        report.files_updated = rf.files_updated
+        report.lock_state = LOCK_REFRESHED
+    }
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     if has_flag(args, "--json") { return "${std.json.encode<QueryReport>(report)}\n" }
@@ -174,7 +236,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         let _ = resolve_explicit_base_ref(target.repo, base_ref)?
     }
     let no_refresh = has_flag(args, "--no-refresh")
-    let (auto_indexed, auto_index_ms) = auto_index_if_needed(args, target, home)?
+    let rf = auto_refresh_if_needed(args, target, home)?
     let report = match try run_dupes(DupeOptions {
         fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         db_path: target.db.clone(),
@@ -189,9 +251,13 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
-    report.auto_indexed = auto_indexed
-    report.auto_index_ms = auto_index_ms
-    if auto_indexed { report.lock_state = LOCK_REFRESHED }
+    report.auto_indexed = rf.auto_indexed
+    report.auto_index_ms = if rf.auto_indexed { rf.refreshed_in_ms } else { 0.0 }
+    if rf.refreshed {
+        report.refreshed_in_ms = rf.refreshed_in_ms
+        report.files_updated = rf.files_updated
+        report.lock_state = LOCK_REFRESHED
+    }
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     if has_flag(args, "--json") { return "${std.json.encode<DupeReport>(report)}\n" }
@@ -204,7 +270,7 @@ fn cmd_brief(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     let target = command_target(args, home)?
     let no_refresh = has_flag(args, "--no-refresh")
     let base_ref = flag_value(args, "--base")
-    let (auto_indexed, _) = auto_index_if_needed(args, target, home)?
+    let rf = auto_refresh_if_needed(args, target, home)?
     require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     let draft = match move (try draft_brief(BriefOptions {
         db_path: target.db.clone(), action: args.sub.clone(), target: words,
@@ -219,7 +285,7 @@ fn cmd_brief(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         .Ok(d) => d,
         .Err(e) => fail explain_db_error(e, target, home),
     }
-    if auto_indexed { draft.brief.lock_state = LOCK_REFRESHED }
+    if rf.refreshed { draft.brief.lock_state = LOCK_REFRESHED }
     let want_diff = has_flag(args, "--diff") || (args.sub == "verify" && !base_ref.is_empty())
     let work: Option<WorkDiff> = if want_diff { .Some(read_work_diff(draft.root, base_ref)) } else { .None }
     let brief = finish_brief(move draft, work)
@@ -392,6 +458,9 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
     } else if sub == "check" {
         sub = "verify"
         raw_use[0] = "verify"
+    } else if sub == "onboard" {
+        sub = "map"
+        raw_use[0] = "map"
     }
     let commands = COMMANDS.split(" ")
     if !commands.contains(sub) {
@@ -401,6 +470,8 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
     let args = parse_args(raw_use)?
     match sub {
         "index" => cmd_index(args, home)?,
+        "ask" => cmd_ask(args, home)?,
+        "map" => cmd_map(args, home)?,
         "query" => cmd_query(args, home)?,
         "dupes" => cmd_dupes(args, home)?,
         "callers" => cmd_callers(args, home)?,

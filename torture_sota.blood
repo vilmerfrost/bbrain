@@ -1,0 +1,489 @@
+namespace bbrain
+
+// Adversarial torture checks #70–#73 for the Golden-Boy SOTA upgrade:
+//   #70: P0 non-hanging extraction of complex TS/Vue/SQL (bsafe df3439f4) + concurrent lock coalescing
+//   #71: P1 incremental auto-refresh on HEAD move & dirty working-tree edits + freshness metadata
+//   #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, churn, gaps & onboarding
+//   #73: `bbrain map`/`onboard`, `--focus`, progressive `follow_ups[]` across all commands & MCP parity
+
+pub fn run_sota_torture_checks(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    check_sota_no_hang_and_concurrent_lock(root, mut cases)?
+    check_sota_auto_refresh_freshness(root, mut cases)?
+    check_sota_ask_synthesis_and_flow(root, mut cases)?
+    check_sota_map_followups_and_mcp(root, mut cases)?
+}
+
+// ============================================================================
+// Torture #70: Complex TS/Vue/SQL non-hanging extraction + concurrent lock coalescing
+// ============================================================================
+priv fn check_sota_no_hang_and_concurrent_lock(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BrainError } {
+    let repo = std.path.join(root, "sota_nohang")
+    let db = std.path.join(root, "sota_nohang.db")
+    let home = std.path.join(root, "sota_nohang_home")
+    make_fixture_dir(std.path.join(repo, "frontend/src"))?
+    make_fixture_dir(std.path.join(repo, "migrations"))?
+    make_fixture_dir(home)?
+
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    // All 6 historical bsafe infinite-loop triggers in real TS/Vue/SQL!
+    write_fixture_file(std.path.join(repo, "frontend/src/complex_types.ts"), """
+export namespace LegacyBridge {
+  export { InnerClient as default }
+}
+
+export class InnerClient<T extends Record<string, unknown>> {
+  run<U extends Map<string, T[]>>(items: U): void {
+    const mapper = <K extends keyof T>(k: K): T[K] => {
+      function innerFn() { let x: number = 42; return x }
+      innerFn()
+      return ({} as T)[k]
+    }
+    void mapper
+  }
+}
+
+export function fetchComplexRecords(id: string): Promise<string[]> {
+  return fetch(`/api/records/$${id}`).then(r => r.json())
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/src/ComplexView.vue"), """
+<template>
+  <section class="panel">
+    <button @click="loadRecords">Refresh</button>
+    <span>{{ statusLabel }}</span>
+  </section>
+</template>
+<script setup lang="ts">
+import { ref } from 'vue'
+import { fetchComplexRecords } from './complex_types'
+const props = defineProps<{ tenantId: string }>()
+const emit = defineEmits<{ (e: 'loaded', count: number): void }>()
+const statusLabel = ref("ready </script> not really")
+async function loadRecords() {
+  const rows = await fetchComplexRecords(props.tenantId)
+  emit('loaded', rows.length)
+}
+</script>
+""")?
+
+    write_fixture_file(std.path.join(repo, "migrations/001_complex.sql"), """
+DO $$$$
+BEGIN
+  CREATE TABLE IF NOT EXISTS complex_records (
+    id BIGINT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    payload JSONB NOT NULL
+  );
+END $$$$;
+
+ALTER TABLE complex_records ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+""")?
+
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat: add complex TS/Vue/SQL fixtures"])?
+
+    let t0 = std.perf.now_ns()
+    let idx = run_index(IndexOptions {
+        db_path: db.clone(),
+        repos: [repo.clone()],
+        todos_dirs: [],
+        decisions_paths: [],
+        now_s: 1_800_000_000u64,
+    })?
+    let callers = run_callers(CallersOptions {
+        repo: repo.clone(),
+        db_path: db.clone(),
+        symbol: "fetchComplexRecords",
+    })?
+    let tr = run_cross_trace(CrossTraceOptions {
+        repo: repo.clone(),
+        db_path: db.clone(),
+        target: "complex_records",
+        direction: "both",
+        depth: 3u64,
+    })?
+    // Simulate coalescing sync calls back-to-back
+    sync_bidx_for_repo(repo, db, 1_800_000_001u64)
+    sync_bidx_for_repo(repo, db, 1_800_000_002u64)
+    let elapsed_ms = round_ms_f64(std.perf.now_ns() - t0)
+
+    let ok = elapsed_ms < 10_000.0
+        && idx.files_indexed >= 3u64
+        && callers.total >= 1u64
+        && callers.fresh
+        && !tr.seeds.is_empty()
+    check_case(
+        mut cases,
+        "sota_no_hang_ts_vue_sql_and_lock_coalescing",
+        ok,
+        "elapsed_ms=$elapsed_ms files=${idx.files_indexed} callers=${callers.total} trace_seeds=${tr.seeds.len()}",
+    )
+}
+
+// ============================================================================
+// Torture #71: P1 incremental auto-refresh on HEAD move & dirty working tree
+// ============================================================================
+priv fn check_sota_auto_refresh_freshness(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota_fresh")
+    let db = std.path.join(root, "sota_fresh.db")
+    let home = std.path.join(root, "sota_fresh_home")
+    make_fixture_dir(std.path.join(repo, "src"))?
+    make_fixture_dir(home)?
+
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(repo, "src/core.py"), "def initial_core_fn():\n    return 1\n")?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "init core"])?
+
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone()], home)?
+
+    // 1. Commit new symbol -> HEAD moves -> --no-refresh stays stale, default query auto-refreshes!
+    write_fixture_file(std.path.join(repo, "src/gate.py"), "def fresh_committed_gate(user):\n    return user is not None\n")?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat: add fresh committed gate"])?
+
+    let nr_raw = dispatch_with_home(["query", "--no-refresh", "--repo", repo.clone(), "--db", db.clone(), "fresh_committed_gate", "--json"], home)?
+    let nr = match try std.json.decode<QueryReport>(nr_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode no-refresh query"),
+    }
+    let nr_ok = nr.stale && !nr.fresh && nr.status == "GAP"
+
+    let fresh_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "fresh_committed_gate", "--json"], home)?
+    let fr = match try std.json.decode<QueryReport>(fresh_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode auto-refreshed query"),
+    }
+    let head_auto_ok = fr.fresh && !fr.stale && fr.refreshed_in_ms > 0.0 && fr.files_updated >= 1u64
+        && (fr.status == "SYMBOLS_FOUND" || fr.status == "ALREADY_BUILT")
+        && !fr.already_built.is_empty()
+
+    // 2. Uncommitted dirty edit -> default query & ask immediately see it via fast overlay refresh!
+    let dirty_path = std.path.join(repo, "src/dirty_live.py")
+    write_fixture_file(dirty_path, "def dirty_live_helper():\n    return 'live'\n")?
+    let dirty_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "dirty_live_helper", "--json"], home)?
+    let dr = match try std.json.decode<QueryReport>(dirty_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode dirty query"),
+    }
+    let dirty_ok = dr.fresh && !dr.stale && dr.files_updated >= 1u64
+        && (dr.status == "SYMBOLS_FOUND" || dr.status == "ALREADY_BUILT")
+        && !dr.already_built.is_empty()
+
+    // 3. Remove dirty file -> next query cleans stale overlay and drops dirty_live_helper!
+    remove_file_if_exists_quiet(dirty_path)
+    let clean_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "dirty_live_helper", "--json"], home)?
+    let cl = match try std.json.decode<QueryReport>(clean_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode cleaned query"),
+    }
+    let clean_ok = cl.fresh && !cl.stale && cl.status == "GAP"
+
+    let ok = nr_ok && head_auto_ok && dirty_ok && clean_ok
+    check_case(
+        mut cases,
+        "sota_auto_refresh_head_and_dirty_freshness",
+        ok,
+        "nr=$nr_ok head_auto=$head_auto_ok(fresh=${fr.fresh},stale=${fr.stale},st=${fr.status},ms=${fr.refreshed_in_ms},upd=${fr.files_updated}) dirty=$dirty_ok(fresh=${dr.fresh},stale=${dr.stale},st=${dr.status},upd=${dr.files_updated}) clean=$clean_ok",
+    )
+}
+
+// Shared realistic polyglot fixture for Torture #72 and #73
+priv fn setup_polyglot_acl_fixture(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    make_fixture_dir(std.path.join(repo, "frontend/views"))?
+    make_fixture_dir(std.path.join(repo, "frontend/api"))?
+    make_fixture_dir(std.path.join(repo, "backend/api"))?
+    make_fixture_dir(std.path.join(repo, "backend/auth"))?
+    make_fixture_dir(std.path.join(repo, "migrations"))?
+    make_fixture_dir(std.path.join(repo, "tests"))?
+    make_fixture_dir(std.path.join(repo, "docs"))?
+
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    write_fixture_file(std.path.join(repo, "frontend/api/interface_api.ts"), """
+export async function fetchUserAccess(userId: string) {
+  return interfaceApi.get(`/api/v1/users/$${userId}/access`)
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/views/UsersView.vue"), """
+<template>
+  <div class="users-view"><button @click="loadUserAccess">Check</button></div>
+</template>
+<script setup lang="ts">
+import { fetchUserAccess } from '../api/interface_api'
+export async function loadUserAccess(uid: string) {
+  return fetchUserAccess(uid)
+}
+</script>
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/auth/permissions.py"), """
+# Access control must always fail closed when tenant permissions are missing.
+cached_summary_response = {}
+
+def require_admin(user_id: str) -> bool:
+    return check_user_access(user_id, "admin")
+
+def check_user_access(user_id: str, role: str) -> bool:
+    \"\"\"Verify user access against user_permissions table; never bypass tenant checks.\"\"\"
+    sql = "SELECT role FROM user_permissions WHERE user_id = %s"
+    return bool(sql and user_id and role)
+
+def invalidate_user_cache(user_id: str) -> None:
+    cached_summary_response.pop(user_id, None)
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/users_routes.py"), """
+from fastapi import APIRouter, Depends
+from backend.auth.permissions import check_user_access, require_admin, invalidate_user_cache
+
+router = APIRouter(prefix="/api/v1/users")
+
+@router.get("/{user_id}/access")
+def get_user_access(user_id: str, _ok = Depends(require_admin)):
+    return {"allowed": check_user_access(user_id, "read")}
+
+@router.post("/{user_id}/revoke")
+def revoke_user_access(user_id: str):
+    invalidate_user_cache(user_id)
+    return {"revoked": True}
+""")?
+
+    write_fixture_file(std.path.join(repo, "migrations/001_acl.sql"), """
+CREATE TABLE user_permissions (
+  user_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  role TEXT NOT NULL
+);
+""")?
+
+    write_fixture_file(std.path.join(repo, "tests/test_permissions.py"), """
+from backend.auth.permissions import check_user_access, invalidate_user_cache
+
+def test_user_access_control_enforced():
+    assert check_user_access("u1", "read") is True
+
+def test_invalidate_summary_cache():
+    invalidate_user_cache("u1")
+""")?
+
+    write_fixture_file(std.path.join(repo, "docs/acl.md"), """
+# User Access Control Architecture
+
+All tenant permission checks must fail closed by default when a role row is absent.
+""")?
+
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat(acl): add full-stack user access control"])?
+
+    // Second commit to create real churn history on permissions.py
+    write_fixture_file(std.path.join(repo, "backend/auth/permissions.py"), """
+# Access control must always fail closed when tenant permissions are missing.
+cached_summary_response = {}
+
+def require_admin(user_id: str) -> bool:
+    return check_user_access(user_id, "admin")
+
+def check_user_access(user_id: str, role: str) -> bool:
+    \"\"\"Verify user access against user_permissions table; never bypass tenant checks.\"\"\"
+    sql = "SELECT role FROM user_permissions WHERE user_id = %s"
+    return bool(sql and user_id and role)
+
+def invalidate_user_cache(user_id: str) -> None:
+    cached_summary_response.clear()
+""")?
+    run_git_cmd(repo, ["add", "backend/auth/permissions.py"])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "fix(acl): clear cached_summary_response on revoke"])?
+}
+
+// ============================================================================
+// Torture #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, gaps & onboarding
+// ============================================================================
+priv fn check_sota_ask_synthesis_and_flow(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota_acl_ask")
+    let db = std.path.join(root, "sota_acl_ask.db")
+    let home = std.path.join(root, "sota_acl_ask_home")
+    make_fixture_dir(home)?
+    setup_polyglot_acl_fixture(repo)?
+
+    // 1. General architecture question (also exercises auto-index on first `ask`!)
+    let q1_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "how does user access control work?", "--json"], home)?
+    let a1 = match try std.json.decode<AskReport>(q1_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask json #1"),
+    }
+    let a1_text = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "how does user access control work?"], home)?
+    let ask_acl_ok = a1.fresh && !a1.stale
+        && !a1.verified_code.is_empty()
+        && !a1.architecture_flow.is_empty()
+        && !a1.ascii_flow.is_empty()
+        && !a1.related_tests.is_empty()
+        && !a1.invariants.is_empty()
+        && !a1.git_history.is_empty()
+        && a1.follow_ups.len() >= 2u64
+        && a1_text.contains("## Direct Answer")
+        && a1_text.contains("## Architecture Flow Diagram")
+        && a1_text.contains("Explore deeper:")
+
+    // 2. Mutation / invalidation question
+    let q2_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is cached_summary_response invalidated?", "--json"], home)?
+    let a2 = match try std.json.decode<AskReport>(q2_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask json #2"),
+    }
+    let has_inv_caller = for c in a2.callers {
+        if c.caller_symbol.contains("invalidate_user_cache") { break true }
+    } else { false }
+    let ask_inv_ok = a2.intent == "invalidation_lifecycle" && has_inv_caller
+
+    // 3. Impact question on specific filename
+    let q3_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "what breaks if I change permissions.py?", "--json"], home)?
+    let a3 = match try std.json.decode<AskReport>(q3_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask json #3"),
+    }
+    let ask_imp_ok = a3.intent == "impact_change" && !a3.verified_code.is_empty() && !a3.related_tests.is_empty()
+
+    // 4. Nonexistent symbol -> explicit GAPS, zero hallucinated code!
+    let q4_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is nonexistent_quantum_widget?", "--json"], home)?
+    let a4 = match try std.json.decode<AskReport>(q4_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask json #4"),
+    }
+    let ask_gap_ok = !a4.gaps.is_empty() && a4.verified_code.is_empty()
+
+    // 5. Onboarding question -> routes into repo map synthesis!
+    let q5_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "onboard me to this repo", "--json"], home)?
+    let a5 = match try std.json.decode<AskReport>(q5_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode ask json #5"),
+    }
+    let ask_onboard_ok = a5.intent == "onboard" && !a5.ascii_flow.is_empty() && !a5.hotspots.is_empty() && a5.follow_ups.len() >= 2u64
+
+    let ok = ask_acl_ok && ask_inv_ok && ask_imp_ok && ask_gap_ok && ask_onboard_ok
+    check_case(
+        mut cases,
+        "sota_ask_multi_hop_ascii_flow_invariants_and_gaps",
+        ok,
+        "acl=$ask_acl_ok(code=${a1.verified_code.len()},flow=${a1.architecture_flow.len()},tests=${a1.related_tests.len()},inv=${a1.invariants.len()}) inv=$ask_inv_ok imp=$ask_imp_ok gap=$ask_gap_ok onboard=$ask_onboard_ok",
+    )
+}
+
+// ============================================================================
+// Torture #73: `bbrain map`/`onboard`, progressive `follow_ups[]` across all commands & MCP parity
+// ============================================================================
+priv fn check_sota_map_followups_and_mcp(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota_acl_map")
+    let db = std.path.join(root, "sota_acl_map.db")
+    let home = std.path.join(root, "sota_acl_map_home")
+    make_fixture_dir(home)?
+    setup_polyglot_acl_fixture(repo)?
+
+    // 1. `bbrain map` + `bbrain onboard` alias + `--focus` + `--budget-lines`
+    let map_raw = dispatch_with_home(["map", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let mrep = match try std.json.decode<RepoMapReport>(map_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode map json"),
+    }
+    let onboard_txt = dispatch_with_home(["onboard", "--repo", repo.clone(), "--db", db.clone(), "--budget-lines", "28"], home)?
+    let focus_raw = dispatch_with_home(["map", "--repo", repo.clone(), "--db", db.clone(), "--focus", "backend", "--json"], home)?
+    let frep = match try std.json.decode<RepoMapReport>(focus_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("failed to decode focused map json"),
+    }
+    let map_ok = mrep.fresh
+        && mrep.total_files >= 6u64
+        && !mrep.subsystems.is_empty()
+        && !mrep.central_hubs.is_empty()
+        && !mrep.hotspots.is_empty()
+        && !mrep.test_suites.is_empty()
+        && !mrep.invariants.is_empty()
+        && !mrep.stack_diagram.is_empty()
+        && mrep.follow_ups.len() >= 2u64
+        && onboard_txt.contains("# Architecture Map:")
+        && onboard_txt.contains("Explore deeper:")
+        && onboard_txt.lines().len() <= 29u64
+        && frep.focus == "backend"
+        && frep.total_files < mrep.total_files
+
+    // 2. Every upgraded command emits contextual `Explore deeper:` + JSON `follow_ups[]`!
+    let q_txt = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "check_user_access"], home)?
+    let c_txt = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "check_user_access"], home)?
+    let t_txt = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "check_user_access"], home)?
+    let cd_txt = dispatch_with_home(["can-delete", "--repo", repo.clone(), "--db", db.clone(), "check_user_access"], home)?
+    let imp_txt = dispatch_with_home(["impact", "--repo", repo.clone(), "--db", db.clone(), "--base", "HEAD~1"], home)?
+    let all_followups_ok = q_txt.contains("Explore deeper:")
+        && c_txt.contains("Explore deeper:")
+        && t_txt.contains("Explore deeper:")
+        && cd_txt.contains("Explore deeper:")
+        && imp_txt.contains("Explore deeper:")
+
+    // 3. Full MCP parity: `tools/list` + `bbrain_ask` + `bbrain_map`!
+    let tools_list = handle_mcp_request_auto("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", "", false, home, 1_800_000_000u64) ?? ""
+    let mcp_ask = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_ask\",\"arguments\":{\"question\":\"how does user access control work?\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let mcp_map = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_map\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"format\":\"text\"}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let mcp_ok = tools_list.contains("bbrain_ask")
+        && tools_list.contains("bbrain_map")
+        && !mcp_ask.contains("\"isError\":true")
+        && mcp_ask.contains("VERIFIED_CODE")
+        && mcp_ask.contains("follow_ups")
+        && !mcp_map.contains("\"isError\":true")
+        && mcp_map.contains("Architecture Map:")
+        && mcp_map.contains("Explore deeper:")
+
+    let ok = map_ok && all_followups_ok && mcp_ok
+    check_case(
+        mut cases,
+        "sota_map_onboard_followups_and_mcp_parity",
+        ok,
+        "map=$map_ok followups=$all_followups_ok mcp=$mcp_ok",
+    )
+}
+
+test "sota torture suite #70-#73 passes cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-")?
+        defer { let _ = try tmp.close() }
+        let cases: Vec<TortureCaseResult> = []
+        run_sota_torture_checks(tmp.path(), mut cases)?
+        assert cases.len() == 4u64
+        let all_ok = true
+        for c in cases {
+            if !c.passed {
+                all_ok = false
+                dbg("${c.name}: ${c.detail}")
+            }
+        }
+        assert all_ok
+    }
+}

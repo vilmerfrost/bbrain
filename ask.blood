@@ -1,0 +1,1417 @@
+namespace bbrain
+
+// Flagship `bbrain ask` natural-language question answering & knowledge synthesis,
+// plus shared progressive-disclosure (`Explore deeper:` / `follow_ups[]`) generators
+// for `ask`, `query`, `callers`, `trace`, `impact`, and `can-delete`.
+
+pub const SOURCE_VERIFIED_CODE: str = "VERIFIED_CODE"
+pub const SOURCE_DOCS_ADR: str = "DOCS_ADR"
+pub const SOURCE_GIT_HISTORY: str = "GIT_HISTORY"
+pub const SOURCE_GAPS: str = "GAPS"
+
+pub struct AskOptions {
+    pub repo: str,
+    pub db_path: str,
+    pub question: str,
+    pub repo_filter: str = "",
+    pub max_results: u64 = 6u64,
+    pub depth: u64 = 4u64,
+    pub budget_lines: u64 = 0u64,
+    pub fallback_repo: str = "",
+    pub now_s: u64 = 0u64,
+    pub no_refresh: bool = false,
+}
+
+@derive(std.Json, std.Show)
+pub struct AskCodeRef {
+    pub source: str = "VERIFIED_CODE",
+    pub layer: str,
+    pub symbol: str,
+    pub kind: str,
+    pub file_path: str,
+    pub line: u64,
+    pub end_line: u64 = 0u64,
+    pub snippet: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct AskFlowStep {
+    pub from_layer: str,
+    pub from_symbol: str,
+    pub from_loc: str,
+    pub to_layer: str,
+    pub to_symbol: str,
+    pub to_loc: str,
+    pub link_kind: str,
+    pub evidence: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct AskCallerRef {
+    pub caller_symbol: str,
+    pub callee_symbol: str,
+    pub file_path: str,
+    pub line: u64,
+    pub edge_evidence: str,
+    pub is_test: bool = false,
+    pub snippet: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct AskTestRef {
+    pub test_name: str,
+    pub file_path: str,
+    pub line: u64,
+    pub mocked_boundaries: Vec<str> = [],
+    pub whole_output_assertion: bool = false,
+}
+
+@derive(std.Json, std.Show)
+pub struct AskDocRef {
+    pub source: str = "DOCS_ADR",
+    pub title: str,
+    pub file_path: str,
+    pub line: u64 = 0u64,
+    pub snippet: str = "",
+}
+
+@derive(std.Json, std.Show)
+pub struct AskCommitRef {
+    pub source: str = "GIT_HISTORY",
+    pub sha: str,
+    pub date: str = "",
+    pub subject: str,
+}
+
+@derive(std.Json, std.Show)
+pub struct AskReport {
+    pub question: str,
+    pub intent: str,
+    pub confidence: str,
+    pub summary: str,
+    pub fresh: bool = true,
+    pub stale: bool = false,
+    pub as_of_sha: str = "no-git",
+    pub index_age_s: Option<u64> = .None,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+    pub auto_indexed: bool = false,
+    pub latency_ms: f64 = 0.0,
+    pub elapsed_ms: f64 = 0.0,
+    pub verified_code: Vec<AskCodeRef> = [],
+    @std.Json(omit_empty) pub ascii_flow: str = "",
+    pub architecture_flow: Vec<AskFlowStep> = [],
+    pub callers_total: u64 = 0u64,
+    pub callers: Vec<AskCallerRef> = [],
+    pub related_tests: Vec<AskTestRef> = [],
+    pub invariants: Vec<str> = [],
+    pub hotspots: Vec<ChurnHotspotInfo> = [],
+    pub docs_and_adrs: Vec<AskDocRef> = [],
+    pub git_history: Vec<AskCommitRef> = [],
+    pub gotchas: Vec<str> = [],
+    pub gaps: Vec<str> = [],
+    pub follow_ups: Vec<str> = [],
+}
+
+// ============================================================================
+// Shared Progressive Disclosure (`Explore deeper:` / `follow_ups[]`)
+// ============================================================================
+
+pub fn push_unique_followup(mut out: Vec<str>, cmd: str, cap: u64) {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() || out.len() >= cap { return }
+    if !out.contains(trimmed) { out.push(trimmed) }
+}
+
+pub fn bcode_read_cmd(file_path: str, start_line: u64, end_line: u64) -> str {
+    let clean = file_path.trim()
+    if clean.is_empty() { return "" }
+    let a = if start_line > 5u64 { start_line - 5u64 } else { 1u64 }
+    let b = if end_line > start_line {
+        std.num.min(end_line, start_line + 60u64)
+    } else {
+        start_line + 35u64
+    }
+    "bcode read ${shell_word(clean)} --lines $a..$b"
+}
+
+pub fn format_follow_ups_block(follow_ups: Vec<str>) -> str {
+    if follow_ups.is_empty() { return "" }
+    let lines: Vec<str> = ["", "Explore deeper:"]
+    for cmd in follow_ups {
+        lines.push("  $cmd")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn build_query_follow_ups(rep: QueryReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let top_sym = ""
+    let top_path = ""
+    let top_line: u64 = 1u64
+    let all_hits: Vec<QueryHit> = []
+    for h in rep.already_built { all_hits.push(h.clone()) }
+    for h in rep.in_flight { all_hits.push(h.clone()) }
+    for h in rep.related { all_hits.push(h.clone()) }
+    for h in all_hits {
+        if h.kind == "symbol" && top_sym.is_empty() && !h.ref_id.is_empty() {
+            top_sym = short_symbol_name(h.ref_id)
+        }
+        if !h.path.is_empty() && top_path.is_empty() {
+            top_path = h.path.clone()
+            top_line = if h.line > 0 { h.line.to_u64() } else { 1u64 }
+        }
+        if !top_sym.is_empty() && !top_path.is_empty() { break }
+    }
+    if !top_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain trace ${shell_word(top_sym)} --direction both", 5u64)
+        push_unique_followup(mut out, "bbrain callers ${shell_word(top_sym)} --depth 2", 5u64)
+    }
+    if !rep.query.trim().is_empty() {
+        push_unique_followup(mut out, "bbrain ask ${shell_word(rep.query.trim())}", 5u64)
+    }
+    if !top_path.is_empty() {
+        push_unique_followup(mut out, bcode_read_cmd(top_path, top_line, 0u64), 5u64)
+    }
+    if !top_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain can-delete ${shell_word(top_sym)}", 5u64)
+    }
+    out
+}
+
+pub fn build_callers_follow_ups(rep: CallersReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let qsym = shell_word(rep.symbol)
+    if rep.next_cursor is .Some(cur) {
+        push_unique_followup(mut out, "bbrain callers $qsym --cursor ${shell_word(cur)}", 5u64)
+    }
+    if rep.depth < 5u64 && rep.total > 0u64 {
+        let next_d = rep.depth + 1u64
+        push_unique_followup(mut out, "bbrain callers $qsym --depth $next_d", 5u64)
+    }
+    push_unique_followup(mut out, "bbrain trace $qsym --direction both", 5u64)
+    push_unique_followup(mut out, "bbrain can-delete $qsym", 5u64)
+    if !rep.callers.is_empty() {
+        let first = rep.callers[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(first.file_path, first.line, 0u64), 5u64)
+    }
+    out
+}
+
+pub fn build_can_delete_follow_ups(rep: CanDeleteReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let qsym = shell_word(rep.symbol)
+    if rep.stale {
+        push_unique_followup(mut out, "bbrain can-delete $qsym", 5u64)
+        push_unique_followup(mut out, "bbrain index", 5u64)
+        return out
+    }
+    if rep.production_count > 0u64 || rep.dynamic_dispatch_count > 0u64 || rep.test_only_count > 0u64 {
+        push_unique_followup(mut out, "bbrain callers $qsym --depth 2", 5u64)
+    }
+    push_unique_followup(mut out, "bbrain trace $qsym --direction both", 5u64)
+    if !rep.definitions.is_empty() {
+        let d = rep.definitions[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(d.file_path, d.start_line, d.end_line), 5u64)
+    } else if !rep.production_callers.is_empty() {
+        let c = rep.production_callers[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(c.file_path, c.line, 0u64), 5u64)
+    }
+    push_unique_followup(mut out, "bbrain ask ${shell_word("what breaks if I delete ${rep.symbol}?")}", 5u64)
+    out
+}
+
+pub fn build_trace_follow_ups(rep: CrossTraceReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let primary = if !rep.seeds.is_empty() {
+        short_symbol_name(rep.seeds[0u64].name)
+    } else {
+        short_symbol_name(rep.target)
+    }
+    if !primary.is_empty() && !primary.starts_with("/") {
+        push_unique_followup(mut out, "bbrain callers ${shell_word(primary)} --depth 2", 5u64)
+    }
+    if rep.depth < 6u64 && !rep.hops.is_empty() {
+        let deeper = std.num.min(rep.depth + 2u64, 8u64)
+        push_unique_followup(mut out, "bbrain trace ${shell_word(rep.target)} --direction ${rep.direction} --depth $deeper", 5u64)
+    }
+    push_unique_followup(mut out, "bbrain impact --base HEAD~1", 5u64)
+    if !rep.seeds.is_empty() {
+        let s = rep.seeds[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(s.file_path, s.line, 0u64), 5u64)
+    }
+    push_unique_followup(mut out, "bbrain ask ${shell_word("how does ${rep.target} work?")}", 5u64)
+    out
+}
+
+pub fn build_impact_follow_ups(rep: ImpactReport) -> Vec<str> {
+    let out: Vec<str> = []
+    if rep.next_cursor is .Some(cur) {
+        let base_arg = if rep.base_ref.contains(" ") {
+            rep.base_ref.split(" ")[0u64].clone()
+        } else {
+            rep.base_ref.clone()
+        }
+        if !base_arg.is_empty() && base_arg != "HEAD" {
+            push_unique_followup(mut out, "bbrain impact --base ${shell_word(base_arg)} --cursor ${shell_word(cur)}", 5u64)
+        } else {
+            push_unique_followup(mut out, "bbrain impact --cursor ${shell_word(cur)}", 5u64)
+        }
+    }
+    // Prefer an untested changed symbol first, otherwise the first changed symbol.
+    let focus_sym = ""
+    let focus_file = ""
+    let focus_line: u64 = 1u64
+    for cs in rep.changed_symbols {
+        if !cs.tested && focus_sym.is_empty() {
+            focus_sym = short_symbol_name(cs.symbol)
+            focus_file = cs.file_path.clone()
+            focus_line = cs.line
+            break
+        }
+    }
+    if focus_sym.is_empty() && !rep.changed_symbols.is_empty() {
+        let cs = rep.changed_symbols[0u64]
+        focus_sym = short_symbol_name(cs.symbol)
+        focus_file = cs.file_path.clone()
+        focus_line = cs.line
+    }
+    if !focus_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain trace ${shell_word(focus_sym)} --direction both", 5u64)
+        push_unique_followup(mut out, "bbrain callers ${shell_word(focus_sym)} --depth 2", 5u64)
+    }
+    if !focus_file.is_empty() {
+        push_unique_followup(mut out, bcode_read_cmd(focus_file, focus_line, 0u64), 5u64)
+    } else if !rep.changed_files.is_empty() {
+        push_unique_followup(mut out, bcode_read_cmd(rep.changed_files[0u64], 1u64, 60u64), 5u64)
+    }
+    if !focus_file.is_empty() {
+        push_unique_followup(mut out, "bbrain ask ${shell_word("what breaks if I change ${path_basename(focus_file)}?")}", 5u64)
+    }
+    out
+}
+
+pub fn build_ask_follow_ups(rep: AskReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let top_sym = ""
+    let top_file = ""
+    let top_line: u64 = 1u64
+    let top_end: u64 = 0u64
+    for c in rep.verified_code {
+        if !c.symbol.is_empty() && c.symbol != "(top-level)" && !c.symbol.starts_with("/") {
+            top_sym = short_symbol_name(c.symbol)
+            top_file = c.file_path.clone()
+            top_line = c.line
+            top_end = c.end_line
+            break
+        }
+    }
+    if top_file.is_empty() && !rep.verified_code.is_empty() {
+        top_file = rep.verified_code[0u64].file_path.clone()
+        top_line = rep.verified_code[0u64].line
+        top_end = rep.verified_code[0u64].end_line
+    }
+    if !top_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain trace ${shell_word(top_sym)} --direction both", 5u64)
+        push_unique_followup(mut out, "bbrain callers ${shell_word(top_sym)} --depth 2", 5u64)
+    }
+    if rep.intent == "delete_safety" && !top_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain can-delete ${shell_word(top_sym)}", 5u64)
+    } else {
+        push_unique_followup(mut out, "bbrain impact --base HEAD~1", 5u64)
+    }
+    if !top_file.is_empty() {
+        push_unique_followup(mut out, bcode_read_cmd(top_file, top_line, top_end), 5u64)
+    } else if !rep.docs_and_adrs.is_empty() {
+        let d = rep.docs_and_adrs[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(d.file_path, if d.line > 0u64 { d.line } else { 1u64 }, 0u64), 5u64)
+    }
+    if !rep.related_tests.is_empty() {
+        let t = rep.related_tests[0u64]
+        push_unique_followup(mut out, bcode_read_cmd(t.file_path, t.line, 0u64), 5u64)
+    } else if !top_sym.is_empty() {
+        push_unique_followup(mut out, "bbrain can-delete ${shell_word(top_sym)}", 5u64)
+    }
+    out
+}
+
+// ============================================================================
+// Question Decomposition & Intent Detection
+// ============================================================================
+
+priv struct QuestionPlan {
+    intent: str,
+    mutation_focus: bool,
+    mentioned_files: Vec<str>,
+    mentioned_symbols: Vec<str>,
+    layer_hints: Vec<str>,
+}
+
+priv fn trim_question_punct(raw: str) -> str {
+    let s = raw.trim()
+    while !s.is_empty() {
+        let first = s.byte(0u64)
+        if first == '"' || first == '\'' || first == '`' || first == '(' || first == '[' || first == '{' {
+            s = s[1u64..s.len()].clone()
+        } else { break }
+    }
+    while !s.is_empty() {
+        let last = s.byte(s.len() - 1u64)
+        if last == '?' || last == '!' || last == '.' || last == ',' || last == ';' || last == ':'
+            || last == '"' || last == '\'' || last == '`' || last == ')' || last == ']' || last == '}' {
+            s = s[0u64..(s.len() - 1u64)].clone()
+        } else { break }
+    }
+    s
+}
+
+priv fn looks_like_file_ref(tok: str) -> bool {
+    let low = to_lower_ascii(tok)
+    if low.starts_with("/") { return false }
+    if low.contains("/") && !low.starts_with("http") { return true }
+    let exts: Vec<str> = [
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".blood", ".sql",
+        ".rs", ".go", ".sh", ".md", ".toml", ".yaml", ".yml", ".json",
+    ]
+    for e in exts {
+        if low.ends_with(e) && low.len() > e.len() { return true }
+    }
+    false
+}
+
+priv fn looks_like_symbol_token(tok: str) -> bool {
+    if tok.len() < 3u64 { return false }
+    if tok.starts_with("/") && tok.len() >= 3u64 { return true }
+    if tok.contains("_") { return true }
+    let has_upper = false
+    let has_lower = false
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+        else if b >= 'a' && b <= 'z' { has_lower = true }
+        else if !is_ident_byte(b) && b != '.' && b != '-' { return false }
+    }
+    // camelCase or PascalCase (e.g. UsersView, interfaceApi)
+    if has_upper && has_lower {
+        let first_upper = tok.byte(0u64) >= 'A' && tok.byte(0u64) <= 'Z'
+        let inner_upper = for i in 1u64..tok.len() {
+            if tok.byte(i) >= 'A' && tok.byte(i) <= 'Z' { break true }
+        } else { false }
+        if inner_upper { return true }
+        if first_upper && tok.len() >= 5u64 {
+            let low = to_lower_ascii(tok)
+            if low != "where" && low != "which" && low != "about" && low != "should" && low != "would" && low != "could" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn decompose_question(question: str) -> QuestionPlan {
+    let low = to_lower_ascii(question)
+    let mutation_focus = low.contains("invalidat") || low.contains("evict") || low.contains("expire")
+        || low.contains("bust") || low.contains("clear") || low.contains("mutat")
+        || low.contains("reset") || low.contains("written") || low.contains("updated")
+        || low.contains("deleted")
+
+    let intent = if low.contains("onboard") || low.contains("overview of this") || low.contains("explain this repo")
+        || low.contains("explain this codebase") || low.contains("architecture of this repo")
+        || low.contains("walk me through this repo") || low.contains("how is this repo") || low.contains("how is this codebase") {
+        "onboard"
+    } else if low.contains("can i delete") || low.contains("safe to delete") || low.contains("safe to remove") || (low.contains("is ") && low.contains(" unused")) {
+        "delete_safety"
+    } else if low.contains("what breaks") || low.contains("if i change") || low.contains("if we change") || low.contains("blast radius") || low.contains("impact of") || low.contains("who calls") || low.contains("what depends on") {
+        "impact_change"
+    } else if mutation_focus && (low.contains("where ") || low.contains("when ") || low.contains("how ")) {
+        "invalidation_lifecycle"
+    } else if low.contains("talk to") || low.contains("connect to") || low.contains("flow") || low.contains("end to end") || low.contains("end-to-end") || low.contains("communicate") {
+        "cross_stack_flow"
+    } else if low.starts_with("where ") || low.contains("where is ") || low.contains("find ") {
+        "locate"
+    } else {
+        "how_it_works"
+    }
+
+    let mentioned_files: Vec<str> = []
+    let mentioned_symbols: Vec<str> = []
+    let layer_hints: Vec<str> = []
+    if low.contains("vue") || low.contains("view") || low.contains("component") || low.contains("frontend") || low.contains("ui ") {
+        layer_hints.push(LAYER_UI.clone())
+    }
+    if low.contains("api") || low.contains("route") || low.contains("endpoint") || low.contains("http") || low.contains("rest") {
+        layer_hints.push(LAYER_API_ROUTE.clone())
+    }
+    if low.contains("sql") || low.contains("table") || low.contains("database") || low.contains("postgres") || low.contains("migration") || low.contains("schema") {
+        layer_hints.push(LAYER_SQL.clone())
+    }
+    if low.contains("test") || low.contains("pytest") || low.contains("vitest") {
+        layer_hints.push(LAYER_TEST.clone())
+    }
+
+    for raw in question.split(" ") {
+        let tok = trim_question_punct(raw)
+        if tok.is_empty() { continue }
+        let clean_sym = tok.replace("()", "")
+        if looks_like_file_ref(clean_sym) {
+            if !mentioned_files.contains(clean_sym) { mentioned_files.push(clean_sym.clone()) }
+        } else if looks_like_symbol_token(clean_sym) {
+            if !mentioned_symbols.contains(clean_sym) { mentioned_symbols.push(clean_sym.clone()) }
+        }
+    }
+
+    QuestionPlan {
+        intent,
+        mutation_focus,
+        mentioned_files,
+        mentioned_symbols,
+        layer_hints,
+    }
+}
+
+priv fn layer_rank(layer: str) -> u64 {
+    match layer {
+        "ui" => 0u64,
+        "api_route" => 1u64,
+        "service" => 2u64,
+        "queue" => 3u64,
+        "sql" => 4u64,
+        "test" => 5u64,
+        _ => 6u64,
+    }
+}
+
+priv fn is_invalidation_snippet(snippet: str, evidence: str) -> bool {
+    if evidence == EDGE_WRITER || evidence == EDGE_CLEANUP { return true }
+    let low = to_lower_ascii(snippet)
+    low.contains("invalidat") || low.contains("clear") || low.contains("delete")
+        || low.contains("pop(") || low.contains("evict") || low.contains("expire")
+        || low.contains("reset") || low.contains("bust") || low.contains("= none")
+        || low.contains("= null") || low.contains(".set(") || low.contains("del ")
+}
+
+priv fn file_matches_mention(rel_path: str, mention: str) -> bool {
+    let rp = to_lower_ascii(rel_path)
+    let m = to_lower_ascii(mention)
+    rp == m || rp.ends_with("/$m") || to_lower_ascii(path_basename(rel_path)) == m
+}
+
+priv fn read_line_snippet(repo_root: str, rel_path: str, line_1: u64) -> str needs { std.sys.Fs } {
+    if rel_path.is_empty() || line_1 == 0u64 { return "" }
+    let full = std.path.join(repo_root, rel_path)
+    let txt = match read_text_bounded(full, 524_288u64) {
+        .Some(t) => t,
+        .None => return "",
+    }
+    let lines = txt.lines()
+    if line_1 <= lines.len() {
+        bsafe.redact.redact(clean_one_line(lines[line_1 - 1u64].trim(), 120u64))
+    } else {
+        ""
+    }
+}
+
+priv fn question_concept_tokens(question: str) -> Vec<str> {
+    let stop: Set<str> = Set.new()
+    for w in ["how", "does", "what", "where", "when", "which", "who", "why", "the", "this", "that",
+              "with", "from", "into", "about", "work", "works", "talk", "breaks", "change", "delete",
+              "remove", "safe", "can", "are", "for", "and", "not", "repo", "codebase", "onboard", "file"] {
+        stop.insert(w.clone())
+    }
+    let out: Vec<str> = []
+    for t in split_identifier_tokens(question) {
+        if t.len() >= 3u64 && !stop.contains(t) && !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn build_ask_ascii_flow(flow: Vec<AskFlowStep>, tests: Vec<AskTestRef>) -> str {
+    if flow.is_empty() { return "" }
+    let lines: Vec<str> = []
+    let shown = std.num.min(flow.len(), 6u64)
+    for i in 0u64..shown {
+        let f = flow[i]
+        if i == 0u64 {
+            lines.push("  [${f.from_layer}] ${f.from_symbol} (${f.from_loc})")
+        }
+        lines.push("    │ ${f.link_kind}")
+        lines.push("    ▼")
+        lines.push("  [${f.to_layer}] ${f.to_symbol} (${f.to_loc})")
+        if i + 1u64 < shown {
+            let nxt = flow[i + 1u64]
+            if nxt.from_symbol != f.to_symbol || nxt.from_loc != f.to_loc {
+                lines.push("")
+                lines.push("  [${nxt.from_layer}] ${nxt.from_symbol} (${nxt.from_loc})")
+            }
+        }
+    }
+    if !tests.is_empty() {
+        let t = tests[0u64]
+        let extra = if tests.len() > 1u64 { " (+${tests.len() - 1u64} more)" } else { "" }
+        lines.push("    ▲ covered by")
+        lines.push("  [test] ${t.test_name} (${t.file_path}:${t.line})$extra")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn collect_bidx_code_refs(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    cent: GraphCentrality,
+    question: str,
+    plan: QuestionPlan,
+    qrep: QueryReport,
+    cap: u64,
+) -> (Vec<AskCodeRef>, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let refs: Vec<AskCodeRef> = []
+    let seen: Set<str> = Set.new()
+    let trace_targets: Vec<str> = []
+    let missing_mentions: Vec<str> = []
+
+    // 1. Exact mentioned files -> pull their non-test symbols from `.bidx`
+    for mf in plan.mentioned_files {
+        let matched_any = false
+        for f in view.files() {
+            if !file_matches_mention(f.rel_path, mf) { continue }
+            matched_any = true
+            let syms = view.file_symbols(f.rel_path)
+            let added_for_file: u64 = 0u64
+            for s in syms {
+                if s.is_test { continue }
+                let key = "${s.file_path}:${s.qualified_name}"
+                if seen.insert(key) {
+                    let layer = match s.kind {
+                        .Route => LAYER_API_ROUTE,
+                        .Table => LAYER_SQL,
+                        _ => infer_layer_from_path(s.file_path, f.lang, s.is_test),
+                    }
+                    refs.push(AskCodeRef {
+                        source: SOURCE_VERIFIED_CODE,
+                        layer,
+                        symbol: s.qualified_name.clone(),
+                        kind: index_symbol_kind_name(s.kind),
+                        file_path: s.file_path.clone(),
+                        line: s.start_line,
+                        end_line: s.end_line,
+                        snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
+                    })
+                    if trace_targets.len() < 3u64 && !trace_targets.contains(s.name) {
+                        trace_targets.push(s.name.clone())
+                    }
+                    added_for_file += 1u64
+                    if added_for_file >= 4u64 || refs.len() >= cap { break }
+                }
+            }
+            if added_for_file == 0u64 && refs.len() < cap {
+                let key = "${f.rel_path}:(file)"
+                if seen.insert(key) {
+                    refs.push(AskCodeRef {
+                        source: SOURCE_VERIFIED_CODE,
+                        layer: infer_layer_from_path(f.rel_path, f.lang, f.is_test),
+                        symbol: path_basename(f.rel_path),
+                        kind: "file",
+                        file_path: f.rel_path.clone(),
+                        line: 1u64,
+                        end_line: 0u64,
+                        snippet: read_line_snippet(repo_root, f.rel_path, 1u64),
+                    })
+                }
+            }
+        }
+        if !matched_any { missing_mentions.push("file '$mf' was not found in indexed repository") }
+    }
+
+    // 2. Exact mentioned symbols / routes / fields
+    for ms in plan.mentioned_symbols {
+        let short = short_symbol_name(ms)
+        let matched = false
+        for s in view.find_symbols(short) {
+            if s.is_test { continue }
+            matched = true
+            let key = "${s.file_path}:${s.qualified_name}"
+            if seen.insert(key) && refs.len() < cap {
+                let lang = bsafe.index.language_of(s.file_path)
+                let layer = match s.kind {
+                    .Route => LAYER_API_ROUTE,
+                    .Table => LAYER_SQL,
+                    _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+                }
+                refs.push(AskCodeRef {
+                    source: SOURCE_VERIFIED_CODE,
+                    layer,
+                    symbol: s.qualified_name.clone(),
+                    kind: index_symbol_kind_name(s.kind),
+                    file_path: s.file_path.clone(),
+                    line: s.start_line,
+                    end_line: s.end_line,
+                    snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
+                })
+            }
+        }
+        // Also match file stems (e.g. `interface_api` matching `src/api/interface_api.ts`)
+        if !matched {
+            let low_ms = to_lower_ascii(short)
+            for f in view.files() {
+                if f.is_test { continue }
+                let stem = to_lower_ascii(path_basename(f.rel_path))
+                if stem.starts_with("$low_ms.") || stem == low_ms || to_lower_ascii(f.rel_path).contains("/$low_ms/") {
+                    matched = true
+                    let syms = view.file_symbols(f.rel_path)
+                    if !syms.is_empty() && refs.len() < cap {
+                        let s = syms[0u64]
+                        let key = "${s.file_path}:${s.qualified_name}"
+                        if seen.insert(key) {
+                            refs.push(AskCodeRef {
+                                source: SOURCE_VERIFIED_CODE,
+                                layer: infer_layer_from_path(s.file_path, f.lang, s.is_test),
+                                symbol: s.qualified_name.clone(),
+                                kind: index_symbol_kind_name(s.kind),
+                                file_path: s.file_path.clone(),
+                                line: s.start_line,
+                                end_line: s.end_line,
+                                snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
+                            })
+                        }
+                    } else if refs.len() < cap {
+                        let key = "${f.rel_path}:(file)"
+                        if seen.insert(key) {
+                            refs.push(AskCodeRef {
+                                source: SOURCE_VERIFIED_CODE,
+                                layer: infer_layer_from_path(f.rel_path, f.lang, f.is_test),
+                                symbol: path_basename(f.rel_path),
+                                kind: "file",
+                                file_path: f.rel_path.clone(),
+                                line: 1u64,
+                                end_line: 0u64,
+                                snippet: read_line_snippet(repo_root, f.rel_path, 1u64),
+                            })
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        if !trace_targets.contains(ms) && trace_targets.len() < 3u64 {
+            trace_targets.push(ms.clone())
+        }
+        // Only record as missing if QueryReport also found nothing for it.
+        if !matched && qrep.already_built.is_empty() && qrep.related.is_empty() {
+            missing_mentions.push("symbol or identifier '$ms' was not found as a definition in indexed code")
+        }
+    }
+
+    // 3. Ranked live symbols from QueryReport (`already_built`, `in_flight`, `related`)
+    let q_hits: Vec<QueryHit> = []
+    for h in qrep.already_built { q_hits.push(h.clone()) }
+    for h in qrep.in_flight { q_hits.push(h.clone()) }
+    for h in qrep.related { q_hits.push(h.clone()) }
+    for h in q_hits {
+        if refs.len() >= cap { break }
+        if h.kind != "symbol" || h.is_test || h.path.is_empty() { continue }
+        let sym_name = if !h.ref_id.is_empty() { h.ref_id.clone() } else { h.title.clone() }
+        let key = "${h.path}:$sym_name"
+        if !seen.insert(key) { continue }
+        let ln = if h.line > 0 { h.line.to_u64() } else { 1u64 }
+        let end_ln: u64 = 0u64
+        for s in view.file_symbols(h.path) {
+            if s.start_line == ln || s.name == short_symbol_name(sym_name) {
+                end_ln = s.end_line
+                break
+            }
+        }
+        let lang = bsafe.index.language_of(h.path)
+        let layer = infer_layer_from_path(h.path, lang, h.is_test)
+        let snip = if !h.snippet.trim().is_empty() {
+            clean_one_line(h.snippet.trim(), 120u64)
+        } else {
+            read_line_snippet(repo_root, h.path, ln)
+        }
+        refs.push(AskCodeRef {
+            source: SOURCE_VERIFIED_CODE,
+            layer,
+            symbol: sym_name.clone(),
+            kind: if h.symbol_kind.is_empty() { "symbol" } else { h.symbol_kind.clone() },
+            file_path: h.path.clone(),
+            line: ln,
+            end_line: end_ln,
+            snippet: snip,
+        })
+        let short = short_symbol_name(sym_name)
+        if !short.is_empty() && trace_targets.len() < 3u64 && !trace_targets.contains(short) {
+            trace_targets.push(short)
+        }
+    }
+
+    // 3b. CamelCase/snake_case + call-graph centrality ranking across `.bidx` symbols!
+    let q_toks = question_concept_tokens(question)
+    if !q_toks.is_empty() && refs.len() < cap {
+        let scored_syms: Vec<(u64, bsafe.index.SymbolEntry)> = []
+        for s in view.symbols() {
+            if s.is_test || s.kind == .Heading { continue }
+            let hay_toks = split_identifier_tokens("${s.qualified_name} ${s.file_path}")
+            let overlap: u64 = 0u64
+            for qt in q_toks {
+                for ht in hay_toks {
+                    if ht == qt || (qt.len() >= 4u64 && ht.starts_with(qt)) {
+                        overlap += 1u64
+                        break
+                    }
+                }
+            }
+            if overlap == 0u64 { continue }
+            let short = short_symbol_name(s.name)
+            let in_d = cent.in_deg.get_view_str(short) ?? 0u64
+            let lang = bsafe.index.language_of(s.file_path)
+            let layer = infer_layer_from_path(s.file_path, lang, s.is_test)
+            let layer_bonus: u64 = if plan.layer_hints.contains(layer) { 6u64 } else { 0u64 }
+            let pub_bonus: u64 = if s.is_pub { 3u64 } else { 0u64 }
+            let score = overlap * 12u64 + std.num.min(in_d * 2u64, 16u64) + layer_bonus + pub_bonus
+            scored_syms.push((score, s.clone()))
+        }
+        scored_syms.sort_by(|a, b| b.0.cmp(a.0))
+        for (_, s) in scored_syms {
+            if refs.len() >= cap { break }
+            let key = "${s.file_path}:${s.qualified_name}"
+            if !seen.insert(key) { continue }
+            let lang = bsafe.index.language_of(s.file_path)
+            let layer = match s.kind {
+                .Route => LAYER_API_ROUTE,
+                .Table => LAYER_SQL,
+                _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+            }
+            refs.push(AskCodeRef {
+                source: SOURCE_VERIFIED_CODE,
+                layer,
+                symbol: s.qualified_name.clone(),
+                kind: index_symbol_kind_name(s.kind),
+                file_path: s.file_path.clone(),
+                line: s.start_line,
+                end_line: s.end_line,
+                snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
+            })
+            let short = short_symbol_name(s.name)
+            if !short.is_empty() && trace_targets.len() < 3u64 && !trace_targets.contains(short) {
+                trace_targets.push(short)
+            }
+        }
+    }
+
+    refs.sort_by(|a, b| {
+        let ra = layer_rank(a.layer)
+        let rb = layer_rank(b.layer)
+        if ra != rb { return ra.cmp(rb) }
+        let c = std.text.cmp(a.file_path, b.file_path)
+        if c != .Equal { return c }
+        a.line.cmp(b.line)
+    })
+    (refs, trace_targets, missing_mentions)
+}
+
+priv fn collect_ask_docs_and_commits(
+    db_path: str,
+    repo_root: str,
+    qrep: QueryReport,
+    code_refs: Vec<AskCodeRef>,
+) -> (Vec<AskDocRef>, Vec<AskCommitRef>, Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let docs: Vec<AskDocRef> = []
+    let seen_docs: Set<str> = Set.new()
+    let commits: Vec<AskCommitRef> = []
+    let seen_shas: Set<str> = Set.new()
+    let gotchas: Vec<str> = []
+
+    let all_hits: Vec<QueryHit> = []
+    for h in qrep.already_built { all_hits.push(h.clone()) }
+    for h in qrep.decisions { all_hits.push(h.clone()) }
+    for h in qrep.related { all_hits.push(h.clone()) }
+
+    for h in all_hits {
+        if h.kind == "commit" {
+            let sha = if !h.commit_sha.is_empty() { h.commit_sha.clone() } else { h.ref_id.clone() }
+            if !sha.is_empty() && seen_shas.insert(sha.clone()) && commits.len() < 6u64 {
+                commits.push(AskCommitRef {
+                    source: SOURCE_GIT_HISTORY,
+                    sha: truncate_utf8(sha, 10u64),
+                    date: h.date.clone(),
+                    subject: clean_one_line(h.title, 110u64),
+                })
+            }
+            continue
+        }
+        let low_p = to_lower_ascii(h.path)
+        if h.kind == "decision" || low_p.ends_with(".md") || low_p.ends_with(".rst") || low_p.ends_with(".txt") {
+            let dkey = "${h.path}:${h.line}"
+            if seen_docs.insert(dkey) && docs.len() < 5u64 {
+                docs.push(AskDocRef {
+                    source: SOURCE_DOCS_ADR,
+                    title: clean_one_line(h.title, 90u64),
+                    file_path: h.path.clone(),
+                    line: if h.line > 0 { h.line.to_u64() } else { 0u64 },
+                    snippet: clean_one_line(h.snippet, 120u64),
+                })
+            }
+        }
+    }
+
+    for w in qrep.warnings {
+        let g = "[${w.kind}] ${w.title}"
+        if !gotchas.contains(g) && gotchas.len() < 6u64 { gotchas.push(g) }
+    }
+    if !qrep.dynamic_dispatch_caveat.is_empty() {
+        gotchas.push(qrep.dynamic_dispatch_caveat.clone())
+    }
+
+    // Supplement recent commits touching the exact top verified code files from SQLite history!
+    if !db_path.is_empty() && (std.sys.Fs.exists(db_path) ?? false) && !code_refs.is_empty() {
+        if (try open_db_ro(db_path)) is .Ok(db) {
+            let repo_name = resolve_repo_identity(repo_root).0
+            let checked_files: Set<str> = Set.new()
+            for cr in code_refs {
+                if checked_files.len() >= 3u64 || commits.len() >= 6u64 { break }
+                if !checked_files.insert(cr.file_path.clone()) { continue }
+                if (try file_history(mut db, repo_name, cr.file_path, 3u64)) is .Ok(hist) {
+                    for fc in hist {
+                        let short_sha = truncate_utf8(fc.sha, 10u64)
+                        if seen_shas.insert(short_sha.clone()) && commits.len() < 6u64 {
+                            commits.push(AskCommitRef {
+                                source: SOURCE_GIT_HISTORY,
+                                sha: short_sha,
+                                date: fc.date.clone(),
+                                subject: clean_one_line(fc.title, 110u64),
+                            })
+                        }
+                    }
+                }
+            }
+            db.close()
+        }
+    }
+    (docs, commits, gotchas)
+}
+
+priv fn synthesize_ask_summary(
+    plan: QuestionPlan,
+    code_refs: Vec<AskCodeRef>,
+    flow: Vec<AskFlowStep>,
+    callers_total: u64,
+    tests: Vec<AskTestRef>,
+    docs: Vec<AskDocRef>,
+    gaps: Vec<str>,
+    delete_note: str,
+) -> (str, str) {
+    if !delete_note.is_empty() {
+        return (SOURCE_VERIFIED_CODE, delete_note.clone())
+    }
+    if code_refs.is_empty() && flow.is_empty() {
+        if !docs.is_empty() {
+            let d = docs[0u64]
+            return ("DOCS_ONLY", "No live code symbols matched directly; documented in ${d.file_path} (${d.title}).")
+        }
+        return ("GAPS_FOUND", "No verified code symbols or documentation matched this question in the indexed repository.")
+    }
+
+    let layers_seen: Vec<str> = []
+    for c in code_refs {
+        if !layers_seen.contains(c.layer) { layers_seen.push(c.layer.clone()) }
+    }
+    for f in flow {
+        if !layers_seen.contains(f.from_layer) { layers_seen.push(f.from_layer.clone()) }
+        if !layers_seen.contains(f.to_layer) { layers_seen.push(f.to_layer.clone()) }
+    }
+
+    let top = code_refs[0u64]
+    let lead = if plan.intent == "impact_change" {
+        "Changing ${top.symbol} (${top.file_path}:${top.line}) affects $callers_total direct caller(s) across ${layers_seen.len()} layer(s) (${std.text.join(layers_seen, " -> ")}) with ${tests.len()} covering test(s)."
+    } else if plan.intent == "invalidation_lifecycle" {
+        "Found ${top.symbol} at ${top.file_path}:${top.line} with $callers_total reference/mutation site(s) across the repo and ${tests.len()} covering test(s)."
+    } else if plan.intent == "cross_stack_flow" && !flow.is_empty() {
+        "Verified cross-stack flow spans ${std.text.join(layers_seen, " -> ")} anchored at ${top.symbol} (${top.file_path}:${top.line}) with ${flow.len()} traced hop(s) and ${tests.len()} covering test(s)."
+    } else {
+        "Implemented around ${top.symbol} (${top.file_path}:${top.line}) across ${code_refs.len()} verified entrypoint(s) (${std.text.join(layers_seen, ", ")}), $callers_total caller(s), and ${tests.len()} covering test(s)."
+    }
+    let confidence = if !gaps.is_empty() { "PARTIAL_CODE_AND_DOCS" } else { SOURCE_VERIFIED_CODE }
+    (confidence, lead)
+}
+
+/// Flagship `bbrain ask`: decomposes a natural developer/agent question, queries fresh SQLite +
+/// `.bidx` code/caller/cross-stack/doc/git-history graphs, and returns a verified, structured Knowledge Brief
+/// with contextual `follow_ups[]` drill-down commands.
+pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let question = opts.question.trim()
+    if question.is_empty() {
+        fail BrainError.Usage("ask: provide a question, for example: bbrain ask \"how does user access control work?\"")
+    }
+    let plan = decompose_question(question)
+    let cap = if opts.max_results == 0u64 { 6u64 } else { std.num.min(opts.max_results, 20u64) }
+    let trace_depth = if opts.depth == 0u64 { 4u64 } else { std.num.min(opts.depth, 8u64) }
+
+    // Special flagship path: repository onboarding question (`bbrain ask "onboard me to this repo"`)!
+    if plan.intent == "onboard" {
+        let rm = run_repo_map(RepoMapOptions {
+            repo: opts.repo.clone(),
+            db_path: opts.db_path.clone(),
+            depth: 2u64,
+            max_items: cap,
+            now_s: opts.now_s,
+            no_refresh: opts.no_refresh,
+        })?
+        let onboard_refs: Vec<AskCodeRef> = []
+        for h in rm.central_hubs {
+            onboard_refs.push(AskCodeRef {
+                source: SOURCE_VERIFIED_CODE,
+                layer: h.layer.clone(),
+                symbol: h.symbol.clone(),
+                kind: h.kind.clone(),
+                file_path: h.file_path.clone(),
+                line: h.line,
+                end_line: h.end_line,
+                snippet: "central hub: ${h.in_degree} caller(s) across ${h.callers_files} file(s)",
+            })
+        }
+        let onboard_docs: Vec<AskDocRef> = []
+        for d in rm.docs {
+            onboard_docs.push(AskDocRef { source: SOURCE_DOCS_ADR, title: d.title.clone(), file_path: d.file_path.clone(), line: 1u64, snippet: d.invariant_hint.clone() })
+        }
+        let onboard_tests: Vec<AskTestRef> = []
+        for ts in rm.test_suites {
+            onboard_tests.push(AskTestRef { test_name: "${ts.dir} (${ts.runner_hint}, ~${ts.tests_count} tests)", file_path: ts.dir.clone(), line: 1u64 })
+        }
+        let lang_names: Vec<str> = []
+        for l in rm.languages { if lang_names.len() < 4u64 { lang_names.push("${l.lang} (${l.files})") } }
+        let summary = "${rm.repo_name} has ${rm.total_files} indexed file(s), ${rm.total_symbols} symbol(s), ${rm.total_calls} call edge(s), and ~${rm.total_tests} test(s) across ${std.text.join(lang_names, ", ")} (${rm.subsystems.len()} subsystem(s), ${rm.central_hubs.len()} core hub(s))."
+        let lat = round_ms_f64(std.perf.now_ns() - t0)
+        let rep = AskReport {
+            question: question.clone(),
+            intent: "onboard",
+            confidence: SOURCE_VERIFIED_CODE,
+            summary,
+            fresh: rm.fresh,
+            stale: rm.stale,
+            as_of_sha: rm.as_of_sha,
+            refreshed_in_ms: rm.refreshed_in_ms,
+            files_updated: rm.files_updated,
+            latency_ms: lat,
+            elapsed_ms: lat,
+            verified_code: onboard_refs,
+            ascii_flow: rm.stack_diagram,
+            related_tests: onboard_tests,
+            invariants: rm.invariants,
+            hotspots: rm.hotspots,
+            docs_and_adrs: onboard_docs,
+            follow_ups: rm.follow_ups,
+        }
+        return rep
+    }
+
+    // 1. Run full-text + semantic + lifecycle query over the fresh SQLite index.
+    let qrep = run_query(QueryOptions {
+        db_path: opts.db_path.clone(),
+        query: question.clone(),
+        have_clauses: [],
+        want_clauses: [],
+        repo_filter: opts.repo_filter.clone(),
+        max_results: std.num.max(cap, 8u64),
+        budget_lines: 0u64,
+        fallback_repo: opts.fallback_repo.clone(),
+        now_s: opts.now_s,
+        no_refresh: opts.no_refresh,
+        base_ref: "",
+    })?
+
+    // 2. Load fresh `.bidx` graph for verified definitions, callers, and cross-stack flows.
+    let loaded_opt: Option<LoadedBidx> = match try load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh) {
+        .Ok(lb) => .Some(move lb),
+        .Err(_) => .None,
+    }
+
+    let code_refs: Vec<AskCodeRef> = []
+    let trace_targets: Vec<str> = []
+    let missing_mentions: Vec<str> = []
+    let bidx_ref_ms: f64 = 0.0
+    let bidx_files_upd: u64 = 0u64
+    let bidx_stale = false
+    let repo_root = opts.repo.clone()
+
+    if loaded_opt is .Some(lb) {
+        repo_root = lb.repo_root.clone()
+        bidx_ref_ms = lb.refreshed_in_ms
+        bidx_files_upd = lb.files_updated
+        bidx_stale = lb.stale
+        let cent = compute_symbol_centrality(lb.view)
+        let (cr, tt, mm) = collect_bidx_code_refs(lb.repo_root, lb.view, cent, question, plan, qrep, cap)
+        code_refs = move cr
+        trace_targets = move tt
+        missing_mentions = move mm
+    }
+
+    // 3. Cross-stack architecture flow + reaching tests + production loop/storage hazards.
+    let flow: Vec<AskFlowStep> = []
+    let seen_flow: Set<str> = Set.new()
+    let tests: Vec<AskTestRef> = []
+    let seen_tests: Set<str> = Set.new()
+    let trace_gotchas: Vec<str> = []
+    let trace_limit = std.num.min(trace_targets.len(), 1u64)
+    for ti in 0u64..trace_limit {
+        let tgt = trace_targets[ti]
+        if (try run_cross_trace(CrossTraceOptions {
+            repo: repo_root.clone(),
+            db_path: opts.db_path.clone(),
+            target: tgt.clone(),
+            direction: "both",
+            depth: trace_depth,
+            no_refresh: true, // already fresh from step 2
+        })) is .Ok(tr) {
+            for s in tr.seeds {
+                if code_refs.len() < cap && s.layer != LAYER_TEST {
+                    let dup = for c in code_refs {
+                        if c.file_path == s.file_path && c.symbol == s.name { break true }
+                    } else { false }
+                    if !dup {
+                        code_refs.push(AskCodeRef {
+                            source: SOURCE_VERIFIED_CODE,
+                            layer: s.layer.clone(),
+                            symbol: s.name.clone(),
+                            kind: s.kind.clone(),
+                            file_path: s.file_path.clone(),
+                            line: s.line,
+                            end_line: 0u64,
+                            snippet: read_line_snippet(repo_root, s.file_path, s.line),
+                        })
+                    }
+                }
+            }
+            for h in tr.hops {
+                if flow.len() >= 10u64 { break }
+                if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
+                let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
+                if seen_flow.insert(fkey) {
+                    flow.push(AskFlowStep {
+                        from_layer: h.from_layer.clone(),
+                        from_symbol: h.from_symbol.clone(),
+                        from_loc: "${h.from_path}:${h.from_line}",
+                        to_layer: h.to_layer.clone(),
+                        to_symbol: h.to_symbol.clone(),
+                        to_loc: "${h.to_path}:${h.to_line}",
+                        link_kind: h.link_kind.clone(),
+                        evidence: h.evidence.clone(),
+                    })
+                }
+            }
+            for rt in tr.reaching_tests {
+                let tkey = "${rt.file_path}:${rt.test_name}"
+                if seen_tests.insert(tkey) && tests.len() < 8u64 {
+                    tests.push(AskTestRef {
+                        test_name: rt.test_name.clone(),
+                        file_path: rt.file_path.clone(),
+                        line: rt.line,
+                        mocked_boundaries: rt.mocked_boundaries.clone(),
+                        whole_output_assertion: rt.whole_output_assertion,
+                    })
+                }
+            }
+            for lh in tr.loop_hazards {
+                if bsafe.index.is_test_path(lh.file_path) { continue }
+                let g = "${lh.hint} at ${lh.file_path}:${lh.line}"
+                if !trace_gotchas.contains(g) && trace_gotchas.len() < 4u64 { trace_gotchas.push(g) }
+            }
+        }
+    }
+
+    // 4. Callers & blast radius (+ deletion safety check when asked).
+    let callers: Vec<AskCallerRef> = []
+    let callers_total: u64 = 0u64
+    let delete_note = ""
+    let caller_target = if !trace_targets.is_empty() {
+        trace_targets[0u64].clone()
+    } else if !code_refs.is_empty() {
+        short_symbol_name(code_refs[0u64].symbol)
+    } else {
+        ""
+    }
+    if !caller_target.is_empty() && !caller_target.starts_with("/") {
+        if (try run_callers(CallersOptions {
+            repo: repo_root.clone(),
+            db_path: opts.db_path.clone(),
+            symbol: caller_target.clone(),
+            depth: 1u64,
+            limit: 20u64,
+            no_refresh: true, // already fresh from step 2
+        })) is .Ok(crep) {
+            callers_total = crep.total
+            let prioritized: Vec<CallerEdgeInfo> = []
+            let rest: Vec<CallerEdgeInfo> = []
+            for c in crep.callers {
+                if c.is_test {
+                    let tkey = "${c.file_path}:${c.caller_symbol}"
+                    if seen_tests.insert(tkey) && tests.len() < 8u64 {
+                        tests.push(AskTestRef { test_name: c.caller_symbol.clone(), file_path: c.file_path.clone(), line: c.line })
+                    }
+                    continue
+                }
+                if plan.mutation_focus && is_invalidation_snippet(c.snippet, c.edge_evidence) {
+                    prioritized.push(c.clone())
+                } else {
+                    rest.push(c.clone())
+                }
+            }
+            for c in prioritized {
+                if callers.len() >= 8u64 { break }
+                callers.push(AskCallerRef {
+                    caller_symbol: c.caller_symbol.clone(),
+                    callee_symbol: c.callee_symbol.clone(),
+                    file_path: c.file_path.clone(),
+                    line: c.line,
+                    edge_evidence: c.edge_evidence.clone(),
+                    is_test: c.is_test,
+                    snippet: c.snippet.clone(),
+                })
+            }
+            for c in rest {
+                if callers.len() >= 8u64 { break }
+                callers.push(AskCallerRef {
+                    caller_symbol: c.caller_symbol.clone(),
+                    callee_symbol: c.callee_symbol.clone(),
+                    file_path: c.file_path.clone(),
+                    line: c.line,
+                    edge_evidence: c.edge_evidence.clone(),
+                    is_test: c.is_test,
+                    snippet: c.snippet.clone(),
+                })
+            }
+        }
+        if plan.intent == "delete_safety" {
+            if (try run_can_delete_opts(repo_root, opts.db_path, caller_target, opts.no_refresh)) is .Ok(cd) {
+                delete_note = "${cd.verdict}: ${cd.reason}"
+                if !cd.export_note.is_empty() && !trace_gotchas.contains(cd.export_note) {
+                    trace_gotchas.push(cd.export_note)
+                }
+            }
+        }
+    }
+
+    // 4b. Direct in-memory `.bidx` test coverage scan across ALL matched `code_refs` (< 1 ms)
+    // so unit tests directly calling any verified service/helper symbol are always surfaced!
+    if loaded_opt is .Some(lb_tests) && !code_refs.is_empty() && tests.len() < 8u64 {
+        let wanted_syms: Set<str> = Set.new()
+        for cr in code_refs {
+            let short = short_symbol_name(cr.symbol)
+            if !short.is_empty() { wanted_syms.insert(short) }
+        }
+        for ce in lb_tests.view.calls() {
+            if tests.len() >= 8u64 { break }
+            if !bsafe.index.is_test_path(ce.file_path) { continue }
+            let callee = short_symbol_name(ce.callee_name)
+            if !wanted_syms.contains(callee) { continue }
+            let tname = if ce.caller_sym.is_empty() {
+                enclosing_bidx_symbol(lb_tests.view, ce.file_path, ce.line)
+            } else {
+                ce.caller_sym.clone()
+            }
+            let tkey = "${ce.file_path}:$tname"
+            if seen_tests.insert(tkey) {
+                tests.push(AskTestRef {
+                    test_name: tname,
+                    file_path: ce.file_path.clone(),
+                    line: ce.line,
+                })
+            }
+        }
+    }
+
+    // 5. Docs, ADRs, recent Git history, invariants, churn hotspots, and warnings.
+    let (docs, commits, doc_gotchas) = collect_ask_docs_and_commits(opts.db_path, repo_root, qrep, code_refs)
+    let invariants: Vec<str> = []
+    for cr in code_refs {
+        if invariants.len() >= 5u64 { break }
+        for inv in extract_file_invariants(repo_root, cr.file_path, cr.line, 2u64) {
+            if invariants.len() < 5u64 && !invariants.contains(inv) { invariants.push(inv.clone()) }
+        }
+    }
+    for d in docs {
+        if invariants.len() >= 6u64 { break }
+        for inv in extract_file_invariants(repo_root, d.file_path, d.line, 2u64) {
+            if invariants.len() < 6u64 && !invariants.contains(inv) { invariants.push(inv.clone()) }
+        }
+    }
+    let (_, churn_map) = collect_file_churn_map(opts.db_path, repo_root)
+    let hotspots: Vec<ChurnHotspotInfo> = []
+    let seen_hs: Set<str> = Set.new()
+    for cr in code_refs {
+        if hotspots.len() >= 4u64 || !seen_hs.insert(cr.file_path.clone()) { continue }
+        if churn_map.get_view_str(cr.file_path) is .Some(cs) {
+            if cs.commits >= 2u64 {
+                hotspots.push(ChurnHotspotInfo {
+                    file_path: cr.file_path.clone(),
+                    layer: cr.layer.clone(),
+                    commits_recent: cs.commits,
+                    symbols_count: 1u64,
+                    last_date: cs.last_date.clone(),
+                    last_subject: cs.last_subject.clone(),
+                    risk_note: if cs.commits >= 5u64 { "high-churn hotspot" } else { "active file" },
+                })
+            }
+        }
+    }
+    hotspots.sort_by(|a, b| b.commits_recent.cmp(a.commits_recent))
+
+    let gotchas: Vec<str> = []
+    for g in trace_gotchas { if !gotchas.contains(g) { gotchas.push(g.clone()) } }
+    for g in doc_gotchas { if !gotchas.contains(g) { gotchas.push(g.clone()) } }
+
+    // 6. Explicit Gaps (never guess or fabricate!).
+    let gaps: Vec<str> = []
+    for mm in missing_mentions { if !gaps.contains(mm) { gaps.push(mm.clone()) } }
+    for g in qrep.gaps {
+        let txt = if !g.missing_terms.is_empty() {
+            "unmatched terms for \"${g.clause}\": ${std.text.join(g.missing_terms, ", ")}"
+        } else {
+            "not found: \"${g.clause}\" (${g.reason})"
+        }
+        if !gaps.contains(txt) && gaps.len() < 6u64 { gaps.push(txt) }
+    }
+    if !code_refs.is_empty() && tests.is_empty() {
+        gaps.push("no reaching tests found for ${code_refs[0u64].symbol} (${code_refs[0u64].file_path})")
+    }
+
+    let ascii_flow = build_ask_ascii_flow(flow, tests)
+    let (confidence, summary) = synthesize_ask_summary(plan, code_refs, flow, callers_total, tests, docs, gaps, delete_note)
+    let is_stale = qrep.stale || bidx_stale
+    let latency = round_ms_f64(std.perf.now_ns() - t0)
+    let report = AskReport {
+        question: question.clone(),
+        intent: plan.intent,
+        confidence,
+        summary,
+        fresh: !is_stale,
+        stale: is_stale,
+        as_of_sha: qrep.as_of_sha,
+        index_age_s: qrep.index_age_s,
+        refreshed_in_ms: bidx_ref_ms,
+        files_updated: bidx_files_upd,
+        auto_indexed: false,
+        latency_ms: latency,
+        elapsed_ms: latency,
+        verified_code: code_refs,
+        ascii_flow,
+        architecture_flow: flow,
+        callers_total,
+        callers,
+        related_tests: tests,
+        invariants,
+        hotspots,
+        docs_and_adrs: docs,
+        git_history: commits,
+        gotchas,
+        gaps,
+        follow_ups: [],
+    }
+    report.follow_ups = build_ask_follow_ups(report)
+    report
+}
+
+pub fn format_ask_brief(rep: AskReport, budget_lines: u64 = 0u64) -> str {
+    let fresh_tag = if rep.stale {
+        "STALE"
+    } else if rep.refreshed_in_ms > 0.0 {
+        "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
+    } else {
+        "fresh"
+    }
+    let lines: Vec<str> = [
+        "# Answer: ${rep.question}",
+        "[$fresh_tag | as_of_sha: ${rep.as_of_sha} | ${format_index_age(rep.index_age_s)} | intent=${rep.intent} | ${rep.elapsed_ms} ms]",
+        "",
+        "## Direct Answer [${rep.confidence}]",
+        rep.summary.clone(),
+    ]
+
+    if !rep.ascii_flow.is_empty() {
+        lines.push("")
+        lines.push("## Architecture Flow Diagram [VERIFIED_CODE]")
+        for fl in rep.ascii_flow.lines() { lines.push(fl.clone()) }
+    }
+
+    if !rep.verified_code.is_empty() {
+        lines.push("")
+        lines.push("## Key Entrypoints [VERIFIED_CODE]")
+        for c in rep.verified_code {
+            let loc = if c.end_line > c.line { "${c.file_path}:${c.line}-${c.end_line}" } else { "${c.file_path}:${c.line}" }
+            let snip_part = if c.snippet.is_empty() { "" } else { " — ${c.snippet}" }
+            lines.push("  - [${c.layer}/${c.kind}] ${c.symbol} ($loc)$snip_part")
+        }
+    }
+
+    if !rep.callers.is_empty() || !rep.related_tests.is_empty() {
+        lines.push("")
+        lines.push("## Callers, Blast Radius & Related Tests")
+        if !rep.callers.is_empty() {
+            lines.push("  Callers (${rep.callers_total} total):")
+            for c in rep.callers {
+                lines.push("  - [${c.edge_evidence}] ${c.caller_symbol} (${c.file_path}:${c.line}) — ${c.snippet}")
+            }
+        }
+        if !rep.related_tests.is_empty() {
+            lines.push("  Related tests (${rep.related_tests.len()}):")
+            for t in rep.related_tests {
+                let flags = ""
+                if !t.mocked_boundaries.is_empty() { flags.push(" [mocks: ${std.text.join(t.mocked_boundaries, ", ")}]") }
+                if t.whole_output_assertion { flags.push(" [whole-output-assertion]") }
+                lines.push("  - ${t.test_name} (${t.file_path}:${t.line})$flags")
+            }
+        }
+    }
+
+    if !rep.invariants.is_empty() {
+        lines.push("")
+        lines.push("## Key Invariants")
+        for inv in rep.invariants {
+            lines.push("  - $inv")
+        }
+    }
+
+    if !rep.hotspots.is_empty() || !rep.docs_and_adrs.is_empty() || !rep.git_history.is_empty() || !rep.gotchas.is_empty() {
+        lines.push("")
+        lines.push("## Gotchas, Hotspots, Docs & Recent History")
+        for g in rep.gotchas {
+            lines.push("  - [GOTCHA] $g")
+        }
+        for hs in rep.hotspots {
+            lines.push("  - [HOTSPOT] ${hs.file_path} (${hs.commits_recent} commits, ${hs.risk_note})")
+        }
+        for d in rep.docs_and_adrs {
+            let loc = if d.line > 0u64 { "${d.file_path}:${d.line}" } else { d.file_path.clone() }
+            lines.push("  - [DOCS_ADR] $loc — ${d.title}")
+        }
+        for h in rep.git_history {
+            let dt = if h.date.is_empty() { "" } else { " (${h.date})" }
+            lines.push("  - [GIT_HISTORY] ${h.sha}$dt — ${h.subject}")
+        }
+    }
+
+    if !rep.gaps.is_empty() {
+        lines.push("")
+        lines.push("## Gaps [GAPS]")
+        for g in rep.gaps {
+            lines.push("  - $g")
+        }
+    }
+
+    let follow_lines: Vec<str> = []
+    if !rep.follow_ups.is_empty() {
+        follow_lines.push("")
+        follow_lines.push("Explore deeper:")
+        for cmd in rep.follow_ups { follow_lines.push("  $cmd") }
+    }
+
+    if budget_lines > 0u64 && lines.len() + follow_lines.len() > budget_lines {
+        let keep_body = if budget_lines > follow_lines.len() + 2u64 { budget_lines - follow_lines.len() } else { budget_lines }
+        let out: Vec<str> = []
+        for i in 0u64..std.num.min(keep_body, lines.len()) { out.push(lines[i].clone()) }
+        for fl in follow_lines {
+            if out.len() < budget_lines { out.push(fl.clone()) }
+        }
+        return "${std.text.join(out, "\n")}\n"
+    }
+    for fl in follow_lines { lines.push(fl.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}

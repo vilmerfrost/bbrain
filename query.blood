@@ -118,7 +118,11 @@ pub struct QueryReport {
     pub warnings_omitted: u64 = 0,
     pub auto_indexed: bool = false,
     pub auto_index_ms: f64 = 0.0,
+    pub fresh: bool = true,
     pub stale: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+    pub follow_ups: Vec<str> = [],
     pub latency_ms: f64,
     pub elapsed_ms: f64 = 0.0,
 }
@@ -213,7 +217,10 @@ pub struct DupeReport {
     pub matches: Vec<DupeHit>,
     pub auto_indexed: bool = false,
     pub auto_index_ms: f64 = 0.0,
+    pub fresh: bool = true,
     pub stale: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
     pub latency_ms: f64,
     pub elapsed_ms: f64 = 0.0,
 }
@@ -5110,12 +5117,14 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
     if omitted > 0u64 { cov.partial_reason = .Some("capped results/warnings") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
-    QueryReport {
+    let is_stale = indexed_stale(mut db, opts.fallback_repo, opts.repo_filter)
+    let report = QueryReport {
         status,
         summary,
         query: query_display,
         repo_filter: opts.repo_filter.trim(),
-        stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
+        fresh: !is_stale,
+        stale: is_stale,
         as_of_sha,
         head_rev: prov.head_rev,
         base_ref: opts.base_ref.trim(),
@@ -5143,6 +5152,8 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
         latency_ms: ms,
         elapsed_ms: ms,
     }
+    report.follow_ups = build_query_follow_ups(report)
+    report
 }
 
 fn format_hit_loc(path: str, line: i64) -> str {
@@ -5204,7 +5215,13 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
     let lines: Vec<str> = []
     let ms = rep.latency_ms
     let rf_part = if rep.repo_filter.is_empty() { "" } else { ", repo=${rep.repo_filter}" }
-    let ai_part = if rep.auto_indexed { ", auto-indexed" } else { "" }
+    let ai_part = if rep.auto_indexed {
+        ", auto-indexed"
+    } else if rep.refreshed_in_ms > 0.0 {
+        ", refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
+    } else {
+        ""
+    }
     let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
     lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}$ai_part, ${ms} ms]$stale_tag")
 
@@ -5278,6 +5295,14 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
         lines.push("PAST DECISIONS / VETOES:")
         for d in rep.decisions {
             lines.push(format_hit_line(d))
+        }
+    }
+
+    if !rep.follow_ups.is_empty() {
+        lines.push("")
+        lines.push("Explore deeper:")
+        for cmd in rep.follow_ups {
+            lines.push("  $cmd")
         }
     }
 
@@ -5646,10 +5671,12 @@ priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, s
     if omitted > 0u64 { cov.partial_reason = .Some("capped matches") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
+    let is_stale = indexed_stale(mut db, opts.fallback_repo, opts.repo_filter)
     DupeReport {
         title: opts.title.clone(),
         repo_filter: opts.repo_filter.trim(),
-        stale: indexed_stale(mut db, opts.fallback_repo, opts.repo_filter),
+        fresh: !is_stale,
+        stale: is_stale,
         as_of_sha,
         head_rev: prov.head_rev,
         base_ref: opts.base_ref.trim(),

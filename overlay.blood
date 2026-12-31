@@ -345,6 +345,29 @@ pub fn remove_worktree_overlay_quiet(db_path: str, worktree_root: str) needs { s
     remove_db_sidecars_quiet(ov)
 }
 
+/// Compute a fast deterministic fingerprint of a worktree's current dirty/deleted files + mtime/size.
+pub fn compute_worktree_dirty_sig(repo: str, wt: WorktreeStatus) -> str needs { std.sys.Fs } {
+    if wt.dirty_paths.is_empty() && wt.deleted_paths.is_empty() { return "" }
+    let parts: Vec<str> = ["H:${wt.head}"]
+    let sorted_dirty = wt.dirty_paths.clone()
+    sorted_dirty.sort()
+    for rel in sorted_dirty {
+        let full = std.path.join(repo, rel)
+        match try std.sys.Fs.lstat(full) {
+            .Ok(st) => parts.push("M:$rel:${st.len}:${st.modified.ns}"),
+            .Err(_) => parts.push("M:$rel:MISSING"),
+        }
+    }
+    let sorted_del = wt.deleted_paths.clone()
+    sorted_del.sort()
+    for rel in sorted_del {
+        parts.push("D:$rel")
+    }
+    let joined = std.text.join(parts, "\n")
+    let h = std.crypto.sha256(std.bytes.of_str(joined).view_of())
+    std.enc.hex_str(h[0u64..16u64])
+}
+
 /// Persist the dirty and untracked files of one linked worktree into its isolated overlay DB.
 /// Never takes the shared DB's writer lock, so 5 parallel worktrees update overlays with zero contention!
 pub fn sync_worktree_overlay(
@@ -358,6 +381,7 @@ pub fn sync_worktree_overlay(
         remove_worktree_overlay_quiet(db_path, repo)
         return (0u64, 0u64)
     }
+    let wt_sig = compute_worktree_dirty_sig(repo, wt_status)
     let ov_path = worktree_overlay_path(db_path, repo)
     if ov_path.is_empty() { return (0u64, 0u64) }
     let lock = writer_lock(ov_path)?
@@ -420,6 +444,7 @@ pub fn sync_worktree_overlay(
                 ("worktree_root", repo.clone()),
                 ("base_head", wt_status.head.clone()),
                 ("dirty_count", "$dirty_total"),
+                ("worktree_sig", wt_sig.clone()),
                 ("updated_at_s", "$now_s"),
             ] {
                 let _ = d.exec_params("INSERT OR REPLACE INTO overlay_meta (k, v) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
@@ -436,6 +461,7 @@ pub struct LoadedOverlay {
     pub active: bool = false,
     pub base_head: str = "",
     pub dirty_count: u64 = 0u64,
+    pub worktree_sig: str = "",
     pub overridden_paths: Set<str> = Set.new(),
     pub items: Vec<RawItemRow> = [],
     pub bodies: Vec<str> = [],
@@ -458,6 +484,7 @@ pub fn load_worktree_overlay(db_path: str, worktree_root: str) -> LoadedOverlay 
             let v = cell_text(mrows, i, 1u64)
             if k == "base_head" { ov.base_head = v }
             else if k == "dirty_count" { ov.dirty_count = std.num.parse_u64(v) ?? 0u64 }
+            else if k == "worktree_sig" { ov.worktree_sig = v }
         }
     }
     if (try db.query("SELECT rel_path FROM overlay_paths")) is .Ok(prows) {
@@ -690,4 +717,193 @@ pub fn read_committed_file_text(repo: str, rel: str) -> Option<str> needs { std.
     if txt.len() > 1_048_576u64 { return .None }
     .Some(txt)
 }
+
+// ============================================================================
+// Incremental Auto-Refresh for SQLite-Backed Commands (P1 Freshness Guarantee)
+// ============================================================================
+
+@derive(Copy)
+pub struct AutoRefreshResult {
+    pub auto_indexed: bool = false,
+    pub refreshed: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+}
+
+priv fn collect_stale_indexed_repos(db_path: str, fallback_repo: str, repo_filter: str) -> (bool, Vec<str>, str, str) needs { std.sys.Clock, std.sys.Fs } {
+    let stale_repos: Vec<str> = []
+    let single_repo = ""
+    let single_name = ""
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return (false, stale_repos, single_repo, single_name),
+    }
+    defer db.close()
+    let m = match try load_meta_map(mut db) {
+        .Ok(meta) => meta,
+        .Err(_) => return (false, stale_repos, single_repo, single_name),
+    }
+    let head_stale = indexed_stale(mut db, fallback_repo, repo_filter)
+    let wanted = repo_filter.trim().lower()
+    let repo_count: u64 = 0u64
+    for key in m.keys_view() {
+        let start = if key.starts_with("git_head:") { 9u64 } else if key.starts_with("repo_name:") { 10u64 } else { continue }
+        let r = key[start..key.len()].clone()
+        if start == 10u64 && m.contains("git_head:$r") { continue }
+        let name = m.get("repo_name:$r") ?? path_basename(r)
+        if !wanted.is_empty() && name.lower() != wanted { continue }
+        repo_count += 1u64
+        if repo_count == 1u64 {
+            single_repo = r.clone()
+            single_name = name.clone()
+        } else {
+            single_repo = ""
+            single_name = ""
+        }
+        if head_stale {
+            let saved = m.get_view("git_head:$r") ?? ""
+            if (std.sys.Fs.exists(r) ?? false) && (read_git_head_fast(r) ?? "") != saved {
+                if !stale_repos.contains(r) { stale_repos.push(r) }
+            }
+        }
+    }
+    (head_stale, stale_repos, single_repo, single_name)
+}
+
+pub struct FreshDbOptions {
+    pub db_path: str,
+    pub repo: str,
+    pub shared_default: bool = true,
+    pub explicit_repo: bool = false,
+    pub repo_filter: str = "",
+    pub todos_dirs: Vec<str> = [],
+    pub no_refresh: bool = false,
+    pub no_auto_index: bool = false,
+    pub now_s: u64 = 0u64,
+}
+
+/// Ensure the SQLite index (and worktree overlay) is fresh before `query`, `ask`, `map`, `dupes`, or `brief`.
+/// - When `no_refresh` is true: never mutates the DB or overlay (strict read-only snapshot).
+/// - When the DB does not exist yet: auto-indexes unless `no_auto_index` is true or outside a repo root.
+/// - When the DB exists and `HEAD` or the working tree changed: runs a bounded fast incremental refresh
+///   (or zero-lock per-worktree overlay update when `HEAD` matches) and reports `refreshed_in_ms` + `files_updated`.
+pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let db_path = opts.db_path
+    let repo = opts.repo
+    let shared_default = opts.shared_default
+    let explicit_repo = opts.explicit_repo
+    let repo_filter = opts.repo_filter
+    let todos_dirs = opts.todos_dirs
+    let no_refresh = opts.no_refresh
+    let no_auto_index = opts.no_auto_index
+    let now_s = opts.now_s
+    if no_refresh {
+        return if index_is_complete(db_path) { .Some(AutoRefreshResult {}) } else { .None }
+    }
+    if !index_is_complete(db_path) {
+        if no_auto_index || (!explicit_repo && !is_repo_root_dir(repo)) {
+            return .None
+        }
+        let stats = run_index(IndexOptions {
+            db_path: db_path.clone(),
+            shared_default,
+            repos: [repo.clone()],
+            todos_dirs: todos_dirs.clone(),
+            decisions_paths: [],
+            now_s,
+        })?
+        return .Some(AutoRefreshResult {
+            auto_indexed: true,
+            refreshed: true,
+            refreshed_in_ms: stats.elapsed_ms,
+            files_updated: stats.files_indexed,
+        })
+    }
+
+    let fallback_repo = if !shared_default && !explicit_repo { "" } else { repo.clone() }
+    let (head_stale, stale_repos, single_repo, single_name) = collect_stale_indexed_repos(db_path, fallback_repo, repo_filter)
+    if head_stale {
+        let targets: Vec<str> = if explicit_repo || shared_default {
+            if !repo.is_empty() && (std.sys.Fs.exists(repo) ?? false) { [repo.clone()] } else { stale_repos }
+        } else {
+            stale_repos
+        }
+        if !targets.is_empty() {
+            let t0 = std.perf.now_ns()
+            let stats = run_index(IndexOptions {
+                db_path: db_path.clone(),
+                shared_default,
+                repos: targets,
+                todos_dirs: todos_dirs.clone(),
+                decisions_paths: [],
+                now_s,
+            })?
+            return .Some(AutoRefreshResult {
+                auto_indexed: false,
+                refreshed: true,
+                refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+                files_updated: stats.files_indexed + stats.files_removed,
+            })
+        }
+        return .Some(AutoRefreshResult {})
+    }
+
+    // HEAD matches! Check if working tree dirty/untracked/deleted state changed.
+    let check_repo = if !fallback_repo.is_empty() { fallback_repo.clone() } else { single_repo.clone() }
+    if check_repo.is_empty() || !(std.sys.Fs.exists(check_repo) ?? false) {
+        return .Some(AutoRefreshResult {})
+    }
+    let raw_status = git_statuses([check_repo.clone()])[0u64]
+    let wt = parse_worktree_status(check_repo, db_path, raw_status)
+    if !wt.is_git || wt.head.is_empty() {
+        return .Some(AutoRefreshResult {})
+    }
+    let has_dirty = !wt.dirty_paths.is_empty() || !wt.deleted_paths.is_empty()
+    let ov = load_worktree_overlay(db_path, check_repo)
+    if !has_dirty {
+        if ov.active {
+            let t0 = std.perf.now_ns()
+            remove_worktree_overlay_quiet(db_path, check_repo)
+            return .Some(AutoRefreshResult {
+                auto_indexed: false,
+                refreshed: true,
+                refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+                files_updated: ov.dirty_count,
+            })
+        }
+        return .Some(AutoRefreshResult {})
+    }
+    let live_sig = compute_worktree_dirty_sig(check_repo, wt)
+    if ov.active && !ov.worktree_sig.is_empty() && ov.worktree_sig == live_sig {
+        return .Some(AutoRefreshResult {})
+    }
+
+    let t0 = std.perf.now_ns()
+    if !fallback_repo.is_empty() && shared_db_matches_committed_head(db_path, check_repo, wt.head) {
+        let rname = if !single_name.is_empty() { single_name } else { path_basename(check_repo) }
+        let (ov_files, _) = sync_worktree_overlay(db_path, check_repo, rname, wt, now_s)?
+        let updated = ov_files + wt.deleted_paths.len()
+        return .Some(AutoRefreshResult {
+            auto_indexed: false,
+            refreshed: true,
+            refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+            files_updated: updated,
+        })
+    }
+    let stats = run_index(IndexOptions {
+        db_path: db_path.clone(),
+        shared_default,
+        repos: [check_repo],
+        todos_dirs: todos_dirs.clone(),
+        decisions_paths: [],
+        now_s,
+    })?
+    .Some(AutoRefreshResult {
+        auto_indexed: false,
+        refreshed: true,
+        refreshed_in_ms: round_ms_f64(std.perf.now_ns() - t0),
+        files_updated: stats.files_indexed + stats.files_removed,
+    })
+}
+
 

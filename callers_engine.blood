@@ -73,7 +73,11 @@ pub struct CallersReport {
     pub edge_evidence_counts: Vec<EdgeEvidenceCount> = [],
     pub tree_fingerprint: str = "",
     pub index_source: str = "",
+    pub fresh: bool = true,
     pub stale: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+    pub follow_ups: Vec<str> = [],
     pub latency_ms: f64 = 0.0,
 }
 
@@ -106,7 +110,11 @@ pub struct CanDeleteReport {
     pub test_only_count: u64 = 0u64,
     pub dynamic_dispatch_count: u64 = 0u64,
     pub index_source: str = "",
+    pub fresh: bool = true,
     pub stale: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+    pub follow_ups: Vec<str> = [],
     pub latency_ms: f64 = 0.0,
 }
 
@@ -1520,7 +1528,7 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         .None
     }
 
-    CallersReport {
+    let report = CallersReport {
         symbol: sym,
         depth: opts.depth,
         lang_filter: lang_f,
@@ -1535,9 +1543,15 @@ pub fn run_callers(opts: CallersOptions) -> CallersReport needs { std.sys.Clock,
         edge_evidence_counts: evidence_counts,
         tree_fingerprint: tree_fp,
         index_source: loaded.source,
+        fresh: !loaded.stale,
         stale: loaded.stale,
+        refreshed_in_ms: loaded.refreshed_in_ms,
+        files_updated: loaded.files_updated,
+        follow_ups: [],
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
+    report.follow_ups = build_callers_follow_ups(report)
+    report
 }
 
 priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>, sym: str) -> bool needs { std.sys.Fs } {
@@ -1563,16 +1577,22 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
     let loaded = load_bidx_view_opts(repo, db_path, no_refresh)?
     if loaded.stale {
         let why = if loaded.stale_reason.is_empty() { "snapshot is stale" } else { loaded.stale_reason.clone() }
-        return CanDeleteReport {
+        let stale_rep = CanDeleteReport {
             symbol: sym,
             verdict: DELETE_STALE,
             safe_to_delete: false,
             reason: "refusing to evaluate deletion on stale index ($why); re-run without --no-refresh or run `bbrain index`",
             is_exported: false,
             index_source: loaded.source,
+            fresh: false,
             stale: true,
+            refreshed_in_ms: loaded.refreshed_in_ms,
+            files_updated: loaded.files_updated,
+            follow_ups: [],
             latency_ms: round_ms_f64(std.perf.now_ns() - t0),
         }
+        stale_rep.follow_ups = build_can_delete_follow_ups(stale_rep)
+        return stale_rep
     }
 
     let short = short_symbol_name(sym)
@@ -1633,7 +1653,7 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
         (DELETE_SAFE, "0 callers, 0 dynamic dispatch hits, and 0 test references found for '$sym'")
     }
 
-    CanDeleteReport {
+    let report = CanDeleteReport {
         symbol: sym,
         verdict: verdict.clone(),
         safe_to_delete: verdict == DELETE_SAFE,
@@ -1648,9 +1668,15 @@ pub fn run_can_delete_opts(repo: str, db_path: str, raw_symbol: str, no_refresh:
         test_only_callers: test_only,
         dynamic_dispatch_hits: dynamic_hits,
         index_source: loaded.source,
+        fresh: !loaded.stale,
         stale: loaded.stale,
+        refreshed_in_ms: loaded.refreshed_in_ms,
+        files_updated: loaded.files_updated,
+        follow_ups: [],
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
+    report.follow_ups = build_can_delete_follow_ups(report)
+    report
 }
 
 pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -1658,9 +1684,15 @@ pub fn run_can_delete(repo: str, db_path: str, raw_symbol: str) -> CanDeleteRepo
 }
 
 pub fn format_callers_text(rep: CallersReport) -> str {
-    let stale_tag = if rep.stale { ", STALE" } else { "" }
+    let fresh_tag = if rep.stale {
+        ", STALE"
+    } else if rep.refreshed_in_ms > 0.0 {
+        ", fresh (refreshed ${rep.refreshed_in_ms} ms, ${rep.files_updated} file(s))"
+    } else {
+        ", fresh"
+    }
     let lines: Vec<str> = [
-        "CALLERS ${rep.symbol} (returned=${rep.returned} of total=${rep.total}, depth=${rep.depth}, ${rep.latency_ms} ms, source=${rep.index_source}$stale_tag)",
+        "CALLERS ${rep.symbol} (returned=${rep.returned} of total=${rep.total}, depth=${rep.depth}, ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
     ]
     if rep.callers.is_empty() {
         lines.push("  (no callers found)")
@@ -1674,12 +1706,21 @@ pub fn format_callers_text(rep: CallersReport) -> str {
     if rep.next_cursor is .Some(cur) {
         lines.push("NEXT_CURSOR $cur")
     }
-    "${std.text.join(lines, "\n")}\n"
+    let body = std.text.join(lines, "\n")
+    let follow = format_follow_ups_block(rep.follow_ups)
+    "$body$follow\n"
 }
 
 pub fn format_can_delete_text(rep: CanDeleteReport) -> str {
+    let fresh_tag = if rep.stale {
+        "STALE"
+    } else if rep.refreshed_in_ms > 0.0 {
+        "fresh, refreshed ${rep.refreshed_in_ms} ms"
+    } else {
+        "fresh"
+    }
     let lines: Vec<str> = [
-        "CAN-DELETE ${rep.symbol}: ${rep.verdict} — ${rep.reason} [${rep.latency_ms} ms]",
+        "CAN-DELETE ${rep.symbol}: ${rep.verdict} — ${rep.reason} [$fresh_tag, ${rep.latency_ms} ms]",
         "  production=${rep.production_count}  test_only=${rep.test_only_count}  dynamic_dispatch=${rep.dynamic_dispatch_count}  exported=${rep.is_exported}",
     ]
     if !rep.export_note.is_empty() { lines.push("  note: ${rep.export_note}") }
@@ -1692,5 +1733,7 @@ pub fn format_can_delete_text(rep: CanDeleteReport) -> str {
     for c in rep.test_only_callers {
         lines.push("  [test/${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} — ${c.snippet}")
     }
-    "${std.text.join(lines, "\n")}\n"
+    let body = std.text.join(lines, "\n")
+    let follow = format_follow_ups_block(rep.follow_ups)
+    "$body$follow\n"
 }
