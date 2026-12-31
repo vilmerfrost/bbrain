@@ -201,7 +201,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (90 tests). Build the release and run `./bbrain torture-check --all` (79 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (92 tests). Build the release and run `./bbrain torture-check --all` (79 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

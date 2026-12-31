@@ -928,25 +928,104 @@ priv fn split_top_level_by_byte(s: str, sep: u8) -> Vec<str> {
     out
 }
 
+priv fn verdict_find_matching_delim(s: str, open_pos: u64) -> Option<u64> {
+    if open_pos >= s.len() { return .None }
+    let open_b = s.byte(open_pos)
+    let close_b: u8 = if open_b == 40u8 { 41u8 }
+        else if open_b == 91u8 { 93u8 }
+        else if open_b == 123u8 { 125u8 }
+        else { return .None }
+    let p_depth: i64 = 0
+    let b_depth: i64 = 0
+    let c_depth: i64 = 0
+    for i in open_pos..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 { p_depth += 1 }
+        else if b == 41u8 { p_depth -= 1 }
+        else if b == 91u8 { b_depth += 1 }
+        else if b == 93u8 { b_depth -= 1 }
+        else if b == 123u8 { c_depth += 1 }
+        else if b == 125u8 { c_depth -= 1 }
+        if p_depth < 0 || b_depth < 0 || c_depth < 0 { return .None }
+        if p_depth == 0 && b_depth == 0 && c_depth == 0 && b == close_b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_matching_close_paren(s: str, open_pos: u64) -> Option<u64> {
+    if open_pos >= s.len() || s.byte(open_pos) != 40u8 { return .None }
+    verdict_find_matching_delim(s, open_pos)
+}
+
+priv fn strip_matching_outer_brackets(raw: str) -> str {
+    let s = raw.trim()
+    while s.len() >= 2u64 && (s.byte(0u64) == 40u8 || s.byte(0u64) == 91u8) {
+        if verdict_find_matching_delim(s, 0u64) is .Some(cp) && cp + 1u64 == s.len() {
+            s = s[1u64..cp].trim()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+priv fn find_top_level_word(s: str, word: str, start: u64) -> Option<u64> {
+    if word.is_empty() || start >= s.len() { return .None }
+    let depth: i64 = 0
+    let n = s.len()
+    let wl = word.len()
+    for i in start..n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && i + wl <= n && b == word.byte(0u64) {
+            let before_ok = i == 0u64 || (!is_ident_byte(s.byte(i - 1u64)) && s.byte(i - 1u64) != 46u8)
+            let after_ok = i + wl >= n || !is_ident_byte(s.byte(i + wl))
+            if before_ok && after_ok && s[i..(i + wl)] == word {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_py_header_colon(s: str) -> (str, str) {
+    let depth: i64 = 0
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0 { depth -= 1 } }
+        else if b == 58u8 && depth == 0 {
+            let prev_b = if i > 0u64 { s.byte(i - 1u64) } else { 0u8 }
+            let next_b = if i + 1u64 < n { s.byte(i + 1u64) } else { 0u8 }
+            if prev_b != 58u8 && next_b != 58u8 && next_b != 61u8 {
+                return (s[0u64..i].trim(), s[(i + 1u64)..n].trim())
+            }
+        }
+    }
+    (s.trim(), "")
+}
+
 priv fn extract_targets_from_lhs(lhs_raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let s = lhs_raw.trim()
-    while s.len() >= 2u64
-        && ((s.byte(0u64) == 40u8 && s.byte(s.len() - 1u64) == 41u8)
-            || (s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8))
-    {
-        s = s[1u64..(s.len() - 1u64)].trim()
-    }
+    let s = strip_matching_outer_brackets(lhs_raw)
     for part in split_top_level_by_byte(s, 44u8) {
         let t = part.trim()
         while t.starts_with("*") { t = t[1u64..t.len()].trim() }
         if t.starts_with("mut ") { t = t[4u64..t.len()].trim() }
         if t.starts_with("move ") { t = t[5u64..t.len()].trim() }
         if t.len() >= 2u64 && (t.byte(0u64) == 40u8 || t.byte(0u64) == 91u8) {
-            for sub in extract_targets_from_lhs(t) {
-                out.push(sub.clone())
+            if verdict_find_matching_delim(t, 0u64) is .Some(cp) && cp + 1u64 == t.len() {
+                for sub in extract_targets_from_lhs(t) {
+                    out.push(sub.clone())
+                }
+                continue
             }
-            continue
         }
         if (try t.find(":")) is .Ok(cp) {
             t = t[0u64..cp].trim()
@@ -976,17 +1055,65 @@ priv fn extract_params_from_paren_body(body: str) -> Vec<str> {
     out
 }
 
-priv fn find_matching_close_paren(s: str, open_pos: u64) -> Option<u64> {
-    let depth: i64 = 0
-    for i in open_pos..s.len() {
+priv fn is_valid_target_atom(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    let b0 = s.byte(0u64)
+    if !is_ident_byte(b0) || (b0 >= 48u8 && b0 <= 57u8) { return false }
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
         let b = s.byte(i)
-        if b == 40u8 { depth += 1 }
-        else if b == 41u8 {
-            depth -= 1
-            if depth == 0 { return .Some(i) }
+        if is_ident_byte(b) || b == 46u8 {
+            i += 1u64
+        } else if b == 91u8 {
+            match verdict_find_matching_delim(s, i) {
+                .Some(cp) => i = cp + 1u64,
+                .None => return false,
+            }
+        } else {
+            return false
         }
     }
-    .None
+    true
+}
+
+priv fn is_plausible_assign_lhs(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    let bad_starts: Vec<str> = [
+        "lambda ", "lambda:", "return ", "assert ", "yield ", "await ", "raise ",
+        "if ", "elif ", "for ", "while ", "with ", "except ", "def ", "async ",
+        "class ", "import ", "from ", "not ", "del ", "global ", "nonlocal ",
+    ]
+    for kw in bad_starts {
+        if s.starts_with(kw) { return false }
+    }
+    let stripped = strip_matching_outer_brackets(s)
+    if stripped.is_empty() { return false }
+    let saw_any = false
+    for part in split_top_level_by_byte(stripped, 44u8) {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        saw_any = true
+        while t.starts_with("*") { t = t[1u64..t.len()].trim() }
+        if t.starts_with("mut ") { t = t[4u64..t.len()].trim() }
+        if t.starts_with("move ") { t = t[5u64..t.len()].trim() }
+        if t.len() >= 2u64 && (t.byte(0u64) == 40u8 || t.byte(0u64) == 91u8) {
+            match verdict_find_matching_delim(t, 0u64) {
+                .Some(cp) if cp + 1u64 == t.len() => {
+                    if !is_plausible_assign_lhs(t) { return false }
+                    continue
+                }
+                _ => return false,
+            }
+        }
+        if (try t.find(":")) is .Ok(cp) {
+            t = t[0u64..cp].trim()
+        }
+        if !is_valid_target_atom(t) { return false }
+    }
+    saw_any
 }
 
 priv fn extract_fn_header_params(lt: str, raw_t: str) -> Vec<str> {
@@ -1062,7 +1189,7 @@ priv fn split_top_level_assignment(lt: str) -> Option<(Vec<str>, str)> {
     else if s.starts_with("var ") { s = s[4u64..s.len()].trim() }
     if s.starts_with("mut ") { s = s[4u64..s.len()].trim() }
     let depth: i64 = 0
-    let eq_pos: Option<u64> = .None
+    let eq_positions: Vec<u64> = []
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
@@ -1072,18 +1199,29 @@ priv fn split_top_level_assignment(lt: str) -> Option<(Vec<str>, str)> {
             let next_b = if i + 1u64 < s.len() { s.byte(i + 1u64) } else { 0u8 }
             let bad_prev = prev_b == 61u8 || prev_b == 33u8 || prev_b == 60u8 || prev_b == 62u8
                 || prev_b == 58u8 || prev_b == 43u8 || prev_b == 45u8 || prev_b == 42u8
-                || prev_b == 47u8 || prev_b == 37u8 || prev_b == 38u8 || prev_b == 124u8 || prev_b == 94u8
+                || prev_b == 47u8 || prev_b == 37u8 || prev_b == 38u8 || prev_b == 124u8
+                || prev_b == 94u8 || prev_b == 64u8
             if !bad_prev && next_b != 61u8 && next_b != 62u8 {
-                eq_pos = .Some(i)
-                break
+                eq_positions.push(i)
             }
         }
     }
-    let ep = match eq_pos { .Some(p) => p, .None => return .None }
-    let lhs = s[0u64..ep].trim()
-    let rhs = s[(ep + 1u64)..s.len()].trim()
-    let names = extract_targets_from_lhs(lhs)
+    if eq_positions.is_empty() { return .None }
+    let names: Vec<str> = []
+    let seg_start: u64 = 0u64
+    let last_valid_eq: Option<u64> = .None
+    for ep in eq_positions {
+        let seg = s[seg_start..ep].trim()
+        if !is_plausible_assign_lhs(seg) { break }
+        for nm in extract_targets_from_lhs(seg) {
+            names.push(nm.clone())
+        }
+        last_valid_eq = .Some(ep)
+        seg_start = ep + 1u64
+    }
+    let final_ep = match last_valid_eq { .Some(p) => p, .None => return .None }
     if names.is_empty() { return .None }
+    let rhs = s[(final_ep + 1u64)..s.len()].trim()
     .Some((names, rhs))
 }
 
@@ -1105,39 +1243,42 @@ priv fn extract_walrus_bindings(lt: str) -> Vec<str> {
     out
 }
 
-/// Extract target variables bound by `for ... in ...`, `with ... as ...`, or `except ... as ...`,
-/// plus the expression slice that runs before binding (e.g. iterable or context manager).
-priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<str>, str)> {
+/// Extract `(pre_expr, bound_names)` clauses plus optional inline suite from
+/// `for ... in ...`, `with ... as ...`, or `except ... as ...`.
+priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<(str, Vec<str>)>, str)> {
     let s = lt.trim()
     let for_rest = if s.starts_with("async for ") { s[10u64..s.len()].trim() }
         else if s.starts_with("for ") { s[4u64..s.len()].trim() }
         else { "" }
     if !for_rest.is_empty() {
+        // JS/TS `for (let x of items)` / `for (const x in obj)` — only match if `of`/`in` is inside `(...)`.
         if for_rest.starts_with("(") {
             if find_matching_close_paren(for_rest, 0u64) is .Some(cp) && cp > 1u64 {
                 let inner = for_rest[1u64..cp].trim()
                 if inner.starts_with("let ") { inner = inner[4u64..inner.len()].trim() }
                 else if inner.starts_with("const ") { inner = inner[6u64..inner.len()].trim() }
                 else if inner.starts_with("var ") { inner = inner[4u64..inner.len()].trim() }
-                let split_at: Option<(u64, u64)> = match try inner.find(" of ") {
-                    .Ok(p) => .Some((p, 4u64)),
-                    .Err(_) => match try inner.find(" in ") {
-                        .Ok(p) => .Some((p, 4u64)),
-                        .Err(_) => .None,
+                let split_at: Option<(u64, u64)> = match find_top_level_word(inner, "of", 0u64) {
+                    .Some(p) => .Some((p, 2u64)),
+                    .None => match find_top_level_word(inner, "in", 0u64) {
+                        .Some(p) => .Some((p, 2u64)),
+                        .None => .None,
                     },
                 }
                 if split_at is .Some((p, kw_len)) {
                     let names = extract_targets_from_lhs(inner[0u64..p])
                     let expr = inner[(p + kw_len)..inner.len()].trim()
-                    if !names.is_empty() { return .Some((names, expr)) }
+                    let tail = if cp + 1u64 < for_rest.len() { for_rest[(cp + 1u64)..for_rest.len()].trim() } else { "" }
+                    if !names.is_empty() { return .Some(([(expr, names)], tail)) }
                 }
             }
-            return .None
         }
-        if (try for_rest.find(" in ")) is .Ok(ip) {
-            let names = extract_targets_from_lhs(for_rest[0u64..ip])
-            let expr = for_rest[(ip + 4u64)..for_rest.len()].trim()
-            if !names.is_empty() { return .Some((names, expr)) }
+        // Python / Blood `for <targets> in <iter>[: <inline_suite>]`
+        let (header, inline_suite) = split_py_header_colon(for_rest)
+        if find_top_level_word(header, "in", 0u64) is .Some(ip) {
+            let names = extract_targets_from_lhs(header[0u64..ip])
+            let expr = header[(ip + 2u64)..header.len()].trim()
+            if !names.is_empty() { return .Some(([(expr, names)], inline_suite)) }
         }
         return .None
     }
@@ -1145,30 +1286,31 @@ priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<str>, str)> {
         else if s.starts_with("with ") { s[5u64..s.len()].trim() }
         else { "" }
     if !with_rest.is_empty() {
-        let names: Vec<str> = []
-        let expr_parts: Vec<str> = []
-        for item in split_top_level_by_byte(with_rest, 44u8) {
+        let (header_raw, inline_suite) = split_py_header_colon(with_rest)
+        let header = strip_matching_outer_brackets(header_raw)
+        let pairs: Vec<(str, Vec<str>)> = []
+        let has_any_name = false
+        for item in split_top_level_by_byte(header, 44u8) {
             let it = item.trim()
-            if it.ends_with(":") { it = it[0u64..(it.len() - 1u64)].trim() }
-            if (try it.find(" as ")) is .Ok(ap) {
-                expr_parts.push(it[0u64..ap].trim())
-                for nm in extract_targets_from_lhs(it[(ap + 4u64)..it.len()]) {
-                    names.push(nm.clone())
-                }
+            if it.is_empty() { continue }
+            if find_top_level_word(it, "as", 0u64) is .Some(ap) {
+                let expr = it[0u64..ap].trim()
+                let nms = extract_targets_from_lhs(it[(ap + 2u64)..it.len()])
+                if !nms.is_empty() { has_any_name = true }
+                pairs.push((expr, move nms))
             } else {
-                expr_parts.push(it)
+                pairs.push((it, []))
             }
         }
-        if !names.is_empty() { return .Some((names, std.text.join(expr_parts, ", "))) }
+        if has_any_name { return .Some((pairs, inline_suite)) }
         return .None
     }
     if s.starts_with("except ") {
-        let ex_rest = s[7u64..s.len()].trim()
-        if ex_rest.ends_with(":") { ex_rest = ex_rest[0u64..(ex_rest.len() - 1u64)].trim() }
-        if (try ex_rest.find(" as ")) is .Ok(ap) {
-            let names = extract_targets_from_lhs(ex_rest[(ap + 4u64)..ex_rest.len()])
-            let expr = ex_rest[0u64..ap].trim()
-            if !names.is_empty() { return .Some((names, expr)) }
+        let (header, inline_suite) = split_py_header_colon(s[7u64..s.len()].trim())
+        if find_top_level_word(header, "as", 0u64) is .Some(ap) {
+            let names = extract_targets_from_lhs(header[(ap + 2u64)..header.len()])
+            let expr = header[0u64..ap].trim()
+            if !names.is_empty() { return .Some(([(expr, names)], inline_suite)) }
         }
     }
     .None
@@ -1234,22 +1376,78 @@ priv fn line_matches_bare_alias(lt: str, alias: str) -> bool {
     false
 }
 
-priv fn line_matches_target_symbol_scoped(
-    lt: str,
+priv fn find_next_comp_for(s: str, start: u64) -> Option<(u64, u64)> {
+    let fp = match find_top_level_word(s, "for", start) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let clause_start = fp
+    let k = fp
+    while k > start && (s.byte(k - 1u64) == 32u8 || s.byte(k - 1u64) == 9u8) {
+        k -= 1u64
+    }
+    if k >= 5u64 && k - 5u64 >= start && s[(k - 5u64)..k] == "async" {
+        let before_async_ok = k - 5u64 == 0u64 || !is_ident_byte(s.byte(k - 6u64))
+        if before_async_ok {
+            clause_start = k - 5u64
+        }
+    }
+    .Some((clause_start, fp + 3u64))
+}
+
+priv fn has_top_level_comp_for_in(inner: str) -> bool {
+    match find_next_comp_for(inner, 0u64) {
+        .Some((cs, after_for)) => {
+            if inner[0u64..cs].trim().is_empty() { return false }
+            find_top_level_word(inner, "in", after_for) is .Some(_)
+        }
+        .None => false,
+    }
+}
+
+priv fn find_lambda_colon(s: str, start: u64) -> Option<u64> {
+    let depth: i64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if b == 58u8 && depth == 0 {
+            let next_b = if i + 1u64 < s.len() { s.byte(i + 1u64) } else { 0u8 }
+            if next_b != 61u8 && next_b != 58u8 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_lambda_body_end(s: str, start: u64) -> u64 {
+    let depth: i64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth == 0 { return i }
+            depth -= 1
+        } else if (b == 44u8 || b == 59u8) && depth == 0 {
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn line_matches_target_symbol_flat(
+    check_lt: str,
     short: str,
     imp: TestImportInfo,
     active_aliases: Set<str>,
     shadowed_names: Set<str>,
     unshadowed_names: Set<str>,
 ) -> bool {
-    if lt.is_empty() { return false }
-    let check_lt = if is_decl_or_import_line(lt, short) {
-        let tail = inline_test_body_tail(lt)
-        if tail.is_empty() { return false }
-        tail
-    } else {
-        lt
-    }
+    if check_lt.is_empty() { return false }
     let bare_blocked = shadowed_names.contains(short)
         || (imp.bare_disqualified && !unshadowed_names.contains(short))
     if has_word(check_lt, short) && line_has_call_or_ref_syntax(check_lt, short) {
@@ -1299,6 +1497,179 @@ priv fn line_matches_target_symbol_scoped(
     false
 }
 
+priv fn eval_comprehension_inner(
+    inner: str,
+    short: str,
+    imp: TestImportInfo,
+    active_aliases: Set<str>,
+    shadowed_names: Set<str>,
+    unshadowed_names: Set<str>,
+    depth_guard: u64,
+) -> bool {
+    let first_for = match find_next_comp_for(inner, 0u64) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let elem_expr = inner[0u64..first_for.0].trim()
+    if elem_expr.is_empty() { return false }
+    let comp_aliases = active_aliases.clone()
+    let comp_shadowed = shadowed_names.clone()
+    let comp_unshadowed = unshadowed_names.clone()
+    let cur = first_for
+    while true {
+        let after_for = cur.1
+        let in_pos = match find_top_level_word(inner, "in", after_for) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let targets = extract_targets_from_lhs(inner[after_for..in_pos])
+        let iter_start = in_pos + 2u64
+        let next_for_opt = find_next_comp_for(inner, iter_start)
+        let clause_end = match next_for_opt {
+            .Some((cs, _)) => cs,
+            .None => inner.len(),
+        }
+        let iter_end = match find_top_level_word(inner, "if", iter_start) {
+            .Some(ip) if ip < clause_end => ip,
+            _ => clause_end,
+        }
+        let iter_expr = inner[iter_start..iter_end].trim()
+        if !iter_expr.is_empty()
+            && line_matches_target_symbol_expr(
+                iter_expr, short, imp, comp_aliases, comp_shadowed, comp_unshadowed, depth_guard + 1u64,
+            )
+        {
+            return true
+        }
+        apply_shadow_names_to_scope(targets, mut comp_aliases, mut comp_shadowed, mut comp_unshadowed)
+        if iter_end < clause_end {
+            let filter_expr = inner[iter_end..clause_end].trim()
+            if !filter_expr.is_empty()
+                && line_matches_target_symbol_expr(
+                    filter_expr, short, imp, comp_aliases, comp_shadowed, comp_unshadowed, depth_guard + 1u64,
+                )
+            {
+                return true
+            }
+        }
+        match next_for_opt {
+            .Some(nxt) => cur = nxt,
+            .None => break,
+        }
+    }
+    line_matches_target_symbol_expr(
+        elem_expr, short, imp, comp_aliases, comp_shadowed, comp_unshadowed, depth_guard + 1u64,
+    )
+}
+
+priv fn line_matches_target_symbol_expr(
+    expr: str,
+    short: str,
+    imp: TestImportInfo,
+    active_aliases: Set<str>,
+    shadowed_names: Set<str>,
+    unshadowed_names: Set<str>,
+    depth_guard: u64,
+) -> bool {
+    if expr.is_empty() { return false }
+    if depth_guard >= 8u64 || (!expr.contains("for") && !expr.contains("lambda")) {
+        return line_matches_target_symbol_flat(expr, short, imp, active_aliases, shadowed_names, unshadowed_names)
+    }
+    let outer_rem = ""
+    let has_scoped_sub = false
+    let n = expr.len()
+    let i: u64 = 0u64
+    let last_copy: u64 = 0u64
+    while i < n {
+        let b = expr.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            if verdict_find_matching_delim(expr, i) is .Some(close_pos) && close_pos > i + 1u64 {
+                let inner = expr[(i + 1u64)..close_pos]
+                if has_top_level_comp_for_in(inner) {
+                    if eval_comprehension_inner(
+                        inner, short, imp, active_aliases, shadowed_names, unshadowed_names, depth_guard,
+                    ) {
+                        return true
+                    }
+                    outer_rem.push(expr[last_copy..(i + 1u64)])
+                    outer_rem.push("0")
+                    outer_rem.push(expr[close_pos..(close_pos + 1u64)])
+                    has_scoped_sub = true
+                    i = close_pos + 1u64
+                    last_copy = i
+                    continue
+                }
+            }
+        } else if b == 108u8 && i + 6u64 <= n && expr[i..(i + 6u64)] == "lambda" {
+            let before_ok = i == 0u64 || (!is_ident_byte(expr.byte(i - 1u64)) && expr.byte(i - 1u64) != 46u8)
+            let after_ok = i + 6u64 < n && (expr.byte(i + 6u64) == 32u8 || expr.byte(i + 6u64) == 9u8 || expr.byte(i + 6u64) == 58u8)
+            if before_ok && after_ok {
+                if find_lambda_colon(expr, i + 6u64) is .Some(cpos) {
+                    let params_raw = expr[(i + 6u64)..cpos].trim()
+                    let body_end = find_lambda_body_end(expr, cpos + 1u64)
+                    let body = expr[(cpos + 1u64)..body_end].trim()
+                    // Evaluate any default argument expressions in outer scope
+                    for part in split_top_level_by_byte(params_raw, 44u8) {
+                        if (try part.find("=")) is .Ok(ep) && ep + 1u64 < part.len() {
+                            let def_expr = part[(ep + 1u64)..part.len()].trim()
+                            if line_matches_target_symbol_expr(
+                                def_expr, short, imp, active_aliases, shadowed_names, unshadowed_names, depth_guard + 1u64,
+                            ) {
+                                return true
+                            }
+                        }
+                    }
+                    let pnames = extract_params_from_paren_body(params_raw)
+                    let lam_aliases = active_aliases.clone()
+                    let lam_shadowed = shadowed_names.clone()
+                    let lam_unshadowed = unshadowed_names.clone()
+                    apply_shadow_names_to_scope(pnames, mut lam_aliases, mut lam_shadowed, mut lam_unshadowed)
+                    if !body.is_empty()
+                        && line_matches_target_symbol_expr(
+                            body, short, imp, lam_aliases, lam_shadowed, lam_unshadowed, depth_guard + 1u64,
+                        )
+                    {
+                        return true
+                    }
+                    outer_rem.push(expr[last_copy..i])
+                    outer_rem.push("0")
+                    has_scoped_sub = true
+                    i = body_end
+                    last_copy = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !has_scoped_sub {
+        return line_matches_target_symbol_flat(expr, short, imp, active_aliases, shadowed_names, unshadowed_names)
+    }
+    if last_copy < n {
+        outer_rem.push(expr[last_copy..n])
+    }
+    line_matches_target_symbol_flat(outer_rem, short, imp, active_aliases, shadowed_names, unshadowed_names)
+}
+
+priv fn line_matches_target_symbol_scoped(
+    lt: str,
+    short: str,
+    imp: TestImportInfo,
+    active_aliases: Set<str>,
+    shadowed_names: Set<str>,
+    unshadowed_names: Set<str>,
+) -> bool {
+    if lt.is_empty() { return false }
+    let check_lt = if is_decl_or_import_line(lt, short) {
+        let tail = inline_test_body_tail(lt)
+        if tail.is_empty() { return false }
+        tail
+    } else {
+        lt
+    }
+    line_matches_target_symbol_expr(check_lt, short, imp, active_aliases, shadowed_names, unshadowed_names, 0u64)
+}
+
 priv fn eval_scoped_stmt_for_target(
     stmt: str,
     short: str,
@@ -1309,9 +1680,24 @@ priv fn eval_scoped_stmt_for_target(
 ) -> bool {
     let s = stmt.trim()
     if s.is_empty() { return false }
-    if split_for_with_except_binding(s) is .Some((bnames, pre_expr)) {
-        let hit = !pre_expr.is_empty() && line_matches_target_symbol_scoped(pre_expr, short, imp, aliases, shadowed, unshadowed)
-        apply_shadow_names_to_scope(bnames, mut aliases, mut shadowed, mut unshadowed)
+    if split_for_with_except_binding(s) is .Some((clauses, inline_suite)) {
+        let hit = false
+        for (pre_expr, bnames) in clauses {
+            if !hit && !pre_expr.is_empty()
+                && line_matches_target_symbol_scoped(pre_expr, short, imp, aliases, shadowed, unshadowed)
+            {
+                hit = true
+            }
+            apply_shadow_names_to_scope(bnames, mut aliases, mut shadowed, mut unshadowed)
+        }
+        if !hit && !inline_suite.is_empty() {
+            for sub_stmt in split_top_level_by_byte(inline_suite, 59u8) {
+                if eval_scoped_stmt_for_target(sub_stmt, short, imp, mut aliases, mut shadowed, mut unshadowed) {
+                    hit = true
+                    break
+                }
+            }
+        }
         return hit
     }
     if split_top_level_assignment(s) is .Some((lhs_names, rhs)) {
@@ -1319,14 +1705,15 @@ priv fn eval_scoped_stmt_for_target(
         let rhs_is_target_ref = (rhs == short && bare_ok)
             || (aliases.contains(rhs) && !shadowed.contains(rhs))
         let hit = line_matches_target_symbol_scoped(rhs, short, imp, aliases, shadowed, unshadowed)
-        if rhs_is_target_ref && lhs_names.len() == 1u64 {
-            let lhs0 = lhs_names[0u64].clone()
-            if lhs0 == short {
-                let _ = shadowed.remove(lhs0)
-                let _ = unshadowed.insert(lhs0)
-            } else {
-                let _ = shadowed.remove(lhs0)
-                let _ = aliases.insert(lhs0)
+        if rhs_is_target_ref {
+            for lhs_nm in lhs_names {
+                if lhs_nm == short {
+                    let _ = shadowed.remove(lhs_nm)
+                    let _ = unshadowed.insert(lhs_nm.clone())
+                } else {
+                    let _ = shadowed.remove(lhs_nm)
+                    let _ = aliases.insert(lhs_nm.clone())
+                }
             }
             return true
         }
@@ -1615,6 +2002,90 @@ priv fn line_matches_class_method(
     false
 }
 
+priv struct FnScopeFrame {
+    fn_indent: u64,
+    aliases: Set<str>,
+    shadowed: Set<str>,
+    unshadowed: Set<str>,
+}
+
+priv fn collect_multiline_fn_header(
+    masked_lines: Vec<str>,
+    raw_lines: Vec<str>,
+    start_li: u64,
+    is_indent_lang: bool,
+) -> (str, str, u64) {
+    let lt = masked_lines[start_li].trim()
+    let raw_t = if start_li < raw_lines.len() { raw_lines[start_li].trim() } else { "" }
+    let is_def = lt.starts_with("def ") || lt.starts_with("async def ")
+        || lt.starts_with("function ") || lt.starts_with("async function ")
+        || lt.starts_with("fn ") || lt.starts_with("pub fn ") || lt.starts_with("priv fn ")
+    if !is_def { return (lt, raw_t, start_li) }
+    let op = match try lt.find("(") {
+        .Ok(p) => p,
+        .Err(_) => return (lt, raw_t, start_li),
+    }
+    let has_close = find_matching_close_paren(lt, op) is .Some(_)
+    let py_need_colon = is_indent_lang && (lt.starts_with("def ") || lt.starts_with("async def "))
+    if has_close && (!py_need_colon || find_py_def_header_colon(lt) is .Some(_)) {
+        return (lt, raw_t, start_li)
+    }
+    let comb_m = lt.clone()
+    let comb_r = raw_t.clone()
+    let end_li = start_li
+    let max_li = std.num.min(masked_lines.len(), start_li + 64u64)
+    while end_li + 1u64 < max_li {
+        end_li += 1u64
+        let nm = masked_lines[end_li].trim()
+        let nr = if end_li < raw_lines.len() { raw_lines[end_li].trim() } else { "" }
+        if !nm.is_empty() { comb_m = "$comb_m $nm" }
+        if !nr.is_empty() { comb_r = "$comb_r $nr" }
+        let closed = find_matching_close_paren(comb_m, op) is .Some(_)
+        if closed && (!py_need_colon || find_py_def_header_colon(comb_m) is .Some(_)) {
+            break
+        }
+    }
+    (comb_m, comb_r, end_li)
+}
+
+priv fn shadow_names_in_top_frame(mut fn_stack: Vec<FnScopeFrame>, names: Vec<str>) {
+    if fn_stack.is_empty() || names.is_empty() { return }
+    let top = fn_stack.pop() ?? return
+    apply_shadow_names_to_scope(names, mut top.aliases, mut top.shadowed, mut top.unshadowed)
+    fn_stack.push(move top)
+}
+
+priv fn eval_stmts_in_active_scope(
+    eval_body: str,
+    short: str,
+    imp: TestImportInfo,
+    mut fn_stack: Vec<FnScopeFrame>,
+    mut top_aliases: Set<str>,
+    mut top_shadowed: Set<str>,
+    mut top_unshadowed: Set<str>,
+) -> bool {
+    if eval_body.is_empty() { return false }
+    if !fn_stack.is_empty() {
+        let top = fn_stack.pop() ?? return false
+        let matched = for stmt in split_top_level_by_byte(eval_body, 59u8) {
+            if eval_scoped_stmt_for_target(stmt, short, imp, mut top.aliases, mut top.shadowed, mut top.unshadowed) {
+                break true
+            }
+        } else {
+            false
+        }
+        fn_stack.push(move top)
+        return matched
+    }
+    for stmt in split_top_level_by_byte(eval_body, 59u8) {
+        if eval_scoped_stmt_for_target(stmt, short, imp, mut top_aliases, mut top_shadowed, mut top_unshadowed) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
 struct TestRefCheck {
     root: str,
     test_rel: str,
@@ -1689,100 +2160,144 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
     let top_aliases: Set<str> = Set.new()
     let top_shadowed: Set<str> = Set.new()
     let top_unshadowed: Set<str> = Set.new()
-    let local_aliases: Set<str> = Set.new()
-    let local_shadowed: Set<str> = Set.new()
-    let local_unshadowed: Set<str> = Set.new()
-    let in_fn = false
-    let fn_indent: u64 = 0u64
+    let fn_stack: Vec<FnScopeFrame> = []
     let is_indent_lang = lang is .Python
-    for li in 0u64..masked_lines.len() {
-        let line_no = li + 1u64
+    let li: u64 = 0u64
+    while li < masked_lines.len() {
         let raw_t = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
         let mline = masked_lines[li]
         let lt = mline.trim()
-        if lt.is_empty() { continue }
+        if lt.is_empty() {
+            li += 1u64
+            continue
+        }
         let indent = line_indent_cols(mline)
-        if is_indent_lang && in_fn && indent <= fn_indent && !lt.starts_with(")") && !lt.starts_with("]") && !lt.starts_with("}") {
-            in_fn = false
+        if is_indent_lang && !lt.starts_with(")") && !lt.starts_with("]") && !lt.starts_with("}") {
+            while !fn_stack.is_empty() && indent <= fn_stack[fn_stack.len() - 1u64].fn_indent {
+                if (try fn_stack.pop()) is .Err(_) { break }
+            }
         }
         if imp_info.import_lines.contains(li) {
             if imp_info.line_import_events.get_view(li) is .Some(evs) {
-                if in_fn {
-                    apply_import_events_to_scope(evs.view_of(), c.short, mut local_aliases, mut local_shadowed, mut local_unshadowed)
+                if !fn_stack.is_empty() {
+                    if (try fn_stack.pop()) is .Ok(top) {
+                        apply_import_events_to_scope(evs.view_of(), c.short, mut top.aliases, mut top.shadowed, mut top.unshadowed)
+                        fn_stack.push(move top)
+                    }
                 } else {
                     apply_import_events_to_scope(evs.view_of(), c.short, mut top_aliases, mut top_shadowed, mut top_unshadowed)
                 }
             }
+            li += 1u64
             continue
         }
         if inline_blood_tests && !in_blood_test && !raw_t.starts_with("test \"") {
+            li += 1u64
             continue
         }
         let decl_name = extract_local_decl_name(lt)
         let is_class_hdr = lt.starts_with("class ")
         let is_js_test_hdr = raw_t.starts_with("test(") || raw_t.starts_with("it(")
             || raw_t.starts_with("test.only(") || raw_t.starts_with("it.only(") || raw_t.starts_with("test \"")
-        let is_nested_decl = !decl_name.is_empty() && in_fn && indent > fn_indent
-        if is_nested_decl {
-            apply_shadow_names_to_scope([decl_name.clone()], mut local_aliases, mut local_shadowed, mut local_unshadowed)
-        } else if !decl_name.is_empty() && is_class_hdr {
-            apply_shadow_names_to_scope([decl_name.clone()], mut top_aliases, mut top_shadowed, mut top_unshadowed)
-            in_fn = false
-        } else if (!decl_name.is_empty() && !is_class_hdr) || is_js_test_hdr {
-            if !decl_name.is_empty() && !in_fn && indent == 0u64 {
+        let is_fn_hdr = (!decl_name.is_empty() && !is_class_hdr) || is_js_test_hdr
+        let is_nested_decl = !decl_name.is_empty() && !fn_stack.is_empty()
+            && indent > fn_stack[fn_stack.len() - 1u64].fn_indent
+        let eff_lt = lt.clone()
+        let eff_raw = raw_t.clone()
+        let end_li = li
+        if !decl_name.is_empty() && !is_class_hdr {
+            let (cm, cr, eli) = collect_multiline_fn_header(masked_lines, raw_lines, li, is_indent_lang)
+            eff_lt = move cm
+            eff_raw = move cr
+            end_li = eli
+        }
+        let pop_after_inline_fn = false
+        if !decl_name.is_empty() && is_class_hdr {
+            if is_nested_decl {
+                shadow_names_in_top_frame(mut fn_stack, [decl_name.clone()])
+            } else {
                 apply_shadow_names_to_scope([decl_name.clone()], mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                if !is_indent_lang { fn_stack = [] }
             }
-            in_fn = true
-            fn_indent = indent
-            local_aliases = top_aliases.clone()
-            local_shadowed = top_shadowed.clone()
-            local_unshadowed = top_unshadowed.clone()
-            let hparams = extract_fn_header_params(lt, raw_t)
+        } else if is_fn_hdr {
+            if !decl_name.is_empty() {
+                if is_nested_decl {
+                    shadow_names_in_top_frame(mut fn_stack, [decl_name.clone()])
+                } else if fn_stack.is_empty() && indent == 0u64 {
+                    apply_shadow_names_to_scope([decl_name.clone()], mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                }
+            }
+            let new_frame = if is_nested_decl && !fn_stack.is_empty() {
+                let parent = fn_stack[fn_stack.len() - 1u64]
+                FnScopeFrame {
+                    fn_indent: indent,
+                    aliases: parent.aliases.clone(),
+                    shadowed: parent.shadowed.clone(),
+                    unshadowed: parent.unshadowed.clone(),
+                }
+            } else {
+                FnScopeFrame {
+                    fn_indent: indent,
+                    aliases: top_aliases.clone(),
+                    shadowed: top_shadowed.clone(),
+                    unshadowed: top_unshadowed.clone(),
+                }
+            }
+            let hparams = extract_fn_header_params(eff_lt, eff_raw)
             if !hparams.is_empty() {
-                apply_shadow_names_to_scope(hparams, mut local_aliases, mut local_shadowed, mut local_unshadowed)
+                apply_shadow_names_to_scope(hparams, mut new_frame.aliases, mut new_frame.shadowed, mut new_frame.unshadowed)
+            }
+            if !is_indent_lang && !is_nested_decl {
+                fn_stack = []
+            }
+            fn_stack.push(move new_frame)
+            if is_indent_lang && !is_js_test_hdr {
+                if find_py_def_header_colon(eff_lt) is .Some(cp) && cp + 1u64 < eff_lt.len() {
+                    if !eff_lt[(cp + 1u64)..eff_lt.len()].trim().is_empty() {
+                        pop_after_inline_fn = true
+                    }
+                }
             }
         }
         if !c.owner_class.is_empty() {
-            let fn_hdr = parse_fn_header_name(lt)
+            let fn_hdr = parse_fn_header_name(eff_lt)
             if (!fn_hdr.is_empty() && !is_nested_decl) || is_js_test_hdr {
                 var_bindings = Map.new()
                 fn_saw_target = false
                 fn_saw_other = false
             }
-            if line_mentions_target_class(lt, c.owner_class, imp_info) { fn_saw_target = true }
-            if line_mentions_other_class(lt, c.owner_class, imp_info) { fn_saw_other = true }
-            if extract_var_class_binding(lt) is .Some((vn, vcls, vmod)) {
+            if line_mentions_target_class(eff_lt, c.owner_class, imp_info) { fn_saw_target = true }
+            if line_mentions_other_class(eff_lt, c.owner_class, imp_info) { fn_saw_other = true }
+            if extract_var_class_binding(eff_lt) is .Some((vn, vcls, vmod)) {
                 var_bindings.insert(vn, (vcls, vmod))
             }
         }
+        let line_no = end_li + 1u64
         if inline_blood_tests {
             if !in_blood_test {
                 if raw_t.starts_with("test \"") {
                     in_blood_test = true
                     brace_depth = 0
                 } else {
+                    li = end_li + 1u64
                     continue
                 }
             }
-            for b in std.bytes.of_str(lt).view_of() {
-                if b == 123u8 { brace_depth = brace_depth + 1 }
-                else if b == 125u8 { brace_depth = brace_depth - 1 }
+            for si in li..(end_li + 1u64) {
+                for b in std.bytes.of_str(masked_lines[si].trim()).view_of() {
+                    if b == 123u8 { brace_depth = brace_depth + 1 }
+                    else if b == 125u8 { brace_depth = brace_depth - 1 }
+                }
             }
             let matched = if c.owner_class.is_empty() {
-                let eval_body = if is_decl_or_import_line(lt, c.short) || !decl_name.is_empty() {
-                    inline_test_body_tail(lt)
+                let eval_body = if is_decl_or_import_line(eff_lt, c.short) || !decl_name.is_empty() {
+                    inline_test_body_tail(eff_lt)
                 } else {
-                    lt.clone()
+                    eff_lt.clone()
                 }
-                for stmt in split_top_level_by_byte(eval_body, 59u8) {
-                    if eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut local_aliases, mut local_shadowed, mut local_unshadowed) {
-                        break true
-                    }
-                } else {
-                    false
-                }
+                eval_stmts_in_active_scope(eval_body, c.short, imp_info, mut fn_stack, mut top_aliases, mut top_shadowed, mut top_unshadowed)
             } else {
-                line_matches_class_method(lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
+                line_matches_class_method(eff_lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
                     owner_class: c.owner_class.clone(),
                     file_refs_target,
                     fn_saw_target,
@@ -1790,37 +2305,33 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
                 })
             }
             let check_here = line_no.to_i64() != c.target_line && matched
-            if brace_depth <= 0 && lt.contains("}") { in_blood_test = false }
+            if brace_depth <= 0 && eff_lt.contains("}") { in_blood_test = false }
             if check_here { return .Some(line_no) }
+            li = end_li + 1u64
             continue
         }
         let matched = if c.owner_class.is_empty() {
-            let eval_body = if is_decl_or_import_line(lt, c.short) || !decl_name.is_empty() || is_class_hdr {
-                inline_test_body_tail(lt)
+            let eval_body = if is_decl_or_import_line(eff_lt, c.short) || !decl_name.is_empty() || is_class_hdr {
+                inline_test_body_tail(eff_lt)
             } else {
-                lt.clone()
+                eff_lt.clone()
             }
-            for stmt in split_top_level_by_byte(eval_body, 59u8) {
-                let ok = if in_fn {
-                    eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut local_aliases, mut local_shadowed, mut local_unshadowed)
-                } else {
-                    eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut top_aliases, mut top_shadowed, mut top_unshadowed)
-                }
-                if ok { break true }
-            } else {
-                false
-            }
+            eval_stmts_in_active_scope(eval_body, c.short, imp_info, mut fn_stack, mut top_aliases, mut top_shadowed, mut top_unshadowed)
         } else {
-            line_matches_class_method(lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
+            line_matches_class_method(eff_lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
                 owner_class: c.owner_class.clone(),
                 file_refs_target,
                 fn_saw_target,
                 fn_saw_other,
             })
         }
+        if pop_after_inline_fn && !fn_stack.is_empty() {
+            match try fn_stack.pop() { .Ok(_) | .Err(_) => () }
+        }
         if matched {
             return .Some(line_no)
         }
+        li = end_li + 1u64
     }
     .None
 }

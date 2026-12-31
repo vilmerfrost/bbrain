@@ -5200,6 +5200,61 @@ priv fn verify_sota79_stress5_four_findings(
     p0_shadow_ok && p1_1500_ok && p1_latin_ok && p2_help_dup_ok
 }
 
+priv fn verify_sota79_py_shadowing_six_patterns(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // All 6 P0 Python shadowing patterns for BOTH aliased (`as undo`) and bare (`real_fn`) imports,
+    // verified across CLI `query`/`dupes` AND MCP `bbrain_query`/`bbrain_dupes`, plus unshadowed controls.
+    let cases_def: Vec<(str, str)> = [
+        ("alias_all6", "from pkg.mod import real_fn as undo\n\ndef test_inline_for():\n    for undo in [lambda: 1]: undo()\n\ndef test_multiline_param(\n    a: int = 1,\n    *args,\n    undo: object = lambda: 1,\n    **kwargs,\n) -> None:\n    undo()\n\ndef test_chained_assign():\n    another = undo = lambda: 1\n    undo()\n\ndef test_tuple_unpack():\n    for (undo, x) in [(lambda: 1, 0)]:\n        undo()\n    with ctx() as (undo, y):\n        undo()\n\ndef test_nested_param():\n    def inner(undo):\n        undo()\n    inner(lambda: 1)\n\ndef test_comprehension():\n    assert [undo() for undo in [lambda: 1]] == [1]\n    assert {undo() for undo in [lambda: 1]} == {1}\n    assert {k: undo() for k, undo in [('a', lambda: 1)]} == {'a': 1}\n    assert list(undo() for undo in [lambda: 1]) == [1]\n    assert [undo() for (undo, x) in [(lambda: 1, 0)]] == [1]\n"),
+        ("bare_all6", "from pkg.mod import real_fn\n\ndef test_inline_for():\n    for real_fn in [lambda: 1]: real_fn()\n\ndef test_multiline_param(\n    real_fn,\n):\n    real_fn()\n\ndef test_chained_assign():\n    another = real_fn = lambda: 1\n    real_fn()\n\ndef test_tuple_unpack():\n    for (real_fn, x) in [(lambda: 1, 0)]:\n        real_fn()\n    with ctx() as (real_fn, y):\n        real_fn()\n\ndef test_nested_param():\n    def inner(real_fn):\n        real_fn()\n    inner(lambda: 1)\n\ndef test_comprehension():\n    assert [real_fn() for real_fn in [lambda: 1]] == [1]\n    assert {real_fn() for real_fn in [lambda: 1]} == {1}\n    assert {k: real_fn() for k, real_fn in [('a', lambda: 1)]} == {'a': 1}\n    assert list(real_fn() for real_fn in [lambda: 1]) == [1]\n    assert [real_fn() for (real_fn, x) in [(lambda: 1, 0)]] == [1]\n"),
+    ]
+    for (tag, test_src) in cases_def {
+        let r = std.path.join(base, "s79_py6_$tag")
+        let db = std.path.join(base, "s79_py6_$tag.db")
+        make_fixture_dir(std.path.join(r, "pkg"))?
+        write_fixture_file(std.path.join(r, "pkg/__init__.py"), "")?
+        write_fixture_file(std.path.join(r, "pkg/mod.py"), "def real_fn():\n    return 42\n")?
+        write_fixture_file(std.path.join(r, "test_mod.py"), test_src)?
+        let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
+        let q = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "real_fn", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q $tag") }
+        let d = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "real_fn", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d $tag") }
+        let qm = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"real_fn\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+            db, false, home, 1_700_000_000u64,
+        ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qm $tag") }
+        let dm = match try std.json.decode<DupeReport>(mcp_extract_text_76(handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"real_fn\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+            db, false, home, 1_700_000_000u64,
+        ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode dm $tag") }
+        if q.verdict != VERDICT_PARTIAL_OR_UNPROVEN || d.verdict != VERDICT_PARTIAL_OR_UNPROVEN
+            || qm.verdict != VERDICT_PARTIAL_OR_UNPROVEN || dm.verdict != VERDICT_PARTIAL_OR_UNPROVEN
+        {
+            return false
+        }
+    }
+
+    // Positive controls: unshadowed call after nested `def inner(undo):` dedents + sibling `test_real` + Blood inline test
+    let rc = std.path.join(base, "s79_py6_ctrl")
+    let dbc = std.path.join(base, "s79_py6_ctrl.db")
+    make_fixture_dir(std.path.join(rc, "pkg"))?
+    write_fixture_file(std.path.join(rc, "pkg/__init__.py"), "")?
+    write_fixture_file(std.path.join(rc, "pkg/mod.py"), "def real_fn():\n    return 42\n")?
+    write_fixture_file(std.path.join(rc, "test_mod.py"), "from pkg.mod import real_fn as undo\n\ndef test_outer():\n    def inner(undo):\n        undo()\n    assert [undo() for undo in [lambda: 1]] == [1]\n    assert undo() == 42\n")?
+    write_fixture_file(std.path.join(rc, "calc.blood"), "namespace calc\npub fn real_blood_fn(x: i64) -> i64 { x + 1 }\ntest \"real blood fn\" {\n    assert real_blood_fn(41) == 42\n}\n")?
+    let _ = dispatch_with_home(["index", "--repo", rc.clone(), "--db", dbc.clone(), "--json"], home)?
+    let qc = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "real_fn", "--repo", rc.clone(), "--db", dbc.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qc") }
+    let qcm = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"real_fn\",\"repo\":${json_quote_str(rc)},\"db\":${json_quote_str(dbc)},\"no_refresh\":true}}}",
+        dbc, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qcm") }
+    let qb = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "real_blood_fn", "--repo", rc.clone(), "--db", dbc.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qb") }
+    qc.verdict == VERDICT_VERIFIED_PRESENT && qc.verdict_evidence.contains("test_mod.py:7")
+        && qcm.verdict == VERDICT_VERIFIED_PRESENT && qcm.verdict_evidence.contains("test_mod.py:7")
+        && qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
+}
+
 priv fn check_sota_stress4_five_findings(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -5213,13 +5268,14 @@ priv fn check_sota_stress4_five_findings(
     let p1_trace_ok = verify_sota79_trace_no_silent_drop(base, home)?
     let p2_repo_ok = verify_sota79_cli_repo_regular_file(base, home)?
     let s5_ok = verify_sota79_stress5_four_findings(base, home)?
+    let py6_ok = verify_sota79_py_shadowing_six_patterns(base, home)?
 
-    let all_ok = p0_ok && p1_fresh_ok && p1_trace_ok && p2_repo_ok && s5_ok
+    let all_ok = p0_ok && p1_fresh_ok && p1_trace_ok && p2_repo_ok && s5_ok && py6_ok
     check_case(
         mut cases,
         "sota79_stress4_five_findings",
         all_ok,
-        "p0_class_dupes_alias=$p0_ok p1_mcp_425_fresh=$p1_fresh_ok p1_trace_181_512=$p1_trace_ok p2_cli_repo_file=$p2_repo_ok s5_four=$s5_ok",
+        "p0_class_dupes_alias=$p0_ok p1_mcp_425_fresh=$p1_fresh_ok p1_trace_181_512=$p1_trace_ok p2_cli_repo_file=$p2_repo_ok s5_four=$s5_ok py6_shadow=$py6_ok",
     )
 }
 
@@ -5905,5 +5961,72 @@ test "skipped non-utf8 files avoid redundant refreshes and re-index when fixed" 
         ) ?? "")
         let q_fixed = std.json.decode<QueryReport>(q_fixed_raw)?
         assert q_fixed.fresh && q_fixed.files_updated == 1u64 && q_fixed.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+    }
+}
+
+test "python shadowing six patterns reject false greens for aliased and bare imports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-py-shadow6-")?
+        defer tmp.close()?
+        let patterns: Vec<(str, str)> = [
+            ("inline_for", "def test_inline_for():\n    for NM in [lambda: 1]: NM()\n"),
+            ("multiline_param", "def test_p(\n    a: int = 1,\n    *args,\n    NM: object = lambda: 1,\n    **kwargs,\n) -> None:\n    NM()\n"),
+            ("chained_assign", "def test_chain():\n    another = NM = lambda x=1: x\n    NM()\n"),
+            ("tuple_unpack", "def test_unpack():\n    for (NM, x) in [(lambda: 1, 0)]:\n        NM()\n    for (a, [NM, b]) in [(0, [lambda: 1, 2])]:\n        NM()\n    (p, q), (NM, r) = (1, 2), (lambda: 1, 3)\n    NM()\n    with ctx() as (NM, y): NM()\n"),
+            ("nested_param", "def test_outer():\n    def inner(NM):\n        NM()\n    inner(lambda: 1)\n"),
+            ("comp_gen", "def test_comp():\n    assert [NM() for NM in [lambda: 1]] == [1]\n    assert {NM() for NM in [lambda: 1]} == {1}\n    assert {k: NM() for k, NM in [('a', lambda: 1)]} == {'a': 1}\n    assert list(NM() for NM in [lambda: 1]) == [1]\n    assert [NM() for (NM, x) in [(lambda: 1, 0)]] == [1]\n    assert [NM() for NM in [lambda: 1] if NM() == 1] == [1]\n    assert (lambda NM: NM())(lambda: 1) == 1\n"),
+        ]
+        for mode in ["alias", "bare"] {
+            let imp_line = if mode == "alias" { "from pkg.mod import real_fn as undo\n\n" } else { "from pkg.mod import real_fn\n\n" }
+            let nm = if mode == "alias" { "undo" } else { "real_fn" }
+            for (tag, tmpl) in patterns {
+                let r = std.path.join(tmp.path(), "${mode}_$tag")
+                let db = std.path.join(tmp.path(), "${mode}_$tag.db")
+                std.sys.Fs.make_dir_all(std.path.join(r, "pkg"))?
+                std.sys.write_text(std.path.join(r, "pkg/__init__.py"), "")?
+                std.sys.write_text(std.path.join(r, "pkg/mod.py"), "def real_fn():\n    return 42\n")?
+                let test_code = tmpl.replace("NM", nm)
+                std.sys.write_text(std.path.join(r, "test_mod.py"), "$imp_line$test_code")?
+                let _ = run_index(IndexOptions { db_path: db.clone(), repos: [r.clone()], todos_dirs: [], decisions_paths: [] })?
+                let q = run_query(QueryOptions { db_path: db.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r.clone(), no_refresh: true })?
+                let d = run_dupes(DupeOptions { db_path: db, title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: r, no_refresh: true })?
+                assert q.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+                assert d.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+            }
+        }
+    }
+}
+
+test "unshadowed sibling controls and blood inline tests verify after python shadowing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-py-shadow-ctrl-")?
+        defer tmp.close()?
+
+        // 1. Unshadowed call after nested `def inner(undo):` dedents + comprehension does not leak
+        let r1 = std.path.join(tmp.path(), "r1")
+        let db1 = std.path.join(tmp.path(), "r1.db")
+        std.sys.Fs.make_dir_all(std.path.join(r1, "pkg"))?
+        std.sys.write_text(std.path.join(r1, "pkg/__init__.py"), "")?
+        std.sys.write_text(std.path.join(r1, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
+        std.sys.write_text(std.path.join(r1, "test_mod.py"), "from pkg.mod import real_fn as undo\n\ndef test_outer():\n    def inner(undo):\n        undo()\n    assert [undo() for undo in [lambda: 1]] == [1]\n    assert undo() == 42\n")?
+        let _ = run_index(IndexOptions { db_path: db1.clone(), repos: [r1.clone()], todos_dirs: [], decisions_paths: [] })?
+        let q1 = run_query(QueryOptions { db_path: db1.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r1.clone(), no_refresh: true })?
+        let d1 = run_dupes(DupeOptions { db_path: db1, title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: r1, no_refresh: true })?
+        assert q1.verdict == VERDICT_VERIFIED_PRESENT && q1.verdict_evidence.contains("test_mod.py:7")
+        assert d1.verdict == VERDICT_VERIFIED_PRESENT && d1.verdict_evidence.contains("test_mod.py:7")
+
+        // 2. Unshadowed comprehension element & generator argument + sibling test + Blood inline test
+        let r2 = std.path.join(tmp.path(), "r2")
+        let db2 = std.path.join(tmp.path(), "r2.db")
+        std.sys.Fs.make_dir_all(std.path.join(r2, "pkg"))?
+        std.sys.write_text(std.path.join(r2, "pkg/__init__.py"), "")?
+        std.sys.write_text(std.path.join(r2, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
+        std.sys.write_text(std.path.join(r2, "test_mod.py"), "from pkg.mod import real_fn\n\ndef test_shadow(\n    real_fn,\n):\n    real_fn()\n\ndef test_real():\n    assert [real_fn(x) for x in [1]] == [43]\n")?
+        std.sys.write_text(std.path.join(r2, "calc.blood"), "namespace calc\npub fn real_blood_fn(x: i64) -> i64 { x + 1 }\ntest \"real blood fn\" {\n    assert real_blood_fn(41) == 42\n}\n")?
+        let _ = run_index(IndexOptions { db_path: db2.clone(), repos: [r2.clone()], todos_dirs: [], decisions_paths: [] })?
+        let q2 = run_query(QueryOptions { db_path: db2.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2.clone(), no_refresh: true })?
+        let qb = run_query(QueryOptions { db_path: db2, query: "real_blood_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2, no_refresh: true })?
+        assert q2.verdict == VERDICT_VERIFIED_PRESENT && q2.verdict_evidence.contains("test_mod.py:9")
+        assert qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
     }
 }
