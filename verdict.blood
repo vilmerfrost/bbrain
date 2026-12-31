@@ -301,14 +301,93 @@ fn is_decl_or_import_line(lt: str, short: str) -> bool {
     has_word(lt, short)
 }
 
+fn find_py_def_header_colon(lt: str) -> Option<u64> {
+    let open_paren = match try lt.find("(") {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let n = lt.len()
+    let i = open_paren
+    let depth: i64 = 0
+    let quote: u8 = 0u8
+    let escaped = false
+    let close_paren: Option<u64> = .None
+    while i < n {
+        let b = lt.byte(i)
+        if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            depth -= 1
+            if depth == 0 && b == 41u8 {
+                close_paren = .Some(i)
+                break
+            }
+        }
+        i += 1u64
+    }
+    let cp = match close_paren {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    // Scan past optional whitespace and optional return annotation (`-> ...`) to the header `:`
+    i = cp + 1u64
+    depth = 0
+    quote = 0u8
+    escaped = false
+    while i < n {
+        let b = lt.byte(i)
+        if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            if depth > 0 { depth -= 1 }
+        } else if b == 58u8 && depth == 0 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 fn inline_test_body_tail(lt: str) -> str {
     let is_test_decl = lt.starts_with("def test_") || lt.starts_with("async def test_")
         || lt.starts_with("fn test_") || lt.starts_with("function test_")
         || lt.starts_with("async function test_") || lt.starts_with("func Test")
     if !is_test_decl { return "" }
     if lt.starts_with("def ") || lt.starts_with("async def ") {
-        if (try lt.find("):")) is .Ok(pos) && pos + 2u64 < lt.len() {
-            return lt[(pos + 2u64)..lt.len()].trim()
+        if find_py_def_header_colon(lt) is .Some(pos) && pos + 1u64 < lt.len() {
+            return lt[(pos + 1u64)..lt.len()].trim()
         }
         return ""
     }
@@ -318,15 +397,7 @@ fn inline_test_body_tail(lt: str) -> str {
     ""
 }
 
-fn line_calls_or_refs_symbol(lt: str, short: str) -> bool {
-    if lt.is_empty() || !has_word(lt, short) { return false }
-    let check_lt = if is_decl_or_import_line(lt, short) {
-        let tail = inline_test_body_tail(lt)
-        if tail.is_empty() || !has_word(tail, short) { return false }
-        tail
-    } else {
-        lt
-    }
+fn line_has_call_or_ref_syntax(check_lt: str, short: str) -> bool {
     check_lt.contains("$short(")
         || check_lt.contains(".$short(")
         || check_lt.contains("::$short(")
@@ -338,6 +409,401 @@ fn line_calls_or_refs_symbol(lt: str, short: str) -> bool {
         || check_lt.contains("return $short")
         || check_lt.contains("assert $short")
         || check_lt.contains("assert($short")
+}
+
+fn line_calls_or_refs_symbol(lt: str, short: str) -> bool {
+    if lt.is_empty() || !has_word(lt, short) { return false }
+    let check_lt = if is_decl_or_import_line(lt, short) {
+        let tail = inline_test_body_tail(lt)
+        if tail.is_empty() || !has_word(tail, short) { return false }
+        tail
+    } else {
+        lt
+    }
+    line_has_call_or_ref_syntax(check_lt, short)
+}
+
+priv fn split_module_segments_raw(spec: str, strip_last_code_ext: bool) -> Vec<str> {
+    let s = spec.trim().replace("\\", "/")
+    let raw_parts: Vec<str> = []
+    for p in s.split("/") {
+        let pt = p.trim()
+        if !pt.is_empty() && pt != "." && pt != ".." {
+            raw_parts.push(pt.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for idx in 0u64..raw_parts.len() {
+        let part = raw_parts[idx]
+        let is_last = idx + 1u64 == raw_parts.len()
+        let cleaned = if is_last && strip_last_code_ext && is_code_file(to_lower_ascii(part)) {
+            strip_extension(part)
+        } else {
+            part.clone()
+        }
+        let sub_norm = to_lower_ascii(cleaned.replace("::", "."))
+        for seg in sub_norm.split(".") {
+            let st = seg.trim()
+            if !st.is_empty() { out.push(st.clone()) }
+        }
+    }
+    if out.len() > 1u64 {
+        let last = out[out.len() - 1u64]
+        if last == "__init__" || last == "mod" || last == "index" {
+            let _ = out.pop() ?? ""
+        }
+    }
+    out
+}
+
+priv fn segs_ends_with(haystack: Vec<str>, needle: Vec<str>) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let off = haystack.len() - needle.len()
+    for i in 0u64..needle.len() {
+        if haystack[off + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn segs_contains_contiguous(haystack: Vec<str>, needle: Vec<str>) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let max_start = haystack.len() - needle.len()
+    for start in 0u64..(max_start + 1u64) {
+        let ok = for i in 0u64..needle.len() {
+            if haystack[start + i] != needle[i] { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn import_module_matches_target(imp_mod_raw: str, target_path: str) -> bool {
+    let cleaned = imp_mod_raw.trim().replace("\"", "").replace("'", "").replace("`", "")
+    let i: u64 = 0u64
+    while i < cleaned.len() && (cleaned.byte(i) == 46u8 || cleaned.byte(i) == 47u8) {
+        i += 1u64
+    }
+    if i >= cleaned.len() {
+        // Pure relative package import like `from . import sym` — compatible with sibling modules.
+        return true
+    }
+    let imp_segs = split_module_segments_raw(cleaned[i..cleaned.len()], true)
+    if imp_segs.is_empty() { return true }
+    let tgt_segs = split_module_segments_raw(target_path, true)
+    if tgt_segs.is_empty() { return true }
+    segs_contains_contiguous(tgt_segs, imp_segs) || segs_ends_with(imp_segs, tgt_segs)
+}
+
+priv struct TestImportInfo {
+    bare_disqualified: bool,
+    target_mod_aliases: Set<str>,
+    other_mod_aliases: Set<str>,
+    import_lines: Set<u64>,
+}
+
+priv fn extract_js_from_module(raw_line: str, masked_line: str) -> str {
+    let from_pos = match try masked_line.find(" from ") {
+        .Ok(p) => p + 6u64,
+        .Err(_) => match try masked_line.find("}from ") {
+            .Ok(p) => p + 6u64,
+            .Err(_) => return "",
+        },
+    }
+    if from_pos >= raw_line.len() { return "" }
+    let rest = raw_line[from_pos..raw_line.len()].trim()
+    if rest.is_empty() { return "" }
+    let q = rest.byte(0u64)
+    if q == 34u8 || q == 39u8 || q == 96u8 {
+        let end: u64 = 1u64
+        while end < rest.len() && rest.byte(end) != q {
+            end += 1u64
+        }
+        return rest[1u64..end].clone()
+    }
+    ""
+}
+
+priv fn split_as_clause(item: str) -> (str, str) {
+    let trimmed = item.trim()
+    if (try trimmed.find(" as ")) is .Ok(pos) {
+        let left = trimmed[0u64..pos].trim()
+        let right = trimmed[(pos + 4u64)..trimmed.len()].trim()
+        return (left, right)
+    }
+    (trimmed, "")
+}
+
+priv fn short_symbol_name_any(display_name: str) -> str {
+    if display_name.contains(" ") || display_name.contains("/") {
+        return display_name.clone()
+    }
+    let n = display_name.len()
+    let i = n
+    while i > 0u64 {
+        let b = display_name.byte(i - 1u64)
+        if b == 46u8 {
+            return display_name[i..n].clone()
+        }
+        if b == 58u8 && i >= 2u64 && display_name.byte(i - 2u64) == 58u8 {
+            return display_name[i..n].clone()
+        }
+        i -= 1u64
+    }
+    display_name.clone()
+}
+
+priv fn record_import_binding(
+    indented: bool,
+    kind: i64, // 1=target, 2=aliased_other, 3=other_mod
+    mut top_binding: i64,
+    mut local_has_target: bool,
+    mut local_has_bad: bool,
+) {
+    if indented {
+        if kind == 1 { local_has_target = true } else { local_has_bad = true }
+    } else {
+        top_binding = kind
+    }
+}
+
+priv fn analyze_test_file_imports(
+    raw_lines: Vec<str>,
+    masked_lines: Vec<str>,
+    short: str,
+    target_path: str,
+) -> TestImportInfo {
+    let target_mod_aliases: Set<str> = Set.new()
+    let other_mod_aliases: Set<str> = Set.new()
+    let import_lines: Set<u64> = Set.new()
+    let tgt_segs = split_module_segments_raw(target_path, true)
+    if !tgt_segs.is_empty() {
+        target_mod_aliases.insert(tgt_segs[tgt_segs.len() - 1u64].clone())
+    }
+    let top_binding: i64 = 0
+    let local_has_target = false
+    let local_has_bad = false
+
+    let li: u64 = 0u64
+    while li < masked_lines.len() {
+        let mline = masked_lines[li]
+        let lt = mline.trim()
+        if lt.is_empty() {
+            li += 1u64
+            continue
+        }
+        let indented = !mline.is_empty() && (mline.byte(0u64) == 32u8 || mline.byte(0u64) == 9u8)
+        let is_from = lt.starts_with("from ") && lt.contains(" import ")
+        let is_py_imp = lt.starts_with("import ") && !lt.contains("{") && !lt.contains(" from ")
+        let is_js_imp = lt.starts_with("import ") && (lt.contains("{") || lt.contains(" from "))
+        let is_use_imp = lt.starts_with("use ")
+        if !is_from && !is_py_imp && !is_js_imp && !is_use_imp {
+            li += 1u64
+            continue
+        }
+        // Gather multi-line continuation if `(` or `{` is unclosed on this line.
+        let combined_m = lt.clone()
+        let combined_r = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
+        import_lines.insert(li)
+        let end_li = li
+        let need_paren = is_from && combined_m.contains("(") && !combined_m.contains(")")
+        let need_brace = is_js_imp && combined_m.contains("{") && !combined_m.contains("}")
+        while (need_paren || need_brace) && end_li + 1u64 < masked_lines.len() && end_li < li + 24u64 {
+            end_li += 1u64
+            import_lines.insert(end_li)
+            let nm = masked_lines[end_li].trim()
+            let nr = if end_li < raw_lines.len() { raw_lines[end_li].trim() } else { "" }
+            combined_m = "$combined_m $nm"
+            combined_r = "$combined_r $nr"
+            if need_paren && nm.contains(")") { need_paren = false }
+            if need_brace && nm.contains("}") { need_brace = false }
+        }
+        // If JS import has `{ ... }` closing on `end_li` but `from "..."` is on the next line:
+        if is_js_imp && !combined_m.contains(" from ") && end_li + 1u64 < masked_lines.len() {
+            let nxt = masked_lines[end_li + 1u64].trim()
+            if nxt.starts_with("from ") {
+                end_li += 1u64
+                import_lines.insert(end_li)
+                let nr = if end_li < raw_lines.len() { raw_lines[end_li].trim() } else { "" }
+                combined_m = "$combined_m $nxt"
+                combined_r = "$combined_r $nr"
+            }
+        }
+
+        if is_from {
+            if (try combined_m.find(" import ")) is .Ok(imp_pos) {
+                let mod_spec = combined_m[5u64..imp_pos].trim()
+                let items_raw = combined_m[(imp_pos + 8u64)..combined_m.len()].trim().replace("(", "").replace(")", "").replace(";", "")
+                let mod_matches = import_module_matches_target(mod_spec, target_path)
+                for raw_it in items_raw.split(",") {
+                    let (orig, alias) = split_as_clause(raw_it)
+                    if orig.is_empty() { continue }
+                    if !alias.is_empty() {
+                        if alias == short {
+                            if orig != short {
+                                record_import_binding(indented, 2, mut top_binding, mut local_has_target, mut local_has_bad)
+                            } else if mod_matches {
+                                record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                            } else {
+                                record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                            }
+                        }
+                    } else if orig == short {
+                        if mod_matches {
+                            record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                        } else {
+                            record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                        }
+                    }
+                }
+            }
+        } else if is_py_imp {
+            let items_raw = combined_m[7u64..combined_m.len()].trim().replace(";", "")
+            for raw_it in items_raw.split(",") {
+                let (orig, alias) = split_as_clause(raw_it)
+                if orig.is_empty() { continue }
+                let mod_matches = import_module_matches_target(orig, target_path)
+                if !alias.is_empty() {
+                    if alias == short {
+                        if short_symbol_name_any(orig) != short {
+                            record_import_binding(indented, 2, mut top_binding, mut local_has_target, mut local_has_bad)
+                        } else if mod_matches {
+                            record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                        } else {
+                            record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                        }
+                    }
+                    let al_low = to_lower_ascii(alias)
+                    if mod_matches { target_mod_aliases.insert(al_low) } else { other_mod_aliases.insert(al_low) }
+                } else {
+                    let leaf_low = to_lower_ascii(short_symbol_name_any(orig))
+                    if !leaf_low.is_empty() {
+                        if mod_matches { target_mod_aliases.insert(leaf_low) } else { other_mod_aliases.insert(leaf_low) }
+                    }
+                }
+            }
+        } else if is_js_imp {
+            let mod_spec = extract_js_from_module(combined_r, combined_m)
+            let mod_matches = if mod_spec.is_empty() { true } else { import_module_matches_target(mod_spec, target_path) }
+            if (try combined_m.find("{")) is .Ok(lb) && (try combined_m.find("}")) is .Ok(rb) && rb > lb {
+                let items_raw = combined_m[(lb + 1u64)..rb].trim()
+                for raw_it in items_raw.split(",") {
+                    let cleaned_it = raw_it.trim()
+                    let cleaned_it = if cleaned_it.starts_with("type ") {
+                        cleaned_it[5u64..cleaned_it.len()].trim()
+                    } else {
+                        cleaned_it
+                    }
+                    let (orig, alias) = split_as_clause(cleaned_it)
+                    if orig.is_empty() { continue }
+                    if !alias.is_empty() {
+                        if alias == short {
+                            if orig != short {
+                                record_import_binding(indented, 2, mut top_binding, mut local_has_target, mut local_has_bad)
+                            } else if mod_matches {
+                                record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                            } else {
+                                record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                            }
+                        }
+                    } else if orig == short {
+                        if mod_matches {
+                            record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                        } else {
+                            record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                        }
+                    }
+                }
+            } else if (try combined_m.find("* as ")) is .Ok(sp) {
+                let rest = combined_m[(sp + 5u64)..combined_m.len()].trim()
+                let alias = match try rest.find(" ") {
+                    .Ok(p) => rest[0u64..p].trim(),
+                    .Err(_) => rest,
+                }
+                if !alias.is_empty() {
+                    let al_low = to_lower_ascii(alias)
+                    if mod_matches { target_mod_aliases.insert(al_low) } else { other_mod_aliases.insert(al_low) }
+                }
+            }
+        } else if is_use_imp {
+            let body = combined_m[4u64..combined_m.len()].trim().replace(";", "")
+            let (orig, alias) = split_as_clause(body)
+            let orig_short = short_symbol_name_any(orig)
+            if !alias.is_empty() && alias == short && orig_short != short {
+                record_import_binding(indented, 2, mut top_binding, mut local_has_target, mut local_has_bad)
+            } else if alias.is_empty() && orig_short == short && (orig.contains("::") || orig.contains(".")) {
+                let (qual, _) = split_qualified_symbol(orig)
+                if !qual.is_empty() {
+                    if import_module_matches_target(qual, target_path) {
+                        record_import_binding(indented, 1, mut top_binding, mut local_has_target, mut local_has_bad)
+                    } else {
+                        record_import_binding(indented, 3, mut top_binding, mut local_has_target, mut local_has_bad)
+                    }
+                }
+            }
+        }
+        li = end_li + 1u64
+    }
+
+    let bare_disqualified = if local_has_target {
+        false
+    } else if top_binding == 1 {
+        false
+    } else {
+        top_binding == 2 || top_binding == 3 || local_has_bad
+    }
+    TestImportInfo { bare_disqualified, target_mod_aliases, other_mod_aliases, import_lines }
+}
+
+priv fn line_matches_target_symbol(lt: str, short: str, imp: TestImportInfo) -> bool {
+    if lt.is_empty() || !has_word(lt, short) { return false }
+    let check_lt = if is_decl_or_import_line(lt, short) {
+        let tail = inline_test_body_tail(lt)
+        if tail.is_empty() || !has_word(tail, short) { return false }
+        tail
+    } else {
+        lt
+    }
+    if !line_has_call_or_ref_syntax(check_lt, short) { return false }
+    if !imp.bare_disqualified && imp.other_mod_aliases.is_empty() {
+        return true
+    }
+    let from: u64 = 0u64
+    while (try check_lt.find_from(short, from)) is .Ok(p) {
+        let before_ok = p == 0u64 || !is_ident_byte(check_lt.byte(p - 1u64))
+        let after_ok = p + short.len() >= check_lt.len() || !is_ident_byte(check_lt.byte(p + short.len()))
+        if before_ok && after_ok {
+            let prefix_ident = ""
+            if p >= 1u64 && check_lt.byte(p - 1u64) == 46u8 {
+                let pe = p - 1u64
+                let ps = pe
+                while ps > 0u64 && is_ident_byte(check_lt.byte(ps - 1u64)) {
+                    ps -= 1u64
+                }
+                if ps < pe { prefix_ident = check_lt[ps..pe].clone() }
+            } else if p >= 2u64 && check_lt.byte(p - 1u64) == 58u8 && check_lt.byte(p - 2u64) == 58u8 {
+                let pe = p - 2u64
+                let ps = pe
+                while ps > 0u64 && is_ident_byte(check_lt.byte(ps - 1u64)) {
+                    ps -= 1u64
+                }
+                if ps < pe { prefix_ident = check_lt[ps..pe].clone() }
+            }
+            if prefix_ident.is_empty() {
+                if !imp.bare_disqualified { return true }
+            } else {
+                let pref_low = to_lower_ascii(prefix_ident)
+                if !imp.other_mod_aliases.contains(pref_low) {
+                    if !imp.bare_disqualified || imp.target_mod_aliases.contains(pref_low) {
+                        return true
+                    }
+                }
+            }
+        }
+        from = p + 1u64
+    }
+    false
 }
 
 struct TestRefCheck {
@@ -368,12 +834,14 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
     let lang = lang_of(c.test_rel, "")
     let raw_lines = txt.lines()
     let masked_lines = mask_code(txt, lang).lines()
+    let imp_info = analyze_test_file_imports(raw_lines, masked_lines, c.short, c.target_path)
     let in_blood_test = false
     let brace_depth: i64 = 0
     for li in 0u64..masked_lines.len() {
         let line_no = li + 1u64
         let raw_t = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
         let lt = masked_lines[li].trim()
+        if imp_info.import_lines.contains(li) { continue }
         if inline_blood_tests {
             if !in_blood_test {
                 if raw_t.starts_with("test \"") {
@@ -387,12 +855,12 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
                 if b == 123u8 { brace_depth = brace_depth + 1 }
                 else if b == 125u8 { brace_depth = brace_depth - 1 }
             }
-            let check_here = line_no.to_i64() != c.target_line && line_calls_or_refs_symbol(lt, c.short)
+            let check_here = line_no.to_i64() != c.target_line && line_matches_target_symbol(lt, c.short, imp_info)
             if brace_depth <= 0 && lt.contains("}") { in_blood_test = false }
             if check_here { return .Some(line_no) }
             continue
         }
-        if line_calls_or_refs_symbol(lt, c.short) {
+        if line_matches_target_symbol(lt, c.short, imp_info) {
             return .Some(line_no)
         }
     }
@@ -606,26 +1074,113 @@ pub fn find_reaching_test_evidence(
     }
 }
 
+priv fn split_qualified_symbol(raw: str) -> (str, str) {
+    let s = raw.trim()
+    if s.is_empty() || s.contains(" ") { return ("", s) }
+    // Prefer `::` separator first (supports `ops::run_file_path`, `ops.py::run_file_path`, `pkg::mod::sym`).
+    let n = s.len()
+    let i = n
+    while i >= 2u64 {
+        if s.byte(i - 1u64) == 58u8 && s.byte(i - 2u64) == 58u8 {
+            let qual = s[0u64..(i - 2u64)].trim()
+            let sym = s[i..n].trim()
+            if !qual.is_empty() && !sym.is_empty() {
+                return (qual, sym)
+            }
+            return ("", s)
+        }
+        i -= 1u64
+    }
+    // Otherwise split on the last `.` unless the whole token is a code filename like `ops.py`.
+    if is_code_file(to_lower_ascii(path_basename(s))) {
+        return ("", s)
+    }
+    i = n
+    while i > 0u64 {
+        if s.byte(i - 1u64) == 46u8 {
+            let qual = s[0u64..(i - 1u64)].trim()
+            let sym = s[i..n].trim()
+            if !qual.is_empty() && !sym.is_empty() {
+                return (qual, sym)
+            }
+            return ("", s)
+        }
+        i -= 1u64
+    }
+    ("", s)
+}
+
+priv fn is_plausible_ident_name(s: str) -> bool {
+    if s.len() < 2u64 || s.len() > 128u64 { return false }
+    let first = s.byte(0u64)
+    let starts_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !starts_ok { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if !is_ident_byte(b) { return false }
+    }
+    true
+}
+
 priv fn is_bare_symbol_token(s: str) -> bool {
     if s.len() < 2u64 || s.len() > 128u64 { return false }
-    if s.contains(" ") || s.contains("/") || s.contains("\\") { return false }
+    if s.contains(" ") || s.contains("\\") { return false }
+    if s.contains("/") && !s.contains("::") { return false }
     if s.starts_with(".") || s.ends_with(".") { return false }
     let has_alpha = false
     for b in std.bytes.of_str(s).view_of() {
         if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
             has_alpha = true
-        } else if !(is_ident_byte(b) || b == 46u8 || b == 58u8) {
+        } else if !(is_ident_byte(b) || b == 46u8 || b == 58u8 || b == 47u8) {
             return false
         }
     }
     has_alpha
 }
 
-/// Extract exact symbol names explicitly requested by `target`.
-/// Returns `(exact_full_low, exact_short_low, is_single_code_ident, is_qualified_query)`.
-priv fn extract_exact_target_symbols(target: str) -> (Vec<str>, Vec<str>, bool, bool) {
+priv fn candidate_matches_qualifier(ref_id: str, path: str, qual_raw: str) -> bool {
+    let qual = to_lower_ascii(qual_raw.trim())
+    if qual.is_empty() { return true }
+    let rid_low = to_lower_ascii(ref_id.trim())
+    let (rid_qual, _) = split_qualified_symbol(rid_low)
+    if !rid_qual.is_empty() && rid_qual == qual {
+        return true
+    }
+    let path_low = to_lower_ascii(path.replace("\\", "/"))
+    // Direct file/path qualifier (e.g. `ops.py::run_file_path` or `src/ops.py::run_file_path`)
+    let q_slash = qual.replace("\\", "/").replace("::", "/")
+    if is_code_file(path_basename(q_slash)) {
+        return path_low == q_slash || path_low.ends_with("/$q_slash")
+    }
+    let q_segs = split_module_segments_raw(qual, false)
+    if q_segs.is_empty() { return false }
+    let path_segs = split_module_segments_raw(path, true)
+    if segs_ends_with(path_segs, q_segs) {
+        return true
+    }
+    if !rid_qual.is_empty() {
+        let rid_segs = split_module_segments_raw(rid_qual, false)
+        if segs_ends_with(rid_segs, q_segs) { return true }
+        let combined: Vec<str> = path_segs.clone()
+        for rs in rid_segs { combined.push(rs.clone()) }
+        if segs_ends_with(combined, q_segs) { return true }
+    }
+    false
+}
+
+priv struct ExactTargetSpec {
+    full_names: Vec<str>,
+    short_names: Vec<str>,
+    qualified_pairs: Vec<(str, str)>,
+    is_single_code_ident: bool,
+    is_qualified: bool,
+}
+
+/// Extract exact symbol names (preserving module/container qualifiers for `mod.sym` and `mod::sym`)
+/// explicitly requested by `target`.
+priv fn extract_exact_target_symbols(target: str) -> ExactTargetSpec {
     let full_names: Vec<str> = []
     let short_names: Vec<str> = []
+    let qualified_pairs: Vec<(str, str)> = []
     let explicit_files = extract_explicit_filenames(target)
     let hints = extract_symbol_hints(target)
 
@@ -640,48 +1195,98 @@ priv fn extract_exact_target_symbols(target: str) -> (Vec<str>, Vec<str>, bool, 
     let is_single_code_ident = false
     let is_qualified = false
     if is_single_bare {
-        let bare_low = to_lower_ascii(bare)
-        let short_low = to_lower_ascii(short_symbol_name(bare))
-        if !full_names.contains(bare_low) { full_names.push(bare_low.clone()) }
-        if !short_names.contains(short_low) { short_names.push(short_low.clone()) }
-        if bare.contains(".") || bare.contains("::") {
+        let (qual, sym) = split_qualified_symbol(bare)
+        if !qual.is_empty() && is_plausible_ident_name(sym) {
             is_qualified = true
             is_single_code_ident = true
-        } else if !hints.is_empty() || had_parens {
-            is_single_code_ident = true
+            let q_low = to_lower_ascii(qual)
+            let s_low = to_lower_ascii(sym)
+            qualified_pairs.push((q_low.clone(), s_low.clone()))
+            let dot_form = "$q_low.$s_low"
+            let bare_low = to_lower_ascii(bare)
+            if !full_names.contains(bare_low) { full_names.push(bare_low) }
+            if !full_names.contains(dot_form) { full_names.push(dot_form) }
+            if !short_names.contains(s_low) { short_names.push(s_low) }
+        } else {
+            let bare_low = to_lower_ascii(bare)
+            let short_low = to_lower_ascii(short_symbol_name_any(bare))
+            if !full_names.contains(bare_low) { full_names.push(bare_low) }
+            if !short_names.contains(short_low) { short_names.push(short_low) }
+            if !hints.is_empty() || had_parens {
+                is_single_code_ident = true
+            }
+        }
+    } else {
+        for raw_w in target.split(" ") {
+            let w0 = raw_w.trim().replace("\"", "").replace("'", "").replace("`", "").replace(",", "").replace("?", "").replace("!", "").replace(";", "")
+            let w_parens = w0.ends_with("()")
+            let w = if w_parens && w0.len() > 2u64 { w0[0u64..(w0.len() - 2u64)].trim() } else { w0 }
+            if !is_bare_symbol_token(w) { continue }
+            let (qual, sym) = split_qualified_symbol(w)
+            if qual.is_empty() || !is_plausible_ident_name(sym) { continue }
+            let sym_hints = extract_symbol_hints(sym)
+            if w.contains("::") || w_parens || !sym_hints.is_empty() {
+                is_qualified = true
+                let q_low = to_lower_ascii(qual)
+                let s_low = to_lower_ascii(sym)
+                qualified_pairs.push((q_low.clone(), s_low.clone()))
+                let dot_form = "$q_low.$s_low"
+                if !full_names.contains(dot_form) { full_names.push(dot_form) }
+                if !short_names.contains(s_low) { short_names.push(s_low) }
+            }
         }
     }
-    for h in hints {
-        if !full_names.contains(h) { full_names.push(h.clone()) }
-        if !short_names.contains(h) { short_names.push(h.clone()) }
+    if !is_qualified {
+        for h in hints {
+            if !full_names.contains(h) { full_names.push(h.clone()) }
+            if !short_names.contains(h) { short_names.push(h.clone()) }
+        }
     }
-    (full_names, short_names, is_single_code_ident, is_qualified)
+    ExactTargetSpec { full_names, short_names, qualified_pairs, is_single_code_ident, is_qualified }
 }
 
-/// When `target` names an exact symbol (e.g. `run_file_path`), never let a DIFFERENT partial/fuzzy
-/// candidate symbol (e.g. `run_path` or `abs_paths`) stand in for it or upgrade it to `VERIFIED_PRESENT`.
+/// When `target` names an exact symbol (e.g. `run_file_path`) or qualified symbol
+/// (`ops.run_file_path` / `ops::run_file_path`), never let a different symbol or non-matching
+/// module/container stand in for it or upgrade it to `VERIFIED_PRESENT`.
 priv fn filter_exact_symbol_candidates(
     move concrete: Vec<(str, str, str, i64, str)>,
     target: str,
 ) -> Vec<(str, str, str, i64, str)> {
     if concrete.is_empty() { return concrete }
-    let (full_names, short_names, is_single_code_ident, is_qualified) = extract_exact_target_symbols(target)
-    if full_names.is_empty() && short_names.is_empty() {
+    let spec = extract_exact_target_symbols(target)
+    if spec.is_qualified && !spec.qualified_pairs.is_empty() {
+        let matched: Vec<(str, str, str, i64, str)> = []
+        for item in concrete {
+            let sh_low = to_lower_ascii(short_symbol_name_any(item.0))
+            let ok = for (qual_low, sym_low) in spec.qualified_pairs {
+                if sh_low == sym_low && candidate_matches_qualifier(item.0, item.2, qual_low) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if ok {
+                matched.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3, item.4.clone()))
+            }
+        }
+        return matched
+    }
+    if spec.full_names.is_empty() && spec.short_names.is_empty() {
         return concrete
     }
     let exact_full: Vec<(str, str, str, i64, str)> = []
     let exact_short: Vec<(str, str, str, i64, str)> = []
     for item in concrete {
         let rid_low = to_lower_ascii(item.0)
-        let sh_low = to_lower_ascii(short_symbol_name(item.0))
-        if full_names.contains(rid_low) {
+        let sh_low = to_lower_ascii(short_symbol_name_any(item.0))
+        if spec.full_names.contains(rid_low) {
             exact_full.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3, item.4.clone()))
-        } else if short_names.contains(sh_low) {
+        } else if spec.short_names.contains(sh_low) {
             exact_short.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3, item.4.clone()))
         }
     }
     if !exact_full.is_empty() {
-        if !is_qualified && !exact_short.is_empty() {
+        if !exact_short.is_empty() {
             for item in move exact_short { exact_full.push(move item) }
         }
         return exact_full
@@ -689,7 +1294,7 @@ priv fn filter_exact_symbol_candidates(
     if !exact_short.is_empty() {
         return exact_short
     }
-    if is_single_code_ident {
+    if spec.is_single_code_ident {
         return []
     }
     concrete
@@ -838,6 +1443,7 @@ pub fn evaluate_query_proof_verdict(
     }
 
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
+    let target_spec = extract_exact_target_symbols(query)
     let raw_concrete = concrete_symbols_for_hits(mut db, built, query, repo_filter)
     let concrete = filter_exact_symbol_candidates(move raw_concrete, query)
     let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
@@ -849,6 +1455,20 @@ pub fn evaluate_query_proof_verdict(
         }
     }
     if concrete.is_empty() {
+        if target_spec.is_qualified {
+            let has_non_sym_built = for h in built {
+                if h.kind != "symbol" { break true }
+            } else {
+                false
+            }
+            if !has_non_sym_built && in_flight.is_empty() {
+                return ProofVerdict {
+                    verdict: VERDICT_NOT_FOUND,
+                    evidence: "no matching implementation symbol for qualified target '$query'",
+                    dynamic_dispatch_caveat: "",
+                }
+            }
+        }
         let why = if !in_flight.is_empty() {
             "open/in-flight record found without concrete implementation symbol"
         } else if !built.is_empty() {
@@ -985,7 +1605,7 @@ pub fn evaluate_dupes_proof_verdict(
     let q_toks = dedup_strings(tokenize_query(title))
     let exact_hints = extract_symbol_hints(title)
     let explicit_files = extract_explicit_filenames(title)
-    let (_, exact_short_probes, _, _) = extract_exact_target_symbols(title)
+    let target_spec = extract_exact_target_symbols(title)
 
     if !explicit_files.is_empty() {
         for ef in explicit_files {
@@ -1015,7 +1635,10 @@ pub fn evaluate_dupes_proof_verdict(
     } else {
         // 1. Exact `ref_key` symbol lookup FIRST via `idx_items_ref_key` (O(log N), runs even when todo/commit matches are empty!)
         let ref_probes: Vec<str> = []
-        for sp in exact_short_probes {
+        for fn_p in target_spec.full_names {
+            if !fn_p.is_empty() && !ref_probes.contains(fn_p) { ref_probes.push(fn_p.clone()) }
+        }
+        for sp in target_spec.short_names {
             if !sp.is_empty() && !ref_probes.contains(sp) { ref_probes.push(sp.clone()) }
         }
         if !title_low.is_empty() && !title_low.contains(" ") && !ref_probes.contains(title_low) {
@@ -1024,12 +1647,12 @@ pub fn evaluate_dupes_proof_verdict(
         for rk in ref_probes {
             let rows_res = if !filter_low.is_empty() {
                 try db.query_params(
-                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 AND LOWER(repo) = ? LIMIT 12",
+                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 AND LOWER(repo) = ? LIMIT 32",
                     [bsqlite.OwnedVal.text(rk), bsqlite.OwnedVal.text(filter_low)],
                 )
             } else {
                 try db.query_params(
-                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 LIMIT 12",
+                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 LIMIT 32",
                     [bsqlite.OwnedVal.text(rk)],
                 )
             }
@@ -1145,6 +1768,8 @@ pub fn evaluate_dupes_proof_verdict(
                 }
             }
         }
+        // Filter exact/qualified symbol matches BEFORE ranking & capping to 6!
+        concrete = filter_exact_symbol_candidates(move concrete, title)
         // Rank collected symbols strictly by exact-name match -> full-token match -> partial match!
         if concrete.len() > 1u64 {
             let rank_ctx = DupeSymRankCtx {
@@ -1173,8 +1798,6 @@ pub fn evaluate_dupes_proof_verdict(
             concrete = move ranked_c
         }
     }
-
-    concrete = filter_exact_symbol_candidates(move concrete, title)
 
     if concrete.is_empty() {
         if !has_matches {

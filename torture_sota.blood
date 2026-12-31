@@ -4620,6 +4620,94 @@ priv fn check_sota_stress2_six_findings(
     )
 }
 
+priv fn verify_sota78_qa_verdict_fixes(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // QA-1A & QA-1B: Qualified symbols (`missing.run_file_path`, `ops.run_file_path` vs `other.run_file_path`)
+    let rq = std.path.join(base, "qa_qual")
+    let dbq = std.path.join(base, "qa_qual.db")
+    make_fixture_dir(rq)?
+    write_fixture_file(std.path.join(rq, "ops.py"), "def run_file_path(): return 0\n")?
+    write_fixture_file(std.path.join(rq, "other.py"), "def run_file_path(): return 0\n")?
+    write_fixture_file(std.path.join(rq, "test_other.py"), "from other import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+    let _ = dispatch_with_home(["index", "--repo", rq.clone(), "--db", dbq.clone(), "--json"], home)?
+
+    let q_miss_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "missing.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_miss_cli") }
+    let d_miss_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "missing.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_miss_cli") }
+    let q_ops_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "ops.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_ops_cli") }
+    let d_ops_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "ops.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_ops_cli") }
+    let q_oth_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "other.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_oth_cli") }
+    let d_oth_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "other.run_file_path", "--repo", rq.clone(), "--db", dbq.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_oth_cli") }
+    let q_miss_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"missing.run_file_path\",\"repo\":${json_quote_str(rq)},\"db\":${json_quote_str(dbq)},\"no_refresh\":true}}}",
+        dbq, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_miss_mcp") }
+    let d_ops_mcp = match try std.json.decode<DupeReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"ops.run_file_path\",\"repo\":${json_quote_str(rq)},\"db\":${json_quote_str(dbq)},\"no_refresh\":true}}}",
+        dbq, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_ops_mcp") }
+
+    let qual_ok = q_miss_cli.verdict != VERDICT_VERIFIED_PRESENT
+        && d_miss_cli.verdict != VERDICT_VERIFIED_PRESENT
+        && q_miss_mcp.verdict != VERDICT_VERIFIED_PRESENT
+        && q_ops_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && q_ops_cli.verdict_evidence.contains("ops.py") && !q_ops_cli.verdict_evidence.contains("test_other.py")
+        && d_ops_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops_cli.verdict_evidence.contains("ops.py") && !d_ops_cli.verdict_evidence.contains("test_other.py")
+        && d_ops_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops_mcp.verdict_evidence.contains("ops.py") && !d_ops_mcp.verdict_evidence.contains("test_other.py")
+        && q_oth_cli.verdict == VERDICT_VERIFIED_PRESENT && q_oth_cli.verdict_evidence.contains("other.py") && q_oth_cli.verdict_evidence.contains("test_other.py")
+        && d_oth_cli.verdict == VERDICT_VERIFIED_PRESENT && d_oth_cli.verdict_evidence.contains("other.py") && d_oth_cli.verdict_evidence.contains("test_other.py")
+
+    // QA-2: Aliased import `from ops import run_path as run_file_path` must NOT verify `run_file_path`
+    let ra = std.path.join(base, "qa_alias")
+    let dba = std.path.join(base, "qa_alias.db")
+    make_fixture_dir(ra)?
+    write_fixture_file(std.path.join(ra, "ops.py"), "def run_file_path(): return 0\ndef run_path(): return 1\n")?
+    write_fixture_file(std.path.join(ra, "test_ops.py"), "from ops import run_path as run_file_path\ndef test_path(): assert run_file_path() == 1\n")?
+    let _ = dispatch_with_home(["index", "--repo", ra.clone(), "--db", dba.clone(), "--json"], home)?
+
+    let q_al_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "run_file_path", "--repo", ra.clone(), "--db", dba.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_al_cli") }
+    let d_al_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo", ra.clone(), "--db", dba.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_al_cli") }
+    let q_al_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"run_file_path\",\"repo\":${json_quote_str(ra)},\"db\":${json_quote_str(dba)},\"no_refresh\":true}}}",
+        dba, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_al_mcp") }
+    let d_al_mcp = match try std.json.decode<DupeReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"run_file_path\",\"repo\":${json_quote_str(ra)},\"db\":${json_quote_str(dba)},\"no_refresh\":true}}}",
+        dba, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_al_mcp") }
+
+    let alias_ok = q_al_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_al_cli.verdict_evidence.contains("test_ops.py")
+        && d_al_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d_al_cli.verdict_evidence.contains("test_ops.py")
+        && q_al_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_al_mcp.verdict_evidence.contains("test_ops.py")
+        && d_al_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d_al_mcp.verdict_evidence.contains("test_ops.py")
+
+    // QA-3: Annotated inline Python test `def test_path() -> None: assert run_file_path() == 0` MUST verify
+    let ri = std.path.join(base, "qa_inline_ann")
+    let dbi = std.path.join(base, "qa_inline_ann.db")
+    make_fixture_dir(ri)?
+    write_fixture_file(std.path.join(ri, "ops.py"), "def run_file_path(): return 0\n")?
+    write_fixture_file(std.path.join(ri, "test_ops.py"), "from ops import run_file_path\ndef test_path() -> None: assert run_file_path() == 0\n")?
+    let _ = dispatch_with_home(["index", "--repo", ri.clone(), "--db", dbi.clone(), "--json"], home)?
+
+    let q_in_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "run_file_path", "--repo", ri.clone(), "--db", dbi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_in_cli") }
+    let d_in_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo", ri.clone(), "--db", dbi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_in_cli") }
+    let q_in_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"run_file_path\",\"repo\":${json_quote_str(ri)},\"db\":${json_quote_str(dbi)},\"no_refresh\":true}}}",
+        dbi, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_in_mcp") }
+    let d_in_mcp = match try std.json.decode<DupeReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"run_file_path\",\"repo\":${json_quote_str(ri)},\"db\":${json_quote_str(dbi)},\"no_refresh\":true}}}",
+        dbi, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_in_mcp") }
+
+    let inline_ok = q_in_cli.verdict == VERDICT_VERIFIED_PRESENT && q_in_cli.verdict_evidence.contains("test_ops.py:2")
+        && d_in_cli.verdict == VERDICT_VERIFIED_PRESENT && d_in_cli.verdict_evidence.contains("test_ops.py:2")
+        && q_in_mcp.verdict == VERDICT_VERIFIED_PRESENT && q_in_mcp.verdict_evidence.contains("test_ops.py:2")
+        && d_in_mcp.verdict == VERDICT_VERIFIED_PRESENT && d_in_mcp.verdict_evidence.contains("test_ops.py:2")
+
+    qual_ok && alias_ok && inline_ok
+}
+
 priv fn check_sota_stress3_four_findings(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -4745,12 +4833,13 @@ priv fn check_sota_stress3_four_findings(
         p1_repo_ok = false
     }
 
-    let all_ok = p0_ok && p1_dupes_ok && p1_cursor_ok && p1_repo_ok
+    let qa_verdict_ok = verify_sota78_qa_verdict_fixes(base, home)?
+    let all_ok = p0_ok && p1_dupes_ok && p1_cursor_ok && p1_repo_ok && qa_verdict_ok
     check_case(
         mut cases,
         "sota78_stress3_four_findings",
         all_ok,
-        "p0_cross_candidate=$p0_ok p1_dupes_direct=$p1_dupes_ok p1_mcp_cursor_types=$p1_cursor_ok p1_mcp_missing_repo=$p1_repo_ok",
+        "p0_cross_candidate=$p0_ok p1_dupes_direct=$p1_dupes_ok p1_mcp_cursor_types=$p1_cursor_ok p1_mcp_missing_repo=$p1_repo_ok qa_verdict_fixes=$qa_verdict_ok",
     )
 }
 
@@ -5073,5 +5162,89 @@ test "mcp rejects missing or non-directory explicit repo path even when db exist
             db, false, tmp.path(), 1_700_000_000u64,
         ) ?? ""
         assert r_file.contains("\"isError\":true") && r_file.contains("not a directory")
+    }
+}
+
+test "verdict enforces module qualifier for qualified symbols and module-scoped test imports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-qa-qual-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r")
+        let db = std.path.join(tmp.path(), "r.db")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        std.sys.write_text(std.path.join(repo, "other.py"), "def run_file_path(): return 0\n")?
+        std.sys.write_text(std.path.join(repo, "test_other.py"), "from other import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        // Repro A: missing module qualifier must NOT return VERIFIED_PRESENT
+        let q_miss = run_query(QueryOptions { db_path: db.clone(), query: "missing.run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_miss = run_dupes(DupeOptions { db_path: db.clone(), title: "missing.run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert q_miss.verdict == VERDICT_NOT_FOUND
+        assert d_miss.verdict == VERDICT_NOT_FOUND
+
+        // Repro B: ops.run_file_path must match ops.py ONLY and must NOT credit test_other.py (which imports from other)
+        let q_ops = run_query(QueryOptions { db_path: db.clone(), query: "ops.run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_ops = run_dupes(DupeOptions { db_path: db.clone(), title: "ops.run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_ops_cc = run_dupes(DupeOptions { db_path: db.clone(), title: "ops::run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert q_ops.verdict == VERDICT_PARTIAL_OR_UNPROVEN && q_ops.verdict_evidence.contains("ops.py") && !q_ops.verdict_evidence.contains("test_other.py")
+        assert d_ops.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops.verdict_evidence.contains("ops.py") && !d_ops.verdict_evidence.contains("test_other.py")
+        assert d_ops_cc.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops_cc.verdict_evidence.contains("ops.py") && !d_ops_cc.verdict_evidence.contains("test_other.py")
+
+        // Positive control: other.run_file_path IS genuinely tested by test_other.py
+        let q_oth = run_query(QueryOptions { db_path: db.clone(), query: "other.run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_oth = run_dupes(DupeOptions { db_path: db, title: "other.run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
+        assert q_oth.verdict == VERDICT_VERIFIED_PRESENT && q_oth.verdict_evidence.contains("other.py") && q_oth.verdict_evidence.contains("test_other.py")
+        assert d_oth.verdict == VERDICT_VERIFIED_PRESENT && d_oth.verdict_evidence.contains("other.py") && d_oth.verdict_evidence.contains("test_other.py")
+    }
+}
+
+test "verdict rejects aliased imports binding a different symbol in python and ts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-qa-alias-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r")
+        let db = std.path.join(tmp.path(), "r.db")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\ndef run_path(): return 1\n")?
+        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_path as run_file_path\ndef test_path(): assert run_file_path() == 1\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let q_al = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_al = run_dupes(DupeOptions { db_path: db.clone(), title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert q_al.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_al.verdict_evidence.contains("test_ops.py")
+        assert d_al.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d_al.verdict_evidence.contains("test_ops.py")
+
+        // TS aliased import `{ otherFn as targetFn }` must also not verify `targetFn`
+        let rts = std.path.join(tmp.path(), "rts")
+        let dbts = std.path.join(tmp.path(), "rts.db")
+        std.sys.Fs.make_dir_all(rts)?
+        std.sys.write_text(std.path.join(rts, "ops.ts"), "export function run_file_path() { return 0; }\nexport function run_path() { return 1; }\n")?
+        std.sys.write_text(std.path.join(rts, "ops.test.ts"), "import { run_path as run_file_path } from './ops';\nfunction test_p() { return run_file_path(); }\n")?
+        let _ = run_index(IndexOptions { db_path: dbts.clone(), repos: [rts.clone()], todos_dirs: [], decisions_paths: [] })?
+        let q_ts = run_query(QueryOptions { db_path: dbts, query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rts, no_refresh: true })?
+        assert q_ts.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_ts.verdict_evidence.contains("ops.test.ts")
+    }
+}
+
+test "verdict preserves reaching-test evidence for return-annotated inline python tests" {
+    provide { std.sys.Host } {
+        assert inline_test_body_tail("def test_path() -> None: assert run_file_path() == 0") == "assert run_file_path() == 0"
+        assert inline_test_body_tail("async def test_a(x: dict[str, int] = {}) -> tuple[int, str]: assert run_file_path() == 0") == "assert run_file_path() == 0"
+        assert inline_test_body_tail("def test_only_sig() -> run_file_path:") == ""
+
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-qa-inline-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r")
+        let db = std.path.join(tmp.path(), "r.db")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_path() -> None: assert run_file_path() == 0\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let q_in = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_in = run_dupes(DupeOptions { db_path: db, title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
+        assert q_in.verdict == VERDICT_VERIFIED_PRESENT && q_in.verdict_evidence.contains("test_ops.py:2")
+        assert d_in.verdict == VERDICT_VERIFIED_PRESENT && d_in.verdict_evidence.contains("test_ops.py:2")
     }
 }
