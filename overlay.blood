@@ -954,10 +954,11 @@ priv fn walk_repo_code_files_bounded(
     t0_ns: u64,
     max_files: u64,
     budget_ms: u64,
+    mut visited: u64,
     mut out: Vec<(str, str, u64, i64)>,
     mut capped: bool,
 ) needs { std.sys.Fs } {
-    if capped || depth > 20u64 { capped = true; return }
+    if capped || depth >= 64u64 { capped = true; return }
     if elapsed_ms_since(t0_ns) >= budget_ms { capped = true; return }
     let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
     let entries = match try std.sys.Fs.list(full_dir) {
@@ -966,24 +967,54 @@ priv fn walk_repo_code_files_bounded(
     }
     for e in entries {
         if capped { return }
-        if elapsed_ms_since(t0_ns) >= budget_ms { capped = true; return }
+        visited += 1u64
+        if (visited & 255u64) == 0u64 && elapsed_ms_since(t0_ns) >= budget_ms {
+            capped = true
+            return
+        }
         let name = e.name.clone()
         if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
+        if e.kind is .Symlink { continue }
         let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
         let full = std.path.join(full_dir, name)
+        if e.kind is .Dir {
+            if is_secret_fenced_path(full) { continue }
+            if (try std.sys.Fs.lstat(full)) is .Ok(dst) && (dst.kind is .Dir) {
+                walk_repo_code_files_bounded(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut visited, mut out, mut capped)
+            }
+            continue
+        }
+        if e.kind is .File {
+            if name.contains(".overlay.db") || name.contains(".blobs.db") || name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".bidx") { continue }
+            let is_cand = is_code_file(name) || is_config_file(name) || is_repo_doc_file(rel)
+            if !is_cand && name.contains(".") { continue }
+            if is_secret_fenced_path(full) { continue }
+            if !is_cand && detect_shebang_lang(full).is_empty() { continue }
+            let st = match try std.sys.Fs.lstat(full) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if !(st.kind is .File) { continue }
+            if out.len() >= max_files { capped = true; return }
+            out.push((rel, full, st.len, st.modified.ns))
+            continue
+        }
         let st = match try std.sys.Fs.lstat(full) {
             .Ok(s) => s,
             .Err(_) => continue,
         }
         if st.kind is .Symlink { continue }
         if st.kind is .Dir {
-            walk_repo_code_files_bounded(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut out, mut capped)
+            if is_secret_fenced_path(full) { continue }
+            walk_repo_code_files_bounded(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut visited, mut out, mut capped)
             continue
         }
-        if !(st.kind is .File) || st.len > 1_048_576u64 { continue }
-        if is_secret_fenced_path(rel) { continue }
+        if !(st.kind is .File) { continue }
         if name.contains(".overlay.db") || name.contains(".blobs.db") || name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".bidx") { continue }
-        if !is_code_file(name) && !is_config_file(name) && !is_repo_doc_file(rel) { continue }
+        let is_cand = is_code_file(name) || is_config_file(name) || is_repo_doc_file(rel)
+        if !is_cand && name.contains(".") { continue }
+        if is_secret_fenced_path(full) { continue }
+        if !is_cand && detect_shebang_lang(full).is_empty() { continue }
         if out.len() >= max_files { capped = true; return }
         out.push((rel, full, st.len, st.modified.ns))
     }
@@ -1026,7 +1057,7 @@ pub fn load_indexed_source_entries(
     let root_key = "repo:$meta_repo"
     let meta_end = "${meta_repo}0"
     let st = match try db.prepare(
-        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND kind = 'code' AND root = ?",
+        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND (kind = 'code' OR kind = 'code_skipped') AND root = ?",
     ) {
         .Ok(s) => s,
         .Err(_) => return out,
@@ -1180,7 +1211,7 @@ priv fn db_indexed_sources_drifted_fast(
     let root_key = "repo:$meta_repo"
     let meta_end = "${meta_repo}0"
     let st = match try db.prepare(
-        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND kind = 'code' AND root = ?",
+        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND (kind = 'code' OR kind = 'code_skipped') AND root = ?",
     ) {
         .Ok(s) => s,
         .Err(_) => return false,
@@ -1272,7 +1303,7 @@ pub fn db_disk_drifted_fast_with_meta(
 
     let root_key = "repo:$meta_repo"
     let rows = match try db.query_params(
-        "SELECT path, size, mtime_ns FROM sources WHERE kind = 'code' AND root = ?",
+        "SELECT path, size, mtime_ns FROM sources WHERE (kind = 'code' OR kind = 'code_skipped') AND root = ?",
         [bsqlite.OwnedVal.text(root_key)],
     ) {
         .Ok(r) => r,
@@ -1298,8 +1329,13 @@ pub fn db_disk_drifted_fast_with_meta(
     // 2. Bounded walk of live indexable files on disk (catches added/modified/deleted/reverted files!)
     let t0 = std.perf.now_ns()
     let live: Vec<(str, str, u64, i64)> = []
+    let visited: u64 = 0u64
     let capped = false
-    walk_repo_code_files_bounded(resolved_repo, "", 0u64, t0, 1200u64, 8u64, mut live, mut capped)
+    walk_repo_code_files_bounded(resolved_repo, "", 0u64, t0, 30_000u64, 500u64, mut visited, mut live, mut capped)
+    if capped {
+        // Walk budget exceeded on a huge non-Git tree: never claim `fresh: true` blindly!
+        return true
+    }
     let seen_live: Set<str> = Set.new()
     let hash_budget = live.len() <= 400u64
     for (rel, full, sz, mt) in live {
@@ -1310,7 +1346,7 @@ pub fn db_disk_drifted_fast_with_meta(
             return true
         }
         if sz != idx_meta.0 { return true }
-        if hash_budget {
+        if hash_budget && sz <= 1_048_576u64 {
             if stored_hashes.get_view_str(rel) is .Some(h_pair) {
                 let .Some((cur_sz, cur_dig)) = file_xxh64_bounded(full) else { return true }
                 if cur_sz != h_pair.0 || cur_dig != h_pair.1 { return true }
@@ -1319,24 +1355,9 @@ pub fn db_disk_drifted_fast_with_meta(
         }
         if mt != idx_meta.1 { return true }
     }
-    if !capped {
-        for rel in indexed.keys_view() {
-            if ov.active && ov.deleted_paths.contains(rel) { continue }
-            if !seen_live.contains(rel) { return true }
-        }
-    } else {
-        for rel in indexed.keys_view() {
-            if seen_live.contains(rel) { continue }
-            if ov.active && ov.overridden_paths.contains(rel) { continue }
-            let .Some(idx_meta) = indexed.get_view_str(rel) else { continue }
-            let full = std.path.join(resolved_repo, rel)
-            match try std.sys.Fs.stat(full) {
-                .Ok(fst) => {
-                    if fst.len != idx_meta.0 || fst.modified.ns != idx_meta.1 { return true }
-                }
-                .Err(_) => return true,
-            }
-        }
+    for rel in indexed.keys_view() {
+        if ov.active && ov.deleted_paths.contains(rel) { continue }
+        if !seen_live.contains(rel) { return true }
     }
     false
 }

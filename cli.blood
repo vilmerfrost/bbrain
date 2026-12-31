@@ -12,6 +12,15 @@ pub const EXTRACT_REV: str = "3"
 
 const COMMANDS: str = "index ask map list query dupes callers can-delete investigate impact trace verify status watch web export-site mcp torture-check stress-test"
 
+fn resolve_command_alias(sub: str) -> str {
+    match sub {
+        "stats" => "status",
+        "check" => "verify",
+        "onboard" => "map",
+        _ => sub.clone(),
+    }
+}
+
 const DB_LINE: str = "--db PATH | index file (default: ~/.cache/bbrain/REPO-HASH.db, one per repository)"
 const REPO_LINE: str = "--repo DIR | Git repository (default: current repo, or the indexed repo for --db freshness)"
 const SOURCE_LINES: str = """
@@ -441,13 +450,13 @@ fn parse_args(args: Vec<str>) -> Args fails { BrainError } {
         }
         let name = specs[at].0[0].clone()
         let arg = specs[at].1.clone()
+        if !specs[at].2 && has_flag(out, name) {
+            fail BrainError.Usage("$sub: $a given more than once. $hint")
+        }
         if arg.is_empty() {
             if inline is .Some(_) { fail BrainError.Usage("$sub: $a takes no value. $hint") }
             out.flags.push((name, ""))
             continue
-        }
-        if !specs[at].2 && has_flag(out, name) {
-            fail BrainError.Usage("$sub: $a given more than once. $hint")
         }
         let value = match inline {
             .Some(v) => v.clone(),
@@ -785,6 +794,10 @@ test "unknown, repeated and incomplete flags are named" {
     assert refused(["query", "x", "--budget-line", "3"], "Did you mean --budget-lines?")
     assert refused(["query", "x", "-k"], "unknown flag '-k'")
     assert refused(["query", "x", "--db", "a", "--db", "b"], "--db given more than once")
+    assert refused(["query", "x", "--json", "--json"], "--json given more than once")
+    assert refused(["query", "x", "--no-refresh", "--no-refresh"], "--no-refresh given more than once")
+    assert refused(["index", "--full", "--full"], "--full given more than once")
+    assert refused(["list", "routes", "--missing-auth", "--missing-auth"], "--missing-auth given more than once")
     assert refused(["query", "x", "--db"], "missing value for --db (PATH)")
     assert refused(["query", "x", "--db", "--json"], "missing value for --db (PATH)")
     assert refused(["query", "x", "--db="], "missing value for --db (PATH)")
@@ -854,5 +867,28 @@ test "linked git worktree shares default db path with main repo" {
         let explicit_args = parse_args(["query", "--repo", wt_repo.clone(), "--db", "/tmp/explicit.db", "ping"]) ?? Args { sub: "query", flags: [], words: [] }
         let tgt = command_target(explicit_args, home) ?? Target { repo: "", db: "" }
         assert tgt.db == "/tmp/explicit.db"
+    }
+}
+
+test "help subcommand routes every canonical command and alias without touching disk" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-help-alias-")?
+        defer tmp.close()?
+        let home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+        let alias_cases: Vec<(str, str)> = [
+            ("stats", "bbrain status — "),
+            ("onboard", "bbrain map — "),
+            ("check", "bbrain verify — "),
+            ("query", "bbrain query — "),
+            ("dupes", "bbrain dupes — "),
+            ("mcp", "bbrain mcp — "),
+        ]
+        for (cmd, want_prefix) in alias_cases {
+            let txt = dispatch_with_home(["help", cmd.clone()], home)?
+            assert txt.starts_with(want_prefix)
+        }
+        assert !(std.sys.Fs.exists(std.path.join(home, ".cache")) ?? false)
+        assert (try dispatch_with_home(["help", "bogus_cmd"], home)) is .Err(_)
     }
 }

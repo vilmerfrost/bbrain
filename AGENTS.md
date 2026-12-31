@@ -14,7 +14,7 @@ Read the installed `blood-engineering` skill for the full Blood `0.0.28` enginee
 ## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` to prevent excessive memory use in release builds.
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
-- Run `blood check && blood lint && blood test` (`86/86` unit tests, `0` lint findings) after edits (auto-syncs disk).
+- Run `blood check && blood lint && blood test` (`90/90` unit tests, `0` lint findings) after edits (auto-syncs disk).
 
 ## Use the local Blood tools on `PATH`
 - `bbrain index` then `bbrain query "<symbol or concept>"` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)

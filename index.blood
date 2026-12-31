@@ -4995,7 +4995,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 set_meta(mut d, "schema_version", SCHEMA_VERSION)?
                 set_meta(mut d, "index_format", BBRAIN_VERSION)?
                 sync_global_extract_rev_meta(mut d, !opts.git_only)?
-                let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
+                let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile' AND kind != 'code_skipped'")?
                 let total_f = if src_rows.cell(0u64, 0u64) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0u64 }
                 set_meta(mut d, "count_files", "$total_f")?
                 refresh_repo_bounds_meta(mut d)?
@@ -5475,6 +5475,38 @@ priv fn unchanged_code_file_same_content(
     true
 }
 
+priv fn record_skipped_code_file(
+    fp: str,
+    rel: str,
+    root_key: str,
+    mtime_ns: i64,
+    size: i64,
+    st_len: u64,
+    track_hashes: bool,
+    mut cur_hashes: Map<str, (u64, u64)>,
+    mut seen_paths: Set<str>,
+    mut updates: Vec<FileUpdate>,
+    mut files_skipped: u64,
+) needs { std.sys.Fs } {
+    seen_paths.insert(fp.clone())
+    if track_hashes && st_len <= 1_048_576u64 {
+        if file_xxh64_bounded(fp) is .Some((bsz, bh)) {
+            cur_hashes.insert(rel.clone(), (bsz, bh))
+        }
+    }
+    updates.push(FileUpdate {
+        source_path: fp.clone(),
+        root: root_key.clone(),
+        kind: "code_skipped",
+        mtime_ns,
+        size,
+        append_only: false,
+        items: [],
+        signals: [],
+    })
+    files_skipped = files_skipped + 1u64
+}
+
 priv fn finalize_repo_profile_and_hashes(
     repo: str,
     repo_name: str,
@@ -5668,17 +5700,17 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
                         signals: flag_sigs,
                     })
                     files_indexed = files_indexed + 1u64
-                    if (try flush_index_chunk_if_needed(
-                        opts.db_path, need_schema_init, is_cold_db,
-                        mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
-                        mut items_added, mut chunks_flushed, mut delta,
-                    )) is .Err(e) {
-                        close_db_opt(move blob_ro)
-                        close_db_opt(move db_opt)
-                        fail e
-                    }
                 } else {
-                    files_skipped = files_skipped + 1u64
+                    record_skipped_code_file(fp, rel, root_key, mtime_ns, size, st.len, track_hashes, mut cur_hashes, mut seen_paths, mut updates, mut files_skipped)
+                }
+                if (try flush_index_chunk_if_needed(
+                    opts.db_path, need_schema_init, is_cold_db,
+                    mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
+                    mut items_added, mut chunks_flushed, mut delta,
+                )) is .Err(e) {
+                    close_db_opt(move blob_ro)
+                    close_db_opt(move db_opt)
+                    fail e
                 }
             }
 
@@ -6008,7 +6040,16 @@ fn parse_single_watched_file(spec: WatchFileSpec) -> Option<FileUpdate> needs { 
         }
         let txt = match read_text_bounded(spec.full_path, 1_048_576u64) {
             .Some(t) => t,
-            .None => return .None,
+            .None => return .Some(FileUpdate {
+                source_path: spec.full_path.clone(),
+                root: spec.root_key.clone(),
+                kind: "code_skipped",
+                mtime_ns,
+                size,
+                append_only: false,
+                items: [],
+                signals: [],
+            }),
         }
         let sf = SourceFile { repo_name: spec.repo_name.clone(), rel_path: rel.clone(), source_path: spec.full_path.clone() }
         let syms = if is_repo_doc_file(rel) {
@@ -6349,7 +6390,7 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
             if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?
             if git_updated > 0u64 { refresh_sha_label(mut d)? }
-            let count = count_query_u64(mut d, "SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
+            let count = count_query_u64(mut d, "SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile' AND kind != 'code_skipped'")?
             set_meta(mut d, "count_files", "$count")?
             added_local
         })?

@@ -506,6 +506,7 @@ priv struct TestImportInfo {
     target_class_aliases: Set<str>,
     other_imported_classes: Set<str>,
     import_lines: Set<u64>,
+    line_import_events: Map<u64, Vec<(str, bool)>>,
 }
 
 priv fn starts_with_upper_ascii(s: str) -> bool {
@@ -611,8 +612,14 @@ priv fn record_named_import_item(
     mut target_sym_aliases: Vec<str>,
     mut target_class_aliases: Set<str>,
     mut other_imported_classes: Set<str>,
+    mut cur_events: Vec<(str, bool)>,
 ) {
     if orig.is_empty() { return }
+    let sym_bound = if !alias.is_empty() { alias.clone() } else { orig.clone() }
+    let binds_target_sym = orig == short && mod_matches
+    if !sym_bound.is_empty() {
+        cur_events.push((sym_bound, binds_target_sym))
+    }
     if !alias.is_empty() {
         if alias == short {
             if orig != short {
@@ -624,7 +631,7 @@ priv fn record_named_import_item(
             }
         }
         if orig == short && mod_matches && alias != short {
-            add_sym_alias(mut target_sym_aliases, alias)
+            if !indented { add_sym_alias(mut target_sym_aliases, alias) }
         } else if !indented && alias != short {
             remove_sym_alias(mut target_sym_aliases, alias)
         }
@@ -682,6 +689,7 @@ priv fn analyze_test_file_imports(
     let target_class_aliases: Set<str> = Set.new()
     let other_imported_classes: Set<str> = Set.new()
     let import_lines: Set<u64> = Set.new()
+    let line_import_events: Map<u64, Vec<(str, bool)>> = Map.new()
     let tgt_segs = split_module_segments_raw(target_path, true)
     if !tgt_segs.is_empty() {
         target_mod_aliases.insert(tgt_segs[tgt_segs.len() - 1u64].clone())
@@ -740,6 +748,7 @@ priv fn analyze_test_file_imports(
             }
         }
 
+        let cur_events: Vec<(str, bool)> = []
         if is_from {
             if (try combined_m.find(" import ")) is .Ok(imp_pos) {
                 let mod_spec = combined_m[5u64..imp_pos].trim()
@@ -752,6 +761,7 @@ priv fn analyze_test_file_imports(
                         mut top_binding, mut local_has_target, mut local_has_bad,
                         mut owner_top_binding, mut owner_local_target, mut owner_local_bad,
                         mut owner_imported_target, mut target_sym_aliases, mut target_class_aliases, mut other_imported_classes,
+                        mut cur_events,
                     )
                 }
             }
@@ -762,6 +772,8 @@ priv fn analyze_test_file_imports(
                 if orig.is_empty() { continue }
                 let mod_matches = import_module_matches_target(orig, target_path)
                 if !alias.is_empty() {
+                    let binds_tgt = alias == short && short_symbol_name_any(orig) == short && mod_matches
+                    cur_events.push((alias.clone(), binds_tgt))
                     if alias == short {
                         if short_symbol_name_any(orig) != short {
                             record_import_binding(indented, 2, mut top_binding, mut local_has_target, mut local_has_bad)
@@ -777,6 +789,14 @@ priv fn analyze_test_file_imports(
                     let al_low = to_lower_ascii(alias)
                     if mod_matches { target_mod_aliases.insert(al_low) } else { other_mod_aliases.insert(al_low) }
                 } else {
+                    let first_seg = match try orig.find(".") {
+                        .Ok(dp) => orig[0u64..dp].trim(),
+                        .Err(_) => orig.trim(),
+                    }
+                    if !first_seg.is_empty() {
+                        let binds_tgt = first_seg == short && orig == short && mod_matches
+                        cur_events.push((first_seg, binds_tgt))
+                    }
                     let leaf_low = to_lower_ascii(short_symbol_name_any(orig))
                     if !leaf_low.is_empty() {
                         if mod_matches { target_mod_aliases.insert(leaf_low) } else { other_mod_aliases.insert(leaf_low) }
@@ -801,6 +821,7 @@ priv fn analyze_test_file_imports(
                         mut top_binding, mut local_has_target, mut local_has_bad,
                         mut owner_top_binding, mut owner_local_target, mut owner_local_bad,
                         mut owner_imported_target, mut target_sym_aliases, mut target_class_aliases, mut other_imported_classes,
+                        mut cur_events,
                     )
                 }
             } else if (try combined_m.find("* as ")) is .Ok(sp) {
@@ -810,8 +831,14 @@ priv fn analyze_test_file_imports(
                     .Err(_) => rest,
                 }
                 if !alias.is_empty() {
+                    cur_events.push((alias.clone(), false))
                     let al_low = to_lower_ascii(alias)
                     if mod_matches { target_mod_aliases.insert(al_low) } else { other_mod_aliases.insert(al_low) }
+                }
+            } else if (try combined_m.find(" from ")) is .Ok(fp) && fp > 7u64 {
+                let def_nm = combined_m[7u64..fp].trim()
+                if is_valid_ident_name(def_nm) {
+                    cur_events.push((def_nm.clone(), def_nm == short && mod_matches))
                 }
             }
         } else if is_use_imp {
@@ -824,7 +851,11 @@ priv fn analyze_test_file_imports(
                 mut top_binding, mut local_has_target, mut local_has_bad,
                 mut owner_top_binding, mut owner_local_target, mut owner_local_bad,
                 mut owner_imported_target, mut target_sym_aliases, mut target_class_aliases, mut other_imported_classes,
+                mut cur_events,
             )
+        }
+        if !cur_events.is_empty() {
+            line_import_events.insert(li, move cur_events)
         }
         li = end_li + 1u64
     }
@@ -853,6 +884,329 @@ priv fn analyze_test_file_imports(
         target_class_aliases,
         other_imported_classes,
         import_lines,
+        line_import_events,
+    }
+}
+
+priv fn is_valid_ident_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte(0u64)
+    if b0 >= 48u8 && b0 <= 57u8 { return false }
+    for i in 0u64..s.len() {
+        if !is_ident_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn line_indent_cols(line: str) -> u64 {
+    let cols: u64 = 0u64
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 { cols += 1u64 }
+        else if b == 9u8 { cols += 4u64 }
+        else { break }
+    }
+    cols
+}
+
+priv fn split_top_level_by_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0 { depth -= 1 } }
+        else if b == sep && depth == 0 {
+            out.push(s[start..i].trim())
+            start = i + 1u64
+        }
+    }
+    if start <= s.len() {
+        out.push(s[start..s.len()].trim())
+    }
+    out
+}
+
+priv fn extract_targets_from_lhs(lhs_raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = lhs_raw.trim()
+    while s.len() >= 2u64
+        && ((s.byte(0u64) == 40u8 && s.byte(s.len() - 1u64) == 41u8)
+            || (s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8))
+    {
+        s = s[1u64..(s.len() - 1u64)].trim()
+    }
+    for part in split_top_level_by_byte(s, 44u8) {
+        let t = part.trim()
+        while t.starts_with("*") { t = t[1u64..t.len()].trim() }
+        if t.starts_with("mut ") { t = t[4u64..t.len()].trim() }
+        if t.starts_with("move ") { t = t[5u64..t.len()].trim() }
+        if t.len() >= 2u64 && (t.byte(0u64) == 40u8 || t.byte(0u64) == 91u8) {
+            for sub in extract_targets_from_lhs(t) {
+                out.push(sub.clone())
+            }
+            continue
+        }
+        if (try t.find(":")) is .Ok(cp) {
+            t = t[0u64..cp].trim()
+        }
+        if is_valid_ident_name(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn extract_params_from_paren_body(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in split_top_level_by_byte(body, 44u8) {
+        let t = part.trim()
+        if t.is_empty() || t == "/" || t == "*" { continue }
+        if t.starts_with("...") { t = t[3u64..t.len()].trim() }
+        while t.starts_with("*") { t = t[1u64..t.len()].trim() }
+        if t.starts_with("mut ") { t = t[4u64..t.len()].trim() }
+        if t.starts_with("move ") { t = t[5u64..t.len()].trim() }
+        if (try t.find("=")) is .Ok(ep) { t = t[0u64..ep].trim() }
+        if (try t.find(":")) is .Ok(cp) { t = t[0u64..cp].trim() }
+        if is_valid_ident_name(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn find_matching_close_paren(s: str, open_pos: u64) -> Option<u64> {
+    let depth: i64 = 0
+    for i in open_pos..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 { depth += 1 }
+        else if b == 41u8 {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn extract_fn_header_params(lt: str, raw_t: str) -> Vec<str> {
+    let is_def = lt.starts_with("def ") || lt.starts_with("async def ")
+        || lt.starts_with("function ") || lt.starts_with("async function ")
+        || lt.starts_with("fn ") || lt.starts_with("pub fn ") || lt.starts_with("priv fn ")
+    if is_def {
+        if (try lt.find("(")) is .Ok(op) {
+            if find_matching_close_paren(lt, op) is .Some(cp) && cp > op + 1u64 {
+                return extract_params_from_paren_body(lt[(op + 1u64)..cp])
+            }
+        }
+        return []
+    }
+    let is_js_test = raw_t.starts_with("test(") || raw_t.starts_with("it(")
+        || raw_t.starts_with("test.only(") || raw_t.starts_with("it.only(")
+    if is_js_test {
+        if (try lt.find("function(")) is .Ok(fp) {
+            let op = fp + 8u64
+            if find_matching_close_paren(lt, op) is .Some(cp) && cp > op + 1u64 {
+                return extract_params_from_paren_body(lt[(op + 1u64)..cp])
+            }
+        }
+        if (try lt.find("=>")) is .Ok(ap) && ap > 0u64 {
+            let end = ap
+            while end > 0u64 && (lt.byte(end - 1u64) == 32u8 || lt.byte(end - 1u64) == 9u8) { end -= 1u64 }
+            if end > 0u64 && lt.byte(end - 1u64) == 41u8 {
+                let depth: i64 = 1
+                let idx = end - 1u64
+                while idx > 0u64 && depth > 0 {
+                    idx -= 1u64
+                    let b = lt.byte(idx)
+                    if b == 41u8 { depth += 1 }
+                    else if b == 40u8 { depth -= 1 }
+                }
+                if depth == 0 && end - 1u64 > idx + 1u64 {
+                    return extract_params_from_paren_body(lt[(idx + 1u64)..(end - 1u64)])
+                }
+            } else {
+                let start = end
+                while start > 0u64 && is_ident_byte(lt.byte(start - 1u64)) { start -= 1u64 }
+                if start < end {
+                    let p = lt[start..end].clone()
+                    if is_valid_ident_name(p) { return [p] }
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn extract_local_decl_name(lt: str) -> str {
+    let f = parse_fn_header_name(lt)
+    if !f.is_empty() { return f }
+    let rest = if lt.starts_with("class ") {
+        lt[6u64..lt.len()].trim()
+    } else if lt.starts_with("pub fn ") {
+        lt[7u64..lt.len()].trim()
+    } else if lt.starts_with("priv fn ") {
+        lt[8u64..lt.len()].trim()
+    } else {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i < rest.len() && is_ident_byte(rest.byte(i)) { i += 1u64 }
+    if i > 0u64 { rest[0u64..i].clone() } else { "" }
+}
+
+priv fn split_top_level_assignment(lt: str) -> Option<(Vec<str>, str)> {
+    let s = lt.trim()
+    if s.starts_with("let ") { s = s[4u64..s.len()].trim() }
+    else if s.starts_with("const ") { s = s[6u64..s.len()].trim() }
+    else if s.starts_with("var ") { s = s[4u64..s.len()].trim() }
+    if s.starts_with("mut ") { s = s[4u64..s.len()].trim() }
+    let depth: i64 = 0
+    let eq_pos: Option<u64> = .None
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0 { depth -= 1 } }
+        else if b == 61u8 && depth == 0 {
+            let prev_b = if i > 0u64 { s.byte(i - 1u64) } else { 0u8 }
+            let next_b = if i + 1u64 < s.len() { s.byte(i + 1u64) } else { 0u8 }
+            let bad_prev = prev_b == 61u8 || prev_b == 33u8 || prev_b == 60u8 || prev_b == 62u8
+                || prev_b == 58u8 || prev_b == 43u8 || prev_b == 45u8 || prev_b == 42u8
+                || prev_b == 47u8 || prev_b == 37u8 || prev_b == 38u8 || prev_b == 124u8 || prev_b == 94u8
+            if !bad_prev && next_b != 61u8 && next_b != 62u8 {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+    }
+    let ep = match eq_pos { .Some(p) => p, .None => return .None }
+    let lhs = s[0u64..ep].trim()
+    let rhs = s[(ep + 1u64)..s.len()].trim()
+    let names = extract_targets_from_lhs(lhs)
+    if names.is_empty() { return .None }
+    .Some((names, rhs))
+}
+
+priv fn extract_walrus_bindings(lt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0u64
+    while (try lt.find_from(":=", from)) is .Ok(pos) {
+        let end = pos
+        while end > 0u64 && (lt.byte(end - 1u64) == 32u8 || lt.byte(end - 1u64) == 9u8) { end -= 1u64 }
+        let start = end
+        while start > 0u64 && is_ident_byte(lt.byte(start - 1u64)) { start -= 1u64 }
+        let is_attr = start > 0u64 && lt.byte(start - 1u64) == 46u8
+        if !is_attr && start < end {
+            let nm = lt[start..end].clone()
+            if is_valid_ident_name(nm) { out.push(nm) }
+        }
+        from = pos + 2u64
+    }
+    out
+}
+
+/// Extract target variables bound by `for ... in ...`, `with ... as ...`, or `except ... as ...`,
+/// plus the expression slice that runs before binding (e.g. iterable or context manager).
+priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<str>, str)> {
+    let s = lt.trim()
+    let for_rest = if s.starts_with("async for ") { s[10u64..s.len()].trim() }
+        else if s.starts_with("for ") { s[4u64..s.len()].trim() }
+        else { "" }
+    if !for_rest.is_empty() {
+        if for_rest.starts_with("(") {
+            if find_matching_close_paren(for_rest, 0u64) is .Some(cp) && cp > 1u64 {
+                let inner = for_rest[1u64..cp].trim()
+                if inner.starts_with("let ") { inner = inner[4u64..inner.len()].trim() }
+                else if inner.starts_with("const ") { inner = inner[6u64..inner.len()].trim() }
+                else if inner.starts_with("var ") { inner = inner[4u64..inner.len()].trim() }
+                let split_at: Option<(u64, u64)> = match try inner.find(" of ") {
+                    .Ok(p) => .Some((p, 4u64)),
+                    .Err(_) => match try inner.find(" in ") {
+                        .Ok(p) => .Some((p, 4u64)),
+                        .Err(_) => .None,
+                    },
+                }
+                if split_at is .Some((p, kw_len)) {
+                    let names = extract_targets_from_lhs(inner[0u64..p])
+                    let expr = inner[(p + kw_len)..inner.len()].trim()
+                    if !names.is_empty() { return .Some((names, expr)) }
+                }
+            }
+            return .None
+        }
+        if (try for_rest.find(" in ")) is .Ok(ip) {
+            let names = extract_targets_from_lhs(for_rest[0u64..ip])
+            let expr = for_rest[(ip + 4u64)..for_rest.len()].trim()
+            if !names.is_empty() { return .Some((names, expr)) }
+        }
+        return .None
+    }
+    let with_rest = if s.starts_with("async with ") { s[11u64..s.len()].trim() }
+        else if s.starts_with("with ") { s[5u64..s.len()].trim() }
+        else { "" }
+    if !with_rest.is_empty() {
+        let names: Vec<str> = []
+        let expr_parts: Vec<str> = []
+        for item in split_top_level_by_byte(with_rest, 44u8) {
+            let it = item.trim()
+            if it.ends_with(":") { it = it[0u64..(it.len() - 1u64)].trim() }
+            if (try it.find(" as ")) is .Ok(ap) {
+                expr_parts.push(it[0u64..ap].trim())
+                for nm in extract_targets_from_lhs(it[(ap + 4u64)..it.len()]) {
+                    names.push(nm.clone())
+                }
+            } else {
+                expr_parts.push(it)
+            }
+        }
+        if !names.is_empty() { return .Some((names, std.text.join(expr_parts, ", "))) }
+        return .None
+    }
+    if s.starts_with("except ") {
+        let ex_rest = s[7u64..s.len()].trim()
+        if ex_rest.ends_with(":") { ex_rest = ex_rest[0u64..(ex_rest.len() - 1u64)].trim() }
+        if (try ex_rest.find(" as ")) is .Ok(ap) {
+            let names = extract_targets_from_lhs(ex_rest[(ap + 4u64)..ex_rest.len()])
+            let expr = ex_rest[0u64..ap].trim()
+            if !names.is_empty() { return .Some((names, expr)) }
+        }
+    }
+    .None
+}
+
+priv fn apply_import_events_to_scope(
+    events: [ (str, bool) ],
+    short: str,
+    mut aliases: Set<str>,
+    mut shadowed: Set<str>,
+    mut unshadowed: Set<str>,
+) {
+    for (bound, is_target) in events {
+        if is_target {
+            let _ = shadowed.remove(bound)
+            if bound == short {
+                let _ = unshadowed.insert(bound.clone())
+            } else {
+                let _ = aliases.insert(bound.clone())
+            }
+        } else {
+            let _ = aliases.remove(bound)
+            let _ = unshadowed.remove(bound)
+            let _ = shadowed.insert(bound.clone())
+        }
+    }
+}
+
+priv fn apply_shadow_names_to_scope(
+    names: Vec<str>,
+    mut aliases: Set<str>,
+    mut shadowed: Set<str>,
+    mut unshadowed: Set<str>,
+) {
+    for nm in names {
+        let _ = aliases.remove(nm)
+        let _ = unshadowed.remove(nm)
+        let _ = shadowed.insert(nm.clone())
     }
 }
 
@@ -880,7 +1234,14 @@ priv fn line_matches_bare_alias(lt: str, alias: str) -> bool {
     false
 }
 
-priv fn line_matches_target_symbol(lt: str, short: str, imp: TestImportInfo) -> bool {
+priv fn line_matches_target_symbol_scoped(
+    lt: str,
+    short: str,
+    imp: TestImportInfo,
+    active_aliases: Set<str>,
+    shadowed_names: Set<str>,
+    unshadowed_names: Set<str>,
+) -> bool {
     if lt.is_empty() { return false }
     let check_lt = if is_decl_or_import_line(lt, short) {
         let tail = inline_test_body_tail(lt)
@@ -889,8 +1250,10 @@ priv fn line_matches_target_symbol(lt: str, short: str, imp: TestImportInfo) -> 
     } else {
         lt
     }
+    let bare_blocked = shadowed_names.contains(short)
+        || (imp.bare_disqualified && !unshadowed_names.contains(short))
     if has_word(check_lt, short) && line_has_call_or_ref_syntax(check_lt, short) {
-        if !imp.bare_disqualified && imp.other_mod_aliases.is_empty() {
+        if !bare_blocked && imp.other_mod_aliases.is_empty() && shadowed_names.is_empty() {
             return true
         }
         let from: u64 = 0u64
@@ -915,11 +1278,11 @@ priv fn line_matches_target_symbol(lt: str, short: str, imp: TestImportInfo) -> 
                     if ps < pe { prefix_ident = check_lt[ps..pe].clone() }
                 }
                 if prefix_ident.is_empty() {
-                    if !imp.bare_disqualified { return true }
-                } else {
+                    if !bare_blocked { return true }
+                } else if !shadowed_names.contains(prefix_ident) {
                     let pref_low = to_lower_ascii(prefix_ident)
                     if !imp.other_mod_aliases.contains(pref_low) {
-                        if !imp.bare_disqualified || imp.target_mod_aliases.contains(pref_low) {
+                        if !bare_blocked || imp.target_mod_aliases.contains(pref_low) {
                             return true
                         }
                     }
@@ -928,12 +1291,54 @@ priv fn line_matches_target_symbol(lt: str, short: str, imp: TestImportInfo) -> 
             from = p + 1u64
         }
     }
-    for al in imp.target_sym_aliases {
-        if line_matches_bare_alias(check_lt, al) {
+    for al in active_aliases.items_view() {
+        if !shadowed_names.contains(al) && line_matches_bare_alias(check_lt, al) {
             return true
         }
     }
     false
+}
+
+priv fn eval_scoped_stmt_for_target(
+    stmt: str,
+    short: str,
+    imp: TestImportInfo,
+    mut aliases: Set<str>,
+    mut shadowed: Set<str>,
+    mut unshadowed: Set<str>,
+) -> bool {
+    let s = stmt.trim()
+    if s.is_empty() { return false }
+    if split_for_with_except_binding(s) is .Some((bnames, pre_expr)) {
+        let hit = !pre_expr.is_empty() && line_matches_target_symbol_scoped(pre_expr, short, imp, aliases, shadowed, unshadowed)
+        apply_shadow_names_to_scope(bnames, mut aliases, mut shadowed, mut unshadowed)
+        return hit
+    }
+    if split_top_level_assignment(s) is .Some((lhs_names, rhs)) {
+        let bare_ok = !shadowed.contains(short) && (!imp.bare_disqualified || unshadowed.contains(short))
+        let rhs_is_target_ref = (rhs == short && bare_ok)
+            || (aliases.contains(rhs) && !shadowed.contains(rhs))
+        let hit = line_matches_target_symbol_scoped(rhs, short, imp, aliases, shadowed, unshadowed)
+        if rhs_is_target_ref && lhs_names.len() == 1u64 {
+            let lhs0 = lhs_names[0u64].clone()
+            if lhs0 == short {
+                let _ = shadowed.remove(lhs0)
+                let _ = unshadowed.insert(lhs0)
+            } else {
+                let _ = shadowed.remove(lhs0)
+                let _ = aliases.insert(lhs0)
+            }
+            return true
+        }
+        apply_shadow_names_to_scope(extract_walrus_bindings(rhs), mut aliases, mut shadowed, mut unshadowed)
+        apply_shadow_names_to_scope(lhs_names, mut aliases, mut shadowed, mut unshadowed)
+        return hit
+    }
+    let wb = extract_walrus_bindings(s)
+    if !wb.is_empty() {
+        apply_shadow_names_to_scope(wb, mut aliases, mut shadowed, mut unshadowed)
+    }
+    line_matches_target_symbol_scoped(s, short, imp, aliases, shadowed, unshadowed)
 }
 
 priv fn extract_prefix_ident_before_sep(line: str, pos: u64) -> str {
@@ -1281,15 +1686,65 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
     let var_bindings: Map<str, (str, str)> = Map.new()
     let fn_saw_target = false
     let fn_saw_other = false
+    let top_aliases: Set<str> = Set.new()
+    let top_shadowed: Set<str> = Set.new()
+    let top_unshadowed: Set<str> = Set.new()
+    let local_aliases: Set<str> = Set.new()
+    let local_shadowed: Set<str> = Set.new()
+    let local_unshadowed: Set<str> = Set.new()
+    let in_fn = false
+    let fn_indent: u64 = 0u64
+    let is_indent_lang = lang is .Python
     for li in 0u64..masked_lines.len() {
         let line_no = li + 1u64
         let raw_t = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
-        let lt = masked_lines[li].trim()
-        if imp_info.import_lines.contains(li) { continue }
+        let mline = masked_lines[li]
+        let lt = mline.trim()
+        if lt.is_empty() { continue }
+        let indent = line_indent_cols(mline)
+        if is_indent_lang && in_fn && indent <= fn_indent && !lt.starts_with(")") && !lt.starts_with("]") && !lt.starts_with("}") {
+            in_fn = false
+        }
+        if imp_info.import_lines.contains(li) {
+            if imp_info.line_import_events.get_view(li) is .Some(evs) {
+                if in_fn {
+                    apply_import_events_to_scope(evs.view_of(), c.short, mut local_aliases, mut local_shadowed, mut local_unshadowed)
+                } else {
+                    apply_import_events_to_scope(evs.view_of(), c.short, mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                }
+            }
+            continue
+        }
+        if inline_blood_tests && !in_blood_test && !raw_t.starts_with("test \"") {
+            continue
+        }
+        let decl_name = extract_local_decl_name(lt)
+        let is_class_hdr = lt.starts_with("class ")
+        let is_js_test_hdr = raw_t.starts_with("test(") || raw_t.starts_with("it(")
+            || raw_t.starts_with("test.only(") || raw_t.starts_with("it.only(") || raw_t.starts_with("test \"")
+        let is_nested_decl = !decl_name.is_empty() && in_fn && indent > fn_indent
+        if is_nested_decl {
+            apply_shadow_names_to_scope([decl_name.clone()], mut local_aliases, mut local_shadowed, mut local_unshadowed)
+        } else if !decl_name.is_empty() && is_class_hdr {
+            apply_shadow_names_to_scope([decl_name.clone()], mut top_aliases, mut top_shadowed, mut top_unshadowed)
+            in_fn = false
+        } else if (!decl_name.is_empty() && !is_class_hdr) || is_js_test_hdr {
+            if !decl_name.is_empty() && !in_fn && indent == 0u64 {
+                apply_shadow_names_to_scope([decl_name.clone()], mut top_aliases, mut top_shadowed, mut top_unshadowed)
+            }
+            in_fn = true
+            fn_indent = indent
+            local_aliases = top_aliases.clone()
+            local_shadowed = top_shadowed.clone()
+            local_unshadowed = top_unshadowed.clone()
+            let hparams = extract_fn_header_params(lt, raw_t)
+            if !hparams.is_empty() {
+                apply_shadow_names_to_scope(hparams, mut local_aliases, mut local_shadowed, mut local_unshadowed)
+            }
+        }
         if !c.owner_class.is_empty() {
             let fn_hdr = parse_fn_header_name(lt)
-            let is_js_test_hdr = raw_t.starts_with("test(") || raw_t.starts_with("it(") || raw_t.starts_with("test \"")
-            if !fn_hdr.is_empty() || is_js_test_hdr {
+            if (!fn_hdr.is_empty() && !is_nested_decl) || is_js_test_hdr {
                 var_bindings = Map.new()
                 fn_saw_target = false
                 fn_saw_other = false
@@ -1314,7 +1769,18 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
                 else if b == 125u8 { brace_depth = brace_depth - 1 }
             }
             let matched = if c.owner_class.is_empty() {
-                line_matches_target_symbol(lt, c.short, imp_info)
+                let eval_body = if is_decl_or_import_line(lt, c.short) || !decl_name.is_empty() {
+                    inline_test_body_tail(lt)
+                } else {
+                    lt.clone()
+                }
+                for stmt in split_top_level_by_byte(eval_body, 59u8) {
+                    if eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut local_aliases, mut local_shadowed, mut local_unshadowed) {
+                        break true
+                    }
+                } else {
+                    false
+                }
             } else {
                 line_matches_class_method(lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
                     owner_class: c.owner_class.clone(),
@@ -1329,7 +1795,21 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
             continue
         }
         let matched = if c.owner_class.is_empty() {
-            line_matches_target_symbol(lt, c.short, imp_info)
+            let eval_body = if is_decl_or_import_line(lt, c.short) || !decl_name.is_empty() || is_class_hdr {
+                inline_test_body_tail(lt)
+            } else {
+                lt.clone()
+            }
+            for stmt in split_top_level_by_byte(eval_body, 59u8) {
+                let ok = if in_fn {
+                    eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut local_aliases, mut local_shadowed, mut local_unshadowed)
+                } else {
+                    eval_scoped_stmt_for_target(stmt, c.short, imp_info, mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                }
+                if ok { break true }
+            } else {
+                false
+            }
         } else {
             line_matches_class_method(lt, c.short, imp_info, var_bindings, file_var_bindings, ClassMethodMatchCtx {
                 owner_class: c.owner_class.clone(),
