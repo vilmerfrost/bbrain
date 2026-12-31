@@ -1402,3 +1402,196 @@ pub fn expand_tilde_path(path: str) -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     expand_tilde_with_home(path, home)
 }
+
+/// Byte-safe ASCII prefix match at byte offset `at` (never slices `str` across UTF-8 boundaries).
+pub fn starts_with_ascii_at(s: str, at: u64, lit: str) -> bool {
+    let n = s.len()
+    let m = lit.len()
+    if at + m > n { return false }
+    for j in 0u64..m {
+        if s.byte(at + j) != lit.byte(j) { return false }
+    }
+    true
+}
+
+/// Whole-word ASCII identifier match inside lowercased haystack `hay_low`.
+pub fn has_whole_word_ascii(hay_low: str, word_low: str) -> bool {
+    let n = hay_low.len()
+    let m = word_low.len()
+    if m == 0u64 || m > n { return false }
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        if starts_with_ascii_at(hay_low, pos, word_low) {
+            let left_ok = pos == 0u64 || !is_ident_byte(hay_low.byte(pos - 1u64))
+            let right_ok = pos + m == n || !is_ident_byte(hay_low.byte(pos + m))
+            if left_ok && right_ok { return true }
+        }
+        pos += 1u64
+    }
+    false
+}
+
+/// Safe wrapper around `bsafe.redact.redact` that guards against the pinned `bsafe.redact.hide_value`
+/// bounds-check trap when an escaped quote (`\"`, `\'`, `` \` ``) is followed near EOL by a quote with fewer backslashes.
+priv fn safe_redact_line(line: str) -> str {
+    if !line.contains("\\\"") && !line.contains("\\'") && !line.contains("\\`") {
+        return bsafe.redact.redact(line)
+    }
+    let n = line.len()
+    let max_bs: u64 = 1u64
+    let cur_bs: u64 = 0u64
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if b == '\\' {
+            cur_bs += 1u64
+        } else {
+            if (b == '"' || b == '\'' || b == '`') && cur_bs > max_bs {
+                max_bs = cur_bs
+            }
+            cur_bs = 0u64
+        }
+    }
+    let orig_trailing: u64 = 0u64
+    let k = n
+    while k > 0u64 && line.byte(k - 1u64) == ' ' {
+        orig_trailing += 1u64
+        k -= 1u64
+    }
+    let pad_n = std.num.min(max_bs + 4u64, 64u64)
+    let padded = line.clone()
+    for _ in 0u64..pad_n { padded.push(" ") }
+    let red = bsafe.redact.redact(padded)
+    let end = red.len()
+    let trim_max = pad_n
+    let trimmed: u64 = 0u64
+    while end > 0u64 && trimmed < trim_max && red.byte(end - 1u64) == ' ' {
+        let rem_sp: u64 = 0u64
+        let j = end
+        while j > 0u64 && red.byte(j - 1u64) == ' ' { rem_sp += 1u64; j -= 1u64 }
+        if rem_sp <= orig_trailing { break }
+        end -= 1u64
+        trimmed += 1u64
+    }
+    if end == red.len() { red } else { red[0u64..end].clone() }
+}
+
+pub fn safe_redact(text: str) -> str {
+    if !text.contains("\\\"") && !text.contains("\\'") && !text.contains("\\`") {
+        return bsafe.redact.redact(text)
+    }
+    if !text.contains("\n") {
+        return safe_redact_line(text)
+    }
+    let parts = text.split("\n")
+    let out: Vec<str> = []
+    for p in parts {
+        out.push(safe_redact_line(p))
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn is_c_source_path(rel_path: str) -> bool {
+    let low = to_lower_ascii(rel_path)
+    low.ends_with(".c") || low.ends_with(".h")
+        || low.ends_with(".cc") || low.ends_with(".cpp")
+        || low.ends_with(".cxx") || low.ends_with(".hpp") || low.ends_with(".hh")
+}
+
+/// Strict language-family classifier for call-graph isolation:
+/// Blood never resolves to Python/JS/Shell; Python never resolves to JS/Blood; JS/TS/Vue never resolve to Python/Blood.
+pub fn lang_family_of(lang: bsafe.index.IndexLang, rel_path: str) -> str {
+    match lang {
+        .Blood => "blood",
+        .Python => "python",
+        .TypeScript | .JavaScript | .Vue => "js",
+        .Shell => "shell",
+        .Sql => "sql",
+        .Markdown => "markdown",
+        .Other => {
+            let low = to_lower_ascii(rel_path)
+            if is_c_source_path(low) { "c" }
+            else if low.ends_with(".rs") { "rust" }
+            else if low.ends_with(".go") { "go" }
+            else { "other" }
+        }
+    }
+}
+
+/// Builtin functions & ubiquitous stdlib method names that MUST NOT blindly resolve
+/// across unrelated types/modules without receiver or same-file/import verification.
+pub fn is_builtin_or_generic_method(raw_name: str) -> bool {
+    let low = to_lower_ascii(short_symbol_name(raw_name))
+    if low.len() <= 2u64 { return true }
+    match low {
+        "object" | "mkdir" | "resolve" | "compile" | "list" | "unlink" | "connect"
+        | "range" | "open" | "dumps" | "loads" | "seek" | "strip" | "lstrip" | "rstrip"
+        | "append" | "extend" | "replace" | "push" | "pop" | "start" | "stop"
+        | "lookup" | "trigger" | "some" | "has" | "get" | "set" | "close" | "read"
+        | "write" | "format" | "clone" | "clear" | "len" | "end" | "same" | "both"
+        | "setup" | "teardown" | "do_test" | "keys" | "values" | "items" | "update"
+        | "remove" | "insert" | "split" | "join" | "find" | "match" | "search"
+        | "lower" | "upper" | "trim" | "count" | "sort" | "filter" | "map" | "next"
+        | "iter" | "copy" | "encode" | "decode" | "exists" | "stat" | "sleep" | "wait"
+        | "kill" | "send" | "recv" | "flush" | "tell" | "truncate" | "add" | "put"
+        | "check" | "parse" | "run" | "main" | "init" | "new" | "from" | "into"
+        | "to_str" | "to_owned" | "is_empty" | "contains" | "starts_with" | "ends_with"
+        | "print" | "println" | "eprintln" | "type" | "str" | "int" | "float" | "bool"
+        | "dict" | "tuple" | "bytes" | "min" | "max" | "sum" | "abs" | "any" | "all"
+        | "zip" | "enumerate" | "isinstance" | "issubclass" | "getattr" | "setattr"
+        | "hasattr" | "delattr" | "super" | "repr" | "hash" | "sorted" | "reversed"
+        | "input" | "exec" | "eval" | "exit" | "quit" | "log" | "info" | "warn"
+        | "debug" | "error" | "trace" | "emit" | "call" | "apply" | "bind" | "then"
+        | "catch" | "finally" | "json" | "text" | "blob" | "slice" | "splice"
+        | "shift" | "unshift" | "includes" | "indexof" | "foreach" | "reduce"
+        | "every" | "flat" | "flatmap" | "entries" | "assign" | "freeze" | "create"
+        | "delete" | "save" | "load" | "reset" | "build" | "render" | "handle"
+        | "process" | "execute" | "query" | "fetch" | "write_text" | "read_text"
+        | "__init__" | "__str__" | "__repr__" | "__eq__" | "__hash__" | "__len__"
+        | "__enter__" | "__exit__" | "__call__" | "__iter__" | "__next__" => true,
+        _ => false,
+    }
+}
+
+/// True only when `raw` is a genuine SQL table name (rejects SQL keywords, Postgres builtins,
+/// English prose words, function calls, and noise tokens).
+pub fn is_valid_sql_table_name(raw: str) -> bool {
+    let t = raw.trim()
+    if t.len() < 2u64 || t.len() > 80u64 { return false }
+    let b0 = t.byte(0u64)
+    if !(is_ascii_alpha(b0) || b0 == '_') { return false }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if !(is_ident_byte(b) || b == '.') { return false }
+    }
+    if t.ends_with(".") || t.contains("..") { return false }
+    let low = to_lower_ascii(t)
+    // Reject Postgres system catalogs & built-in set-returning functions
+    if low.starts_with("pg_") || low.starts_with("information_schema.") || low == "information_schema"
+        || low.starts_with("jsonb_") || low.starts_with("json_") || low.starts_with("regexp_") {
+        return false
+    }
+    // Check last segment after optional schema prefix (`public.users` -> `users`)
+    let seg = if (try low.rfind(".")) is .Ok(dot) { low[(dot + 1u64)..low.len()].clone() } else { low.clone() }
+    if seg.len() < 2u64 { return false }
+    match seg {
+        "set" | "values" | "select" | "where" | "into" | "from" | "join" | "inner"
+        | "left" | "right" | "outer" | "cross" | "full" | "update" | "delete" | "insert"
+        | "create" | "alter" | "drop" | "table" | "index" | "view" | "on" | "as"
+        | "and" | "or" | "not" | "in" | "is" | "null" | "true" | "false" | "case"
+        | "when" | "then" | "else" | "end" | "do" | "nothing" | "conflict" | "group"
+        | "order" | "by" | "having" | "limit" | "offset" | "union" | "all" | "distinct"
+        | "with" | "recursive" | "returning" | "using" | "exists" | "between" | "like"
+        | "ilike" | "cast" | "extract" | "coalesce" | "nullif" | "default" | "primary"
+        | "foreign" | "key" | "references" | "constraint" | "check" | "unique" | "temp"
+        | "temporary" | "if" | "begin" | "commit" | "rollback" | "explain" | "analyze"
+        | "vacuum" | "pragma" | "attach" | "detach" | "trigger" | "function" | "procedure"
+        | "schema" | "database" | "role" | "grant" | "revoke" | "lateral" | "only"
+        | "dual" | "row" | "rows" | "first" | "next" | "fetch" | "for" | "share"
+        | "nowait" | "skip" | "locked" | "excluded" | "current_timestamp" | "current_date"
+        | "current_user" | "session_user" | "unnest" | "generate_series" | "string_to_table"
+        | "array_agg" | "string_agg" | "sql_table" | "has" | "have" | "was" | "were"
+        | "are" | "can" | "will" | "be" | "to" | "of" | "at" | "it" | "the" | "this"
+        | "that" | "one" | "two" | "an" | "listmarkets" => false,
+        _ => true,
+    }
+}

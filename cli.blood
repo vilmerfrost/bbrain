@@ -8,7 +8,7 @@ pub const BBRAIN_VERSION: str = "2.0.0"
 /// Extraction & redaction revision: bump whenever symbol/sidecar extraction or secret redaction
 /// semantics change within the same `BBRAIN_VERSION` / `SCHEMA_VERSION` so pre-fix SQLite DBs,
 /// `.blobs.db` caches, worktree overlays, and `.bidx` snapshots are never reused as fresh.
-pub const EXTRACT_REV: str = "2"
+pub const EXTRACT_REV: str = "3"
 
 const COMMANDS: str = "index ask map list query dupes callers can-delete investigate impact trace verify status watch web export-site mcp torture-check stress-test"
 
@@ -48,6 +48,7 @@ $REPO_LINE
         "map" => """
 $DB_LINE
 $REPO_LINE
+--repo-filter NAME | only this repository, for an index with more than one
 --focus PATH | zoom into one subsystem directory or path prefix (e.g. src/api)
 --depth N | directory grouping depth 1..6 (default 2)
 --max N | items per section (default 8)
@@ -59,6 +60,7 @@ $REPO_LINE
         "list" => """
 $DB_LINE
 $REPO_LINE
+--repo-filter NAME | only this repository, for an index with more than one
 --missing-auth | filter routes/auth to unprotected endpoints with no auth guard
 --target NAME | filter tests coverage for one symbol or feature
 --focus PATH | restrict inventory to one directory or path prefix
@@ -70,6 +72,7 @@ $REPO_LINE
         "callers" => """
 $DB_LINE
 $REPO_LINE
+--repo-filter NAME | only this repository, for an index with more than one
 --lang LANG | filter callers by language (python, blood, typescript, javascript, vue, sql, shell)
 --path GLOB | filter callers by path prefix or glob (e.g. src/api or src/*.py)
 --depth N | transitive caller depth 1..5 (default 1)
@@ -81,6 +84,7 @@ $REPO_LINE
         "can-delete" => """
 $DB_LINE
 $REPO_LINE
+--repo-filter NAME | only this repository, for an index with more than one
 --no-refresh | instant lock-free read against current snapshot; refuses deletion on stale snapshots
 --json | JSON report
 """
@@ -95,6 +99,8 @@ ${BRIEF_LINES.trim()}
         "trace" => """
 --direction DIR | cross-stack trace direction: both, up, or down (default both)
 --depth N | cross-stack traversal depth 1..8 (default 4)
+--max-hops N | maximum hops per page 1..5000 (default 60)
+--cursor TOKEN | opaque read-revalidated V14 pagination cursor (bcur_v1_...)
 --exceptions | also list the failures raised below it, and who handles them
 $DB_LINE
 ${BRIEF_LINES.trim()}
@@ -296,7 +302,7 @@ fn command_help(sub: str) -> str {
         out.push("  bbrain_investigate action (investigate|impact|trace|verify), target, exceptions, diff, base, cross_language, no_refresh, format=text|json\n")
         out.push("  bbrain_callers     symbol, lang, path, depth (1..5), limit (1..500), cursor, repo, db, no_refresh, format=json|text\n")
         out.push("  bbrain_can_delete  symbol, repo, db, no_refresh, format=json|text\n")
-        out.push("  bbrain_trace       target, direction (both|up|down), depth (1..8), repo, db, no_refresh, format=json|text\n")
+        out.push("  bbrain_trace       target, direction (both|up|down), depth (1..8), max_hops (1..5000), cursor, repo, db, no_refresh, format=json|text\n")
         out.push("  bbrain_impact      base, limit (1..500), cursor, repo, db, no_refresh, format=json|text\n")
         out.push("\nOff switch: BBRAIN_OFF=1 makes every tool answer {\"disabled\":true}.\n")
     }
@@ -638,6 +644,49 @@ fn command_target(args: Args, home: str) -> Target needs { std.sys.Fs } fails { 
     if home.is_empty() { fail BrainError.Usage("${args.sub}: HOME is not set, so there is no default index file. Add --db PATH.") }
     let path = default_db_path(repo, home)
     Target { repo, db: path }
+}
+
+/// Resolve the effective repository root when `--repo` is omitted and `--db` points at an indexed DB
+/// (especially multi-repo DBs with `--repo-filter <name>`, or invocations from outside any repo like `/tmp`).
+pub fn resolve_db_repo_root(db_path: str, repo_filter: str, current_repo: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if db_path.is_empty() || db_path == ":memory:" || !(std.sys.Fs.exists(db_path) ?? false) {
+        return current_repo.clone()
+    }
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return current_repo.clone(),
+    }
+    let filt = repo_filter.trim()
+    let roots = match try repo_roots(mut db, filt) {
+        .Ok(rs) => rs,
+        .Err(_) => [],
+    }
+    db.close()
+    if !filt.is_empty() {
+        for (_, rpath) in roots {
+            if std.sys.Fs.exists(rpath) ?? false { return rpath.clone() }
+        }
+        return current_repo.clone()
+    }
+    if roots.is_empty() { return current_repo.clone() }
+    let cur_canon = std.sys.Fs.resolve(current_repo) ?? current_repo.clone()
+    for (_, rpath) in roots {
+        let rc = std.sys.Fs.resolve(rpath) ?? rpath.clone()
+        if rc == cur_canon { return rpath.clone() }
+    }
+    for (_, rpath) in roots {
+        if std.sys.Fs.exists(rpath) ?? false { return rpath.clone() }
+    }
+    current_repo.clone()
+}
+
+fn resolve_target_for_db(target: Target, args: Args) -> Target needs { std.sys.Clock, std.sys.Fs } {
+    if !flag_value(args, "--repo").is_empty() { return Target { repo: target.repo.clone(), db: target.db.clone() } }
+    if !has_flag(args, "--db") && flag_value(args, "--repo-filter").is_empty() {
+        return Target { repo: target.repo.clone(), db: target.db.clone() }
+    }
+    let resolved_repo = resolve_db_repo_root(target.db, flag_value(args, "--repo-filter"), target.repo)
+    Target { repo: resolved_repo, db: target.db.clone() }
 }
 
 /// A source that must exist: a typing error must not become an empty index.

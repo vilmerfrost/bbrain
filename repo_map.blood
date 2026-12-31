@@ -391,10 +391,21 @@ pub fn build_map_follow_ups_ctx(rep: RepoMapReport, fctx: FollowUpCtx) -> Vec<st
         let ep = rep.entrypoints[0u64]
         push_unique_followup(mut out, "bbrain trace ${shell_word(ep.name)} --direction both$rf", 5u64)
     }
-    push_unique_followup(mut out, "bbrain list routes$rf", 5u64)
+    let has_routes = for ep in rep.entrypoints {
+        if ep.layer == LAYER_API_ROUTE || ep.kind == "route" { break true }
+    } else {
+        for ss in rep.subsystems {
+            if ss.layer == LAYER_API_ROUTE { break true }
+        } else { false }
+    }
+    if has_routes {
+        push_unique_followup(mut out, "bbrain list routes$rf", 5u64)
+    } else {
+        push_unique_followup(mut out, "bbrain list cli$rf", 5u64)
+    }
     if rep.focus.is_empty() {
         for ss in rep.subsystems {
-            if ss.path != "(root)" && ss.layer != LAYER_TEST {
+            if ss.path != "(root)" && ss.layer != LAYER_TEST && ss.symbols_count > 0u64 {
                 push_unique_followup(mut out, "bbrain map --focus ${shell_word(ss.path)}$rf", 5u64)
                 break
             }
@@ -544,8 +555,13 @@ pub fn run_repo_map_with_view(
         acc.layer_counts.insert(layer.clone(), (acc.layer_counts.get_view_str(layer) ?? 0u64) + 1u64)
         acc.lang_counts.insert(lname.clone(), (acc.lang_counts.get_view_str(lname) ?? 0u64) + 1u64)
 
+        let inline_tests: u64 = 0u64
         for s in syms {
-            if s.is_test { continue }
+            if s.is_test || s.kind == .Test {
+                inline_tests += 1u64
+                continue
+            }
+            if s.kind == .Heading { continue }
             let short = short_symbol_name(s.name)
             if !is_generic_hub_name(short) {
                 let in_d = cent.in_deg.get_view_str(short) ?? 0u64
@@ -553,7 +569,10 @@ pub fn run_repo_map_with_view(
                 acc.ranked_syms.push((in_d * 4u64 + bonus, s.qualified_name.clone()))
             }
 
-            let is_entry = s.kind == .Route || s.kind == .Table || short == "main" || short == "cli"
+            // Populate `[Database / SQL]` strictly from real `.sql` migrations / schema files
+            // (never test/corpus strings like `PG_CORPUS` or invalid SQL keywords)!
+            let valid_table = s.kind == .Table && (f.lang == .Sql || to_lower_ascii(rel).contains("migration") || to_lower_ascii(rel).contains("schema")) && is_valid_sql_table_name(s.name)
+            let is_entry = s.kind == .Route || valid_table || short == "main" || short == "cli"
                 || (f.lang == .Vue && s.is_pub)
             if is_entry && entrypoints.len() < max_items * 2u64 {
                 let ep_layer = match s.kind {
@@ -571,6 +590,15 @@ pub fn run_repo_map_with_view(
                         line: s.start_line,
                     })
                 }
+            }
+        }
+        if inline_tests > 0u64 {
+            total_tests += inline_tests
+            let tdir = subsystem_key(rel, depth)
+            test_dir_files.insert(tdir.clone(), (test_dir_files.get_view_str(tdir) ?? 0u64) + 1u64)
+            test_dir_tests.insert(tdir.clone(), (test_dir_tests.get_view_str(tdir) ?? 0u64) + inline_tests)
+            if !test_dir_runner.contains(tdir) {
+                test_dir_runner.insert(tdir, infer_test_runner(rel, f.lang))
             }
         }
         subs.insert(skey, move acc)
@@ -645,7 +673,7 @@ pub fn run_repo_map_with_view(
             .Some(fs) => fs.len(),
             .None => 0u64,
         }
-        let lang = bsafe.index.language_of(s.file_path)
+        let lang = view_file_lang(loaded.view, s.file_path)
         hubs_all.push(CentralHubInfo {
             symbol: s.qualified_name.clone(),
             kind: index_symbol_kind_name(s.kind),

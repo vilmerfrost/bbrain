@@ -39,6 +39,173 @@ pub fn bidx_dir_for(repo: str, db_path: str) -> str needs { std.sys.Fs } {
     std.path.join(std.path.join(repo, ".blood-index"), "v1")
 }
 
+/// True when `rel_path` is indexable by `bsafe.index`, is a C/C++ source file, or is a
+/// non-secret extensionless file candidate (shebang verified against file content).
+pub fn bbrain_is_indexable_path(rel_path: str) -> bool {
+    if is_secret_fenced_path(rel_path) { return false }
+    if bsafe.index.is_indexable(rel_path) || is_c_source_path(rel_path) { return true }
+    let base = path_basename(rel_path)
+    if base.is_empty() || base.contains(".") { return false }
+    let low = to_lower_ascii(base)
+    low != "license" && low != "makefile" && low != "dockerfile" && low != "gemfile" && low != "rakefile"
+        && low != "copying" && low != "authors" && low != "notice" && low != "readme"
+}
+
+/// Detect language from raw first-line `#!` shebang bytes (`"py"`, `"sh"`, `"ts"`, `"js"`, or `""`).
+pub fn detect_shebang_lang_bytes(content: [u8]) -> str {
+    if content.len() < 4u64 || content[0u64] != '#' || content[1u64] != '!' { return "" }
+    let lim = std.num.min(content.len(), 256u64)
+    let end = std.bytes.find_byte(content, 0u64, lim, '\n')
+    let first_line = to_lower_ascii(std.text.from_utf8_lossy(content[0u64..end]))
+    if first_line.contains("python") || first_line.contains("uv run") { return "py" }
+    if first_line.contains("tsx") || first_line.contains("ts-node") || first_line.contains("deno") { return "ts" }
+    if first_line.contains("node") || first_line.contains("bun") { return "js" }
+    if first_line.contains("/sh") || first_line.contains(" sh") || first_line.contains("bash") || first_line.contains("zsh") {
+        return "sh"
+    }
+    ""
+}
+
+priv fn rewrite_file_facts_path(move ff: bsafe.index.FileFacts, rel_path: str, is_test: bool) -> bsafe.index.FileFacts {
+    ff.file.rel_path = rel_path.clone()
+    ff.file.is_test = is_test
+    for i in 0u64..ff.symbols.len() {
+        ff.symbols[i].file_path = rel_path.clone()
+        if is_test { ff.symbols[i].is_test = true }
+    }
+    for i in 0u64..ff.imports.len() {
+        ff.imports[i].file_path = rel_path.clone()
+    }
+    for i in 0u64..ff.calls.len() {
+        ff.calls[i].file_path = rel_path.clone()
+    }
+    ff
+}
+
+priv fn extract_c_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_ns: i64) -> Option<bsafe.index.FileFacts> {
+    let binary = std.bytes.find_byte(content, 0u64, std.num.min(content.len(), 8192u64), 0u8) < std.num.min(content.len(), 8192u64)
+    if binary || content.len() > bsafe.index.MAX_SCAN_BYTES { return .None }
+    let sum = std.crypto.sha256(content)
+    let txt = std.text.from_utf8_lossy(content)
+    let lines = txt.lines()
+    let is_test = bsafe.index.is_test_path(rel_path)
+    let is_cpp = is_cpp_file(rel_path)
+    let file = bsafe.index.FileEntry {
+        rel_path: rel_path.clone(),
+        size_bytes,
+        mtime_ns,
+        content_hash: std.enc.hex_str(sum[0u64..16u64]),
+        lang: bsafe.index.IndexLang.Other,
+        is_test,
+        line_count: lines.len(),
+    }
+    let syms: Vec<bsafe.index.SymbolEntry> = []
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let raw_line = lines[idx]
+        let trimmed = raw_line.trim()
+        if extract_c_cpp_symbol(raw_line, trimmed, is_cpp) is .Some((skind, name)) {
+            let start_ln = idx + 1u64
+            // Find matching closing brace for function/type body end_line
+            let end_ln = start_ln
+            let depth: i64 = 0i64
+            let saw_open = false
+            let j = idx
+            while j < lines.len() && j < idx + 600u64 {
+                let l = lines[j]
+                for b in std.bytes.of_str(l).view_of() {
+                    if b == '{' { depth += 1i64; saw_open = true }
+                    else if b == '}' && depth > 0i64 { depth -= 1i64 }
+                }
+                end_ln = j + 1u64
+                if saw_open && depth == 0i64 { break }
+                if !saw_open && j > idx + 8u64 { end_ln = start_ln; break }
+                j += 1u64
+            }
+            let kind: bsafe.index.SymbolKind = match skind {
+                "struct" | "union" => .Struct,
+                "enum" => .Enum,
+                "class" => .Class,
+                _ => .Fn,
+            }
+            let is_pub = !trimmed.starts_with("static ")
+            let short = short_symbol_name(name)
+            syms.push(bsafe.index.SymbolEntry {
+                name: short,
+                qualified_name: name,
+                kind,
+                file_path: rel_path.clone(),
+                start_line: start_ln,
+                end_line: end_ln,
+                signature: sanitize_code_snippet(trimmed, 180u64),
+                is_pub,
+                is_test,
+            })
+        }
+        idx += 1u64
+    }
+    .Some(bsafe.index.FileFacts { file, symbols: syms, imports: [], calls: [] })
+}
+
+/// Unified `.bidx` fact extractor for `bbrain`:
+/// - Supports extensionless shebang scripts (`#!/usr/bin/env -S python3`, `#!/bin/bash`, etc.) with full AST symbols/imports/calls
+/// - Indexes C/C++ top-level functions (including `BTEST_EXPORT`)
+/// - Never emits Markdown headings as code symbols (keeps `.md` file entries for docs/invariants only)
+/// - Filters ghost SQL `.Table` symbols in non-SQL files
+pub fn bbrain_extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_ns: i64) -> Option<bsafe.index.FileFacts> {
+    if is_secret_fenced_path(rel_path) { return .None }
+    if is_c_source_path(rel_path) {
+        return extract_c_file_facts(rel_path, content, size_bytes, mtime_ns)
+    }
+    if bsafe.index.language_of(rel_path) == .Other {
+        let base = path_basename(rel_path)
+        if !base.is_empty() && !base.contains(".") {
+            let sh = detect_shebang_lang_bytes(content)
+            if !sh.is_empty() {
+                let synth_ext = match sh {
+                    "py" => ".py",
+                    "ts" => ".ts",
+                    "js" => ".js",
+                    _ => ".sh",
+                }
+                if bsafe.index.extract_file_facts("$rel_path$synth_ext", content, size_bytes, mtime_ns) is .Some(ff) {
+                    let is_t = bsafe.index.is_test_path(rel_path)
+                    return .Some(rewrite_file_facts_path(move ff, rel_path, is_t))
+                }
+            }
+        }
+        if !bsafe.index.is_indexable(rel_path) { return .None }
+    }
+    let .Some(ff) = bsafe.index.extract_file_facts(rel_path, content, size_bytes, mtime_ns) else {
+        return .None
+    }
+    if ff.file.lang == .Markdown {
+        // Keep Markdown files for `map` docs/invariants, NEVER emit headings as code symbols!
+        ff.symbols = []
+        ff.imports = []
+        ff.calls = []
+        return .Some(move ff)
+    }
+    if ff.file.lang != .Sql && !ff.symbols.is_empty() {
+        let clean_syms: Vec<bsafe.index.SymbolEntry> = []
+        for s in move ff.symbols {
+            if s.kind == .Table && !is_valid_sql_table_name(s.name) { continue }
+            clean_syms.push(move s)
+        }
+        ff.symbols = move clean_syms
+    }
+    .Some(move ff)
+}
+
+/// Resolve file language from the merged `.bidx` view first (preserving shebang-detected languages
+/// for extensionless scripts like `config/bin/parent-register`), falling back to extension lookup.
+pub fn view_file_lang(view: bsafe.index.MergedIndexView, rel_path: str) -> bsafe.index.IndexLang {
+    if view.file(rel_path) is .Some(fe) {
+        return fe.lang
+    }
+    bsafe.index.language_of(rel_path)
+}
+
 priv fn bidx_is_internal_artifact(rel: str, repo: str, db_path: str) -> bool {
     if rel.contains(".overlay.db") || rel.contains(".blobs.db") || rel.ends_with(".bidx") { return true }
     if !db_path.is_empty() {
@@ -119,7 +286,7 @@ priv fn bidx_walk_nogit_with_limits(
             bidx_walk_nogit_with_limits(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut facts, mut truncated, mut trunc_reason)
             continue
         }
-        if !(st.kind is .File) || !bsafe.index.is_indexable(rel) { continue }
+        if !(st.kind is .File) || !bbrain_is_indexable_path(rel) { continue }
         if facts.len() >= max_files {
             truncated = true
             trunc_reason = "file cap reached ($max_files files indexed; more indexable files remain)"
@@ -127,7 +294,7 @@ priv fn bidx_walk_nogit_with_limits(
         }
         if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
             let sz = bytes.len()
-            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+            if bbrain_extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
                 facts.push(move ff)
             }
         }
@@ -340,11 +507,19 @@ priv fn worktree_expected_overlay_sets(
     let seen: Set<str> = Set.new()
 
     for rel in wt.dirty_paths {
-        if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
         if !seen.insert(rel.clone()) { continue }
         let full = std.path.join(repo, rel)
         let ok_file = match try std.sys.Fs.lstat(full) {
-            .Ok(st) => (st.kind is .File) && st.len <= bsafe.index.MAX_SCAN_BYTES,
+            .Ok(st) => {
+                if !(st.kind is .File) || st.len > bsafe.index.MAX_SCAN_BYTES {
+                    false
+                } else if !bsafe.index.is_indexable(rel) && !is_c_source_path(rel) {
+                    !detect_shebang_lang(full).is_empty()
+                } else {
+                    true
+                }
+            }
             .Err(_) => false,
         }
         if ok_file {
@@ -355,7 +530,7 @@ priv fn worktree_expected_overlay_sets(
     }
     for rel in wt.deleted_paths {
         if rel.is_empty() || !seen.insert(rel.clone()) { continue }
-        if bsafe.index.is_indexable(rel) { expected_deleted.insert(rel.clone()) }
+        if snap_paths.contains(rel) { expected_deleted.insert(rel.clone()) }
     }
     (expected_present, expected_deleted)
 }
@@ -407,7 +582,8 @@ priv fn bidx_walk_nogit_meta(root: str, rel_dir: str, depth: u64, mut out: Vec<(
             bidx_walk_nogit_meta(root, rel, depth + 1u64, mut out)
             continue
         }
-        if !(st.kind is .File) || st.len > bsafe.index.MAX_SCAN_BYTES || !bsafe.index.is_indexable(rel) { continue }
+        if !(st.kind is .File) || st.len > bsafe.index.MAX_SCAN_BYTES || !bbrain_is_indexable_path(rel) { continue }
+        if !bsafe.index.is_indexable(rel) && !is_c_source_path(rel) && detect_shebang_lang(full).is_empty() { continue }
         out.push((rel, st.len, st.modified.ns))
     }
 }
@@ -450,7 +626,7 @@ priv fn build_committed_bidx_snapshot_with_limits(
     let truncated = false
     let trunc_reason = ""
     for rel in listed.split("\x00") {
-        if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, ctx.repo, ctx.db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, ctx.repo, ctx.db_path) { continue }
         if facts.len() >= max_files {
             truncated = true
             trunc_reason = "file cap reached ($max_files files indexed; more tracked indexable files remain)"
@@ -466,7 +642,7 @@ priv fn build_committed_bidx_snapshot_with_limits(
             if git_text(["git", "-C", ctx.repo.clone(), "show", "HEAD:$rel"]) is .Some(txt) {
                 let bytes = std.bytes.of_str(txt)
                 if bytes.len() <= bsafe.index.MAX_SCAN_BYTES {
-                    if bsafe.index.extract_file_facts(rel, bytes.view_of(), bytes.len(), 0i64) is .Some(ff) {
+                    if bbrain_extract_file_facts(rel, bytes.view_of(), bytes.len(), 0i64) is .Some(ff) {
                         facts.push(move ff)
                     }
                 }
@@ -476,7 +652,7 @@ priv fn build_committed_bidx_snapshot_with_limits(
         let full = std.path.join(ctx.repo, rel)
         if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
             let sz = bytes.len()
-            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+            if bbrain_extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
                 facts.push(move ff)
             }
         }
@@ -509,7 +685,7 @@ priv fn build_bidx_overlay_with_limits(
     let trunc_reason = ""
 
     for rel in wt.dirty_paths {
-        if rel.is_empty() || !bsafe.index.is_indexable(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
         if !seen.insert(rel.clone()) { continue }
         if elapsed_ms_since(t0) >= budget_ms {
             truncated = true
@@ -519,7 +695,7 @@ priv fn build_bidx_overlay_with_limits(
         let full = std.path.join(repo, rel)
         if bidx_read_disk_file(full) is .Some((bytes, mtime_ns)) {
             let sz = bytes.len()
-            if bsafe.index.extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
+            if bbrain_extract_file_facts(rel, bytes.view_of(), sz, mtime_ns) is .Some(ff) {
                 if snap_paths.contains(rel) { modified.push(move ff) } else { added.push(move ff) }
             }
         } else if snap_paths.contains(rel) {
@@ -528,7 +704,7 @@ priv fn build_bidx_overlay_with_limits(
     }
     for rel in wt.deleted_paths {
         if rel.is_empty() || !seen.insert(rel.clone()) { continue }
-        if bsafe.index.is_indexable(rel) { deleted.push(rel.clone()) }
+        if snap_paths.contains(rel) { deleted.push(rel.clone()) }
     }
     let updated = added.len() + modified.len() + deleted.len()
     (bsafe.index.WorktreeOverlay.from_facts(wt_hash, snap.commit_sha, now_ms, move added, move modified, move deleted), updated, truncated, trunc_reason)

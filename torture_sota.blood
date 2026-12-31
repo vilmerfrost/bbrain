@@ -1,12 +1,13 @@
 namespace bbrain
 
-// Adversarial torture checks #70–#75 for the Golden-Boy SOTA upgrade:
+// Adversarial torture checks #70–#76 for the Golden-Boy SOTA upgrade:
 //   #70: P0 non-hanging extraction of complex TS/Vue/SQL (bsafe df3439f4) + concurrent lock coalescing
 //   #71: P1 incremental auto-refresh on HEAD move & dirty working-tree edits + freshness metadata
 //   #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, churn, gaps & onboarding
 //   #73: `bbrain map`/`onboard`, `--focus`, progressive `follow_ups[]` across all commands & MCP parity
 //   #74: Fixed-inventory acceptance (all 7 kinds + MCP + ask inventory + missing-auth) + all 5 QA blockers & should-fixes
 //   #75: QA Re-Check #1 regression suite (all 6 must-fix + 2 minor items: secret redaction, auth FN/FP, extractors, E2E ask flow, universal truncation, feature tests, live as_of_sha)
+//   #76: Real-World 9+/10 Upgrade (all 5 pillars: scoped call graph + capped trace + no MD symbols, ask brain + multi-clause, /api proxy + zero ghost SQL, shebang/plist/cron/Blood/C/aliased env, utf8/redact safety + --repo + multi-repo isolation)
 
 pub fn run_sota_torture_checks(
     root: str,
@@ -18,6 +19,7 @@ pub fn run_sota_torture_checks(
     check_sota_map_followups_and_mcp(root, mut cases)?
     check_sota_inventory_and_qa_blockers(root, mut cases)?
     check_sota_qa_recheck_1_regressions(root, mut cases)?
+    check_sota_real_world_9plus_pillars(root, mut cases)?
 }
 
 // ============================================================================
@@ -2551,13 +2553,529 @@ priv fn check_sota_qa_recheck_1_regressions(
     )
 }
 
-test "sota torture suite #70-#75 passes cleanly" {
+// ============================================================================
+// Torture #76: Real-World 9+/10 Upgrade (All 5 Pillars)
+// ============================================================================
+
+priv fn setup_sota_9plus_fixture_76(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    for sub in [
+        "core", "routing", "mock", "utils", "api", "api/other_pkg", "cmd", "csrc",
+        "frontend/src/views", "frontend/src", "migrations", "config/bin",
+        "ops", ".github/workflows", "scripts", "docs",
+    ] {
+        make_fixture_dir(std.path.join(repo, sub))?
+    }
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    write_fixture_file(std.path.join(repo, "core/cache.blood"), """
+namespace core
+pub const VERSION: str = "1.0.0"
+
+pub struct CacheDb {
+    pub path: str,
+}
+
+pub fn CacheDb.lookup(self, key: str) -> str {
+    key
+}
+
+pub fn pg_server_start() -> bool { true }
+pub fn target_leaf() -> u64 { 42u64 }
+pub fn mid_intermediary() -> u64 { target_leaf() }
+pub fn entry_caller() -> u64 { mid_intermediary() }
+pub fn untouched_util() -> u64 { 7u64 }
+pub fn only_test_helper() -> u64 { 9u64 }
+
+test "cache edits py and chmod match CPython" {
+    let db = CacheDb { path: "x" }
+    let _ = db.lookup("k")
+    let _ = only_test_helper()
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "core/consumer.blood"), """
+namespace core
+pub fn use_cache(db: CacheDb) -> str {
+    let m: Map<str, str> = Map.new()
+    let _ = Map.lookup(m, "k")
+    let _ = Live.start()
+    db.lookup("real")
+}
+pub fn use_untouched() -> u64 { untouched_util() }
+""")?
+
+    write_fixture_file(std.path.join(repo, "routing/quota_cache.blood"), """
+namespace broute
+pub fn read_quota_files(path: str) -> str { path }
+pub fn pick_model(task: str) -> str {
+    let _ = read_quota_files(task)
+    "neon"
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "routing/quota.blood"), """
+namespace broute
+pub fn live_quota_headroom(provider: str) -> u64 {
+    let _ = read_quota_files(provider)
+    100u64
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "routing/sync.blood"), """
+namespace tools
+pub fn run_sync_cmd() -> bool { true }
+pub fn install_tools() -> bool { run_sync_cmd() }
+""")?
+
+    write_fixture_file(std.path.join(repo, "routing/confirm.blood"), """
+namespace runner
+// Re-confirms red test modules with CPython subprocess fallback.
+pub fn confirm_red_files(files: Vec<str>) -> u64 { files.len() }
+""")?
+
+    write_fixture_file(std.path.join(repo, "mock/fake_quota.blood"), """
+namespace mock
+pub fn mock_pick_model() -> str { "fake" }
+""")?
+
+    write_fixture_file(std.path.join(repo, "utils/str_helpers.blood"), """
+namespace utils
+pub fn ascii_lower_str(s: str) -> str { s }
+""")?
+
+    write_fixture_file(std.path.join(repo, "cmd/cli.blood"), """
+namespace toolcli
+pub fn run_status_handler() -> u64 {
+    let _ = std.sys.Env.var_non_empty("BLOOD_HOME")
+    0u64
+}
+pub fn run_doctor_handler() -> u64 { 0u64 }
+pub fn dispatch_cli(cmd: str) -> u64 {
+    match cmd {
+        "status" => run_status_handler(),
+        "doctor" => run_doctor_handler(),
+        _ => 1u64,
+    }
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "csrc/shim.c"), """
+#include <stdlib.h>
+#define BTEST_EXPORT __attribute__((visibility("default")))
+
+BTEST_EXPORT int shim_hook_init(void) {
+    const char *v = getenv("SHIM_MODE");
+    return v != 0 ? 1 : 0;
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "api/job_routes.py"), """
+def start_job(job_id: str) -> dict:
+    return {"started": job_id}
+
+def run_loop_safe(items: list[str], seen: set[str]) -> list[str]:
+    out = []
+    for item in items:
+        s = item.strip()
+        if seen.has(s):
+            out.append(s)
+    return out
+""")?
+
+    write_fixture_file(std.path.join(repo, "api/other_pkg/helper.py"), """
+def start_job():
+    return False
+
+def lookup(k: str):
+    return k
+""")?
+
+    write_fixture_file(std.path.join(repo, "api/admin_routes.py"), """
+_APPROVE_PATH = "ui/admin/limit-requests/{id}/approve"
+
+@ui_route(_APPROVE_PATH, methods=["POST"])
+def approve_limit_request(id: str):
+    sql = "UPDATE limit_requests SET status = 'approved' WHERE id = %s AND status = 'pending'"
+    return {"ok": bool(sql and id)}
+
+@sh.service(route="v1/jobs/trigger", methods=["POST"])
+def trigger_job_service(req):
+    return {"ok": True}
+
+def sql_ghost_traps(arr):
+    # a SELECT without FROM has one row
+    q1 = "SELECT EXTRACT(EPOCH FROM created_at) FROM unnest(arr)"
+    msg = "select a market from listMarkets()"
+    q2 = "WITH active_jobs AS (SELECT id FROM real_jobs) SELECT id FROM active_jobs"
+    q3 = "UPDATE real_jobs SET status = 'ok' WHERE id = 1"
+    return (q1, msg, q2, q3)
+""")?
+
+    write_fixture_file(std.path.join(repo, "api/config.py"), """
+import os
+
+def _int(env, key: str, default: int = 0) -> int:
+    return int(env.get(key, default))
+
+def load_auth_config():
+    env = os.environ
+    timeout = _int(env, "AUTH_TIMEOUT_SECS", 30)
+    secret = env["AUTH_SECRET"]
+    az = env.get("AzureWebJobsStorage__accountName", "")
+    env["WRITE_ONLY_FLAG"] = "1"
+    return (timeout, secret, az)
+""")?
+
+    write_fixture_file(std.path.join(repo, "api/unicode_traps.py"), """
+# — unicode em-dash define safety check
+def parse_escaped_quote():
+    token = \\"abc"
+    return token
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/src/views/AdminLimitsView.vue"), """
+<template><button @click="approve">Approve</button></template>
+<script setup lang="ts">
+export async function approveLimit(id: string) {
+  return apiFetch(`/api/ui/admin/limit-requests/$${id}/approve`, { method: 'POST' })
+}
+</script>
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/vite.config.ts"), """
+export const isCi = Boolean(process.env.CI)
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/src/env.ts"), """
+export const API_BASE = import.meta.env.VITE_API_BASE
+""")?
+
+    write_fixture_file(std.path.join(repo, "migrations/001_limits.sql"), """
+CREATE TABLE limit_requests (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL
+);
+CREATE TABLE real_jobs (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL
+);
+""")?
+
+    write_fixture_file(std.path.join(repo, "config/bin/parent-register"), """
+#!/usr/bin/env -S python3 -I
+def verified_child(cid: str) -> bool:
+    return bool(cid)
+
+def main():
+    return verified_child("child-1")
+""")?
+
+    write_fixture_file(std.path.join(repo, "ops/com.example.sync.plist"), """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.sync</string>
+  <key>StartInterval</key><integer>300</integer>
+  <key>ProgramArguments</key><array><string>/usr/bin/true</string></array>
+</dict></plist>
+""")?
+
+    write_fixture_file(std.path.join(repo, ".github/workflows/nightly.yml"), """
+name: Nightly Verify
+on:
+  schedule:
+    - cron: '0 3 * * *'
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+""")?
+
+    write_fixture_file(std.path.join(repo, "scripts/check.sh"), """
+#!/usr/bin/env bash
+# target_leaf should never be reported as a subprocess caller from a shell comment
+echo "ok"
+""")?
+
+    write_fixture_file(std.path.join(repo, "docs/architecture.md"), """
+# Version 1.6.1
+
+## AGENTS.md — Overview
+
+broute reads live quota headroom and falls back to cached quota.
+install/sync tools and confirm red tests with CPython.
+""")?
+
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat: add 9+/10 real-world 5-pillar fixture"])?
+
+    // Commit 2: bump ONLY VERSION constant in core/cache.blood + touch docs/architecture.md
+    write_fixture_file(std.path.join(repo, "core/cache.blood"), """
+namespace core
+pub const VERSION: str = "1.0.1"
+
+pub struct CacheDb {
+    pub path: str,
+}
+
+pub fn CacheDb.lookup(self, key: str) -> str {
+    key
+}
+
+pub fn pg_server_start() -> bool { true }
+pub fn target_leaf() -> u64 { 42u64 }
+pub fn mid_intermediary() -> u64 { target_leaf() }
+pub fn entry_caller() -> u64 { mid_intermediary() }
+pub fn untouched_util() -> u64 { 7u64 }
+pub fn only_test_helper() -> u64 { 9u64 }
+
+test "cache edits py and chmod match CPython" {
+    let db = CacheDb { path: "x" }
+    let _ = db.lookup("k")
+    let _ = only_test_helper()
+}
+""")?
+    write_fixture_file(std.path.join(repo, "docs/architecture.md"), """
+# Version 1.6.2
+
+## AGENTS.md — Overview
+
+broute reads live quota headroom and falls back to cached quota.
+install/sync tools and confirm red tests with CPython.
+""")?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "chore: bump VERSION constant and docs heading"])?
+}
+
+priv fn verify_sota_9plus_pillars_1_2(
+    repo: str,
+    db: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // Pillar 1a: Receiver-aware, builtin-filtered, same-language callers (`CacheDb.lookup` ignores `Map.lookup` and Python `lookup`)
+    let cal_lk_raw = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "CacheDb.lookup", "--json"], home)?
+    let cal_lk = match try std.json.decode<CallersReport>(cal_lk_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode callers CacheDb.lookup") }
+    let lk_no_py = for c in cal_lk.callers { if c.file_path.ends_with(".py") { break false } } else { true }
+    let lk_no_map = for c in cal_lk.callers { if c.snippet.contains("Map.lookup") { break false } } else { true }
+    let lk_has_real = for c in cal_lk.callers { if c.file_path == "core/consumer.blood" { break true } } else { false }
+    let p1_scoped = lk_no_py && lk_no_map && lk_has_real
+
+    // Pillar 1b: Shell `#` comment NOT `[subprocess]`, depth-2 `via` prints depth-1 intermediary (`mid_intermediary`)
+    let cal_leaf_raw = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "--depth", "2", "target_leaf", "--json"], home)?
+    let cal_leaf = match try std.json.decode<CallersReport>(cal_leaf_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode callers target_leaf") }
+    let no_sh_comment = for c in cal_leaf.callers { if c.file_path == "scripts/check.sh" { break false } } else { true }
+    let via_mid = for c in cal_leaf.callers { if c.depth == 2u64 && c.via.contains("mid_intermediary") { break true } } else { false }
+    let p1_depth2 = no_sh_comment && via_mid
+
+    // Pillar 1c: Strict FQN trace seeding + capped `--max-hops 1` + cursor + no Markdown symbols in `impact` + VERSION bump doesn't blast `use_untouched`
+    let tr_fqn_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "api.job_routes.start_job", "--json"], home)?
+    let tr_fqn = match try std.json.decode<CrossTraceReport>(tr_fqn_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace fqn") }
+    let fqn_ok = tr_fqn.seeds.len() == 1u64 && tr_fqn.seeds[0u64].file_path == "api/job_routes.py"
+
+    let tr_cap_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "target_leaf", "--max-hops", "1", "--json"], home)?
+    let tr_cap = match try std.json.decode<CrossTraceReport>(tr_cap_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace cap") }
+    let tr_cap_txt = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "target_leaf", "--max-hops", "1"], home)?
+    let cursor_ok = if tr_cap.next_cursor is .Some(cur) {
+        let p2 = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "target_leaf", "--max-hops", "1", "--cursor", cur, "--json"], home)?
+        p2.contains("\"hops\"")
+    } else { false }
+    let cap_ok = tr_cap.returned_hops == 1u64 && tr_cap.truncated && cursor_ok && tr_cap_txt.len() <= 24_576u64
+
+    let imp_raw = dispatch_with_home(["impact", "--repo", repo.clone(), "--db", db.clone(), "--base", "HEAD~1", "--json"], home)?
+    let imp_ok = !imp_raw.contains("Version 1.6.2") && !imp_raw.contains("AGENTS.md") && !imp_raw.contains("use_untouched")
+
+    // Pillar 1d: Blood inline `test "..."` classified as `test_only` in `can-delete` & `list tests --target` (never prod functions, never truncated name!)
+    let cd_raw = dispatch_with_home(["can-delete", "--repo", repo.clone(), "--db", db.clone(), "only_test_helper", "--json"], home)?
+    let cd = match try std.json.decode<CanDeleteReport>(cd_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode can-delete") }
+    let lt_raw = dispatch_with_home(["list", "tests", "--target", "only_test_helper", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let lt = match try std.json.decode<InventoryReport>(lt_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode list tests") }
+    let lt_ok = cd.verdict == DELETE_TEST_ONLY
+        && lt.total == 1u64
+        && lt.test_items.len() == 1u64
+        && lt_raw.contains("chmod match CPython")
+        && !lt_raw.contains("use_cache")
+
+    // Pillar 2a: Whole-word intent (`"broute"` NEVER triggers HTTP routes!)
+    let a_br_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "how does broute read live quota headroom and fall back to cached quota?", "--json"], home)?
+    let a_br = match try std.json.decode<AskReport>(a_br_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ask broute") }
+    let p2_broute = a_br.intent != "inventory" && !a_br.verified_code.is_empty()
+        && (a_br.verified_code[0u64].file_path.contains("quota"))
+
+    // Pillar 2b: English slash-pair (`install/sync`) & mixed-case tech term (`CPython`) NEVER abort to NOT_FOUND!
+    let a_sync_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "how does install/sync work with CPython?", "--json"], home)?
+    let a_sync = match try std.json.decode<AskReport>(a_sync_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ask sync") }
+    let p2_slash_cp = a_sync.evidence_tier != "NOT_FOUND"
+        && !a_sync.verified_code.is_empty()
+        && (a_sync.verified_code[0u64].file_path.contains("sync") || a_sync.verified_code[0u64].file_path.contains("confirm"))
+
+    // Pillar 2c: Relevance ranking (core `pick_model` beats `mock/` and `utils/str_helpers.blood`)
+    let a_rank_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "how does pick_model work?", "--json"], home)?
+    let a_rank = match try std.json.decode<AskReport>(a_rank_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ask rank") }
+    let p2_rank = !a_rank.verified_code.is_empty() && a_rank.verified_code[0u64].file_path == "routing/quota_cache.blood"
+
+    // Pillar 2d: Multi-clause compound ask (missing-auth routes AND auth env vars!) + zero fake N+1 on Set.has()/str.strip()
+    let a_comp_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "show me all API routes missing auth and which env vars configure authentication", "--json"], home)?
+    let a_comp = match try std.json.decode<AskReport>(a_comp_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ask compound") }
+    let comp_r = match a_comp.inventory { .Some(inv) => inv.total >= 2u64, .None => false }
+    let comp_e = match a_comp.secondary_inventory { .Some(inv) => inv.total >= 1u64, .None => false }
+    let tr_loop_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "run_loop_safe", "--json"], home)?
+    let tr_loop = match try std.json.decode<CrossTraceReport>(tr_loop_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace loop") }
+    let p2_comp_n1 = comp_r && comp_e && tr_loop.loop_hazards.is_empty()
+
+    let ok = p1_scoped && p1_depth2 && fqn_ok && cap_ok && imp_ok && lt_ok
+        && p2_broute && p2_slash_cp && p2_rank && p2_comp_n1
+    (ok, "sc=$p1_scoped d2=$p1_depth2 fqn=$fqn_ok cap=$cap_ok imp=$imp_ok lt=$lt_ok br=$p2_broute sl=$p2_slash_cp rk=$p2_rank cn=$p2_comp_n1")
+}
+
+priv fn verify_sota_9plus_pillars_3_4(
+    repo: str,
+    db: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // Pillar 3a: Vue `/api` proxy -> `@ui_route(_APPROVE_PATH)` constant -> SQL `limit_requests` + Azure Functions route
+    let rt_raw = dispatch_with_home(["list", "routes", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let rt = match try std.json.decode<InventoryReport>(rt_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode routes 76") }
+    let has_const_rt = for r in rt.routes { if r.full_path == "/ui/admin/limit-requests/{id}/approve" && r.handler == "approve_limit_request" { break true } } else { false }
+    let has_az_rt = for r in rt.routes { if r.full_path == "/v1/jobs/trigger" { break true } } else { false }
+    let tr_st_raw = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "approve_limit_request", "--json"], home)?
+    let tr_st = match try std.json.decode<CrossTraceReport>(tr_st_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode trace stitch 76") }
+    let stitch_ok = has_const_rt && has_az_rt
+        && tr_st.layers_touched.contains("ui")
+        && tr_st.layers_touched.contains("api_route")
+        && tr_st.layers_touched.contains("sql")
+
+    // Pillar 3b: Zero ghost SQL tables (`SET`, `unnest`, `listMarkets`, `active_jobs`, `has`)
+    let tb_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let tb = match try std.json.decode<InventoryReport>(tb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode tables 76") }
+    let tb_names: Vec<str> = []
+    for t in tb.tables { tb_names.push(to_lower_ascii(t.table)) }
+    let tables_ok = tb_names.contains("limit_requests")
+        && tb_names.contains("real_jobs")
+        && !tb_names.contains("set")
+        && !tb_names.contains("unnest")
+        && !tb_names.contains("listmarkets")
+        && !tb_names.contains("active_jobs")
+        && !tb_names.contains("has")
+
+    // Pillar 4a: Extensionless shebang script `config/bin/parent-register` indexed in callers & CLI
+    let sh_cal_raw = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "verified_child", "--json"], home)?
+    let sh_cal = match try std.json.decode<CallersReport>(sh_cal_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode shebang callers 76") }
+    let shebang_ok = for c in sh_cal.callers { if c.file_path == "config/bin/parent-register" { break true } } else { false }
+
+    // Pillar 4b: Launchd `.plist` + GitHub Actions `cron:` in `list jobs`
+    let jb_raw = dispatch_with_home(["list", "jobs", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let jb = match try std.json.decode<InventoryReport>(jb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode jobs 76") }
+    let has_plist = for j in jb.jobs { if j.name.contains("com.example.sync") { break true } } else { false }
+    let has_gh_cron = for j in jb.jobs { if j.trigger.contains("0 3 * * *") || j.name.contains("0 3 * * *") || j.file_path.contains("nightly.yml") { break true } } else { false }
+    let jobs_ok = has_plist && has_gh_cron
+
+    // Pillar 4c: Blood CLI real handler (`run_status_handler`, NOT fabricated `cmd_status`) + extensionless CLI script
+    let cli_raw = dispatch_with_home(["list", "cli", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let cli_r = match try std.json.decode<InventoryReport>(cli_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode cli 76") }
+    let has_blood_cmd = for c in cli_r.cli_commands { if c.command == "status" && c.handler == "run_status_handler" { break true } } else { false }
+    let has_bin_cmd = for c in cli_r.cli_commands { if c.command == "parent-register" { break true } } else { false }
+    let cli_ok = has_blood_cmd && has_bin_cmd && !cli_raw.contains("cmd_status")
+
+    // Pillar 4d: Env completeness (Blood `var_non_empty`, C `getenv`, aliased Python `env`/`_int`, mixed-case Azure, Vite, non-required write & CI)
+    let env_raw = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let env_r = match try std.json.decode<InventoryReport>(env_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode env 76") }
+    let e_blood = find_env_item_75(env_r.env_vars, "BLOOD_HOME").is_some()
+    let e_c = find_env_item_75(env_r.env_vars, "SHIM_MODE").is_some()
+    let e_py_int = find_env_item_75(env_r.env_vars, "AUTH_TIMEOUT_SECS").is_some()
+    let e_py_req = match find_env_item_75(env_r.env_vars, "AUTH_SECRET") { .Some(e) => e.required, .None => false }
+    let e_py_write = match find_env_item_75(env_r.env_vars, "WRITE_ONLY_FLAG") { .Some(e) => !e.required, .None => true }
+    let e_azure = find_env_item_75(env_r.env_vars, "AzureWebJobsStorage__accountName").is_some()
+    let e_vite = find_env_item_75(env_r.env_vars, "VITE_API_BASE").is_some()
+    let e_ci = match find_env_item_75(env_r.env_vars, "CI") { .Some(e) => !e.required, .None => true }
+    let env_ok = e_blood && e_c && e_py_int && e_py_req && e_py_write && e_azure && e_vite && e_ci
+
+    // Pillar 4e: C `BTEST_EXPORT` symbol indexed + `map` header counts inline Blood tests (`total_tests >= 1`)
+    let cq_raw = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "shim_hook_init", "--json"], home)?
+    let mp_raw = dispatch_with_home(["map", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let mp = match try std.json.decode<RepoMapReport>(mp_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode map 76") }
+    let c_map_ok = cq_raw.contains("shim_hook_init") && mp.total_tests >= 1u64
+
+    let ok = stitch_ok && tables_ok && shebang_ok && jobs_ok && cli_ok && env_ok && c_map_ok
+    (ok, "st=$stitch_ok tb=$tables_ok sh=$shebang_ok jb=$jobs_ok cli=$cli_ok env=$env_ok cm=$c_map_ok")
+}
+
+priv fn verify_sota_9plus_pillar_5(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let root = fp.root.clone()
+    let repo = fp.repo.clone()
+    let db = fp.db.clone()
+    let home = fp.home.clone()
+    // Pillar 5a: `--repo <canon_root>` present in generated `bcode read` follow-up commands!
+    let canon = std.sys.Fs.resolve(repo) ?? repo.clone()
+    let a_raw = dispatch_with_home(["ask", "--repo", repo, "--db", db, "how does pick_model work?", "--json"], home)?
+    let a_rep = match try std.json.decode<AskReport>(a_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ask p5") }
+    let bcode_has_repo = for fu in a_rep.follow_ups {
+        if fu.starts_with("bcode read ") && fu.contains("--repo $canon") { break true }
+    } else { false }
+
+    // Pillar 5b: 0-route CLI repo never suggests `list routes` or `map --focus docs` on 0-symbol docs folder!
+    let cli_repo = std.path.join(root, "sota76_cli_only")
+    let cli_db = std.path.join(root, "sota76_cli_only.db")
+    make_fixture_dir(std.path.join(cli_repo, "src"))?
+    make_fixture_dir(std.path.join(cli_repo, "docs"))?
+    run_git_cmd(cli_repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(cli_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(cli_repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(cli_repo, "src/main.blood"), "namespace demo\npub fn run_demo() -> u64 { 1u64 }\n")?
+    write_fixture_file(std.path.join(cli_repo, "docs/guide.md"), "# Guide\nPlain docs only.\n")?
+    run_git_cmd(cli_repo, ["add", "."])?
+    run_git_cmd(cli_repo, ["commit", "-q", "-m", "init cli repo"])?
+
+    let cm_raw = dispatch_with_home(["map", "--repo", cli_repo.clone(), "--db", cli_db.clone(), "--json"], home)?
+    let cm = match try std.json.decode<RepoMapReport>(cm_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode cli map 76") }
+    let no_bad_fu = for fu in cm.follow_ups {
+        if fu.contains("list routes") || fu.contains("--focus docs") { break false }
+    } else { true }
+
+    // Pillar 5c: Multi-repo DB `--repo-filter` resolves `.bidx` from filtered repo's stored root path in DB!
+    let repo_b = std.path.join(root, "sota76_repo_b")
+    let multi_db = std.path.join(root, "sota76_multi.db")
+    init_tiny_git_repo_75(repo_b, "beta_mod.py", "def beta_unique_fn():\n    return 99\n\ndef call_beta():\n    return beta_unique_fn()\n")?
+    let _ = dispatch_with_home(["index", "--db", multi_db.clone(), "--repo", cli_repo.clone(), "--repo", repo_b.clone()], home)?
+    let mr_cal = dispatch_with_home(["callers", "--db", multi_db.clone(), "--repo-filter", "sota76_repo_b", "beta_unique_fn", "--json"], home)?
+    let mr_map = dispatch_with_home(["map", "--db", multi_db.clone(), "--repo-filter", "sota76_repo_b", "--json"], home)?
+    let multi_ok = mr_cal.contains("call_beta") && mr_map.contains("sota76_repo_b")
+
+    let ok = bcode_has_repo && no_bad_fu && multi_ok
+    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu multi=$multi_ok")
+}
+
+priv fn check_sota_real_world_9plus_pillars(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota76_9plus")
+    let db = std.path.join(root, "sota76_9plus.db")
+    let home = std.path.join(root, "sota76_home")
+    make_fixture_dir(home)?
+    setup_sota_9plus_fixture_76(repo)?
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone()], home)?
+
+    let fp = FixturePaths74 { root: root.clone(), repo: repo.clone(), db: db.clone(), home: home.clone() }
+    let (ok_12, det_12) = verify_sota_9plus_pillars_1_2(repo, db, home)?
+    let (ok_34, det_34) = verify_sota_9plus_pillars_3_4(repo, db, home)?
+    let (ok_5, det_5) = verify_sota_9plus_pillar_5(fp)?
+    check_case(
+        mut cases,
+        "sota_real_world_9plus_all_5_pillars",
+        ok_12 && ok_34 && ok_5,
+        "p12=($det_12) p34=($det_34) p5=($det_5)",
+    )
+}
+
+test "sota torture suite #70-#76 passes cleanly" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-")?
         defer { let _ = try tmp.close() }
         let cases: Vec<TortureCaseResult> = []
         run_sota_torture_checks(tmp.path(), mut cases)?
-        assert cases.len() == 6u64
+        assert cases.len() == 7u64
         let all_ok = true
         for c in cases {
             if !c.passed {

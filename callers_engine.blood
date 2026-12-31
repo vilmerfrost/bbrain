@@ -56,6 +56,7 @@ pub struct CallersOptions {
     pub limit: u64 = 50u64,
     pub cursor: str = "",
     pub no_refresh: bool = false,
+    pub fast_mode: bool = false,
 }
 
 @derive(std.Json, std.Show)
@@ -203,20 +204,313 @@ pub fn matches_path_filter(rel_path: str, filter: str) -> bool {
     rel_path == clean || rel_path.starts_with("$clean/") || rel_path.starts_with(f)
 }
 
-priv fn enclosing_bidx_symbol(view: bsafe.index.MergedIndexView, rel_path: str, line: u64) -> str {
-    let syms = view.file_symbols(rel_path)
+priv fn enclosing_symbol_in_entries(syms: Vec<bsafe.index.SymbolEntry>, line: u64) -> (str, bool) {
     let best = ""
+    let best_test = false
     let best_span: u64 = std.u64.MAX
     for s in syms {
+        if s.kind == .Heading { continue }
         if s.start_line <= line && line <= s.end_line {
             let span = s.end_line - s.start_line
             if span <= best_span {
                 best_span = span
                 best = s.qualified_name.clone()
+                best_test = s.is_test || s.kind == .Test
             }
         }
     }
-    if best.is_empty() { "(top-level)" } else { best }
+    if best.is_empty() { ("(top-level)", false) } else { (best, best_test) }
+}
+
+priv fn enclosing_bidx_symbol_info(view: bsafe.index.MergedIndexView, rel_path: str, line: u64) -> (str, bool) {
+    let syms = view.file_symbols(rel_path)
+    let best = ""
+    let best_test = false
+    let best_span: u64 = std.u64.MAX
+    for s in syms {
+        if s.kind == .Heading { continue }
+        if s.start_line <= line && line <= s.end_line {
+            let span = s.end_line - s.start_line
+            if span <= best_span {
+                best_span = span
+                best = s.qualified_name.clone()
+                best_test = s.is_test || s.kind == .Test
+            }
+        }
+    }
+    if best.is_empty() { ("(top-level)", false) } else { (best, best_test) }
+}
+
+priv fn enclosing_bidx_symbol(view: bsafe.index.MergedIndexView, rel_path: str, line: u64) -> str {
+    enclosing_bidx_symbol_info(view, rel_path, line).0
+}
+
+pub fn symbol_matches_qualified(s: bsafe.index.SymbolEntry, target_sym: str) -> bool {
+    if s.kind == .Heading { return false }
+    if s.qualified_name == target_sym || s.qualified_name.ends_with(".$target_sym") {
+        return true
+    }
+    let clean_path = strip_extension(s.file_path)
+    if clean_path.ends_with("/__init__") && clean_path.len() > 9u64 {
+        clean_path = clean_path[0u64..(clean_path.len() - 9u64)].clone()
+    } else if clean_path.ends_with("/index") && clean_path.len() > 6u64 {
+        clean_path = clean_path[0u64..(clean_path.len() - 6u64)].clone()
+    }
+    let mod_dot = clean_path.replace("/", ".")
+    let full_q = if mod_dot.is_empty() { s.qualified_name.clone() } else { "$mod_dot.${s.qualified_name}" }
+    let full_n = if mod_dot.is_empty() { s.name.clone() } else { "$mod_dot.${s.name}" }
+    if full_q == target_sym || full_q.ends_with(".$target_sym") || full_n == target_sym || full_n.ends_with(".$target_sym") {
+        return true
+    }
+    false
+}
+
+priv struct TargetScope {
+    raw_target: str,
+    short: str,
+    is_qualified: bool,
+    owner_type: str,
+    module_hint: str,
+    def_files: Set<str>,
+    def_families: Set<str>,
+    is_private: bool,
+    is_generic: bool,
+    defs: Vec<SymbolDefInfo>,
+}
+
+priv fn resolve_target_scope(view: bsafe.index.MergedIndexView, raw_sym: str) -> TargetScope {
+    let short = short_symbol_name(raw_sym)
+    let is_qualified = raw_sym.contains(".") && !raw_sym.contains(" ") && !raw_sym.contains("/")
+    let owner_type = ""
+    let module_hint = ""
+    if is_qualified {
+        let parts = raw_sym.split(".")
+        if parts.len() >= 2u64 {
+            let prev = parts[parts.len() - 2u64].clone()
+            if !prev.is_empty() {
+                let b0 = prev.byte(0u64)
+                if b0 >= 'A' && b0 <= 'Z' {
+                    owner_type = prev
+                    if parts.len() >= 3u64 { module_hint = parts[parts.len() - 3u64].clone() }
+                } else {
+                    module_hint = prev
+                }
+            }
+        }
+    }
+    let def_files: Set<str> = Set.new()
+    let def_families: Set<str> = Set.new()
+    let defs: Vec<SymbolDefInfo> = []
+    let candidates = view.find_symbols(short)
+    for s in candidates {
+        if s.kind == .Heading { continue }
+        let matched = if is_qualified {
+            symbol_matches_qualified(s, raw_sym)
+        } else {
+            s.name == short || s.qualified_name == raw_sym
+        }
+        if !matched { continue }
+        let flang = view_file_lang(view, s.file_path)
+        if flang == .Markdown { continue }
+        def_files.insert(s.file_path.clone())
+        def_families.insert(lang_family_of(flang, s.file_path))
+        if owner_type.is_empty() && s.qualified_name.contains(".") {
+            let qparts = s.qualified_name.split(".")
+            if qparts.len() >= 2u64 {
+                let qp = qparts[qparts.len() - 2u64]
+                if !qp.is_empty() && qp.byte(0u64) >= 'A' && qp.byte(0u64) <= 'Z' {
+                    owner_type = qp.clone()
+                }
+            }
+        }
+        if module_hint.is_empty() {
+            module_hint = strip_extension(path_basename(s.file_path))
+        }
+        defs.push(SymbolDefInfo {
+            name: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: index_symbol_kind_name(s.kind),
+            file_path: s.file_path.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            lang: index_lang_name(flang),
+            is_pub: s.is_pub,
+            is_test: s.is_test || s.kind == .Test,
+        })
+    }
+    TargetScope {
+        raw_target: raw_sym.clone(),
+        short: short.clone(),
+        is_qualified,
+        owner_type,
+        module_hint,
+        def_files,
+        def_families,
+        is_private: short.starts_with("_"),
+        is_generic: is_builtin_or_generic_method(short),
+        defs,
+    }
+}
+
+pub fn receiver_before_ident(line: str, pos: u64) -> str {
+    let end = pos
+    if end > 0u64 && line.byte(end - 1u64) == '.' {
+        end -= 1u64
+    } else if end >= 2u64 && line.byte(end - 1u64) == ':' && line.byte(end - 2u64) == ':' {
+        end -= 2u64
+    } else {
+        return ""
+    }
+    let start = end
+    while start > 0u64 && is_ident_byte(line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start < end { line[start..end].clone() } else { "" }
+}
+
+pub fn is_stdlib_receiver_name(recv: str) -> bool {
+    if recv.is_empty() { return false }
+    match recv {
+        "Map" | "Set" | "Vec" | "List" | "Dict" | "Option" | "Result" | "Bytes" | "Str"
+        | "String" | "Stdio" | "Fs" | "Env" | "Clock" | "Path" | "PurePath" | "PosixPath"
+        | "Live" | "Expr" | "Thread" | "Process" | "Subprocess" | "os" | "sys" | "re"
+        | "json" | "shutil" | "math" | "time" | "datetime" | "hashlib" | "logging"
+        | "socket" | "asyncio" | "subprocess" | "pathlib" | "collections" | "itertools"
+        | "functools" | "typing" | "std" | "console" | "Math" | "Object" | "Array"
+        | "Promise" | "JSON" | "Number" | "Date" | "RegExp" | "Error" | "window"
+        | "document" | "localStorage" | "sessionStorage" | "history" | "navigator"
+        | "HashMap" | "HashSet" | "BTreeMap" | "Rc" | "Arc" | "Mutex" | "Box"
+        | "str" | "bytes" | "list" | "dict" | "set" | "tuple" | "int" | "float"
+        | "Match" | "Pattern" | "Queue" | "Event" | "Lock" | "RLock" | "Semaphore" => true,
+        _ => false,
+    }
+}
+
+priv fn file_mentions_scope_hint(lines: [str], scope: TargetScope, rel_path: str) -> bool {
+    if scope.def_files.contains(rel_path) { return true }
+    let want_owner = scope.owner_type.clone()
+    let want_mod = scope.module_hint.clone()
+    // When target is a method on a specific type (`CacheDb.lookup`), require the caller file
+    // to mention `CacheDb` itself — NEVER accept unrelated files just because they mention `"graph"`!
+    if !want_owner.is_empty() {
+        for l in lines {
+            if l.contains(want_owner) && find_ident_pos(l, want_owner, 0u64).is_some() {
+                return true
+            }
+        }
+        return false
+    }
+    for l in lines {
+        if !want_mod.is_empty() && want_mod.len() >= 3u64 && l.contains(want_mod) && find_ident_pos(l, want_mod, 0u64).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn enclosing_span_mentions_owner(
+    view: bsafe.index.MergedIndexView,
+    rel_path: str,
+    line_1: u64,
+    lines: [str],
+    owner_type: str,
+    caller_name: str,
+) -> bool {
+    if caller_name.contains("$owner_type.") || caller_name == owner_type { return true }
+    let start_1: u64 = 1u64
+    let end_1: u64 = lines.len()
+    let best_span: u64 = std.u64.MAX
+    for s in view.file_symbols(rel_path) {
+        if s.kind == .Heading { continue }
+        if s.start_line <= line_1 && line_1 <= s.end_line {
+            let sp = s.end_line - s.start_line
+            if sp <= best_span {
+                best_span = sp
+                start_1 = s.start_line
+                end_1 = s.end_line
+            }
+        }
+    }
+    let lo = if start_1 >= 1u64 { start_1 - 1u64 } else { 0u64 }
+    let hi = std.num.min(end_1, lines.len())
+    for idx in lo..hi {
+        let l = lines[idx]
+        if l.contains(owner_type) && find_ident_pos(l, owner_type, 0u64).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn callsite_matches_target_scope(
+    view: bsafe.index.MergedIndexView,
+    scope: TargetScope,
+    rel_path: str,
+    file_lang: bsafe.index.IndexLang,
+    line_1: u64,
+    caller_name: str,
+    line: str,
+    lines: [str],
+    ev: str,
+) -> bool {
+    if !scope.def_families.is_empty() {
+        let cfam = lang_family_of(file_lang, rel_path)
+        if !scope.def_families.contains(cfam) {
+            if !(cfam == "shell" && ev == EDGE_SUBPROCESS) {
+                return false
+            }
+        }
+    }
+    let same_file = scope.def_files.contains(rel_path)
+    let found_pos = find_ident_pos(line, scope.short, 0u64)
+    let recv = match found_pos {
+        .Some(p) => receiver_before_ident(line, p),
+        .None => "",
+    }
+    if !recv.is_empty() {
+        if is_stdlib_receiver_name(recv) && recv != scope.owner_type && recv != scope.module_hint {
+            return false
+        }
+        let r0 = recv.byte(0u64)
+        if r0 >= 'A' && r0 <= 'Z' {
+            if !scope.owner_type.is_empty() && recv != scope.owner_type {
+                return false
+            }
+            if scope.owner_type.is_empty() && recv != scope.module_hint {
+                return false
+            }
+        }
+        if !scope.owner_type.is_empty() && recv != scope.owner_type {
+            if scope.is_generic {
+                if !enclosing_span_mentions_owner(view, rel_path, line_1, lines, scope.owner_type, caller_name) {
+                    return false
+                }
+                let recv_low = to_lower_ascii(recv)
+                if recv_low.ends_with("_map") || recv_low == "map" || recv_low == "kv" || recv_low == "timings"
+                    || recv_low == "identifiers" || recv_low == "used_syms" || recv_low == "by_mod" {
+                    return false
+                }
+            } else if !same_file && !file_mentions_scope_hint(lines, scope, rel_path) {
+                return false
+            }
+        }
+        if !same_file && scope.is_generic && recv != scope.owner_type && recv != scope.module_hint {
+            if !file_mentions_scope_hint(lines, scope, rel_path) {
+                return false
+            }
+        }
+    } else if !same_file && !scope.def_files.is_empty() {
+        if scope.is_qualified && !scope.owner_type.is_empty() && !file_mentions_scope_hint(lines, scope, rel_path) {
+            return false
+        }
+        if scope.is_private && !file_mentions_scope_hint(lines, scope, rel_path) {
+            return false
+        }
+        if scope.is_generic && !file_mentions_scope_hint(lines, scope, rel_path) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn is_import_only_line(trimmed: str) -> bool {
@@ -365,6 +659,10 @@ priv fn is_def_line_for(trimmed: str, sym: str) -> bool {
     ]
     for pref in prefixes {
         if trimmed.starts_with(pref) { return true }
+    }
+    if (trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn "))
+        && (trimmed.contains(".$sym(") || trimmed.contains(".$sym<")) {
+        return true
     }
     false
 }
@@ -1032,6 +1330,13 @@ priv fn classify_line_evidence(
     if trimmed.is_empty() || is_import_only_line(trimmed) || is_def_line_for(trimmed, target_sym) {
         return .None
     }
+    // Never classify comment-only lines (especially `#` shell comments as `[subprocess]`!)
+    if (lang == .Shell || lang == .Python) && trimmed.starts_with("#") {
+        return .None
+    }
+    if lang != .Shell && lang != .Python && (trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*")) {
+        return .None
+    }
     let low = to_lower_ascii(trimmed)
 
     // 1. Fixture injection in test signatures / markers
@@ -1043,9 +1348,16 @@ priv fn classify_line_evidence(
     // 3. Exception raise/catch/fail
     if line_mentions_exception(trimmed, target_sym) { return .Some(EDGE_EXCEPTION) }
 
-    // 4. Subprocess / CLI invocation
+    // 4. Subprocess / CLI invocation (strictly excluding commented tokens!)
     if line_mentions_subprocess(low, lang) {
-        if find_ident_pos(trimmed, target_sym, 0u64).is_some() { return .Some(EDGE_SUBPROCESS) }
+        let sp_from: u64 = 0u64
+        while find_ident_pos(line, target_sym, sp_from) is .Some(sp_pos) {
+            sp_from = sp_pos + target_sym.len()
+            if !is_comment_before(line, sp_pos, lang) {
+                return .Some(EDGE_SUBPROCESS)
+            }
+        }
+        if lang == .Shell { return .None }
     }
 
     // 5. Inspect exact token position on line
@@ -1184,7 +1496,7 @@ priv fn collect_import_and_alias_edges(
     for imp in view.imports() {
         if !(imp.target == short || imp.target.ends_with(".$short")) { continue }
         let rel = imp.file_path.clone()
-        let file_lang = bsafe.index.language_of(rel)
+        let file_lang = view_file_lang(view, rel)
         if file_lang == .Markdown || file_lang == .Other { continue }
         let lang_str = index_lang_name(file_lang)
         if !lang_filter.is_empty() && lang_str != lang_filter { continue }
@@ -1198,8 +1510,8 @@ priv fn collect_import_and_alias_edges(
         if !imp.alias.is_empty() && imp.alias != "*" && imp.alias != short {
             record_alias_for_file(mut aliases_by_file, rel, imp.alias)
         }
-        let caller_name = enclosing_bidx_symbol(view, rel, ln)
-        let is_test = bsafe.index.is_test_path(rel) || to_lower_ascii(caller_name).contains("test_")
+        let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
+        let is_test = bsafe.index.is_test_path(rel) || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
         let ev = if is_reexport_path(rel) || trimmed.starts_with("export ") || trimmed.starts_with("pub use ") {
             EDGE_REEXPORT
         } else {
@@ -1226,7 +1538,7 @@ priv fn collect_import_and_alias_edges(
     for rel in aliases_by_file.keys_view() {
         let alias_list = aliases_by_file.get_view_str(rel) ?? []
         if alias_list.is_empty() { continue }
-        let file_lang = bsafe.index.language_of(rel)
+        let file_lang = view_file_lang(view, rel)
         let lang_str = index_lang_name(file_lang)
         let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
         let file_is_test = bsafe.index.is_test_path(rel)
@@ -1239,8 +1551,8 @@ priv fn collect_import_and_alias_edges(
                 let (in_ml, _) = is_in_multiline_import_block(lines.view_of(), idx, file_lang)
                 if in_ml { continue }
                 let ln = idx + 1u64
-                let caller_name = enclosing_bidx_symbol(view, rel, ln)
-                let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
+                let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
+                let is_test = file_is_test || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
                 let in_fin = is_in_finally_block(lines, ln, file_lang)
                 if classify_line_evidence(raw_line, lines.view_of(), idx, alias, file_lang, caller_name, is_test, callable, in_fin, .None) is .Some(ev) {
                     let final_ev = if ev == EDGE_STRING_DISPATCH { EDGE_STRING_DISPATCH } else { EDGE_ALIASED_CALL }
@@ -1278,16 +1590,18 @@ priv fn collect_level_callers(
     mut seen_edges: Set<str>,
     mut out: Vec<CallerEdgeInfo>,
 ) needs { std.sys.Fs } {
-    let short = short_symbol_name(target_sym)
+    let scope = resolve_target_scope(view, target_sym)
+    let short = scope.short.clone()
     if short.is_empty() { return }
     let callable = target_is_callable_in_view(view, target_sym)
 
-    // Pass 1: O(log N) lookup in `bsafe.index` call graph
-    let bidx_edges = view.find_callers(target_sym)
+    // Pass 1: O(log N) lookup in `bsafe.index` call graph (strictly language-family & receiver-scoped!)
+    let bidx_edges = view.find_callers(short)
     let indexed_lines: Set<str> = Set.new()
     for ce in bidx_edges {
         let rel = ce.file_path.clone()
-        let file_lang = bsafe.index.language_of(rel)
+        let file_lang = view_file_lang(view, rel)
+        if file_lang == .Markdown { continue }
         let lang_str = index_lang_name(file_lang)
         if !lang_filter.is_empty() && lang_str != lang_filter { continue }
         if !matches_path_filter(rel, path_filter) { continue }
@@ -1295,8 +1609,9 @@ priv fn collect_level_callers(
         let ln = ce.line
         let line_idx = if ln >= 1u64 && ln <= lines.len() { ln - 1u64 } else { lines.len() }
         let raw_line = if line_idx < lines.len() { lines[line_idx].clone() } else { ce.callee_name.clone() }
-        let caller_name = if ce.caller_sym.is_empty() { enclosing_bidx_symbol(view, rel, ln) } else { ce.caller_sym.clone() }
-        let is_test = bsafe.index.is_test_path(rel) || to_lower_ascii(caller_name).contains("test_")
+        let (enc_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
+        let caller_name = if ce.caller_sym.is_empty() { enc_name } else { ce.caller_sym.clone() }
+        let is_test = bsafe.index.is_test_path(rel) || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
         let in_fin = is_in_finally_block(lines, ln, file_lang)
         let ev = classify_line_evidence(raw_line, lines.view_of(), line_idx, short, file_lang, caller_name, is_test, callable, in_fin, .Some(ce.edge_kind))
             ?? match ce.edge_kind {
@@ -1304,6 +1619,8 @@ priv fn collect_level_callers(
                 .StringDispatch => EDGE_STRING_DISPATCH,
                 _ => EDGE_DIRECT,
             }
+        if is_def_line_for(raw_line.trim(), short) { continue }
+        if !callsite_matches_target_scope(view, scope, rel, file_lang, ln, caller_name, raw_line, lines.view_of(), ev) { continue }
         indexed_lines.insert("$rel:$ln")
         let key = "$rel:$ln:$caller_name:$short"
         if !seen_edges.insert(key) { continue }
@@ -1333,7 +1650,11 @@ priv fn collect_level_callers(
     for f in files {
         let rel = f.rel_path.clone()
         let file_lang = f.lang
-        if file_lang == .Markdown || file_lang == .Other { continue }
+        if file_lang == .Markdown || (file_lang == .Other && !is_c_source_path(rel)) { continue }
+        if !scope.def_families.is_empty() {
+            let cfam = lang_family_of(file_lang, rel)
+            if !scope.def_families.contains(cfam) && cfam != "shell" { continue }
+        }
         let lang_str = index_lang_name(file_lang)
         if !lang_filter.is_empty() && lang_str != lang_filter { continue }
         if !matches_path_filter(rel, path_filter) { continue }
@@ -1351,10 +1672,11 @@ priv fn collect_level_callers(
             let ln = idx + 1u64
             let raw_line = lines[idx]
             if !raw_line.contains(short) { continue }
-            let caller_name = enclosing_bidx_symbol(view, rel, ln)
-            let is_test = file_is_test || to_lower_ascii(caller_name).contains("test_")
+            let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
+            let is_test = file_is_test || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
             let (is_imp, is_reexp, opt_alias) = detect_symbol_import_on_line(raw_line, rel, short, file_lang, lines.view_of(), idx)
             if is_imp {
+                if !scope.def_families.is_empty() && !scope.def_families.contains(lang_family_of(file_lang, rel)) { continue }
                 if opt_alias is .Some(al) {
                     record_alias_for_file(mut aliases_by_file, rel, al)
                 }
@@ -1380,6 +1702,7 @@ priv fn collect_level_callers(
             let in_fin = is_in_finally_block(lines, ln, file_lang)
             let ev_opt = classify_line_evidence(raw_line, lines.view_of(), idx, short, file_lang, caller_name, is_test, callable, in_fin, .None)
             if ev_opt is .Some(ev) {
+                if !callsite_matches_target_scope(view, scope, rel, file_lang, ln, caller_name, raw_line, lines.view_of(), ev) { continue }
                 let key = "$rel:$ln:$caller_name:$short"
                 if !seen_edges.insert(key) { continue }
                 out.push(CallerEdgeInfo {
@@ -1490,6 +1813,7 @@ pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) 
     let frontier: Vec<(str, str)> = [(sym.clone(), "")]
     for d in 1u64..(opts.depth + 1u64) {
         let level_start = all_edges.len()
+        let do_disk_scan = d == 1u64 && !(opts.fast_mode && loaded.view.files().len() > 300u64)
         for (target, via) in frontier {
             collect_level_callers(
                 loaded.repo_root,
@@ -1499,7 +1823,7 @@ pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) 
                 via,
                 lang_f,
                 path_f,
-                d == 1u64,
+                do_disk_scan,
                 mut line_cache,
                 mut seen_edges,
                 mut all_edges,
@@ -1512,7 +1836,13 @@ pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) 
             if cs == "(top-level)" || cs.is_empty() { continue }
             let short_cs = short_symbol_name(cs)
             if visited_syms.insert(short_cs.clone()) {
-                next_frontier.push((short_cs, all_edges[idx].callee_symbol.clone()))
+                // Depth-2 `via` names the actual depth-1 intermediary symbol (never repeating the root target!).
+                let next_via = if all_edges[idx].via.is_empty() {
+                    short_cs.clone()
+                } else {
+                    "$short_cs -> ${all_edges[idx].via}"
+                }
+                next_frontier.push((short_cs, next_via))
             }
         }
         if next_frontier.is_empty() { break }
@@ -1617,23 +1947,9 @@ pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) ->
         return stale_rep
     }
 
-    let short = short_symbol_name(sym)
-    let defs: Vec<SymbolDefInfo> = []
-    for s in loaded.view.find_symbols(short) {
-        if s.name == short || s.qualified_name == sym {
-            defs.push(SymbolDefInfo {
-                name: s.name.clone(),
-                qualified_name: s.qualified_name.clone(),
-                kind: index_symbol_kind_name(s.kind),
-                file_path: s.file_path.clone(),
-                start_line: s.start_line,
-                end_line: s.end_line,
-                lang: index_lang_name(bsafe.index.language_of(s.file_path.clone())),
-                is_pub: s.is_pub,
-                is_test: s.is_test,
-            })
-        }
-    }
+    let scope = resolve_target_scope(loaded.view, sym)
+    let short = scope.short.clone()
+    let defs = scope.defs.clone()
 
     let all_edges: Vec<CallerEdgeInfo> = []
     let seen_edges: Set<str> = Set.new()

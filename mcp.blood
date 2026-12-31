@@ -109,20 +109,24 @@ priv fn mcp_exec_v200_tool(
     ctx: McpV200Ctx,
 ) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let repo_override = (args_c.str_or("repo", "") ?? "").trim()
+    let rf_arg = (args_c.str_or("repo_filter", "") ?? "").trim()
     let effective_repo = if !repo_override.is_empty() {
         let expanded = expand_tilde_with_home(repo_override, ctx.home_dir)
         if !(std.sys.Fs.exists(expanded) ?? false) {
             return ("{\"error\":${json_quote_str("repo path not found: $repo_override")}}", true)
         }
         git_root(expanded)
+    } else if !rf_arg.is_empty() && !ctx.db_path.is_empty() {
+        let fallback = if !ctx.repo_root.is_empty() { ctx.repo_root.clone() } else { git_root(".") }
+        resolve_db_repo_root(ctx.db_path, rf_arg, fallback)
     } else if !ctx.repo_root.is_empty() {
         ctx.repo_root.clone()
     } else {
-        git_root(".")
+        resolve_db_repo_root(ctx.db_path, "", git_root("."))
     }
     let no_refresh = args_c.bool_or("no_refresh", false) ?? false
     let explicit_db_arg = (args_c.str_or("db", "") ?? "").trim()
-    let fctx = build_follow_up_ctx(effective_repo, repo_override, explicit_db_arg)
+    let fctx = with_follow_up_repo_filter(build_follow_up_ctx(effective_repo, repo_override, explicit_db_arg), rf_arg)
     if tool_name == "bbrain_list" {
         let kind = (args_c.str_or("kind", "") ?? "").trim()
         if kind.is_empty() { return ("{\"error\":\"bbrain_list requires kind (routes|tables|cli|auth|env|jobs|tests)\"}", true) }
@@ -278,9 +282,14 @@ priv fn mcp_exec_v200_tool(
             target: tgt,
             direction: (args_c.str_or("direction", "both") ?? "both").trim(),
             depth: args_c.u64_or("depth", 4u64) ?? 4u64,
+            max_hops: args_c.u64_or("max_hops", 60u64) ?? 60u64,
+            cursor: (args_c.str_or("cursor", "") ?? "").trim(),
             no_refresh,
         }) {
-            .Ok(rep) => (if ctx.format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false),
+            .Ok(rep) => {
+                rep.follow_ups = build_trace_follow_ups_ctx(rep, fctx)
+                (if ctx.format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false)
+            }
             .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
         }
     }
