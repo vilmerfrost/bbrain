@@ -183,40 +183,136 @@ pub fn extract_quoted_allow_empty(line: str, from: u64) -> Option<(str, u64)> {
     .None
 }
 
-/// Strip `# ...` / `// ...` / `/* ... */` comments outside quoted strings on a single line.
+priv fn is_js_regex_prev_punct(b: u8) -> bool {
+    b == '(' || b == '[' || b == '{' || b == ',' || b == ';' || b == ':'
+        || b == '=' || b == '!' || b == '&' || b == '|' || b == '?'
+        || b == '+' || b == '-' || b == '*' || b == '%' || b == '^'
+        || b == '~' || b == '<' || b == '>'
+}
+
+priv fn is_js_regex_prev_keyword(word: str) -> bool {
+    match word {
+        "return" | "typeof" | "case" | "in" | "of" | "throw" | "yield"
+        | "await" | "else" | "do" | "new" | "delete" | "void" => true,
+        _ => false,
+    }
+}
+
+priv fn is_jsx_closing_tag_slash(txt: str, slash_idx: u64) -> bool {
+    if slash_idx == 0u64 || txt.byte(slash_idx - 1u64) != '<' { return false }
+    if slash_idx + 1u64 >= txt.len() { return false }
+    let nxt = txt.byte(slash_idx + 1u64)
+    is_ascii_alpha(nxt) || nxt == '>'
+}
+
+/// Strip `# ...` / `// ...` / `/* ... */` comments outside quoted strings and JS regex literals on a single line.
 priv fn strip_line_comments_for_parse(line: str, strip_hash: bool, strip_slashes: bool) -> str {
-    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let in_q: u8 = 0u8
+    let in_regex = false
+    let in_regex_class = false
+    let can_start_regex = true
+    let prev_was_dot = false
     let i: u64 = 0u64
-    while i < line.len() {
+    while i < n {
         let b = line.byte(i)
         if in_q != 0u8 {
             out.push_byte(b)
-            if b == '\\' && i + 1u64 < line.len() {
+            if b == '\\' && i + 1u64 < n {
                 out.push_byte(line.byte(i + 1u64))
                 i += 2u64
                 continue
             }
-            if b == in_q { in_q = 0u8 }
+            if b == in_q {
+                in_q = 0u8
+                can_start_regex = false
+                prev_was_dot = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_regex {
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(b)
+                out.push_byte(line.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            out.push_byte(b)
+            if in_regex_class {
+                if b == ']' { in_regex_class = false }
+            } else if b == '[' {
+                in_regex_class = true
+            } else if b == '/' {
+                in_regex = false
+                can_start_regex = false
+                prev_was_dot = false
+            }
             i += 1u64
             continue
         }
         if strip_hash && b == '#' { break }
-        if strip_slashes && b == '/' && i + 1u64 < line.len() {
-            let nxt = line.byte(i + 1u64)
-            if nxt == '/' { break }
-            if nxt == '*' {
-                let j = i + 2u64
-                while j + 1u64 < line.len() && !(line.byte(j) == '*' && line.byte(j + 1u64) == '/') {
-                    j += 1u64
+        if strip_slashes && b == '/' {
+            if i + 1u64 < n {
+                let nxt = line.byte(i + 1u64)
+                if nxt == '/' { break }
+                if nxt == '*' {
+                    let j = i + 2u64
+                    while j + 1u64 < n && !(line.byte(j) == '*' && line.byte(j + 1u64) == '/') {
+                        j += 1u64
+                    }
+                    i = if j + 1u64 < n { j + 2u64 } else { n }
+                    out.push_byte(' ')
+                    continue
                 }
-                i = if j + 1u64 < line.len() { j + 2u64 } else { line.len() }
-                out.push_byte(' ')
-                continue
+            }
+            out.push_byte(b)
+            if can_start_regex && !is_jsx_closing_tag_slash(line, i) {
+                in_regex = true
+                in_regex_class = false
+                prev_was_dot = false
+            } else {
+                can_start_regex = true
+                prev_was_dot = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            in_q = b
+            can_start_regex = false
+            prev_was_dot = false
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if strip_slashes && (is_ident_byte(b) || b == '$') {
+            let start = i
+            while i < n && (is_ident_byte(line.byte(i)) || line.byte(i) == '$') {
+                out.push_byte(line.byte(i))
+                i += 1u64
+            }
+            let word = line[start..i].clone()
+            can_start_regex = !prev_was_dot && is_js_regex_prev_keyword(word)
+            prev_was_dot = false
+            continue
+        }
+        out.push_byte(b)
+        if strip_slashes {
+            if b == ' ' || b == '\t' || b == '\r' {
+                // Keep previous non-whitespace token state
+            } else if b == '.' {
+                prev_was_dot = true
+                can_start_regex = false
+            } else if is_js_regex_prev_punct(b) {
+                can_start_regex = true
+                prev_was_dot = false
+            } else {
+                can_start_regex = false
+                prev_was_dot = false
             }
         }
-        if b == '"' || b == '\'' || b == '`' { in_q = b }
-        out.push_byte(b)
         i += 1u64
     }
     (out.to_str() ?? "").trim()
@@ -224,6 +320,9 @@ priv fn strip_line_comments_for_parse(line: str, strip_hash: bool, strip_slashes
 
 /// Strip multi-line `/* ... */` block comments across JS/TS/Vue source text while preserving
 /// exact newline count so 1-based `file:line` numbers remain 100% accurate.
+/// Regex-literal-aware: tracks the previous non-whitespace token and scans `/.../`
+/// (handling `\` escapes and `[...]` character classes) so `/\/*$/` and ``/`/g`` never
+/// corrupt block-comment or template-literal boundaries.
 pub fn strip_js_block_comments_preserve_lines(txt: str) -> str {
     if !txt.contains("/*") { return txt.clone() }
     let n = txt.len()
@@ -231,6 +330,10 @@ pub fn strip_js_block_comments_preserve_lines(txt: str) -> str {
     let in_q: u8 = 0u8
     let in_line_comment = false
     let in_block_comment = false
+    let in_regex = false
+    let in_regex_class = false
+    let can_start_regex = true
+    let prev_was_dot = false
     let i: u64 = 0u64
     while i < n {
         let b = txt.byte(i)
@@ -242,13 +345,23 @@ pub fn strip_js_block_comments_preserve_lines(txt: str) -> str {
                 i += 2u64
                 continue
             }
-            if b == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+            if b == '\n' {
+                out.push_byte('\n')
+                can_start_regex = true
+                prev_was_dot = false
+            } else {
+                out.push_byte(' ')
+            }
             i += 1u64
             continue
         }
         if in_line_comment {
             out.push_byte(b)
-            if b == '\n' { in_line_comment = false }
+            if b == '\n' {
+                in_line_comment = false
+                can_start_regex = true
+                prev_was_dot = false
+            }
             i += 1u64
             continue
         }
@@ -259,29 +372,119 @@ pub fn strip_js_block_comments_preserve_lines(txt: str) -> str {
                 i += 2u64
                 continue
             }
-            if b == in_q { in_q = 0u8 }
-            else if b == '\n' && in_q != '`' { in_q = 0u8 }
+            if b == in_q {
+                in_q = 0u8
+                can_start_regex = false
+                prev_was_dot = false
+            } else if b == '\n' && in_q != '`' {
+                in_q = 0u8
+                can_start_regex = true
+                prev_was_dot = false
+            }
             i += 1u64
             continue
         }
-        if b == '/' && i + 1u64 < n {
-            let nxt = txt.byte(i + 1u64)
-            if nxt == '*' {
-                in_block_comment = true
-                out.push_byte(' ')
-                out.push_byte(' ')
-                i += 2u64
-                continue
-            }
-            if nxt == '/' {
-                in_line_comment = true
-                out.push_byte(b)
+        if in_regex {
+            if b == '\n' {
+                in_regex = false
+                in_regex_class = false
+                can_start_regex = true
+                prev_was_dot = false
+                out.push_byte('\n')
                 i += 1u64
                 continue
             }
+            if b == '\\' && i + 1u64 < n {
+                let esc = txt.byte(i + 1u64)
+                if esc == '\n' {
+                    in_regex = false
+                    in_regex_class = false
+                    out.push_byte(b)
+                    i += 1u64
+                    continue
+                }
+                out.push_byte(b)
+                out.push_byte(esc)
+                i += 2u64
+                continue
+            }
+            out.push_byte(b)
+            if in_regex_class {
+                if b == ']' { in_regex_class = false }
+            } else if b == '[' {
+                in_regex_class = true
+            } else if b == '/' {
+                in_regex = false
+                can_start_regex = false
+                prev_was_dot = false
+            }
+            i += 1u64
+            continue
         }
-        if b == '"' || b == '\'' || b == '`' { in_q = b }
+        if b == '/' {
+            if i + 1u64 < n {
+                let nxt = txt.byte(i + 1u64)
+                if nxt == '*' {
+                    in_block_comment = true
+                    out.push_byte(' ')
+                    out.push_byte(' ')
+                    i += 2u64
+                    continue
+                }
+                if nxt == '/' {
+                    in_line_comment = true
+                    out.push_byte(b)
+                    i += 1u64
+                    continue
+                }
+            }
+            out.push_byte(b)
+            if can_start_regex && !is_jsx_closing_tag_slash(txt, i) {
+                in_regex = true
+                in_regex_class = false
+                prev_was_dot = false
+            } else {
+                can_start_regex = true
+                prev_was_dot = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            in_q = b
+            can_start_regex = false
+            prev_was_dot = false
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if is_ident_byte(b) || b == '$' {
+            let start = i
+            while i < n && (is_ident_byte(txt.byte(i)) || txt.byte(i) == '$') {
+                out.push_byte(txt.byte(i))
+                i += 1u64
+            }
+            let word = txt[start..i].clone()
+            can_start_regex = !prev_was_dot && is_js_regex_prev_keyword(word)
+            prev_was_dot = false
+            continue
+        }
         out.push_byte(b)
+        if b == '\n' {
+            can_start_regex = true
+            prev_was_dot = false
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            // Preserve previous non-whitespace token state
+        } else if b == '.' {
+            prev_was_dot = true
+            can_start_regex = false
+        } else if is_js_regex_prev_punct(b) {
+            can_start_regex = true
+            prev_was_dot = false
+        } else {
+            can_start_regex = false
+            prev_was_dot = false
+        }
         i += 1u64
     }
     out.to_str() ?? txt.clone()
@@ -2319,281 +2522,229 @@ priv fn is_plausible_env_name(name: str) -> bool {
     has_upper
 }
 
-/// Return true if an env variable name indicates a secret/credential whose default value
-/// MUST always be redacted to `"<redacted>"` regardless of value shape.
-pub fn is_sensitive_env_name(name: str) -> bool {
-    let up = name.upper()
-    for tok in [
-        "PASS", "PWD", "SECRET", "TOKEN", "KEY", "CRED", "AUTH", "PRIV",
-        "DSN", "CONN", "CERT", "SALT", "COOKIE", "SESSION", "JWT",
-        "SIGNING", "WEBHOOK", "BEARER", "OAUTH",
-    ] {
-        if up.contains(tok) { return true }
+/// Split an identifier or key into uppercase word segments across `_`, `-`, `.`, `/`, `:`,
+/// whitespace, AND camelCase / PascalCase / acronym boundaries (`ghPat` -> `["GH", "PAT"]`,
+/// `apiKey` -> `["API", "KEY"]`, `dbPassword` -> `["DB", "PASSWORD"]`, `D_PAT` -> `["D", "PAT"]`).
+priv fn split_sensitive_name_segments(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = name.len()
+    let cur = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = name.byte(i)
+        let is_sep = b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == ' ' || b == '\t'
+        if is_sep {
+            if !cur.is_empty() {
+                let seg = cur.to_str() ?? ""
+                if !seg.is_empty() { out.push(seg) }
+                cur.clear()
+            }
+            continue
+        }
+        let is_up = b >= 'A' && b <= 'Z'
+        if is_up && !cur.is_empty() {
+            let prev = name.byte(i - 1u64)
+            let prev_low = prev >= 'a' && prev <= 'z'
+            let prev_dig = prev >= '0' && prev <= '9'
+            let prev_up = prev >= 'A' && prev <= 'Z'
+            let next_low = (i + 1u64 < n) && name.byte(i + 1u64) >= 'a' && name.byte(i + 1u64) <= 'z'
+            if prev_low || prev_dig || (prev_up && next_low) {
+                let seg = cur.to_str() ?? ""
+                if !seg.is_empty() { out.push(seg) }
+                cur.clear()
+            }
+        }
+        if is_ascii_alnum(b) {
+            cur.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+        }
     }
-    // Match `PAT` (Personal Access Token) as an underscore-delimited segment so `LOG_PATH` stays unredacted
-    for seg in up.split("_") {
-        if seg == "PAT" || seg == "PATS" { return true }
+    if !cur.is_empty() {
+        let seg = cur.to_str() ?? ""
+        if !seg.is_empty() { out.push(seg) }
+    }
+    out
+}
+
+/// Return true if an env variable name or identifier indicates a secret/credential whose default
+/// or literal value MUST always be redacted to `"<redacted>"` regardless of value shape.
+/// Splits both `snake_case`/`SCREAMING_SNAKE` and `camelCase`/`PascalCase` (`ghPat`, `apiKey`,
+/// `dbPassword`, `D_PAT`) while keeping non-sensitive names like `LOG_PATH` / `logPath` unredacted.
+pub fn is_sensitive_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name == "priv" || name == "private" { return false }
+    let low = to_lower_ascii(name)
+    if low == "primary_key" || low == "foreign_key" || low == "primarykey" || low == "foreignkey" {
+        return false
+    }
+    let segs = split_sensitive_name_segments(name)
+    for seg in segs {
+        if seg == "PASS" || seg == "PASSWD" || seg == "PASSWORD" || seg == "PASSPHRASE"
+            || seg == "PWD" || seg == "SECRET" || seg == "SECRETS"
+            || seg == "TOKEN" || seg == "TOKENS"
+            || seg == "KEY" || seg == "KEYS" || seg == "APIKEY" || seg == "APIKEYS"
+            || seg == "PRIVKEY" || seg == "PUBKEY"
+            || seg == "CRED" || seg == "CREDS" || seg == "CREDENTIAL" || seg == "CREDENTIALS"
+            || seg == "AUTH" || seg == "AUTHORIZATION" || seg == "OAUTH" || seg == "OAUTH2"
+            || seg == "PRIV" || seg == "PRIVATE"
+            || seg == "DSN" || seg == "CONN" || seg == "CONNSTR" || seg == "CONNECTION"
+            || seg == "CERT" || seg == "CERTS" || seg == "CERTIFICATE" || seg == "CERTIFICATES"
+            || seg == "SALT" || seg == "SALTS"
+            || seg == "COOKIE" || seg == "COOKIES"
+            || seg == "SESSION" || seg == "SESSIONS"
+            || seg == "JWT" || seg == "JWTS"
+            || seg == "SIGNING" || seg == "WEBHOOK" || seg == "WEBHOOKS" || seg == "BEARER"
+            || seg == "PAT" || seg == "PATS" {
+            return true
+        }
+        if seg.contains("SECRET") || seg.contains("PASSWORD") || seg.contains("PASSWD")
+            || seg.ends_with("TOKEN") || seg.ends_with("TOKENS")
+            || seg.ends_with("KEY") || seg.ends_with("KEYS")
+            || seg.ends_with("DSN")
+            || seg.starts_with("OAUTH") || seg.starts_with("JWT") {
+            return true
+        }
     }
     false
 }
 
-priv fn skip_ws_idx(s: str, from: u64) -> u64 {
-    let i = from
-    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
-    i
+priv fn is_redact_py_str_prefix(b: u8) -> bool {
+    b == 'f' || b == 'F' || b == 'r' || b == 'R'
+        || b == 'b' || b == 'B' || b == 'u' || b == 'U'
 }
 
-priv fn is_quote_byte(b: u8) -> bool {
-    b == '"' || b == '\'' || b == '`'
+/// True when byte at `pos` opens a string literal (`"`, `` ` ``, or `'` not acting as an English apostrophe).
+priv fn is_string_quote_start(s: str, pos: u64) -> bool {
+    if pos >= s.len() { return false }
+    let b = s.byte(pos)
+    if b == '"' || b == '`' { return true }
+    if b != '\'' { return false }
+    if pos == 0u64 { return true }
+    let prev = s.byte(pos - 1u64)
+    if !is_ident_byte(prev) { return true }
+    if is_redact_py_str_prefix(prev) {
+        if pos == 1u64 || !is_ident_byte(s.byte(pos - 2u64)) { return true }
+        if is_redact_py_str_prefix(s.byte(pos - 2u64))
+            && (pos == 2u64 || !is_ident_byte(s.byte(pos - 3u64))) {
+            return true
+        }
+    }
+    false
 }
 
-/// If `s` starts with a quoted literal at `q_pos`, return `(replacement_quoted_literal, end_pos_after_quote)`.
-/// Leaves empty strings and `"<redacted>"` intact; redacts any non-empty literal value to `<redacted>`.
-priv fn redact_quoted_literal_at(s: str, q_pos: u64) -> Option<(str, u64)> {
-    if q_pos >= s.len() || !is_quote_byte(s.byte(q_pos)) { return .None }
+/// Scan a quoted literal starting at `q_pos` (handles `"..."`, `'...'`, `` `...` ``, `"""..."""`, `'''...'''`).
+/// Returns `(delimiter, inner_text, end_pos_after_closing_delim)`.
+priv fn scan_string_literal_at(s: str, q_pos: u64) -> (str, str, u64) {
+    let n = s.len()
     let q = s.byte(q_pos)
-    let q_ch = s[q_pos..(q_pos + 1u64)].clone()
-    let j = q_pos + 1u64
-    while j < s.len() && s.byte(j) != q {
-        if s.byte(j) == '\\' && j + 1u64 < s.len() { j += 2u64; continue }
-        j += 1u64
-    }
-    let inner = s[(q_pos + 1u64)..j].clone()
-    let end_after = if j < s.len() { j + 1u64 } else { s.len() }
-    if inner.is_empty() || inner == "<redacted>" {
-        return .Some((s[q_pos..end_after].clone(), end_after))
-    }
-    .Some(("${q_ch}<redacted>${q_ch}", end_after))
-}
-
-/// Redact a trailing fallback operator + string literal (`?? "..."`, `|| "..."`, or Python `or "..."`)
-/// starting at `from`. Returns `.Some((rewritten_segment, new_pos))` if matched.
-priv fn redact_fallback_op_after(s: str, from: u64) -> Option<(str, u64)> {
-    let ws1 = skip_ws_idx(s, from)
-    if ws1 >= s.len() { return .None }
-    let op_end: u64 = 0u64
-    if ws1 + 1u64 < s.len() && ((s.byte(ws1) == '?' && s.byte(ws1 + 1u64) == '?')
-        || (s.byte(ws1) == '|' && s.byte(ws1 + 1u64) == '|')) {
-        op_end = ws1 + 2u64
-    } else if ws1 + 2u64 <= s.len() && s[ws1..(ws1 + 2u64)] == "or" {
-        let after_or = ws1 + 2u64
-        if after_or < s.len() && !is_ident_byte(s.byte(after_or)) {
-            op_end = after_or
-        }
-    }
-    if op_end == 0u64 { return .None }
-    let q_pos = skip_ws_idx(s, op_end)
-    if redact_quoted_literal_at(s, q_pos) is .Some((rep, end_p)) {
-        return .Some(("${s[from..q_pos]}$rep", end_p))
-    }
-    .None
-}
-
-priv fn redact_env_getter_calls(line: str) -> str {
-    let pats: Vec<str> = ["os.getenv(", "os.environ.get(", "environ.get(", "getenv(", "env.get(", "Env.var(", "Env.get("]
-    let out = ""
-    let pos: u64 = 0u64
-    while pos < line.len() {
-        let best_at = line.len()
-        let best_len: u64 = 0u64
-        for pat in pats {
-            if (try line[pos..line.len()].find(pat)) is .Ok(rel) {
-                let abs = pos + rel
-                let ok_prev = abs == 0u64 || !is_ident_byte(line.byte(abs - 1u64))
-                if ok_prev && (abs < best_at || (abs == best_at && pat.len() > best_len)) {
-                    best_at = abs
-                    best_len = pat.len()
-                }
+    let is_triple = (q == '"' || q == '\'')
+        && q_pos + 2u64 < n
+        && s.byte(q_pos + 1u64) == q
+        && s.byte(q_pos + 2u64) == q
+    if is_triple {
+        let delim = s[q_pos..(q_pos + 3u64)].clone()
+        let start = q_pos + 3u64
+        let j = start
+        while j < n {
+            if s.byte(j) == '\\' && j + 1u64 < n { j += 2u64; continue }
+            if j + 2u64 < n && s.byte(j) == q && s.byte(j + 1u64) == q && s.byte(j + 2u64) == q {
+                return (delim, s[start..j].clone(), j + 3u64)
             }
-        }
-        if best_at >= line.len() {
-            out.push(line[pos..line.len()])
-            break
-        }
-        let open_p = best_at + best_len - 1u64
-        let close_p = find_matching_paren(line, open_p) ?? line.len()
-        let inner = line[(open_p + 1u64)..close_p].clone()
-        // Extract 1st quoted env var name before first top-level comma
-        let first_comma = inner.len()
-        let depth: i64 = 0i64
-        let in_q: u8 = 0u8
-        let ci: u64 = 0u64
-        while ci < inner.len() {
-            let b = inner.byte(ci)
-            if in_q != 0u8 {
-                if b == '\\' { ci += 2u64; continue }
-                if b == in_q { in_q = 0u8 }
-                ci += 1u64
-                continue
-            }
-            if is_quote_byte(b) { in_q = b }
-            else if b == '(' || b == '[' || b == '{' { depth += 1i64 }
-            else if b == ')' || b == ']' || b == '}' { depth -= 1i64 }
-            else if b == ',' && depth == 0i64 { first_comma = ci; break }
-            ci += 1u64
-        }
-        let env_opt = extract_quoted_allow_empty(inner[0u64..first_comma].clone(), 0u64)
-        let is_sens = match env_opt {
-            .Some((en, _)) => is_sensitive_env_name(en),
-            .None => false,
-        }
-        if !is_sens {
-            out.push(line[pos..(open_p + 1u64)])
-            pos = open_p + 1u64
-            continue
-        }
-        // Sensitive env getter! Redact 2nd arg literal (`"..."` or `default="..."`) and trailing `or`/`??`/`||` literal.
-        out.push(line[pos..(open_p + 1u64)])
-        if first_comma < inner.len() {
-            let arg1_and_comma = inner[0u64..(first_comma + 1u64)].clone()
-            let arg2 = inner[(first_comma + 1u64)..inner.len()].clone()
-            out.push(arg1_and_comma)
-            let p2 = skip_ws_idx(arg2, 0u64)
-            // Optional keyword `default=`
-            if p2 + 7u64 < arg2.len() && arg2[p2..(p2 + 7u64)] == "default" {
-                let eq_i = skip_ws_idx(arg2, p2 + 7u64)
-                if eq_i < arg2.len() && arg2.byte(eq_i) == '=' {
-                    p2 = skip_ws_idx(arg2, eq_i + 1u64)
-                }
-            }
-            if redact_quoted_literal_at(arg2, p2) is .Some((rep, end2)) {
-                out.push(arg2[0u64..p2])
-                out.push(rep)
-                out.push(arg2[end2..arg2.len()])
-            } else {
-                out.push(arg2)
-            }
-        } else {
-            out.push(inner)
-        }
-        let after_call = if close_p < line.len() {
-            out.push(")")
-            close_p + 1u64
-        } else {
-            line.len()
-        }
-        if redact_fallback_op_after(line, after_call) is .Some((fb_rep, fb_end)) {
-            out.push(fb_rep)
-            pos = fb_end
-        } else {
-            pos = after_call
-        }
-    }
-    out
-}
-
-priv fn redact_process_env_fallbacks(line: str) -> str {
-    let pats: Vec<str> = ["process.env", "import.meta.env", "os.environ[", "environ["]
-    let out = ""
-    let pos: u64 = 0u64
-    while pos < line.len() {
-        let best_at = line.len()
-        let best_pat = ""
-        for pat in pats {
-            if (try line[pos..line.len()].find(pat)) is .Ok(rel) {
-                let abs = pos + rel
-                let ok_prev = abs == 0u64 || (!is_ident_byte(line.byte(abs - 1u64)) && (pat != "environ[" || line.byte(abs - 1u64) != '.'))
-                if ok_prev && (abs < best_at || (abs == best_at && pat.len() > best_pat.len())) {
-                    best_at = abs
-                    best_pat = pat.clone()
-                }
-            }
-        }
-        if best_at >= line.len() {
-            out.push(line[pos..line.len()])
-            break
-        }
-        let after_pat = best_at + best_pat.len()
-        let env_name = ""
-        let expr_end = after_pat
-        if best_pat.ends_with("[") {
-            if extract_quoted_allow_empty(line, after_pat) is .Some((en, end_q)) {
-                env_name = en
-                expr_end = match try line[end_q..line.len()].find("]") {
-                    .Ok(rel) => end_q + rel + 1u64,
-                    .Err(_) => end_q,
-                }
-            }
-        } else if after_pat < line.len() && line.byte(after_pat) == '.' {
-            let st = after_pat + 1u64
-            let en_end = st
-            while en_end < line.len() && is_ident_byte(line.byte(en_end)) { en_end += 1u64 }
-            if en_end > st {
-                env_name = line[st..en_end].clone()
-                expr_end = en_end
-            }
-        } else if after_pat < line.len() && line.byte(after_pat) == '[' {
-            if extract_quoted_allow_empty(line, after_pat + 1u64) is .Some((en, end_q)) {
-                env_name = en
-                expr_end = match try line[end_q..line.len()].find("]") {
-                    .Ok(rel) => end_q + rel + 1u64,
-                    .Err(_) => end_q,
-                }
-            }
-        }
-        out.push(line[pos..expr_end])
-        if !env_name.is_empty() && is_sensitive_env_name(env_name) {
-            if redact_fallback_op_after(line, expr_end) is .Some((fb_rep, fb_end)) {
-                out.push(fb_rep)
-                pos = fb_end
-                continue
-            }
-        }
-        pos = expr_end
-    }
-    out
-}
-
-priv fn redact_direct_sensitive_assignment(line: str) -> str {
-    let i = skip_ws_idx(line, 0u64)
-    let changed = true
-    while changed && i < line.len() {
-        changed = false
-        for kw in ["export ", "pub ", "const ", "let ", "var ", "final ", "static ", "readonly "] {
-            if line[i..line.len()].starts_with(kw) {
-                i = skip_ws_idx(line, i + kw.len())
-                changed = true
-                break
-            }
-        }
-    }
-    if i < line.len() && (line[i..line.len()].starts_with("self.") || line[i..line.len()].starts_with("this.")) {
-        i += 5u64
-    }
-    let id_start = i
-    while i < line.len() && is_ident_byte(line.byte(i)) { i += 1u64 }
-    if i == id_start { return line.clone() }
-    let lhs = line[id_start..i].clone()
-    if !is_sensitive_env_name(lhs) { return line.clone() }
-    let eq_pos = skip_ws_idx(line, i)
-    // Optional type annotation `: str` before `=`
-    if eq_pos < line.len() && line.byte(eq_pos) == ':' {
-        let j = eq_pos + 1u64
-        while j < line.len() && line.byte(j) != '=' {
-            let b = line.byte(j)
-            if b == '(' || b == ')' || b == '{' || b == '}' || b == ';' { return line.clone() }
             j += 1u64
         }
-        eq_pos = j
+        return (delim, s[start..n].clone(), n)
     }
-    if eq_pos >= line.len() || line.byte(eq_pos) != '=' { return line.clone() }
-    if eq_pos + 1u64 < line.len() && (line.byte(eq_pos + 1u64) == '=' || line.byte(eq_pos + 1u64) == '>') {
-        return line.clone()
+    let delim = s[q_pos..(q_pos + 1u64)].clone()
+    let start = q_pos + 1u64
+    let j = start
+    while j < n && s.byte(j) != q {
+        if s.byte(j) == '\\' && j + 1u64 < n { j += 2u64; continue }
+        j += 1u64
     }
-    let rhs_pos = skip_ws_idx(line, eq_pos + 1u64)
-    if redact_quoted_literal_at(line, rhs_pos) is .Some((rep, end_p)) {
-        return "${line[0u64..rhs_pos]}$rep${line[end_p..line.len()]}"
-    }
-    line.clone()
+    let inner = s[start..j].clone()
+    let end_after = if j < n { j + 1u64 } else { n }
+    (delim, inner, end_after)
 }
 
-/// Redact string-literal default/fallback values for sensitive env vars and secret assignments
-/// across Python/JS/TS/Blood snippets while keeping non-sensitive defaults (e.g. `LOG_PATH`) visible.
+/// True if `inner` looks like an env/config/object key (no whitespace, slashes, or prose punctuation).
+priv fn is_key_like_string(inner: str) -> bool {
+    let n = inner.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let has_alpha = false
+    for i in 0u64..n {
+        let b = inner.byte(i)
+        if is_ascii_alpha(b) { has_alpha = true }
+        else if !is_ascii_digit(b) && b != '_' && b != '-' { return false }
+    }
+    has_alpha
+}
+
+/// True if `inner` is a pure uppercase env var name `[A-Z][A-Z0-9_]+` that is itself sensitive
+/// (e.g. `"GITHUB_PAT"`, `"CI_PAT"`, `"CI_PAT_OLD"`, `"NPM_PAT"`), which stays readable
+/// as the key name while all other string literals on the line are redacted.
+priv fn is_pure_upper_sensitive_env_name(inner: str) -> bool {
+    let n = inner.len()
+    if n < 2u64 { return false }
+    let b0 = inner.byte(0u64)
+    if !(b0 >= 'A' && b0 <= 'Z') { return false }
+    for i in 1u64..n {
+        let b = inner.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    is_sensitive_env_name(inner)
+}
+
+priv fn line_has_sensitive_name(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if is_string_quote_start(line, i) {
+            let (_, inner, end_p) = scan_string_literal_at(line, i)
+            if is_key_like_string(inner) && is_sensitive_env_name(inner) {
+                return true
+            }
+            i = end_p
+            continue
+        }
+        if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_ident_byte(line.byte(i)) { i += 1u64 }
+            let ident = line[start..i].clone()
+            if is_sensitive_env_name(ident) { return true }
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Redact string-literal default/fallback values on any line containing a sensitive identifier
+/// or sensitive string key across Python/JS/TS/Blood snippets while keeping sensitive env var
+/// key literals (`"GITHUB_PAT"`, `"CI_PAT"`, ...) and non-sensitive lines (e.g. `LOG_PATH`) readable.
 pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
-    if line.is_empty() { return "" }
-    let s1 = redact_env_getter_calls(line)
-    let s2 = redact_process_env_fallbacks(s1)
-    redact_direct_sensitive_assignment(s2)
+    if line.is_empty() || !line_has_sensitive_name(line) {
+        return line.clone()
+    }
+    let n = line.len()
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        if is_string_quote_start(line, i) {
+            let (delim, inner, end_p) = scan_string_literal_at(line, i)
+            if inner.is_empty() || inner == "<redacted>" || is_pure_upper_sensitive_env_name(inner) {
+                out.push(line[i..end_p])
+            } else {
+                out.push("${delim}<redacted>${delim}")
+            }
+            i = end_p
+            continue
+        }
+        let start = i
+        i += 1u64
+        while i < n && !is_string_quote_start(line, i) { i += 1u64 }
+        out.push(line[start..i])
+    }
+    out
 }
 
 /// Shared single-line code snippet sanitizer: redacts sensitive env defaults AND pattern-based secrets

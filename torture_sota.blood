@@ -1187,6 +1187,27 @@ prefApp.get('/open-sibling', beforeMw)
 export { app, prefApp }
 """)?
 
+    // Re-Check #3 Root Cause 1: Regex literals containing `/*` (`/\/*$/`) and backtick (``/`/g``)
+    write_fixture_file(std.path.join(repo, "express/regex_a.ts"), """
+import express from 'express'
+export function regexHandlerA(_req: any, res: any) { return res.json({ ok: true }) }
+const appA = express()
+const base = (process.env.BASE_URL ?? '').replace(/\\/*$$/, '')
+appA.get('/a-after-open', regexHandlerA)
+export { appA, base }
+""")?
+
+    write_fixture_file(std.path.join(repo, "express/regex_b.ts"), """
+import express from 'express'
+export function requireAuth(_req: any, _res: any, next: any) { return next() }
+export function regexHandlerB(_req: any, res: any) { return res.json({ ok: true }) }
+const appB = express()
+const cleaned = 'a`b'.replace(/`/g, '')
+/* appB.use(requireAuth); appB.get('/b-dead', regexHandlerB); */
+appB.get('/b-open', regexHandlerB)
+export { appB, cleaned }
+""")?
+
     // Item 5 + Re-Check #2 Blocker 2 & Minor Fix: Vue -> API client module -> FastAPI route -> handler -> service -> repo (SQL) + queue
     write_fixture_file(std.path.join(repo, "frontend/api/billing.ts"), """
 export async function chargeBilling(amount: number) {
@@ -1293,6 +1314,30 @@ import { API_KEY, getApiHeader } from './api_key'
 export function authHeaders() {
   return { key: API_KEY, h: getApiHeader() }
 }
+""")?
+
+    // Re-Check #3 Root Cause 2: 10 tricky sensitive-default syntax forms across Python & TS
+    write_fixture_file(std.path.join(repo, "backend/config/env_edge_rc3.py"), """
+import os
+from os import getenv
+from pydantic import BaseModel, Field
+
+CI_PAT_VAL = getenv("CI_PAT", getenv("CI_PAT_OLD", "rc3_nested_secret"))
+GH_PAT_FSTR = getenv("GITHUB_PAT", f"rc3_fstr_secret")
+JOINED_PAT = getenv("P", "rc3_part_a" + "rc3_part_x")
+NPM_PAT_TERN = os.environ["NPM_PAT"] if "NPM_PAT" in os.environ else "rc3_npm_secret"
+
+class SecretCfg(BaseModel):
+    api_key: str = Field("rc3_field_pos_secret")
+    db_password: str = Field(default="rc3_field_kw_secret")
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/config/env_edge_rc3.ts"), """
+export const E_PAT_VAL = (process.env.E_PAT as string) || "rc3_cast_secret"
+export const N_PAT_VAL = process.env.N_PAT! || "rc3_nonnull_secret"
+export const F_PAT_VAL = process.env.F_PAT ? process.env.F_PAT : "rc3_ternary_secret"
+export const { D_PAT = "rc3_destr_secret" } = process.env
+export const CAMEL_CFG = { ghPat: "rc3_camel_secret" }
 """)?
 
     // Item 7a: Billing tests for `bbrain list tests --target billing`
@@ -1691,6 +1736,109 @@ priv fn verify_qa_recheck_2_blockers_75(
     (ok, "b1=$b1_ok b2=$b2_ok(vue=$has_vue_step,api=$has_api_client_step,repo=$has_repo_step,n=${a_def.architecture_flow.len()},d5ui=$d5_has_ui,d2h=$d2_summary_honest) b3=$b3_ok(blk=$no_block_comment_route,aft=$after_block_open,tok=$token_auth_ok) minor=$minor_ok(gh=$no_vue_to_py_ghost,bv=$no_vue_to_py_bv,ts=$bv_links_ts)")
 }
 
+priv fn verify_qa_recheck_3_blockers_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+
+    // 1. Regex-aware JS block comment stripping: `/\/*$/` keeps `/a-after-open`, ``/`/g`` strips `/b-dead` & keeps `/b-open` auth=none
+    let r_json = dispatch_with_home(["list", "routes", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let r_rep = match try std.json.decode<InventoryReport>(r_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode routes rc3 75"),
+    }
+    let has_a_after = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/a-after-open", handler: "regexHandlerA", auth_want: "none" })
+    let no_b_dead = for r in r_rep.routes {
+        if r.full_path == "/b-dead" { break false }
+    } else { true }
+    let has_b_open = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/b-open", handler: "regexHandlerB", auth_want: "none" })
+    let char_class_src = "const r = /[/*`]/g\n/* app.get('/dead', h) */\napp.get('/live', h)\n"
+    let stripped_cc = strip_js_block_comments_preserve_lines(char_class_src)
+    let lines_preserved = stripped_cc.lines().len() == char_class_src.lines().len()
+        && !stripped_cc.contains("/dead") && stripped_cc.contains("/live")
+    let regex_ok = has_a_after && no_b_dead && has_b_open && lines_preserved
+
+    // 2. Airtight line-level sensitive-name snippet redaction (camelCase + all 10 syntax forms + non-sensitive control)
+    let name_ok = is_sensitive_env_name("ghPat")
+        && is_sensitive_env_name("apiKey")
+        && is_sensitive_env_name("dbPassword")
+        && is_sensitive_env_name("D_PAT")
+        && !is_sensitive_env_name("LOG_PATH")
+        && !is_sensitive_env_name("logPath")
+        && !is_sensitive_env_name("compatMode")
+
+    let f1 = redact_sensitive_env_defaults_in_snippet("getenv(\"CI_PAT\", getenv(\"CI_PAT_OLD\", \"x\"))")
+    let f2 = redact_sensitive_env_defaults_in_snippet("getenv(\"GITHUB_PAT\", f\"x\")")
+    let f3a = redact_sensitive_env_defaults_in_snippet("API_PAT = getenv(\"P\", \"a\" + \"x\")")
+    let f3b = redact_sensitive_env_defaults_in_snippet("v = getenv(\"API_PAT\", \"a\" + \"x\")")
+    let f4 = redact_sensitive_env_defaults_in_snippet("v = os.environ[\"NPM_PAT\"] if \"NPM_PAT\" in os.environ else \"x\"")
+    let f5a = redact_sensitive_env_defaults_in_snippet("api_key: str = Field(\"x\")")
+    let f5b = redact_sensitive_env_defaults_in_snippet("api_key: str = Field(default=\"x\")")
+    let f6 = redact_sensitive_env_defaults_in_snippet("(process.env.E_PAT as string) || \"x\"")
+    let f7 = redact_sensitive_env_defaults_in_snippet("process.env.N_PAT! || \"x\"")
+    let f8 = redact_sensitive_env_defaults_in_snippet("process.env.F_PAT ? process.env.F_PAT : \"x\"")
+    let f9 = redact_sensitive_env_defaults_in_snippet("const { D_PAT = \"x\" } = process.env")
+    let f10 = redact_sensitive_env_defaults_in_snippet("const cfg = { ghPat: \"x\" }")
+    let ctrl = redact_sensitive_env_defaults_in_snippet("LOG_PATH = os.getenv(\"LOG_PATH\", \"/var/log/app.log\")")
+
+    let forms_ok = f1 == "getenv(\"CI_PAT\", getenv(\"CI_PAT_OLD\", \"<redacted>\"))"
+        && f2 == "getenv(\"GITHUB_PAT\", f\"<redacted>\")"
+        && !f3a.contains("\"a\"") && !f3a.contains("\"x\"") && f3a.contains("\"<redacted>\"")
+        && f3b == "v = getenv(\"API_PAT\", \"<redacted>\" + \"<redacted>\")"
+        && f4 == "v = os.environ[\"NPM_PAT\"] if \"NPM_PAT\" in os.environ else \"<redacted>\""
+        && f5a == "api_key: str = Field(\"<redacted>\")"
+        && f5b == "api_key: str = Field(default=\"<redacted>\")"
+        && f6 == "(process.env.E_PAT as string) || \"<redacted>\""
+        && f7 == "process.env.N_PAT! || \"<redacted>\""
+        && f8 == "process.env.F_PAT ? process.env.F_PAT : \"<redacted>\""
+        && f9 == "const { D_PAT = \"<redacted>\" } = process.env"
+        && f10 == "const cfg = { ghPat: \"<redacted>\" }"
+        && ctrl == "LOG_PATH = os.getenv(\"LOG_PATH\", \"/var/log/app.log\")"
+
+    // End-to-end check on fixture file via `ask` & `query`: none of the 10 rc3 secrets leak!
+    let ask_rc3_py = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is env_edge_rc3.py"], home)?
+    let ask_rc3_ts = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is env_edge_rc3.ts"], home)?
+    let q_rc3 = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "CAMEL_CFG", "--json"], home)?
+    let e2e_out = "$ask_rc3_py\n$ask_rc3_ts\n$q_rc3"
+    let e2e_redact_ok = !e2e_out.contains("rc3_nested_secret")
+        && !e2e_out.contains("rc3_fstr_secret")
+        && !e2e_out.contains("rc3_part_a")
+        && !e2e_out.contains("rc3_part_x")
+        && !e2e_out.contains("rc3_npm_secret")
+        && !e2e_out.contains("rc3_field_pos_secret")
+        && !e2e_out.contains("rc3_field_kw_secret")
+        && !e2e_out.contains("rc3_cast_secret")
+        && !e2e_out.contains("rc3_nonnull_secret")
+        && !e2e_out.contains("rc3_ternary_secret")
+        && !e2e_out.contains("rc3_destr_secret")
+        && !e2e_out.contains("rc3_camel_secret")
+
+    // 3. Bonus polish: `"flow from ... to ..."` routes cleanly as E2E cross_stack_flow!
+    let flow_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "How does billing flow from the UI to the database?", "--json"], home)?
+    let flow_rep = match try std.json.decode<AskReport>(flow_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode flow from-to 75"),
+    }
+    let fl_layers: Set<str> = Set.new()
+    for st in flow_rep.architecture_flow {
+        fl_layers.insert(st.from_layer.clone())
+        fl_layers.insert(st.to_layer.clone())
+    }
+    let flow_from_to_ok = flow_rep.intent == "cross_stack_flow"
+        && flow_rep.confidence == "high"
+        && flow_rep.evidence_tier == SOURCE_VERIFIED_CODE
+        && fl_layers.contains(LAYER_UI)
+        && fl_layers.contains(LAYER_API_ROUTE)
+        && fl_layers.contains(LAYER_SERVICE)
+        && fl_layers.contains(LAYER_SQL)
+        && fl_layers.contains(LAYER_QUEUE)
+
+    let ok = regex_ok && name_ok && forms_ok && e2e_redact_ok && flow_from_to_ok
+    (ok, "re=$regex_ok(a=$has_a_after,nd=$no_b_dead,bo=$has_b_open,cc=$lines_preserved) nm=$name_ok fm=$forms_ok e2e=$e2e_redact_ok fl=$flow_from_to_ok(int=${flow_rep.intent},conf=${flow_rep.confidence},tier=${flow_rep.evidence_tier},n=${flow_rep.architecture_flow.len()},gaps=${std.text.join(flow_rep.gaps, "|")})")
+}
+
 priv fn check_sota_qa_recheck_1_regressions(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -1705,11 +1853,12 @@ priv fn check_sota_qa_recheck_1_regressions(
     let (ok_1_4, det_1_4) = verify_qa_recheck_items_1_to_4_75(fp)?
     let (ok_5_7, det_5_7) = verify_qa_recheck_items_5_to_7_75(fp)?
     let (ok_rc2, det_rc2) = verify_qa_recheck_2_blockers_75(fp)?
+    let (ok_rc3, det_rc3) = verify_qa_recheck_3_blockers_75(fp)?
     check_case(
         mut cases,
         "sota_qa_recheck_1_all_8_regressions",
-        ok_1_4 && ok_5_7 && ok_rc2,
-        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2)",
+        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3,
+        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3)",
     )
 }
 

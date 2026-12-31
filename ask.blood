@@ -603,8 +603,14 @@ priv fn decompose_question(question: str) -> QuestionPlan {
     let is_delete = low.contains("can i delete") || low.contains("safe to delete") || low.contains("safe to remove") || (low.contains("is ") && low.contains(" unused"))
     let is_impact = low.contains("what breaks") || low.contains("if i change") || low.contains("if we change") || low.contains("blast radius") || low.contains("impact of") || low.contains("who calls") || low.contains("what depends on")
     let is_inv_life = mutation_focus && (low.contains("where ") || low.contains("when ") || low.contains("how "))
+    let has_flow_from_to = (low.contains("flow from ") || low.contains("flows from ")) && low.contains(" to ")
+    let is_flow = low.contains("talk to") || low.contains("connect to") || low.contains("flow")
+        || has_flow_from_to || low.contains("end to end") || low.contains("end-to-end")
+        || low.contains("communicate") || (low.contains("from ") && low.contains(" to ") && !layer_hints.is_empty())
+    let explicit_inv_ask = low.contains("all ") || low.starts_with("list ") || low.contains(" list ")
+        || low.contains("missing auth") || low.contains("without auth") || low.contains("unprotected")
 
-    let (inv_kind, missing_auth, inv_target) = if !is_onboard && !is_delete && !is_impact && !is_inv_life {
+    let (inv_kind, missing_auth, inv_target) = if !is_onboard && !is_delete && !is_impact && !is_inv_life && (!is_flow || explicit_inv_ask) {
         detect_inventory_question(low, mentioned_symbols)
     } else {
         ("", false, "")
@@ -620,7 +626,7 @@ priv fn decompose_question(question: str) -> QuestionPlan {
         "impact_change"
     } else if is_inv_life {
         "invalidation_lifecycle"
-    } else if low.contains("talk to") || low.contains("connect to") || low.contains("flow") || low.contains("end to end") || low.contains("end-to-end") || low.contains("communicate") {
+    } else if is_flow {
         "cross_stack_flow"
     } else if low.starts_with("where ") || low.contains("where is ") || low.contains("find ") {
         "locate"
@@ -655,10 +661,23 @@ priv fn is_gap_filler_word(w: str) -> bool {
     }
 }
 
-priv fn filter_gap_noise_terms(terms: Vec<str>) -> Vec<str> {
+priv fn is_flow_framing_word(w: str) -> bool {
+    match to_lower_ascii(w.trim()) {
+        "flow" | "flows" | "flowing" | "talk" | "talks" | "connect" | "connects"
+        | "communicate" | "communicates" | "through" | "across" | "between" | "into"
+        | "ui" | "frontend" | "backend" | "api" | "database" | "db" | "sql"
+        | "queue" | "service" | "server" | "client" | "stack" | "layer" | "layers"
+        | "request" | "requests" | "data" | "component" | "view" | "endpoint" => true,
+        _ => false,
+    }
+}
+
+priv fn filter_gap_noise_terms(terms: Vec<str>, strip_flow_words: bool = false) -> Vec<str> {
     let out: Vec<str> = []
     for t in terms {
-        if !is_gap_filler_word(t) && !out.contains(t) { out.push(t.clone()) }
+        if !is_gap_filler_word(t) && (!strip_flow_words || !is_flow_framing_word(t)) && !out.contains(t) {
+            out.push(t.clone())
+        }
     }
     out
 }
@@ -713,6 +732,26 @@ priv fn question_concept_tokens(question: str) -> Vec<str> {
         }
     }
     out
+}
+
+priv fn question_concept_tokens_for_plan(question: str, plan: QuestionPlan) -> Vec<str> {
+    let raw = question_concept_tokens(question)
+    if plan.intent != "cross_stack_flow" { return raw }
+    let focused: Vec<str> = []
+    for t in raw {
+        if !is_flow_framing_word(t) { focused.push(t.clone()) }
+    }
+    if focused.is_empty() { raw } else { focused }
+}
+
+priv fn ask_search_query(question: str, plan: QuestionPlan) -> str {
+    if plan.intent != "cross_stack_flow" { return question.clone() }
+    let raw = question_concept_tokens(question)
+    let focused = question_concept_tokens_for_plan(question, plan)
+    if !focused.is_empty() && focused.len() < raw.len() {
+        return std.text.join(focused, " ")
+    }
+    question.clone()
 }
 
 priv fn concept_token_matches(hay_tok: str, q_tok: str) -> bool {
@@ -1294,7 +1333,7 @@ priv fn collect_bidx_code_refs(
     // 3b. Exact-token + call-graph centrality ranking across `.bidx` symbols!
     // Uses strict token equality (NEVER `"models".starts_with("mode"`!) and requires multi-token overlap
     // on multi-word feature questions so `"dark mode"` NEVER hallucinates `"Order"`!
-    let q_toks = question_concept_tokens(question)
+    let q_toks = question_concept_tokens_for_plan(question, plan)
     let min_overlap: u64 = if q_toks.len() >= 2u64 && qrep.status == "GAP" { 2u64 } else { 1u64 }
     if !q_toks.is_empty() && secondary_refs.len() < rem_cap {
         let scored_syms: Vec<(u64, bsafe.index.SymbolEntry)> = []
@@ -1782,7 +1821,7 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
     // 1. Run full-text + semantic + lifecycle query over the fresh SQLite index.
     let qrep = run_query(QueryOptions {
         db_path: opts.db_path.clone(),
-        query: question.clone(),
+        query: ask_search_query(question, plan),
         have_clauses: [],
         want_clauses: [],
         repo_filter: opts.repo_filter.clone(),
@@ -2077,12 +2116,13 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
     // 6. Explicit Gaps with filler-word noise stripped!
     let gaps: Vec<str> = []
     for mm in missing_mentions { if !gaps.contains(mm) { gaps.push(mm.clone()) } }
+    let strip_flow_gaps = plan.intent == "cross_stack_flow" && !code_refs.is_empty()
     for g in qrep.gaps {
-        let cleaned_terms = filter_gap_noise_terms(g.missing_terms)
+        let cleaned_terms = filter_gap_noise_terms(g.missing_terms, strip_flow_gaps)
         if !cleaned_terms.is_empty() {
             let txt = "unmatched terms for \"${g.clause}\": ${std.text.join(cleaned_terms, ", ")}"
             if !gaps.contains(txt) && gaps.len() < 6u64 { gaps.push(txt) }
-        } else if g.missing_terms.is_empty() {
+        } else if g.missing_terms.is_empty() && !strip_flow_gaps {
             let txt = "not found: \"${g.clause}\" (${g.reason})"
             if !gaps.contains(txt) && gaps.len() < 6u64 { gaps.push(txt) }
         }
