@@ -53,7 +53,7 @@ Run `bbrain mcp` to use the current repository or supply `repo` per call. Defaul
 - `bbrain_investigate`: `action` (`investigate`, `impact`, `trace`, `verify`), `target`, `exceptions`, `diff`, `base`, `cross_language`, `no_refresh`.
 - `bbrain_callers`: `symbol` (required), `lang`, `path`, `depth` (1–5), `limit` (1–500), `cursor` (`bcur_v1_...`).
 - `bbrain_can_delete`: `symbol` (required).
-- `bbrain_trace`: `target` (required), `direction` (`both`, `up`, `down`), `depth` (1–8).
+- `bbrain_trace`: `target` (required), `direction` (`both`, `up`, `down`), `depth` (1–8), `max_hops` (1–5000), `cursor` (`bcur_v1_...`).
 - `bbrain_impact`: `base`, `limit` (1–500), `cursor` (`bcur_v1_...`).
 
 ### Proof-backed verdicts & dynamic-dispatch caveat
@@ -201,7 +201,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (69 tests). Build the release and run `./bbrain torture-check --all` (76 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (72 tests). Build the release and run `./bbrain torture-check --all` (77 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

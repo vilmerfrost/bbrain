@@ -561,7 +561,7 @@ pub fn run_repo_map_with_view(
                 inline_tests += 1u64
                 continue
             }
-            if s.kind == .Heading { continue }
+            if s.kind == .Heading || s.kind == .Route { continue }
             let short = short_symbol_name(s.name)
             if !is_generic_hub_name(short) {
                 let in_d = cent.in_deg.get_view_str(short) ?? 0u64
@@ -571,12 +571,12 @@ pub fn run_repo_map_with_view(
 
             // Populate `[Database / SQL]` strictly from real `.sql` migrations / schema files
             // (never test/corpus strings like `PG_CORPUS` or invalid SQL keywords)!
+            // Route entrypoints come exclusively from mounted `extract_repo_routes` below!
             let valid_table = s.kind == .Table && (f.lang == .Sql || to_lower_ascii(rel).contains("migration") || to_lower_ascii(rel).contains("schema")) && is_valid_sql_table_name(s.name)
-            let is_entry = s.kind == .Route || valid_table || short == "main" || short == "cli"
+            let is_entry = valid_table || short == "main" || short == "cli"
                 || (f.lang == .Vue && s.is_pub)
             if is_entry && entrypoints.len() < max_items * 2u64 {
                 let ep_layer = match s.kind {
-                    .Route => LAYER_API_ROUTE,
                     .Table => LAYER_SQL,
                     _ => layer.clone(),
                 }
@@ -656,11 +656,41 @@ pub fn run_repo_map_with_view(
     })
     if subsystems.len() > max_items { subsystems = subsystems.slice(0u64, max_items) }
 
-    // Build top central hubs ranked by real call-graph in-degree (excluding generic stdlib method names)!
+    // Populate mounted API route entrypoints from the single authoritative route resolver (`inventory.blood`),
+    // deduplicated and with full APIRouter / Blueprint / Express mount prefixes resolved!
+    let has_route_candidates = for s in loaded.view.symbols() {
+        if s.kind == .Route { break true }
+    } else {
+        loaded.view.files().len() <= 500u64
+    }
+    if has_route_candidates {
+        let (mounted_routes, _) = extract_repo_routes(loaded.repo_root, loaded.view, focus)
+        let route_eps: Vec<EntrypointInfo> = []
+        for rt in mounted_routes {
+            if route_eps.len() >= max_items { break }
+            let rname = "${rt.method} ${rt.full_path}"
+            let ep_key = "$LAYER_API_ROUTE:${rt.file_path}:$rname"
+            if seen_ep.insert(ep_key) {
+                route_eps.push(EntrypointInfo {
+                    layer: LAYER_API_ROUTE,
+                    kind: "route",
+                    name: rname,
+                    file_path: rt.file_path.clone(),
+                    line: rt.line,
+                })
+            }
+        }
+        if !route_eps.is_empty() {
+            for ep in move entrypoints { route_eps.push(move ep) }
+            entrypoints = move route_eps
+        }
+    }
+
+    // Build top central hubs ranked by real call-graph in-degree (excluding generic stdlib method names & raw routes)!
     let hubs_all: Vec<CentralHubInfo> = []
     let seen_hub: Set<str> = Set.new()
     for s in loaded.view.symbols() {
-        if s.is_test || s.kind == .Heading { continue }
+        if s.is_test || s.kind == .Heading || s.kind == .Route { continue }
         if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
         let short = short_symbol_name(s.name)
         if is_generic_hub_name(short) { continue }

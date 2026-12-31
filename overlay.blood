@@ -975,8 +975,28 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         .Ok(meta) => meta,
         .Err(_) => return false,
     }
+    // 1. Check overlay paths first (catches reverted edits, re-edited dirty files, or restored deleted files!)
+    if ov.active {
+        for rel in ov.file_hashes.keys_view() {
+            let full = std.path.join(resolved_repo, rel)
+            let .Some(exp) = ov.file_hashes.get_view_str(rel) else { continue }
+            let .Some((cur_sz, cur_h)) = file_xxh64_bounded(full) else { return true }
+            if cur_sz != exp.0 || cur_h != exp.1 { return true }
+        }
+        for del_rel in ov.deleted_paths.items_view() {
+            let full = std.path.join(resolved_repo, del_rel)
+            if std.sys.Fs.exists(full) ?? false { return true }
+        }
+    }
+
+    // Fast path for large Git repositories (> 400 indexed files): avoid walking thousands of
+    // files without `.gitignore` rules on every `--no-refresh` read (prevents both 8+ ms I/O
+    // overhead and false `stale: true` on gitignored files; HEAD + overlay checks still run).
+    if m.contains("git_head:$resolved_repo") && meta_u64(m, "count_files") > 400u64 {
+        return false
+    }
+
     let root_key = "repo:$resolved_repo"
-    // Also tolerate legacy non-canonical repo key stored in sources
     let rows = match try db.query_params(
         "SELECT path, size, mtime_ns FROM sources WHERE kind = 'code' AND root = ?",
         [bsqlite.OwnedVal.text(root_key)],
@@ -996,20 +1016,6 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         }
     }
     let stored_hashes = parse_file_hashes_meta(m.get("file_hashes:$resolved_repo") ?? "")
-
-    // 1. Check overlay paths first (catches reverted edits, re-edited dirty files, or restored deleted files!)
-    if ov.active {
-        for rel in ov.file_hashes.keys_view() {
-            let full = std.path.join(resolved_repo, rel)
-            let .Some(exp) = ov.file_hashes.get_view_str(rel) else { continue }
-            let .Some((cur_sz, cur_h)) = file_xxh64_bounded(full) else { return true }
-            if cur_sz != exp.0 || cur_h != exp.1 { return true }
-        }
-        for del_rel in ov.deleted_paths.items_view() {
-            let full = std.path.join(resolved_repo, del_rel)
-            if std.sys.Fs.exists(full) ?? false { return true }
-        }
-    }
 
     // 2. Bounded walk of live indexable files on disk (catches added/modified/deleted/reverted files!)
     let t0 = std.perf.now_ns()

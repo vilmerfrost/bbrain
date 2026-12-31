@@ -1,6 +1,6 @@
 namespace bbrain
 
-// Adversarial torture checks #70–#76 for the Golden-Boy SOTA upgrade:
+// Adversarial torture checks #70–#77 for the Golden-Boy SOTA upgrade:
 //   #70: P0 non-hanging extraction of complex TS/Vue/SQL (bsafe df3439f4) + concurrent lock coalescing
 //   #71: P1 incremental auto-refresh on HEAD move & dirty working-tree edits + freshness metadata
 //   #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, churn, gaps & onboarding
@@ -8,6 +8,7 @@ namespace bbrain
 //   #74: Fixed-inventory acceptance (all 7 kinds + MCP + ask inventory + missing-auth) + all 5 QA blockers & should-fixes
 //   #75: QA Re-Check #1 regression suite (all 6 must-fix + 2 minor items: secret redaction, auth FN/FP, extractors, E2E ask flow, universal truncation, feature tests, live as_of_sha)
 //   #76: Real-World 9+/10 Upgrade (all 5 pillars: scoped call graph + capped trace + no MD symbols, ask brain + multi-clause, /api proxy + zero ghost SQL, shebang/plist/cron/Blood/C/aliased env, utf8/redact safety + --repo + multi-repo isolation)
+//   #77: Stress Test #2 hardening (601/721 lossless trace pagination, non-Git .bidx isolation, quoted SQL CTEs + SELECT DISTINCT literal, mounted FastAPI route dedup in trace/map, --max-hops 1..5000 + MCP schema, dupes exact-symbol ranking)
 
 pub fn run_sota_torture_checks(
     root: str,
@@ -20,6 +21,7 @@ pub fn run_sota_torture_checks(
     check_sota_inventory_and_qa_blockers(root, mut cases)?
     check_sota_qa_recheck_1_regressions(root, mut cases)?
     check_sota_real_world_9plus_pillars(root, mut cases)?
+    check_sota_stress2_six_findings(root, mut cases)?
 }
 
 // ============================================================================
@@ -4209,4 +4211,283 @@ test "ts template literals, sql string literals, multiline extract/distinct, and
         }
     }
     assert surviving_reads == 0u64
+}
+
+// ============================================================================
+// Torture #77: Stress Test #2 Six-Finding Hardening Suite
+// ============================================================================
+
+priv fn verify_lossless_trace_pages(
+    repo: str,
+    db: str,
+    home: str,
+    expected_callers: u64,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process } fails { BrainError } {
+    // 1. CLI pagination across default max_hops=60
+    let cli_seen: Set<str> = Set.new()
+    let cursor = ""
+    let pages: u64 = 0u64
+    let cli_done = false
+    while pages < 30u64 {
+        let argv: Vec<str> = ["trace", "quote", "--repo", repo.clone(), "--db", db.clone(), "--no-refresh", "--json"]
+        if !cursor.is_empty() {
+            argv.push("--cursor")
+            argv.push(cursor.clone())
+        }
+        let raw = dispatch_with_home(argv, home)?
+        let rep = match try std.json.decode<CrossTraceReport>(raw) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        pages += 1u64
+        for h in rep.hops {
+            cli_seen.insert("${h.direction}:${h.from_symbol}:${h.to_symbol}:${h.from_line}")
+        }
+        match rep.next_cursor {
+            .Some(nc) => cursor = nc,
+            .None => {
+                cli_done = !rep.truncated && rep.total_hops == expected_callers
+                break
+            }
+        }
+    }
+    if !cli_done || cli_seen.len() != expected_callers { return false }
+
+    // 2. MCP pagination across default max_hops=60
+    let mcp_seen: Set<str> = Set.new()
+    let mcur = ""
+    let mpages: u64 = 0u64
+    let mcp_done = false
+    while mpages < 30u64 {
+        let cur_part = if mcur.is_empty() { "" } else { ",\"cursor\":${json_quote_str(mcur)}" }
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"quote\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true$cur_part}}}"
+        let reply = handle_mcp_request_auto(req, db, false, home, 1_700_000_000u64) ?? ""
+        if reply.contains("\"isError\":true") { return false }
+        let inner_txt = mcp_extract_text_76(reply)
+        let rep = match try std.json.decode<CrossTraceReport>(inner_txt) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        mpages += 1u64
+        for h in rep.hops {
+            mcp_seen.insert("${h.direction}:${h.from_symbol}:${h.to_symbol}:${h.from_line}")
+        }
+        match rep.next_cursor {
+            .Some(nc) => mcur = nc,
+            .None => {
+                mcp_done = !rep.truncated && rep.total_hops == expected_callers
+                break
+            }
+        }
+    }
+    mcp_done && mcp_seen.len() == expected_callers
+}
+
+priv fn check_sota_stress2_six_findings(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base = std.path.join(root, "sota77_stress2")
+    let home = std.path.join(base, "home")
+    make_fixture_dir(home)?
+
+    // --- 1. P1: Default trace pagination lossless across 601 and 721 callers (CLI + MCP) ---
+    let p1_ok = true
+    for n_callers in [601u64, 721u64] {
+        let r1 = std.path.join(base, "p1_$n_callers")
+        let db1 = std.path.join(base, "p1_$n_callers.db")
+        make_fixture_dir(r1)?
+        write_fixture_file(std.path.join(r1, "core.py"), "def quote(x):\n    return x\n")?
+        let src = "from core import quote\n"
+        for i in 0u64..n_callers {
+            src.push("def caller_$i():\n    return quote($i)\n")
+        }
+        write_fixture_file(std.path.join(r1, "callers.py"), src)?
+        let _ = dispatch_with_home(["index", "--repo", r1.clone(), "--db", db1.clone(), "--json"], home)?
+        if !verify_lossless_trace_pages(r1, db1, home, n_callers)? { p1_ok = false }
+    }
+
+    // --- 2. P1: Non-Git .bidx snapshot isolation across shared/a.db vs shared/b.db ---
+    let shared_dir = std.path.join(base, "shared")
+    let empty_r = std.path.join(base, "empty")
+    let proj_r = std.path.join(base, "project")
+    make_fixture_dir(shared_dir)?
+    make_fixture_dir(empty_r)?
+    make_fixture_dir(proj_r)?
+    write_fixture_file(std.path.join(proj_r, "billing.py"), "def secret_project_symbol():\n    return 99\n")?
+    let db_a = std.path.join(shared_dir, "a.db")
+    let db_b = std.path.join(shared_dir, "b.db")
+    let _ = dispatch_with_home(["index", "--repo", empty_r.clone(), "--db", db_a.clone(), "--json"], home)?
+    let _ = dispatch_with_home(["index", "--repo", proj_r.clone(), "--db", db_b.clone(), "--json"], home)?
+    let map_empty_raw = dispatch_with_home(["map", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let map_empty = std.json.decode<RepoMapReport>(map_empty_raw) ?? RepoMapReport { repo_name: "" }
+    let list_empty_raw = dispatch_with_home(["list", "routes", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let q_empty_raw = dispatch_with_home(["query", "secret_project_symbol", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let tr_empty_raw = dispatch_with_home(["trace", "secret_project_symbol", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let ask_empty_raw = dispatch_with_home(["ask", "secret_project_symbol", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let dup_empty_raw = dispatch_with_home(["dupes", "secret_project_symbol", "--repo", empty_r.clone(), "--db", db_a.clone(), "--no-refresh", "--json"], home)?
+    let mcp_map_empty = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_map\",\"arguments\":{\"repo\":${json_quote_str(empty_r)},\"db\":${json_quote_str(db_a)},\"no_refresh\":true}}}",
+        db_a, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let p2_ok = map_empty.total_files == 0u64 && map_empty.total_symbols == 0u64
+        && !map_empty_raw.contains("secret_project_symbol")
+        && !list_empty_raw.contains("secret_project_symbol")
+        && !q_empty_raw.contains("billing.py")
+        && !tr_empty_raw.contains("billing.py")
+        && !ask_empty_raw.contains("billing.py")
+        && !dup_empty_raw.contains("billing.py")
+        && !mcp_map_empty.contains("secret_project_symbol")
+
+    // --- 3. P1: Quoted SQL CTE + SELECT DISTINCT 'x' FROM orders ---
+    let r3 = std.path.join(base, "p3_sql")
+    let db3 = std.path.join(base, "p3.db")
+    make_fixture_dir(r3)?
+    write_fixture_file(std.path.join(r3, "q.sql"), "WITH \"recent orders\" AS (SELECT 1 AS id),\n`daily totals` AS (SELECT 2 AS id),\n[monthly summary] AS (SELECT 3 AS id)\nSELECT * FROM \"recent orders\" JOIN `daily totals` ON 1=1 JOIN [monthly summary] ON 1=1;\n")?
+    let _ = dispatch_with_home(["index", "--repo", r3.clone(), "--db", db3.clone(), "--json"], home)?
+    let tbl_cte_raw = dispatch_with_home(["list", "tables", "--repo", r3.clone(), "--db", db3.clone(), "--no-refresh", "--json"], home)?
+    let tbl_cte = std.json.decode<InventoryReport>(tbl_cte_raw) ?? InventoryReport { kind: "tables" }
+    write_fixture_file(std.path.join(r3, "dist.sql"), "SELECT DISTINCT 'x' FROM orders;\n")?
+    let _ = dispatch_with_home(["index", "--repo", r3.clone(), "--db", db3.clone(), "--json"], home)?
+    let tbl_dist_raw = dispatch_with_home(["list", "tables", "--repo", r3.clone(), "--db", db3.clone(), "--no-refresh", "--json"], home)?
+    let tbl_dist = std.json.decode<InventoryReport>(tbl_dist_raw) ?? InventoryReport { kind: "tables" }
+    let p3_ok = tbl_cte.total == 0u64 && tbl_dist.total == 1u64
+        && tbl_dist.tables.len() == 1u64 && tbl_dist.tables[0u64].table == "orders"
+
+    // --- 4. P2: Mounted FastAPI route deduplicated in trace and resolved in map ---
+    let r4 = std.path.join(base, "p4_fastapi")
+    let db4 = std.path.join(base, "p4.db")
+    make_fixture_dir(r4)?
+    write_fixture_file(std.path.join(r4, "app.py"), "from fastapi import FastAPI, APIRouter\napp = FastAPI()\nrouter = APIRouter(prefix=\"/orders\")\n@router.get(\"/{order_id}\")\ndef get_order(order_id: int): return order_id\napp.include_router(router, prefix=\"/api\")\n")?
+    let _ = dispatch_with_home(["index", "--repo", r4.clone(), "--db", db4.clone(), "--json"], home)?
+    let lr4 = std.json.decode<InventoryReport>(dispatch_with_home(["list", "routes", "--repo", r4.clone(), "--db", db4.clone(), "--no-refresh", "--json"], home)?) ?? InventoryReport { kind: "routes" }
+    let tr4 = std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "get_order", "--repo", r4.clone(), "--db", db4.clone(), "--no-refresh", "--json"], home)?) ?? CrossTraceReport { target: "", direction: "both", depth: 4u64 }
+    let mp4 = std.json.decode<RepoMapReport>(dispatch_with_home(["map", "--repo", r4.clone(), "--db", db4.clone(), "--no-refresh", "--json"], home)?) ?? RepoMapReport { repo_name: "" }
+    let p4_ok = lr4.routes.len() == 1u64 && lr4.routes[0u64].full_path == "/api/orders/{order_id}"
+        && tr4.hops.len() == 1u64 && tr4.hops[0u64].from_symbol == "GET /api/orders/{order_id}"
+        && mp4.entrypoints.len() == 1u64 && mp4.entrypoints[0u64].name == "GET /api/orders/{order_id}"
+
+    // --- 5. P2: Reject --max-hops 0 & >5000 (CLI + MCP) & expose max_hops/cursor in MCP schema ---
+    let cli_mh0_err = (try dispatch_with_home(["trace", "get_order", "--max-hops", "0", "--repo", r4.clone(), "--db", db4.clone(), "--no-refresh", "--json"], home)) is .Err(_)
+    let cli_mhhi_err = (try dispatch_with_home(["trace", "get_order", "--max-hops", "5001", "--repo", r4.clone(), "--db", db4.clone(), "--no-refresh", "--json"], home)) is .Err(_)
+    let mcp_list_tools = handle_mcp_request_auto("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", db4, false, home, 1_700_000_000u64) ?? ""
+    let mcp_mh0 = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"get_order\",\"repo\":${json_quote_str(r4)},\"db\":${json_quote_str(db4)},\"no_refresh\":true,\"max_hops\":0}}}",
+        db4, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let mcp_mhhi = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"get_order\",\"repo\":${json_quote_str(r4)},\"db\":${json_quote_str(db4)},\"no_refresh\":true,\"max_hops\":5001}}}",
+        db4, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let p5_ok = cli_mh0_err && cli_mhhi_err
+        && mcp_list_tools.contains("\"name\":\"bbrain_trace\"")
+        && mcp_list_tools.contains("\"max_hops\":{\"type\":\"integer\"")
+        && mcp_mh0.contains("\"isError\":true") && mcp_mh0.contains("1 and 5000")
+        && mcp_mhhi.contains("\"isError\":true") && mcp_mhhi.contains("1 and 5000")
+
+    // --- 6. P1: Dupes exact-symbol ranking & fast indexed proof verdict ---
+    let r6 = std.path.join(base, "p6_dupes")
+    let db6 = std.path.join(base, "p6.db")
+    make_fixture_dir(r6)?
+    write_fixture_file(std.path.join(r6, "README.md"), "# Planner\n\nUniversal sharding and shard plan protocol.\n")?
+    write_fixture_file(std.path.join(r6, "boat.blood"), "namespace demo\npub struct ShardAnswer { ok: bool }\n")?
+    write_fixture_file(std.path.join(r6, "sharding.blood"), "namespace demo\npub fn shard_plan(n: u64) -> u64 { n }\ntest \"plan works\" {\n    assert shard_plan(3u64) == 3u64\n}\n")?
+    let _ = dispatch_with_home(["index", "--repo", r6.clone(), "--db", db6.clone(), "--json"], home)?
+    let dup6_raw = dispatch_with_home(["dupes", "shard_plan", "--repo", r6.clone(), "--db", db6.clone(), "--no-refresh", "--json"], home)?
+    let p6_ok = match try std.json.decode<DupeReport>(dup6_raw) {
+        .Ok(dup6) => dup6.verdict == VERDICT_VERIFIED_PRESENT
+            && dup6.verdict_evidence.contains("shard_plan")
+            && dup6.verdict_evidence.contains("sharding.blood")
+            && !dup6.verdict_evidence.contains("ShardAnswer"),
+        .Err(_) => false,
+    }
+
+    let all_ok = p1_ok && p2_ok && p3_ok && p4_ok && p5_ok && p6_ok
+    check_case(
+        mut cases,
+        "sota77_stress2_six_findings",
+        all_ok,
+        "p1_paginate_601_721=$p1_ok p2_bidx_isolation=$p2_ok p3_quoted_cte_distinct=$p3_ok p4_fastapi_mounted=$p4_ok p5_max_hops_mcp_schema=$p5_ok p6_dupes_exact_symbol=$p6_ok",
+    )
+}
+
+test "quoted sql cte identifiers and select distinct literal" {
+    let q_sql = "WITH \"recent orders\" AS (SELECT 1 AS id),\n`daily totals` AS (SELECT 2 AS id),\n[monthly summary] AS (SELECT 3 AS id)\nSELECT * FROM \"recent orders\" JOIN `daily totals` ON 1=1 JOIN [monthly summary] ON 1=1;\n"
+    let spans = collect_sql_cte_spans_for_lang(q_sql, true)
+    assert spans.len() == 1u64
+    assert spans[0u64].names.contains("recent orders")
+    assert spans[0u64].names.contains("daily totals")
+    assert spans[0u64].names.contains("monthly summary")
+    let masked = mask_sql_comments_and_literals_preserve_offsets(q_sql, true)
+    let lines = masked.lines()
+    let starts = build_line_starts(q_sql)
+    let ctx = SqlScanCtx {}
+    let surviving: Vec<str> = []
+    for idx in 0u64..lines.len() {
+        for (eff, tbl, ref_b) in detect_sql_effects_with_ctx(lines[idx], starts[idx], true, mut ctx) {
+            if eff == "read" && !is_sql_cte_at_byte(spans.view_of(), ref_b, to_lower_ascii(tbl)) {
+                surviving.push(tbl.clone())
+            }
+        }
+    }
+    assert surviving.is_empty()
+
+    // Quoted real physical table (NOT a CTE) is preserved intact with spaces!
+    let real_sql = "CREATE TABLE \"recent orders\" (id INT);\nSELECT * FROM \"recent orders\";\n"
+    let r_lines = real_sql.lines()
+    let r_starts = build_line_starts(real_sql)
+    let r_ctx = SqlScanCtx {}
+    let r_effs = detect_sql_effects_with_ctx(r_lines[0u64], r_starts[0u64], true, mut r_ctx)
+    assert r_effs.len() == 1u64 && r_effs[0u64].0 == "schema_migration" && r_effs[0u64].1 == "recent orders"
+    let r_reads = detect_sql_effects_with_ctx(r_lines[1u64], r_starts[1u64], true, mut r_ctx)
+    assert r_reads.len() == 1u64 && r_reads[0u64].0 == "read" && r_reads[0u64].1 == "recent orders"
+
+    // SELECT DISTINCT 'x' FROM orders; must NOT be misread as IS DISTINCT FROM!
+    let dist_sql = "SELECT DISTINCT 'x' FROM orders;\nSELECT * FROM users WHERE a IS DISTINCT FROM b;\nSELECT * FROM invoices WHERE a IS NOT\nDISTINCT\nFROM deleted_at;\n"
+    let d_masked = mask_sql_comments_and_literals_preserve_offsets(dist_sql, true)
+    assert d_masked.len() == dist_sql.len()
+    let d_lines = d_masked.lines()
+    let d_starts = build_line_starts(dist_sql)
+    let d_ctx = SqlScanCtx {}
+    let d_reads: Vec<str> = []
+    for idx in 0u64..d_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(d_lines[idx], d_starts[idx], true, mut d_ctx) {
+            if eff == "read" { d_reads.push(tbl.clone()) }
+        }
+    }
+    assert d_reads == ["orders", "users", "invoices"]
+}
+
+test "bidx non-git snapshot paths and repo identity are isolated per db" {
+    provide { std.sys.Host } {
+        let dir_a = bidx_dir_for("/tmp/nogit_empty_unit", "/tmp/shared_unit/a.db")
+        let dir_b = bidx_dir_for("/tmp/nogit_project_unit", "/tmp/shared_unit/b.db")
+        let dir_c = bidx_dir_for("/tmp/nogit_project_unit", "/tmp/shared_unit/a.db")
+        assert dir_a != dir_b
+        assert dir_a != dir_c
+        assert dir_b != dir_c
+        assert nogit_commit_marker("dir:/tmp/a") != nogit_commit_marker("dir:/tmp/b")
+    }
+}
+
+test "trace max-hops validation, mcp schema, and dupes exact-symbol ranking" {
+    let tools_json = mcp_tools_list_payload()
+    let trace_pos = match try tools_json.find("\"name\":\"bbrain_trace\"") {
+        .Ok(p) => p,
+        .Err(_) => 0u64,
+    }
+    assert trace_pos > 0u64
+    let trace_tail = tools_json[trace_pos..tools_json.len()]
+    assert trace_tail.contains("\"max_hops\":{\"type\":\"integer\"")
+    assert trace_tail.contains("\"cursor\":{\"type\":\"string\"")
+
+    let ctx = DupeSymRankCtx {
+        title_trim: "shard_plan",
+        title_low: "shard_plan",
+        exact_hints: ["shard_plan"],
+        q_toks: ["shard", "plan"],
+    }
+    let sc_exact = score_dupes_concrete_symbol("shard_plan", "sharding.blood", ctx)
+    let sc_partial = score_dupes_concrete_symbol("ShardAnswer", "boat.blood", ctx)
+    assert sc_exact > sc_partial
 }
