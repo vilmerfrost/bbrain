@@ -2564,45 +2564,65 @@ priv fn split_sensitive_name_segments(name: str) -> Vec<str> {
     out
 }
 
+priv fn strip_trailing_ascii_digits(seg: str) -> str {
+    let end = seg.len()
+    while end > 0u64 && is_ascii_digit(seg.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    seg[0u64..end].clone()
+}
+
+priv fn is_non_secret_word_segment(base: str) -> bool {
+    base == "AUTHOR" || base == "AUTHORS" || base == "AUTHORED" || base == "AUTHORING"
+        || base == "TOKENIZER" || base == "TOKENIZE" || base == "TOKENIZED" || base == "TOKENIZING"
+        || base == "KEYBOARD" || base == "KEYBOARDS"
+        || base == "KEYNOTE" || base == "KEYNOTES"
+        || base == "HOTKEY" || base == "HOTKEYS"
+        || base == "MONKEY" || base == "MONKEYS"
+        || base == "DONKEY" || base == "DONKEYS"
+        || base == "TURKEY" || base == "TURKEYS"
+        || base == "COMPASS" || base == "BYPASS" || base == "BYPASSED" || base == "BYPASSING"
+        || base == "PASSTHROUGH" || base == "PASSENGER" || base == "PASSENGERS"
+}
+
+priv fn seg_has_sensitive_root(base: str) -> bool {
+    if base.is_empty() || is_non_secret_word_segment(base) { return false }
+    if base == "PAT" || base == "PATS" { return true }
+    for tok in [
+        "PASS", "PWD", "SECRET", "TOKEN", "KEY", "CRED", "AUTH", "PRIV",
+        "DSN", "CONN", "CERT", "SALT", "COOKIE", "SESSION", "JWT",
+        "SIGNING", "WEBHOOK", "BEARER", "OAUTH",
+    ] {
+        if base.contains(tok) { return true }
+    }
+    false
+}
+
 /// Return true if an env variable name or identifier indicates a secret/credential whose default
 /// or literal value MUST always be redacted to `"<redacted>"` regardless of value shape.
-/// Splits both `snake_case`/`SCREAMING_SNAKE` and `camelCase`/`PascalCase` (`ghPat`, `apiKey`,
-/// `dbPassword`, `D_PAT`) while keeping non-sensitive names like `LOG_PATH` / `logPath` unredacted.
+/// Strips trailing digits per word segment (`API_KEY2`, `GH_TOKEN2`, `MYSQL_PASS1`, `PAT2`),
+/// matches core secret roots as substrings per segment (catching joined words like `SSHPASS`,
+/// `PGPASS`, `DBPASS`, `DBPWD`, `SESSIONID`, `KEYFILE_DATA`), and matches `PAT`/`PATS` only
+/// as an exact digit-stripped word segment (so `LOG_PATH`, `XPATH`, `FILEPATH`, `PATTERN` stay visible).
 pub fn is_sensitive_env_name(name: str) -> bool {
     if name.is_empty() { return false }
     if name == "priv" || name == "private" { return false }
-    let low = to_lower_ascii(name)
-    if low == "primary_key" || low == "foreign_key" || low == "primarykey" || low == "foreignkey" {
+    let up = name.upper()
+    if up == "PRIMARY_KEY" || up == "FOREIGN_KEY" || up == "PRIMARYKEY" || up == "FOREIGNKEY"
+        || up == "PUBLIC_KEY" || up == "PUBLICKEY"
+        || up == "KEY_NAME" || up == "KEYNAME"
+        || up == "TOKEN_COUNT" || up == "TOKENCOUNT"
+        || up == "AUTH_ENABLED" || up == "AUTHENABLED"
+        || up == "PASS_THROUGH" {
         return false
     }
     let segs = split_sensitive_name_segments(name)
     for seg in segs {
-        if seg == "PASS" || seg == "PASSWD" || seg == "PASSWORD" || seg == "PASSPHRASE"
-            || seg == "PWD" || seg == "SECRET" || seg == "SECRETS"
-            || seg == "TOKEN" || seg == "TOKENS"
-            || seg == "KEY" || seg == "KEYS" || seg == "APIKEY" || seg == "APIKEYS"
-            || seg == "PRIVKEY" || seg == "PUBKEY"
-            || seg == "CRED" || seg == "CREDS" || seg == "CREDENTIAL" || seg == "CREDENTIALS"
-            || seg == "AUTH" || seg == "AUTHORIZATION" || seg == "OAUTH" || seg == "OAUTH2"
-            || seg == "PRIV" || seg == "PRIVATE"
-            || seg == "DSN" || seg == "CONN" || seg == "CONNSTR" || seg == "CONNECTION"
-            || seg == "CERT" || seg == "CERTS" || seg == "CERTIFICATE" || seg == "CERTIFICATES"
-            || seg == "SALT" || seg == "SALTS"
-            || seg == "COOKIE" || seg == "COOKIES"
-            || seg == "SESSION" || seg == "SESSIONS"
-            || seg == "JWT" || seg == "JWTS"
-            || seg == "SIGNING" || seg == "WEBHOOK" || seg == "WEBHOOKS" || seg == "BEARER"
-            || seg == "PAT" || seg == "PATS" {
-            return true
-        }
-        if seg.contains("SECRET") || seg.contains("PASSWORD") || seg.contains("PASSWD")
-            || seg.ends_with("TOKEN") || seg.ends_with("TOKENS")
-            || seg.ends_with("KEY") || seg.ends_with("KEYS")
-            || seg.ends_with("DSN")
-            || seg.starts_with("OAUTH") || seg.starts_with("JWT") {
-            return true
-        }
+        let base = strip_trailing_ascii_digits(seg)
+        if seg_has_sensitive_root(base) { return true }
     }
+    // Catch camelCase splits of multi-part core roots like `webHook` -> `["WEB", "HOOK"]`
+    if up.contains("WEBHOOK") { return true }
     false
 }
 
@@ -2718,33 +2738,389 @@ priv fn line_has_sensitive_name(line: str) -> bool {
     false
 }
 
-/// Redact string-literal default/fallback values on any line containing a sensitive identifier
-/// or sensitive string key across Python/JS/TS/Blood snippets while keeping sensitive env var
-/// key literals (`"GITHUB_PAT"`, `"CI_PAT"`, ...) and non-sensitive lines (e.g. `LOG_PATH`) readable.
-pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
-    if line.is_empty() || !line_has_sensitive_name(line) {
-        return line.clone()
+priv fn skip_hws(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+    i
+}
+
+priv fn line_has_any_quote(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' || b == '`' { return true }
     }
+    false
+}
+
+priv fn next_non_ws_is_single_colon(s: str, from: u64) -> bool {
+    let p = skip_hws(s, from)
+    let n = s.len()
+    if p >= n || s.byte(p) != ':' { return false }
+    if p + 1u64 < n && (s.byte(p + 1u64) == ':' || s.byte(p + 1u64) == '=') { return false }
+    true
+}
+
+priv fn is_route_http_method_name(m: str) -> bool {
+    m == "get" || m == "post" || m == "put" || m == "patch"
+        || m == "delete" || m == "del" || m == "head" || m == "options"
+        || m == "all" || m == "use" || m == "route"
+}
+
+/// True for route decorators (`@router.get(...)`, `@app.post(...)`, `@bp.route(...)`, `@login_required`)
+/// and Express/Hono/Fastify route registrations (`app.get(...)`, `router.post(...)`, `app.use(...)`).
+priv fn is_route_decorator_or_registration(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    if t.byte(0u64) == '@' { return true }
+    let i: u64 = 0u64
+    let n = t.len()
+    let receiver = ""
+    if t.byte(0u64) == '.' {
+        i = 1u64
+    } else if is_ascii_alpha(t.byte(0u64)) || t.byte(0u64) == '_' {
+        let r0 = i
+        while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
+        receiver = t[r0..i].clone()
+        if i >= n || t.byte(i) != '.' { return false }
+        i += 1u64
+    } else {
+        return false
+    }
+    let rlow = to_lower_ascii(receiver)
+    if rlow == "environ" || rlow == "env" || rlow == "os" || rlow == "process"
+        || rlow == "settings" || rlow == "config" || rlow == "cfg" || rlow == "dict" {
+        return false
+    }
+    let m0 = i
+    while i < n && is_ident_byte(t.byte(i)) { i += 1u64 }
+    if i == m0 || i >= n { return false }
+    if !is_route_http_method_name(to_lower_ascii(t[m0..i].clone())) { return false }
+    let p = skip_hws(t, i)
+    p < n && t.byte(p) == '('
+}
+
+/// True when `line` performs an env/config lookup outside string literals (`getenv`, `environ`,
+/// `process.env`, `import.meta.env`, `Env.`, `ENV[`, `Deno.env`, `Bun.env`, `env.get(`, `env::var`,
+/// or `settings.<sensitive|get>` / `config.<sensitive|get>`).
+priv fn line_has_env_or_config_lookup(line: str) -> bool {
     let n = line.len()
-    let out = ""
     let i: u64 = 0u64
     while i < n {
         if is_string_quote_start(line, i) {
+            let (_, _, end_p) = scan_string_literal_at(line, i)
+            i = end_p
+            continue
+        }
+        let b = line.byte(i)
+        if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_ident_byte(line.byte(i)) { i += 1u64 }
+            let ident = line[start..i].clone()
+            let rest = line[i..n]
+            if ident == "getenv" || ident == "environ" { return true }
+            if ident == "process" && rest.starts_with(".env") { return true }
+            if ident == "import" && rest.starts_with(".meta.env") { return true }
+            if ident == "Env" && rest.starts_with(".") { return true }
+            if ident == "ENV" && (rest.starts_with("[") || rest.starts_with(".")) { return true }
+            if (ident == "Deno" || ident == "Bun") && rest.starts_with(".env") { return true }
+            if ident == "env" && (rest.starts_with(".get(") || rest.starts_with("::var")) { return true }
+            if (ident == "settings" || ident == "config") && rest.starts_with(".") {
+                let a0 = i + 1u64
+                let a1 = a0
+                while a1 < n && is_ident_byte(line.byte(a1)) { a1 += 1u64 }
+                if a1 > a0 {
+                    let attr = line[a0..a1].clone()
+                    if attr == "get" || is_sensitive_env_name(attr) { return true }
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when `lhs` (text before a top-level `=`) names a sensitive variable, attribute,
+/// subscript key (`cfg["password"]`), or destructuring target (`const { D_PAT = "x" }`).
+priv fn is_sensitive_assignment_lhs(raw_lhs: str) -> bool {
+    let s = raw_lhs.trim()
+    if (try s.rfind(" — ")) is .Ok(pos) {
+        s = s[(pos + 5u64)..s.len()].trim()
+    }
+    if (try s.rfind(";")) is .Ok(pos) {
+        s = s[(pos + 1u64)..s.len()].trim()
+    }
+    if s.is_empty() { return false }
+    for bad in [
+        "if ", "elif ", "while ", "for ", "return ", "def ", "async ",
+        "fn ", "pub fn ", "priv fn ", "function ", "class ", "assert ", "raise ", "throw ",
+    ] {
+        if s.starts_with(bad) { return false }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for kw in [
+            "export ", "pub ", "priv ", "const ", "let ", "var ",
+            "final ", "static ", "readonly ", "val ", "mut ",
+        ] {
+            if s.starts_with(kw) {
+                s = s[kw.len()..s.len()].trim()
+                changed = true
+                break
+            }
+        }
+    }
+    if s.is_empty() { return false }
+    // Destructuring target: `{ D_PAT = "x" }` or `{ apiKey: k = "x" }`
+    if s.byte(0u64) == '{' && s.byte(s.len() - 1u64) == '}' {
+        let inner = s[1u64..(s.len() - 1u64)]
+        let j: u64 = 0u64
+        while j < inner.len() {
+            if is_string_quote_start(inner, j) {
+                let (_, _, ep) = scan_string_literal_at(inner, j)
+                j = ep
+                continue
+            }
+            if is_ascii_alpha(inner.byte(j)) || inner.byte(j) == '_' {
+                let st = j
+                while j < inner.len() && is_ident_byte(inner.byte(j)) { j += 1u64 }
+                if is_sensitive_env_name(inner[st..j]) { return true }
+                continue
+            }
+            j += 1u64
+        }
+        return false
+    }
+    // Subscript target: `cfg["password"]`, `headers['Authorization']`
+    if s.byte(s.len() - 1u64) == ']' {
+        if (try s.rfind("[")) is .Ok(lb) {
+            let sub = s[(lb + 1u64)..(s.len() - 1u64)].trim()
+            if !sub.is_empty() && is_string_quote_start(sub, 0u64) {
+                let (_, key, _) = scan_string_literal_at(sub, 0u64)
+                if is_key_like_string(key) && is_sensitive_env_name(key) { return true }
+            }
+        }
+    }
+    // Optional type annotation before `=`: `api_key: str`, `db_password: Optional[str]`
+    let target = s.clone()
+    let b_d: i64 = 0
+    for k in 0u64..s.len() {
+        let c = s.byte(k)
+        if c == '[' || c == '(' { b_d += 1 }
+        else if (c == ']' || c == ')') && b_d > 0 { b_d -= 1 }
+        else if c == ':' && b_d == 0 {
+            target = s[0u64..k].trim()
+            break
+        }
+    }
+    if target.is_empty() { return false }
+    // Must be a clean identifier or dotted attribute chain (no calls or spaces)
+    let last_dot: u64 = 0u64
+    let has_dot = false
+    for k in 0u64..target.len() {
+        let c = target.byte(k)
+        if c == '.' {
+            has_dot = true
+            last_dot = k
+        } else if !is_ident_byte(c) {
+            return false
+        }
+    }
+    let leaf = if has_dot { target[(last_dot + 1u64)..target.len()].clone() } else { target }
+    is_sensitive_env_name(leaf)
+}
+
+/// True when `line` has a top-level assignment `=` (outside `(...)`, `[...]`, `{...}`) whose
+/// LHS target is sensitive (so keyword args like `load_invoice("x", session=session)` return false).
+priv fn line_has_sensitive_lhs_assignment(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    let paren_d: i64 = 0
+    let bracket_d: i64 = 0
+    let brace_d: i64 = 0
+    while i < n {
+        if is_string_quote_start(line, i) {
+            let (_, _, end_p) = scan_string_literal_at(line, i)
+            i = end_p
+            continue
+        }
+        let b = line.byte(i)
+        if b == '(' { paren_d += 1 }
+        else if b == ')' && paren_d > 0 { paren_d -= 1 }
+        else if b == '[' { bracket_d += 1 }
+        else if b == ']' && bracket_d > 0 { bracket_d -= 1 }
+        else if b == '{' { brace_d += 1 }
+        else if b == '}' && brace_d > 0 { brace_d -= 1 }
+        else if b == '=' && paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+            let prev = if i > 0u64 { line.byte(i - 1u64) } else { 0u8 }
+            let next = if i + 1u64 < n { line.byte(i + 1u64) } else { 0u8 }
+            let is_assign = prev != '!' && prev != '=' && prev != '<' && prev != '>'
+                && next != '=' && next != '>'
+            if is_assign {
+                return is_sensitive_assignment_lhs(line[0u64..i])
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn redact_strings_in_span(line: str, lo: u64, hi: u64) -> str {
+    let out = ""
+    let i = lo
+    while i < hi {
+        if is_string_quote_start(line, i) {
             let (delim, inner, end_p) = scan_string_literal_at(line, i)
-            if inner.is_empty() || inner == "<redacted>" || is_pure_upper_sensitive_env_name(inner) {
-                out.push(line[i..end_p])
+            let clamped = std.num.min(end_p, hi)
+            let is_dict_key = is_key_like_string(inner) && next_non_ws_is_single_colon(line, clamped)
+            if inner.is_empty() || inner == "<redacted>" || is_pure_upper_sensitive_env_name(inner) || is_dict_key {
+                out.push(line[i..clamped])
             } else {
                 out.push("${delim}<redacted>${delim}")
             }
-            i = end_p
+            i = clamped
             continue
         }
         let start = i
         i += 1u64
-        while i < n && !is_string_quote_start(line, i) { i += 1u64 }
+        while i < hi && !is_string_quote_start(line, i) { i += 1u64 }
         out.push(line[start..i])
     }
     out
+}
+
+/// Redact string literal values of secret field mappings (`secret_key: "..."`, `"password": "..."`,
+/// `const cfg = { ghPat: "x" }`) at top-level or inside `{ ... }` object/dict literals, while leaving
+/// sibling non-secret fields and function-call arguments untouched.
+priv fn redact_sensitive_field_mappings(line: str) -> str {
+    let n = line.len()
+    let out = ""
+    let depth: u64 = 0u64
+    let brace_mask: u64 = 0u64
+    let at_key_slot = true
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push(line[i..(i + 1u64)])
+            i += 1u64
+            continue
+        }
+        // Em-dash separator (` — `) in `title — summary` resets top-level slot when outside brackets
+        if depth == 0u64 && i + 2u64 < n && b == 226u8 && line.byte(i + 1u64) == 128u8 && line.byte(i + 2u64) == 148u8 {
+            out.push(line[i..(i + 3u64)])
+            i += 3u64
+            at_key_slot = true
+            continue
+        }
+        let in_brace = depth > 0u64 && depth <= 64u64 && ((brace_mask & (1u64 << (depth - 1u64))) != 0u64)
+        let in_brace_or_top = depth == 0u64 || in_brace
+        if at_key_slot && in_brace_or_top {
+            let key_sens = false
+            let key_end = i
+            if is_string_quote_start(line, i) {
+                let (_, inner, ep) = scan_string_literal_at(line, i)
+                key_end = ep
+                key_sens = is_key_like_string(inner) && is_sensitive_env_name(inner)
+            } else if is_ascii_alpha(b) || b == '_' {
+                let ep = i
+                while ep < n && is_ident_byte(line.byte(ep)) { ep += 1u64 }
+                key_end = ep
+                key_sens = is_sensitive_env_name(line[i..ep])
+            }
+            if key_sens && key_end > i && next_non_ws_is_single_colon(line, key_end) {
+                let colon_pos = skip_hws(line, key_end)
+                let val_start = colon_pos + 1u64
+                let val_end = val_start
+                let rel_d: i64 = 0
+                while val_end < n {
+                    if is_string_quote_start(line, val_end) {
+                        let (_, _, sp) = scan_string_literal_at(line, val_end)
+                        val_end = sp
+                        continue
+                    }
+                    let c = line.byte(val_end)
+                    if c == '(' || c == '[' || c == '{' {
+                        rel_d += 1
+                    } else if c == ')' || c == ']' || c == '}' {
+                        if rel_d == 0 { break }
+                        rel_d -= 1
+                    } else if (c == ',' || c == ';') && rel_d == 0 {
+                        break
+                    }
+                    val_end += 1u64
+                }
+                out.push(line[i..val_start])
+                out.push(redact_strings_in_span(line, val_start, val_end))
+                i = val_end
+                at_key_slot = false
+                continue
+            }
+        }
+        if is_string_quote_start(line, i) {
+            let (_, _, ep) = scan_string_literal_at(line, i)
+            out.push(line[i..ep])
+            i = ep
+            at_key_slot = false
+            continue
+        }
+        if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && is_ident_byte(line.byte(i)) { i += 1u64 }
+            out.push(line[start..i])
+            at_key_slot = false
+            continue
+        }
+        if b >= 128u8 {
+            let start = i
+            i += 1u64
+            while i < n && line.byte(i) >= 128u8 { i += 1u64 }
+            out.push(line[start..i])
+            at_key_slot = false
+            continue
+        }
+        out.push(line[i..(i + 1u64)])
+        if b == '{' || b == '(' || b == '[' {
+            if depth < 64u64 {
+                let bit = 1u64 << depth
+                if b == '{' { brace_mask = brace_mask | bit } else { brace_mask = brace_mask & (~bit) }
+            }
+            depth += 1u64
+            at_key_slot = b == '{'
+        } else if b == '}' || b == ')' || b == ']' {
+            if depth > 0u64 { depth -= 1u64 }
+            at_key_slot = false
+        } else if b == ',' {
+            at_key_slot = in_brace
+        } else if b == ';' {
+            at_key_slot = depth == 0u64
+        } else {
+            at_key_slot = false
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Redact string-literal default/fallback values ONLY on lines in a genuine secret-value,
+/// env-default, or config-default context (env/config lookups, top-level sensitive-LHS assignments,
+/// or secret-field object/dict/YAML mappings), while leaving route decorators, route registrations,
+/// ordinary function calls (`load_invoice("invoice-kind", session=session)`), sensitive env key names
+/// (`"GITHUB_PAT"`, `"CI_PAT"`, ...), and non-sensitive lines (`LOG_PATH`) readable.
+pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
+    if line.is_empty() || !line_has_any_quote(line) || !line_has_sensitive_name(line) {
+        return line.clone()
+    }
+    let has_env = line_has_env_or_config_lookup(line)
+    if !has_env && is_route_decorator_or_registration(line) {
+        return line.clone()
+    }
+    if has_env || line_has_sensitive_lhs_assignment(line) {
+        return redact_strings_in_span(line, 0u64, line.len())
+    }
+    redact_sensitive_field_mappings(line)
 }
 
 /// Shared single-line code snippet sanitizer: redacts sensitive env defaults AND pattern-based secrets

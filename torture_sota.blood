@@ -1340,6 +1340,56 @@ export const { D_PAT = "rc3_destr_secret" } = process.env
 export const CAMEL_CFG = { ghPat: "rc3_camel_secret" }
 """)?
 
+    // Re-Check #4: 9 joined/digit-suffixed sensitive env names + 3 non-over-redaction route/call snippets
+    write_fixture_file(std.path.join(repo, "backend/config/env_rc4.py"), """
+import os
+
+API_KEY2 = os.getenv("API_KEY2", "rc4_leak_apikey2")
+GH_TOKEN2 = os.getenv("GH_TOKEN2", "rc4_leak_ghtoken2")
+MYSQL_PASS1 = os.getenv("MYSQL_PASS1", "rc4_leak_mysqlpass1")
+SSHPASS = os.getenv("SSHPASS", "rc4_leak_sshpass")
+PGPASS = os.getenv("PGPASS", "rc4_leak_pgpass")
+DBPASS = os.getenv("DBPASS", "rc4_leak_dbpass")
+DBPWD = os.getenv("DBPWD", "rc4_leak_dbpwd")
+SESSIONID = os.getenv("SESSIONID", "rc4_leak_sessionid")
+KEYFILE_DATA = os.getenv("KEYFILE_DATA", "rc4_leak_keyfile")
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/config/use_rc4.py"), """
+from backend.config.env_rc4 import (
+    API_KEY2, GH_TOKEN2, MYSQL_PASS1, SSHPASS, PGPASS, DBPASS, DBPWD, SESSIONID, KEYFILE_DATA
+)
+
+def load_rc4_env():
+    return (API_KEY2, GH_TOKEN2, MYSQL_PASS1, SSHPASS, PGPASS, DBPASS, DBPWD, SESSIONID, KEYFILE_DATA)
+""")?
+
+    write_fixture_file(std.path.join(repo, "express/guard_rc4.ts"), """
+import express from 'express'
+export function requireAuthGuardRc4(_req: any, _res: any, next: any) { return next() }
+export function h(_req: any, res: any) { return res.json({ ok: true }) }
+const guardApp = express()
+const requireAuth = requireAuthGuardRc4
+guardApp.get('/e-guard', requireAuth, h)
+export { guardApp }
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/invoices_rc4.py"), """
+from fastapi import APIRouter, Depends
+
+router = APIRouter()
+
+def require_auth():
+    return True
+
+def load_invoice(kind: str, session=None):
+    return {"kind": kind, "session": session}
+
+@router.get("/invoices/{id}", dependencies=[Depends(require_auth)])
+def read_invoice_rc4(id: str, session=None):
+    return load_invoice("invoice-kind", session=session)
+""")?
+
     // Item 7a: Billing tests for `bbrain list tests --target billing`
     write_fixture_file(std.path.join(repo, "tests/test_billing.py"), """
 from backend.services.billing_service import process_billing_charge
@@ -1839,6 +1889,119 @@ priv fn verify_qa_recheck_3_blockers_75(
     (ok, "re=$regex_ok(a=$has_a_after,nd=$no_b_dead,bo=$has_b_open,cc=$lines_preserved) nm=$name_ok fm=$forms_ok e2e=$e2e_redact_ok fl=$flow_from_to_ok(int=${flow_rep.intent},conf=${flow_rep.confidence},tier=${flow_rep.evidence_tier},n=${flow_rep.architecture_flow.len()},gaps=${std.text.join(flow_rep.gaps, "|")})")
 }
 
+priv fn verify_qa_recheck_4_blockers_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+
+    // 1. Unit checks: all 9 joined/digit-suffixed env names + PAT2 sensitive, false-positive words non-sensitive
+    let rc4_names = [
+        "API_KEY2", "GH_TOKEN2", "MYSQL_PASS1",
+        "SSHPASS", "PGPASS", "DBPASS", "DBPWD",
+        "SESSIONID", "KEYFILE_DATA",
+    ]
+    let rc4_leaks = [
+        "rc4_leak_apikey2", "rc4_leak_ghtoken2", "rc4_leak_mysqlpass1",
+        "rc4_leak_sshpass", "rc4_leak_pgpass", "rc4_leak_dbpass", "rc4_leak_dbpwd",
+        "rc4_leak_sessionid", "rc4_leak_keyfile",
+    ]
+    let names_sens_ok = is_sensitive_env_name("PAT2")
+        && is_sensitive_env_name("AUTHOR_API_KEY")
+        && is_sensitive_env_name("BYPASS_AUTH_TOKEN")
+    for nm in rc4_names {
+        if !is_sensitive_env_name(nm) { names_sens_ok = false }
+    }
+    let fp_words = [
+        "LOG_PATH", "XPATH", "FILEPATH", "PATTERN",
+        "AUTHOR", "TOKENIZER", "KEYBOARD", "KEYNOTE", "HOTKEY",
+        "MONKEY", "DONKEY", "TURKEY", "COMPASS", "BYPASS",
+        "PASSTHROUGH", "PASSENGER", "PUBLIC_KEY", "KEY_NAME",
+        "TOKEN_COUNT", "AUTH_ENABLED",
+    ]
+    let names_non_sens_ok = true
+    for nm in fp_words {
+        if is_sensitive_env_name(nm) { names_non_sens_ok = false }
+    }
+
+    // 2. E2E redaction of all 9 names across `list env` (JSON + text + MCP), `callers`, `ask`, and `query`
+    let env_json = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let env_txt = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone()], home)?
+    let mcp_env = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":754,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_list\",\"arguments\":{\"kind\":\"env\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let env_rep = match try std.json.decode<InventoryReport>(env_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode env rc4 75"),
+    }
+    let list_env_ok = true
+    for nm in rc4_names {
+        let hit = match find_env_item_75(env_rep.env_vars, nm) {
+            .Some(e) => e.default_val == "<redacted>",
+            .None => false,
+        }
+        if !hit { list_env_ok = false }
+    }
+    let ask_env_rc4 = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is env_rc4.py"], home)?
+    let q_env_rc4 = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "KEYFILE_DATA", "--json"], home)?
+    let cal_chunks: Vec<str> = [env_json, env_txt, mcp_env, ask_env_rc4, q_env_rc4]
+    for nm in rc4_names {
+        cal_chunks.push(dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), nm.clone()], home)?)
+        cal_chunks.push(dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is $nm"], home)?)
+    }
+    let all_rc4_out = std.text.join(cal_chunks, "\n")
+    let zero_rc4_leaks = true
+    for lk in rc4_leaks {
+        if all_rc4_out.contains(lk) { zero_rc4_leaks = false }
+    }
+
+    // 3. Non-over-redaction: route paths & ordinary call strings stay intact (unit + E2E `callers` / `ask`)
+    let s_express = redact_sensitive_env_defaults_in_snippet("app.get('/e-guard', requireAuth, h)")
+    let s_fastapi = redact_sensitive_env_defaults_in_snippet("@router.get(\"/invoices/{id}\", dependencies=[Depends(require_auth)])")
+    let s_call = redact_sensitive_env_defaults_in_snippet("load_invoice(\"invoice-kind\", session=session)")
+    let s_assign = redact_sensitive_env_defaults_in_snippet("const DBPASS = \"plain_db_pass\"")
+    let s_field_kw = redact_sensitive_env_defaults_in_snippet("api_secret = Field(default=\"plain_field\")")
+    let s_yaml = redact_sensitive_env_defaults_in_snippet("secret_key: \"plain_yaml\"")
+    let s_json = redact_sensitive_env_defaults_in_snippet("\"password\": \"plain_json\"")
+    let gh_pref = "ghp_"
+    let gh_body = "1234567890abcdefghijklmnopqrstuvwxyz"
+    let fake_gh_tok = "${gh_pref}${gh_body}"
+    let s_real_secret_route = sanitize_code_snippet("app.get('/e-guard', '$fake_gh_tok')", 160u64)
+
+    let snippet_unit_ok = s_express == "app.get('/e-guard', requireAuth, h)"
+        && s_fastapi == "@router.get(\"/invoices/{id}\", dependencies=[Depends(require_auth)])"
+        && s_call == "load_invoice(\"invoice-kind\", session=session)"
+        && s_assign == "const DBPASS = \"<redacted>\""
+        && s_field_kw == "api_secret = Field(default=\"<redacted>\")"
+        && s_yaml == "secret_key: \"<redacted>\""
+        && s_json == "\"password\": \"<redacted>\""
+        && s_real_secret_route.contains("/e-guard")
+        && !s_real_secret_route.contains(fake_gh_tok)
+
+    let cal_h = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "h"], home)?
+    let cal_req_auth = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "require_auth"], home)?
+    let cal_load_inv = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "load_invoice"], home)?
+    let ask_guard = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is require_auth"], home)?
+    let ask_inv = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is load_invoice"], home)?
+    let ask_eg = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is guard_rc4.ts"], home)?
+
+    let no_over_redact_e2e = cal_h.contains("/e-guard")
+        && !cal_h.contains("guardApp.get('<redacted>'")
+        && cal_req_auth.contains("/invoices/{id}")
+        && !cal_req_auth.contains("@router.get(\"<redacted>\"")
+        && cal_load_inv.contains("\"invoice-kind\"")
+        && !cal_load_inv.contains("load_invoice(\"<redacted>\"")
+        && (ask_guard.contains("/invoices/{id}") || !ask_guard.contains("@router.get(\"<redacted>\""))
+        && (ask_inv.contains("\"invoice-kind\"") || !ask_inv.contains("load_invoice(\"<redacted>\""))
+        && (ask_eg.contains("/e-guard") || !ask_eg.contains("guardApp.get('<redacted>'"))
+
+    let ok = names_sens_ok && names_non_sens_ok && list_env_ok && zero_rc4_leaks
+        && snippet_unit_ok && no_over_redact_e2e
+    (ok, "sens=$names_sens_ok nonsens=$names_non_sens_ok list=$list_env_ok nol=$zero_rc4_leaks unit=$snippet_unit_ok e2e=$no_over_redact_e2e")
+}
+
 priv fn check_sota_qa_recheck_1_regressions(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -1854,11 +2017,12 @@ priv fn check_sota_qa_recheck_1_regressions(
     let (ok_5_7, det_5_7) = verify_qa_recheck_items_5_to_7_75(fp)?
     let (ok_rc2, det_rc2) = verify_qa_recheck_2_blockers_75(fp)?
     let (ok_rc3, det_rc3) = verify_qa_recheck_3_blockers_75(fp)?
+    let (ok_rc4, det_rc4) = verify_qa_recheck_4_blockers_75(fp)?
     check_case(
         mut cases,
         "sota_qa_recheck_1_all_8_regressions",
-        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3,
-        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3)",
+        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3 && ok_rc4,
+        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3) rc4=($det_rc4)",
     )
 }
 
