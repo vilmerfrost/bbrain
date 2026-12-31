@@ -612,23 +612,90 @@ priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
-priv fn extract_sql_word_after(line: str, kw: str) -> Option<str> {
+/// Mask inline `/* ... */` and trailing `-- ...` SQL comments with spaces of identical byte length
+/// so every surviving SQL identifier keeps its exact byte offset in the source file.
+priv fn mask_sql_line_comments_preserve_offsets(raw_line: str) -> str {
+    let n = raw_line.len()
+    if !raw_line.contains("/*") && !raw_line.contains("--") {
+        return raw_line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw_line.byte(i)
+        if b == '/' && i + 1u64 < n && raw_line.byte(i + 1u64) == '*' {
+            let is_glob = i > 0u64
+                && (is_ident_byte(raw_line.byte(i - 1u64)) || raw_line.byte(i - 1u64) == '.' || raw_line.byte(i - 1u64) == '*')
+            if !is_glob {
+                let j = i + 2u64
+                while j + 1u64 < n && !(raw_line.byte(j) == '*' && raw_line.byte(j + 1u64) == '/') { j += 1u64 }
+                let end_c = if j + 1u64 < n { j + 2u64 } else { n }
+                while i < end_c {
+                    out.push_byte(' ')
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        if b == '-' && i + 1u64 < n && raw_line.byte(i + 1u64) == '-' {
+            let is_dec = i > 0u64
+                && (is_ident_byte(raw_line.byte(i - 1u64)) || raw_line.byte(i - 1u64) == ')' || raw_line.byte(i - 1u64) == ']')
+            let is_quoted_dash = i > 0u64 && i + 2u64 < n
+                && ((raw_line.byte(i - 1u64) == '\'' && raw_line.byte(i + 2u64) == '\'')
+                    || (raw_line.byte(i - 1u64) == '"' && raw_line.byte(i + 2u64) == '"'))
+            if !is_dec && !is_quoted_dash {
+                while i < n {
+                    out.push_byte(' ')
+                    i += 1u64
+                }
+                break
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? raw_line.clone()
+}
+
+priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
     let low = to_lower_ascii(line)
+    let kw_starts_ws = !kw.is_empty() && kw.byte(0u64) == ' '
     let search_from: u64 = 0u64
     while search_from < line.len() {
         let rel = match try low[search_from..low.len()].find(kw) {
             .Ok(r) => r,
-            .Err(_) => return .None,
+            .Err(_) => break,
         }
         let at = search_from + rel
-        // Skip `EXTRACT(... FROM col)` and English `"without FROM"` prose!
+        if !kw_starts_ws && at > 0u64 && is_ident_byte(low.byte(at - 1u64)) {
+            search_from = at + 1u64
+            continue
+        }
+        // Skip `DELETE FROM`, `EXTRACT(... FROM col)`, and English `"without FROM"` prose!
         if kw == " from " {
-            let before_low = low[0u64..at]
+            if at >= 6u64 && starts_with_ascii_at(low, at - 6u64, "delete")
+                && (at == 6u64 || !is_ident_byte(low.byte(at - 7u64))) {
+                search_from = at + kw.len()
+                continue
+            }
+            let stmt_start = match try low[0u64..at].rfind(";") {
+                .Ok(sc) => sc + 1u64,
+                .Err(_) => 0u64,
+            }
+            let before_low = low[stmt_start..at]
             if before_low.contains("extract(") && !before_low.contains(")") {
                 search_from = at + kw.len()
                 continue
             }
             if before_low.ends_with("without") {
+                search_from = at + kw.len()
+                continue
+            }
+        }
+        if kw == "update " {
+            let tail_low = low[at..low.len()]
+            if !tail_low.contains(" set ") && !tail_low.ends_with(" set") {
                 search_from = at + kw.len()
                 continue
             }
@@ -655,58 +722,67 @@ priv fn extract_sql_word_after(line: str, kw: str) -> Option<str> {
             }
             let cand = line[start..i].clone()
             if is_valid_sql_table_name(cand) {
-                return .Some(cand)
+                out.push((cand, start))
             }
         }
-        search_from = at + kw.len()
+        search_from = std.num.max(at + kw.len(), i)
     }
-    .None
+    out
 }
 
-/// Detect SQL storage effect (`schema_migration`, `read`, `write`, `delete`) + table name on a line.
-/// Strictly ignores comments, `EXTRACT(... FROM ...)`, Postgres builtins, function calls, and SQL keywords!
-priv fn detect_sql_effect(trimmed: str) -> Option<(str, str)> {
-    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//")
-        || trimmed.starts_with("--") || trimmed.starts_with("/*") || trimmed.starts_with("*") {
-        return .None
+/// Detect ALL SQL storage effects (`schema_migration`, `read`, `write`, `delete`) + table name + exact
+/// file byte offset on `raw_line`. Strictly ignores comments, `EXTRACT(... FROM ...)`, Postgres builtins,
+/// function calls, and SQL keywords while supporting multiple statements or CTE+trailing queries on one line.
+priv fn detect_sql_effects_with_offsets(raw_line: str, line_start_byte: u64) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = []
+    let raw_trim = raw_line.trim()
+    if raw_trim.is_empty() || raw_trim.starts_with("#") || raw_trim.starts_with("//")
+        || raw_trim.starts_with("--") || raw_trim.starts_with("*") {
+        return out
     }
-    let low = to_lower_ascii(trimmed)
+    let masked = mask_sql_line_comments_preserve_offsets(raw_line)
+    let trimmed = masked.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//")
+        || trimmed.starts_with("--") || trimmed.starts_with("*") {
+        return out
+    }
+    let low = to_lower_ascii(masked)
     if low.contains("create table ") {
-        if extract_sql_word_after(trimmed, "create table ") is .Some(tbl) {
-            return .Some(("schema_migration", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "create table ") {
+            out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("alter table ") {
-        if extract_sql_word_after(trimmed, "alter table ") is .Some(tbl) {
-            return .Some(("schema_migration", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "alter table ") {
+            out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("drop table ") {
-        if extract_sql_word_after(trimmed, "drop table ") is .Some(tbl) {
-            return .Some(("schema_migration", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "drop table ") {
+            out.push(("schema_migration", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("insert into ") {
-        if extract_sql_word_after(trimmed, "insert into ") is .Some(tbl) {
-            return .Some(("write", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "insert into ") {
+            out.push(("write", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("update ") && (low.contains(" set ") || low.ends_with(" set")) {
-        if extract_sql_word_after(trimmed, "update ") is .Some(tbl) {
-            return .Some(("write", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "update ") {
+            out.push(("write", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("delete from ") {
-        if extract_sql_word_after(trimmed, "delete from ") is .Some(tbl) {
-            return .Some(("delete", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, "delete from ") {
+            out.push(("delete", move tbl, line_start_byte + pos))
         }
     }
     if low.contains("select ") && low.contains(" from ") {
-        if extract_sql_word_after(trimmed, " from ") is .Some(tbl) {
-            return .Some(("read", tbl))
+        for (tbl, pos) in move extract_sql_words_after(masked, " from ") {
+            out.push(("read", move tbl, line_start_byte + pos))
         }
     }
-    .None
+    out
 }
 
 /// Detect queue/event publish or consume topic on a line: returns `.Some((is_consumer, topic))`.
@@ -947,6 +1023,8 @@ priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_
         return true
     }
     if txt.contains("Depends(") || txt.contains("__tablename__")
+        || txt.contains("op.create_table(") || txt.contains("op.add_column(")
+        || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
         || txt.contains("TABLE ") || txt.contains("table ")
         || txt.contains("SELECT ") || txt.contains("select ")
         || txt.contains("INSERT ") || txt.contains("insert ")
@@ -1118,6 +1196,11 @@ priv fn collect_trace_relevant_files(
         for f in view.files() {
             if f.lang == .Sql {
                 relevant.insert(f.rel_path.clone())
+            } else if f.lang == .Python && !f.is_test {
+                let lp = to_lower_ascii(f.rel_path)
+                if lp.contains("migration") || lp.contains("alembic") {
+                    relevant.insert(f.rel_path.clone())
+                }
             } else if (f.lang == .TypeScript || f.lang == .JavaScript) && !f.is_test && ui_added < 50u64 {
                 let lp = to_lower_ascii(f.rel_path)
                 if lp.contains("/api/") || lp.contains("api.") || lp.contains("client") || lp.contains("http") {
@@ -1361,6 +1444,44 @@ priv fn wire_cross_stack_call_edges(
     }
 }
 
+priv fn record_sql_table_effect(
+    mut g: CsGraph,
+    rel_syms: Vec<bsafe.index.SymbolEntry>,
+    rel: str,
+    ln: u64,
+    lang: bsafe.index.IndexLang,
+    is_test: bool,
+    tbl: str,
+    effect: str,
+    evidence: str,
+    in_loop: bool,
+    mut storage_all: Vec<StorageEffectInfo>,
+    mut pending_sql_ops: Vec<(str, str, str, u64, str, bool)>,
+) -> str {
+    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, lang, is_test)
+    let tbl_low = to_lower_ascii(tbl)
+    let sql_id = match g.sql_tables.get_view_str(tbl_low) {
+        .Some(v) => v.to_owned(),
+        .None => "sql:$tbl_low",
+    }
+    if !g.nodes.contains(sql_id) {
+        cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
+        g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
+    }
+    storage_all.push(StorageEffectInfo {
+        symbol: caller,
+        file_path: rel.clone(),
+        line: ln,
+        table_or_target: tbl.clone(),
+        effect: effect.clone(),
+        evidence: evidence.clone(),
+    })
+    if lang != .Sql {
+        pending_sql_ops.push((caller_id, sql_id.clone(), effect.clone(), ln, evidence.clone(), in_loop))
+    }
+    sql_id
+}
+
 priv fn build_cross_stack_graph(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -1469,12 +1590,17 @@ priv fn build_cross_stack_graph(
             continue
         }
         let lines = txt.lines()
+        let line_starts = build_line_starts(txt)
         file_texts.insert(rel.clone(), lines.clone())
         let rel_syms = syms_by_file.get_view_str(rel) ?? []
         let active_sql_table = ""
         let file_is_js = f.lang == .Vue || f.lang == .TypeScript || f.lang == .JavaScript
         let file_has_depends = f.lang == .Python && txt.contains("Depends(")
         let file_has_tablename = f.lang == .Python && txt.contains("__tablename__")
+        let file_has_alembic = f.lang == .Python && (
+            txt.contains("op.create_table(") || txt.contains("op.add_column(")
+            || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
+        )
         let file_has_http = txt.contains("/") && (txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
             || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
             || txt.contains(".get<") || txt.contains(".post<") || txt.contains(".request(")
@@ -1496,6 +1622,7 @@ priv fn build_cross_stack_graph(
             let raw = lines[idx]
             let trimmed = raw.trim()
             if trimmed.is_empty() { continue }
+            let line_start_byte = if idx < line_starts.len() { line_starts[idx] } else { 0u64 }
             if file_is_js && (trimmed.starts_with("import ") || trimmed.contains("require(")) {
                 if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
                     if resolve_imported_module_file(rel, file_by_base, view, spec) is .Some(target_rel) {
@@ -1515,25 +1642,18 @@ priv fn build_cross_stack_graph(
             }
             if file_has_tablename && trimmed.contains("__tablename__") {
                 if detect_sqlalchemy_tablename(trimmed) is .Some(tbl) {
-                    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    let tbl_low = to_lower_ascii(tbl)
-                    let sql_id = match g.sql_tables.get_view_str(tbl_low) {
-                        .Some(v) => v.to_owned(),
-                        .None => "sql:$tbl_low",
-                    }
-                    if !g.nodes.contains(sql_id) {
-                        cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
-                        g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
-                    }
-                    storage_all.push(StorageEffectInfo {
-                        symbol: caller,
-                        file_path: rel.clone(),
-                        line: ln,
-                        table_or_target: tbl,
-                        effect: "schema_model",
-                        evidence: trimmed.clone(),
-                    })
-                    pending_sql_ops.push((caller_id, sql_id, "schema_model", ln, trimmed.clone(), false))
+                    let _ = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        tbl, "schema_model", trimmed, false, mut storage_all, mut pending_sql_ops,
+                    )
+                }
+            }
+            if file_has_alembic {
+                for tbl in detect_alembic_ddl_tables(lines.view_of(), idx) {
+                    let _ = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        tbl, "schema_migration", trimmed, false, mut storage_all, mut pending_sql_ops,
+                    )
                 }
             }
             let has_paren_slash = file_has_http && trimmed.contains("(") && trimmed.contains("/")
@@ -1548,34 +1668,21 @@ priv fn build_cross_stack_graph(
                 }
             }
 
-            // SQL migration & query ops
+            // SQL migration & query ops (byte-offset CTE check suppresses ONLY `read` references inside CTE scope!)
             if file_has_sql && line_might_have_sql(trimmed) {
-                if detect_sql_effect(trimmed) is .Some((effect, tbl)) {
+                let line_seen_eff: Set<str> = Set.new()
+                for (effect, tbl, ref_byte) in detect_sql_effects_with_offsets(raw, line_start_byte) {
                     let tbl_low = to_lower_ascii(tbl)
-                    if effect == "schema_migration" || !is_sql_cte_at_line(file_cte_spans.view_of(), ln, tbl_low) {
-                        let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                        let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
-                        let sql_id = match g.sql_tables.get_view_str(tbl_low) {
-                            .Some(v) => v.to_owned(),
-                            .None => "sql:$tbl_low",
-                        }
-                        if !g.nodes.contains(sql_id) {
-                            cs_add_node(mut g, CsNode { id: sql_id.clone(), name: tbl.clone(), layer: LAYER_SQL, kind: "table", file_path: rel.clone(), line: ln })
-                            g.sql_tables.insert(tbl_low.clone(), sql_id.clone())
-                        }
-                        if effect == "schema_migration" { active_sql_table = sql_id.clone() }
-                        storage_all.push(StorageEffectInfo {
-                            symbol: caller,
-                            file_path: rel.clone(),
-                            line: ln,
-                            table_or_target: tbl.clone(),
-                            effect: effect.clone(),
-                            evidence: trimmed.clone(),
-                        })
-                        if f.lang != .Sql {
-                            pending_sql_ops.push((caller_id, sql_id, effect, ln, trimmed.clone(), in_loop))
-                        }
+                    if effect == "read" && is_sql_cte_at_byte(file_cte_spans.view_of(), ref_byte, tbl_low) {
+                        continue
                     }
+                    if !line_seen_eff.insert("$effect:$tbl_low") { continue }
+                    let in_loop = f.lang != .Sql && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    let sql_id = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        tbl, effect, trimmed, in_loop, mut storage_all, mut pending_sql_ops,
+                    )
+                    if effect == "schema_migration" { active_sql_table = sql_id }
                 }
             } else if f.lang == .Sql && !active_sql_table.is_empty() {
                 let low_t = to_lower_ascii(trimmed)
@@ -1871,6 +1978,9 @@ priv const TRACE_MAX_VISITED_NODES: u64 = 400u64
 pub const TRACE_MAX_TEXT_BYTES: u64 = 24_576u64
 priv const TRACE_TEXT_MAX_SEEDS: u64 = 12u64
 priv const TRACE_TEXT_MAX_SEEDS_BYTES: u64 = 4_096u64
+priv const TRACE_TEXT_MAX_SYM_BYTES: u64 = 256u64
+priv const TRACE_TEXT_MAX_PATH_BYTES: u64 = 256u64
+priv const TRACE_TEXT_MAX_LINE_BYTES: u64 = 768u64
 priv const IMPACT_MAX_HOPS_PER_DIR: u64 = 4_000u64
 priv const IMPACT_MAX_VISITED_NODES: u64 = 1_500u64
 
@@ -2625,15 +2735,25 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     run_changed_impact_with_view(opts, loaded, t0)?
 }
 
+priv fn truncate_trace_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3u64 { return s[0u64..s.floor_char_boundary(max_bytes)].clone() }
+    truncate_utf8(s, max_bytes - 3u64)
+}
+
 priv fn format_trace_hop_line(h: TraceHop) -> str {
+    let from_sym = truncate_trace_text(h.from_symbol, TRACE_TEXT_MAX_SYM_BYTES)
+    let from_path = truncate_trace_text(h.from_path, TRACE_TEXT_MAX_PATH_BYTES)
+    let to_sym = truncate_trace_text(h.to_symbol, TRACE_TEXT_MAX_SYM_BYTES)
     let extra = if h.in_loop {
-        " [LOOP: ${h.loop_cardinality_hint}]"
+        " [LOOP: ${truncate_trace_text(h.loop_cardinality_hint, 160u64)}]"
     } else if h.direction != "up" && !h.storage_effect.is_empty() {
-        " [sql:${h.storage_effect}]"
+        " [sql:${truncate_trace_text(h.storage_effect, 64u64)}]"
     } else {
         ""
     }
-    "  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:${h.from_symbol} (${h.from_path}:${h.from_line}) -> ${h.to_layer}:${h.to_symbol}$extra"
+    let raw = "  - d=${h.depth} [${h.link_kind}] ${h.from_layer}:$from_sym ($from_path:${h.from_line}) -> ${h.to_layer}:$to_sym$extra"
+    truncate_trace_text(raw, TRACE_TEXT_MAX_LINE_BYTES)
 }
 
 priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: bool) -> (str, str) {
@@ -2649,8 +2769,9 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
         ", fresh"
     }
     let trunc_tag = if rep.truncated || force_trunc_notice { ", truncated=${rep.hops.len()}/${rep.total_hops}" } else { "" }
+    let disp_target = truncate_trace_text(rep.target, TRACE_TEXT_MAX_SYM_BYTES)
     let lines: Vec<str> = [
-        "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, hops=${rep.total_hops}$trunc_tag, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
+        "TRACE $disp_target (direction=${rep.direction}, depth=${rep.depth}, hops=${rep.total_hops}$trunc_tag, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
     ]
     if idx_trunc {
         lines.push("  [TRUNCATED: index incomplete — unscanned files may be missing from this trace]")
@@ -2661,12 +2782,10 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
         let seed_bytes: u64 = 0u64
         for s in rep.seeds {
             if shown_seeds >= TRACE_TEXT_MAX_SEEDS { break }
-            let raw_seed = "  - [${s.layer}/${s.kind}] ${s.name} ${s.file_path}:${s.line}"
-            let seed_line = if raw_seed.len() > TRACE_TEXT_MAX_SEEDS_BYTES {
-                "${truncate_utf8(raw_seed, TRACE_TEXT_MAX_SEEDS_BYTES - 3u64)}..."
-            } else {
-                raw_seed
-            }
+            let s_name = truncate_trace_text(s.name, TRACE_TEXT_MAX_SYM_BYTES)
+            let s_path = truncate_trace_text(s.file_path, TRACE_TEXT_MAX_PATH_BYTES)
+            let raw_seed = "  - [${s.layer}/${s.kind}] $s_name $s_path:${s.line}"
+            let seed_line = truncate_trace_text(raw_seed, TRACE_TEXT_MAX_LINE_BYTES)
             if shown_seeds > 0u64 && seed_bytes + seed_line.len() + 1u64 > TRACE_TEXT_MAX_SEEDS_BYTES {
                 break
             }
@@ -2694,13 +2813,19 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
     if !rep.loop_hazards.is_empty() {
         lines.push("LOOP HAZARDS (${rep.loop_hazards.len()})")
         for lh in rep.loop_hazards {
-            lines.push("  - ${lh.symbol} ${lh.file_path}:${lh.line} — ${lh.hint}")
+            let lh_sym = truncate_trace_text(lh.symbol, TRACE_TEXT_MAX_SYM_BYTES)
+            let lh_path = truncate_trace_text(lh.file_path, TRACE_TEXT_MAX_PATH_BYTES)
+            let lh_hint = truncate_trace_text(lh.hint, 200u64)
+            lines.push(truncate_trace_text("  - $lh_sym $lh_path:${lh.line} — $lh_hint", TRACE_TEXT_MAX_LINE_BYTES))
         }
     }
     if !rep.storage_effects.is_empty() {
         lines.push("STORAGE EFFECTS (${rep.storage_effects.len()})")
         for se in rep.storage_effects {
-            lines.push("  - [${se.effect}] ${se.table_or_target} in ${se.symbol} ${se.file_path}:${se.line}")
+            let se_tbl = truncate_trace_text(se.table_or_target, TRACE_TEXT_MAX_SYM_BYTES)
+            let se_sym = truncate_trace_text(se.symbol, TRACE_TEXT_MAX_SYM_BYTES)
+            let se_path = truncate_trace_text(se.file_path, TRACE_TEXT_MAX_PATH_BYTES)
+            lines.push(truncate_trace_text("  - [${se.effect}] $se_tbl in $se_sym $se_path:${se.line}", TRACE_TEXT_MAX_LINE_BYTES))
         }
     }
     if !rep.reaching_tests.is_empty() {
@@ -2709,7 +2834,9 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
             let flags = ""
             if !rt.mocked_boundaries.is_empty() { flags.push(" [mocks: ${std.text.join(rt.mocked_boundaries, ", ")}]") }
             if rt.whole_output_assertion { flags.push(" [whole-output-assertion]") }
-            lines.push("  - ${rt.test_name} ${rt.file_path}:${rt.line}$flags")
+            let rt_name = truncate_trace_text(rt.test_name, TRACE_TEXT_MAX_SYM_BYTES)
+            let rt_path = truncate_trace_text(rt.file_path, TRACE_TEXT_MAX_PATH_BYTES)
+            lines.push(truncate_trace_text("  - $rt_name $rt_path:${rt.line}$flags", TRACE_TEXT_MAX_LINE_BYTES))
         }
     }
     let body = std.text.join(lines, "\n")
@@ -2720,7 +2847,11 @@ priv fn build_trace_body_and_footer(rep: CrossTraceReport, force_trunc_notice: b
     if rep.truncated || force_trunc_notice {
         footer.push("\n(truncated: showing ${rep.hops.len()} of ${rep.total_hops} total hops; pass --max-hops N or --cursor TOKEN to drill down)")
     }
-    let follow = format_follow_ups_block(rep.follow_ups)
+    let follow_capped: Vec<str> = []
+    for fu in rep.follow_ups {
+        if fu.len() <= 1024u64 { follow_capped.push(fu.clone()) }
+    }
+    let follow = format_follow_ups_block(follow_capped)
     footer.push(follow)
     footer.push("\n")
     (body, footer)

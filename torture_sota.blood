@@ -3240,6 +3240,235 @@ priv fn verify_sota_9plus_seed_heavy_trace_76(
     (ok, "seed120=${seen.len()}/120(p=$pages,dup=$dupes,maxB=$max_bytes,capNote=$saw_seed_cap_note)")
 }
 
+priv fn has_storage_effect_76(rep: CrossTraceReport, tbl: str, want_eff: str) -> bool {
+    let want_t = to_lower_ascii(tbl)
+    for se in rep.storage_effects {
+        if to_lower_ascii(se.table_or_target) == want_t && se.effect == want_eff {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_sota_9plus_cte_and_alembic_edges_76(
+    root: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota76_cte_alembic")
+    let db = std.path.join(root, "sota76_cte_alembic.db")
+    make_fixture_dir(std.path.join(repo, "sql"))?
+    make_fixture_dir(std.path.join(repo, "migrations/versions"))?
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    write_fixture_file(
+        std.path.join(repo, "sql/comment_line.sql"),
+        "-- WITH orders_lc AS (SELECT 1)\nSELECT * FROM orders_lc;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/comment_block.sql"),
+        "/* WITH orders_bc AS (SELECT 1) */ SELECT * FROM orders_bc;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/same_line.sql"),
+        "WITH orders_sl AS (SELECT 1) SELECT * FROM orders_sl; SELECT * FROM orders_sl;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/dml_targets.sql"),
+        "WITH orders_upd AS (SELECT 1)\nUPDATE orders_upd SET id = 2;\nWITH orders_ins AS (SELECT 1)\nINSERT INTO orders_ins (id) VALUES (1);\nWITH orders_del AS (SELECT 1)\nDELETE FROM orders_del WHERE id = 1;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/self_read.sql"),
+        "WITH orders_sr AS (SELECT * FROM orders_sr) SELECT * FROM orders_sr;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "sql/ghosts.sql"),
+        "WITH ghost_cte AS (SELECT 1) SELECT * FROM ghost_cte;\nWITH RECURSIVE ghost_rec AS (SELECT 1 UNION ALL SELECT * FROM ghost_rec) SELECT * FROM ghost_rec;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "migrations/versions/one.py"),
+        "# migrations/versions/one.py\nop.create_table(\"orders_alembic\", sa.Column(\"id\", sa.Integer()))\nop.execute(\"\"\"WITH orders_alembic AS (SELECT 1) SELECT * FROM orders_alembic\"\"\")\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "migrations/versions/two.py"),
+        "# migrations/versions/two.py\nop.create_table(\"orders_plain\", sa.Column(\"id\", sa.Integer()))\n",
+    )?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "add CTE precision and Alembic DDL repros"])?
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone()], home)?
+
+    let tb_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let tb = match try std.json.decode<InventoryReport>(tb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode cte tables") }
+    let tnames: Vec<str> = [to_lower_ascii(t.table) for t in tb.tables]
+    let list_ok = tnames.contains("orders_lc") && tnames.contains("orders_bc")
+        && tnames.contains("orders_sl") && tnames.contains("orders_upd")
+        && tnames.contains("orders_ins") && tnames.contains("orders_del")
+        && tnames.contains("orders_sr") && tnames.contains("orders_alembic")
+        && tnames.contains("orders_plain")
+        && !tnames.contains("ghost_cte") && !tnames.contains("ghost_rec")
+
+    let tr_lc = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_lc", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode lc") }
+    let tr_bc = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_bc", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode bc") }
+    let tr_sl = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_sl", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode sl") }
+    let tr_upd = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_upd", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode upd") }
+    let tr_ins = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_ins", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ins") }
+    let tr_del = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_del", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode del") }
+    let tr_sr = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_sr", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode sr") }
+    let tr_al = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_alembic", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode al") }
+    let tr_pl = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_plain", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode pl") }
+
+    let lc_ok = has_storage_effect_76(tr_lc, "orders_lc", "read")
+    let bc_ok = has_storage_effect_76(tr_bc, "orders_bc", "read")
+    let sl_ok = has_storage_effect_76(tr_sl, "orders_sl", "read")
+    let dml_ok = has_storage_effect_76(tr_upd, "orders_upd", "write")
+        && has_storage_effect_76(tr_ins, "orders_ins", "write")
+        && has_storage_effect_76(tr_del, "orders_del", "delete")
+    let sr_ok = has_storage_effect_76(tr_sr, "orders_sr", "read")
+    let al_ok = has_storage_effect_76(tr_al, "orders_alembic", "schema_migration")
+        && !has_storage_effect_76(tr_al, "orders_alembic", "read")
+        && has_storage_effect_76(tr_pl, "orders_plain", "schema_migration")
+
+    let ok = list_ok && lc_ok && bc_ok && sl_ok && dml_ok && sr_ok && al_ok
+    (ok, "list=$list_ok lc=$lc_ok bc=$bc_ok sl=$sl_ok dml=$dml_ok sr=$sr_ok al=$al_ok")
+}
+
+@derive(std.Json)
+priv struct McpTextContent76 {
+    text: str = "",
+}
+
+@derive(std.Json)
+priv struct McpToolRes76 {
+    content: Vec<McpTextContent76> = [],
+}
+
+@derive(std.Json)
+priv struct McpEnvelope76 {
+    result: Option<McpToolRes76> = .None,
+}
+
+priv fn mcp_extract_text_76(resp_json: str) -> str {
+    if (try std.json.decode<McpEnvelope76>(resp_json.trim())) is .Ok(env) {
+        if env.result is .Some(res) && !res.content.is_empty() {
+            return res.content[0u64].text.clone()
+        }
+    }
+    ""
+}
+
+priv fn verify_sota_9plus_oversized_hop_76(
+    root: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota76_oversized_hop")
+    let db = std.path.join(root, "sota76_oversized_hop.db")
+    make_fixture_dir(repo)?
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    let huge_x = std.bytes.Bytes.with_capacity(25_000u64)
+    for _ in 0u64..25_000u64 { huge_x.push_byte('x') }
+    let x25k = huge_x.to_str() ?? ""
+    write_fixture_file(
+        std.path.join(repo, "huge.py"),
+        "def fan_target():\n    return 1\n\ndef buyer_${x25k}():\n    return fan_target()\n\ndef z_other():\n    return fan_target()\n",
+    )?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "add 25k-char caller repro"])?
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone()], home)?
+
+    // CLI text pagination: walk cursor, verify <= 24,576 bytes per page and 2/2 callers recovered
+    let cli_saw_buyer = false
+    let cli_saw_other = false
+    let cli_max_bytes: u64 = 0u64
+    let cli_pages: u64 = 0u64
+    let cur = ""
+    while cli_pages < 5u64 {
+        let argv: Vec<str> = ["trace", "--repo", repo.clone(), "--db", db.clone(), "fan_target"]
+        if !cur.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur.clone())
+        }
+        let page = dispatch_with_home(argv, home)?
+        cli_pages += 1u64
+        if page.len() > cli_max_bytes { cli_max_bytes = page.len() }
+        for ln in page.lines() {
+            let t = ln.trim()
+            if !t.starts_with("- d=") { continue }
+            if t.contains("buyer_xxx") && t.contains("...") { cli_saw_buyer = true }
+            if t.contains("z_other") { cli_saw_other = true }
+        }
+        match extract_next_cursor_from_text_76(page) {
+            .Some(nc) => { cur = nc }
+            .None => break,
+        }
+    }
+
+    // CLI text pagination (`--max-hops 1`): verify multi-page cursor advance across oversized hop, <= 24,576 bytes, 2/2 recovered
+    let cli1_saw_buyer = false
+    let cli1_saw_other = false
+    let cli1_pages: u64 = 0u64
+    let cur1 = ""
+    while cli1_pages < 5u64 {
+        let argv: Vec<str> = ["trace", "--repo", repo.clone(), "--db", db.clone(), "--max-hops", "1", "fan_target"]
+        if !cur1.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur1.clone())
+        }
+        let page = dispatch_with_home(argv, home)?
+        cli1_pages += 1u64
+        if page.len() > cli_max_bytes { cli_max_bytes = page.len() }
+        for ln in page.lines() {
+            let t = ln.trim()
+            if !t.starts_with("- d=") { continue }
+            if t.contains("buyer_xxx") && t.contains("...") { cli1_saw_buyer = true }
+            if t.contains("z_other") { cli1_saw_other = true }
+        }
+        match extract_next_cursor_from_text_76(page) {
+            .Some(nc) => { cur1 = nc }
+            .None => break,
+        }
+    }
+
+    // MCP text & JSON pagination via `handle_mcp_request_auto`
+    let mcp_saw_buyer = false
+    let mcp_saw_other = false
+    let mcp_max_bytes: u64 = 0u64
+    let mcp_pages: u64 = 0u64
+    let mcur = ""
+    while mcp_pages < 5u64 {
+        let cur_part = if mcur.is_empty() { "" } else { ",\"cursor\":${json_quote_str(mcur)}" }
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"fan_target\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"max_hops\":1,\"format\":\"text\"$cur_part}}}"
+        let resp = handle_mcp_request_auto(req, db, false, home, 0u64) ?? ""
+        let page = mcp_extract_text_76(resp)
+        mcp_pages += 1u64
+        if page.len() > mcp_max_bytes { mcp_max_bytes = page.len() }
+        for ln in page.lines() {
+            let t = ln.trim()
+            if !t.starts_with("- d=") { continue }
+            if t.contains("buyer_xxx") && t.contains("...") { mcp_saw_buyer = true }
+            if t.contains("z_other") { mcp_saw_other = true }
+        }
+        match extract_next_cursor_from_text_76(page) {
+            .Some(nc) => { mcur = nc }
+            .None => break,
+        }
+    }
+
+    let req_j = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"fan_target\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"format\":\"json\"}}}"
+    let resp_j = handle_mcp_request_auto(req_j, db, false, home, 0u64) ?? ""
+    let payload_j = mcp_extract_text_76(resp_j)
+    let mcp_json_ok = payload_j.contains("buyer_xxx") && payload_j.contains("z_other")
+
+    let ok = cli_saw_buyer && cli_saw_other && cli1_saw_buyer && cli1_saw_other && cli1_pages == 2u64
+        && cli_max_bytes <= TRACE_MAX_TEXT_BYTES
+        && mcp_saw_buyer && mcp_saw_other && mcp_pages == 2u64 && mcp_max_bytes <= TRACE_MAX_TEXT_BYTES
+        && mcp_json_ok
+    (ok, "cli=($cli_saw_buyer,$cli_saw_other,p1=$cli1_pages,maxB=$cli_max_bytes) mcp=($mcp_saw_buyer,$mcp_saw_other,p=$mcp_pages,maxB=$mcp_max_bytes,json=$mcp_json_ok)")
+}
+
 priv fn verify_sota_9plus_pillar_5(
     fp: FixturePaths74,
 ) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
@@ -3290,8 +3519,10 @@ priv fn verify_sota_9plus_pillar_5(
 
     let (page_ok, page_det) = verify_sota_9plus_trace_pagination_76(root, home)?
     let (seed_ok, seed_det) = verify_sota_9plus_seed_heavy_trace_76(root, home)?
-    let ok = bcode_has_repo && no_bad_fu && no_empty_ma_fu && multi_ok && page_ok && seed_ok
-    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu no_ema=$no_empty_ma_fu multi=$multi_ok pg=($page_det) sh=($seed_det)")
+    let (cte_ok, cte_det) = verify_sota_9plus_cte_and_alembic_edges_76(root, home)?
+    let (huge_ok, huge_det) = verify_sota_9plus_oversized_hop_76(root, home)?
+    let ok = bcode_has_repo && no_bad_fu && no_empty_ma_fu && multi_ok && page_ok && seed_ok && cte_ok && huge_ok
+    (ok, "bcode=$bcode_has_repo no_bad=$no_bad_fu no_ema=$no_empty_ma_fu multi=$multi_ok pg=($page_det) sh=($seed_det) cte=($cte_det) huge=($huge_det)")
 }
 
 priv fn check_sota_real_world_9plus_pillars(
@@ -3425,18 +3656,20 @@ test "multiline CTE collector and empty list routes follow-up suppression" {
     UPDATE job_items SET status = 'sent' FROM locked WHERE job_items.id = locked.id
     """
     let ctes_spans = collect_sql_cte_spans_for_lang(sql_multi, true)
-    let upd_ln = sql_multi.lines().len()
-    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "live")
-    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "waiting")
-    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "batch")
-    assert is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "locked")
-    assert !is_sql_cte_at_line(ctes_spans.view_of(), upd_ln, "job_items")
+    let upd_pos = match try sql_multi.find("UPDATE job_items") { .Ok(p) => p, .Err(_) => 0u64 }
+    assert upd_pos > 0u64
+    assert is_sql_cte_at_byte(ctes_spans.view_of(), upd_pos, "live")
+    assert is_sql_cte_at_byte(ctes_spans.view_of(), upd_pos, "waiting")
+    assert is_sql_cte_at_byte(ctes_spans.view_of(), upd_pos, "batch")
+    assert is_sql_cte_at_byte(ctes_spans.view_of(), upd_pos, "locked")
+    assert !is_sql_cte_at_byte(ctes_spans.view_of(), upd_pos, "job_items")
 
     let rec_sql = "WITH RECURSIVE\n  -- seed\n  tree (id, parent_id) AS (\n    SELECT id, parent_id FROM nodes\n  ),\n  leaf_rows AS (\n    SELECT id FROM tree\n  )\nSELECT id FROM leaf_rows"
     let rec_spans = collect_sql_cte_spans_for_lang(rec_sql, true)
-    assert is_sql_cte_at_line(rec_spans.view_of(), 9u64, "tree")
-    assert is_sql_cte_at_line(rec_spans.view_of(), 9u64, "leaf_rows")
-    assert !is_sql_cte_at_line(rec_spans.view_of(), 9u64, "nodes")
+    let leaf_pos = match try rec_sql.rfind("leaf_rows") { .Ok(p) => p, .Err(_) => 0u64 }
+    assert is_sql_cte_at_byte(rec_spans.view_of(), leaf_pos, "tree")
+    assert is_sql_cte_at_byte(rec_spans.view_of(), leaf_pos, "leaf_rows")
+    assert !is_sql_cte_at_byte(rec_spans.view_of(), leaf_pos, "nodes")
 
     // Python `with ctx as (a, b):` must NEVER be treated as a SQL CTE
     let py_with = "with open_pair as (a, b):\n    pass\n"
@@ -3465,18 +3698,157 @@ test "statement-scoped CTE spans keep DDL and trailing queries" {
     assert spans.len() == 1u64
     assert spans[0u64].start_line == 2u64
     assert spans[0u64].end_line == 4u64
-    assert !is_sql_cte_at_line(spans.view_of(), 1u64, "orders")
-    assert is_sql_cte_at_line(spans.view_of(), 4u64, "orders")
-    assert !is_sql_cte_at_line(spans.view_of(), 5u64, "orders")
+    let ddl_pos = match try mig_sql.find("orders (id") { .Ok(p) => p, .Err(_) => 0u64 }
+    let cte_read_pos = match try mig_sql.find("FROM orders;") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let trail_read_pos = match try mig_sql.rfind("FROM orders;") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    assert !is_sql_cte_at_byte(spans.view_of(), ddl_pos, "orders")
+    assert is_sql_cte_at_byte(spans.view_of(), cte_read_pos, "orders")
+    assert !is_sql_cte_at_byte(spans.view_of(), trail_read_pos, "orders")
 
     // Embedded Python SQL strings without semicolons must scope CTEs to their string literal only
     let py_sql = "q1 = \"WITH orders AS (SELECT 1 AS id) SELECT id FROM orders\"\nq2 = \"SELECT id FROM orders\"\nq3 = '''WITH\n  live AS (SELECT id FROM jobs)\nSELECT id FROM live'''\nq4 = \"SELECT id FROM live\"\n"
     let py_spans = collect_sql_cte_spans_for_lang(py_sql, false)
     assert py_spans.len() == 2u64
-    assert is_sql_cte_at_line(py_spans.view_of(), 1u64, "orders")
-    assert !is_sql_cte_at_line(py_spans.view_of(), 2u64, "orders")
-    assert is_sql_cte_at_line(py_spans.view_of(), 5u64, "live")
-    assert !is_sql_cte_at_line(py_spans.view_of(), 6u64, "live")
+    let o1 = match try py_sql.find("FROM orders") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let o2 = match try py_sql.rfind("FROM orders") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let l1 = match try py_sql.find("FROM live") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    let l2 = match try py_sql.rfind("FROM live") { .Ok(p) => p + 5u64, .Err(_) => 0u64 }
+    assert is_sql_cte_at_byte(py_spans.view_of(), o1, "orders")
+    assert !is_sql_cte_at_byte(py_spans.view_of(), o2, "orders")
+    assert is_sql_cte_at_byte(py_spans.view_of(), l1, "live")
+    assert !is_sql_cte_at_byte(py_spans.view_of(), l2, "live")
+}
+
+test "sql cte byte-offset precision: comments, same-line trailing, dml targets, and non-recursive self-read" {
+    // 1a. Line comment before WITH never creates a CTE span
+    let lc_sql = "-- WITH orders AS (SELECT 1)\nSELECT * FROM orders;\n"
+    assert collect_sql_cte_spans_for_lang(lc_sql, true).is_empty()
+
+    // 1b. Block comment before WITH never creates a CTE span AND surviving SELECT is detected
+    let bc_sql = "/* WITH orders AS (SELECT 1) */ SELECT * FROM orders;"
+    assert collect_sql_cte_spans_for_lang(bc_sql, true).is_empty()
+    let bc_effs = detect_sql_effects_with_offsets(bc_sql, 0u64)
+    assert bc_effs.len() == 1u64
+    assert bc_effs[0u64].0 == "read" && bc_effs[0u64].1 == "orders"
+
+    // 2. Same-line trailing statement after `;` keeps the second SELECT * FROM orders
+    let sl_sql = "WITH orders AS (SELECT 1) SELECT * FROM orders; SELECT * FROM orders;"
+    let sl_spans = collect_sql_cte_spans_for_lang(sl_sql, true)
+    assert sl_spans.len() == 1u64
+    let sl_effs = detect_sql_effects_with_offsets(sl_sql, 0u64)
+    assert sl_effs.len() == 2u64
+    assert is_sql_cte_at_byte(sl_spans.view_of(), sl_effs[0u64].2, "orders")
+    assert !is_sql_cte_at_byte(sl_spans.view_of(), sl_effs[1u64].2, "orders")
+
+    // 3. Non-recursive CTE self-read keeps real table read inside body while suppressing outer CTE read
+    let sr_sql = "WITH orders AS (SELECT * FROM orders) SELECT * FROM orders;"
+    let sr_spans = collect_sql_cte_spans_for_lang(sr_sql, true)
+    assert sr_spans.len() == 1u64
+    let sr_effs = detect_sql_effects_with_offsets(sr_sql, 0u64)
+    assert sr_effs.len() == 2u64
+    assert !is_sql_cte_at_byte(sr_spans.view_of(), sr_effs[0u64].2, "orders")
+    assert is_sql_cte_at_byte(sr_spans.view_of(), sr_effs[1u64].2, "orders")
+
+    // 3b. Recursive CTE self-read IS suppressed inside its own body
+    let rr_sql = "WITH RECURSIVE orders AS (SELECT * FROM orders) SELECT * FROM orders;"
+    let rr_spans = collect_sql_cte_spans_for_lang(rr_sql, true)
+    assert rr_spans.len() == 1u64
+    let rr_effs = detect_sql_effects_with_offsets(rr_sql, 0u64)
+    assert rr_effs.len() == 2u64
+    assert is_sql_cte_at_byte(rr_spans.view_of(), rr_effs[0u64].2, "orders")
+    assert is_sql_cte_at_byte(rr_spans.view_of(), rr_effs[1u64].2, "orders")
+
+    // 4. DML write/delete targets are detected cleanly
+    let upd_effs = detect_sql_effects_with_offsets("UPDATE orders SET id = 2;", 30u64)
+    assert upd_effs.len() == 1u64 && upd_effs[0u64].0 == "write" && upd_effs[0u64].1 == "orders"
+    let del_effs = detect_sql_effects_with_offsets("WITH orders AS (SELECT 1) DELETE FROM orders;", 0u64)
+    assert del_effs.len() == 1u64 && del_effs[0u64].0 == "delete" && del_effs[0u64].1 == "orders"
+}
+
+test "oversized single hop is truncated cleanly without dropping hops" {
+    let huge_x = std.bytes.Bytes.with_capacity(25_000u64)
+    for _ in 0u64..25_000u64 { huge_x.push_byte('x') }
+    let x25k = huge_x.to_str() ?? ""
+    let hops: Vec<TraceHop> = [
+        TraceHop {
+            direction: "up",
+            depth: 1u64,
+            link_kind: "call",
+            from_symbol: "buyer_${x25k}",
+            from_layer: LAYER_SERVICE,
+            from_path: "huge.py",
+            from_line: 4u64,
+            to_symbol: "fan_target",
+            to_layer: LAYER_SERVICE,
+            to_path: "huge.py",
+            to_line: 1u64,
+            evidence: "return fan_target()",
+            in_loop: false,
+            loop_cardinality_hint: "",
+            storage_effect: "",
+            mocked: false,
+            whole_output_assertion: false,
+        },
+        TraceHop {
+            direction: "up",
+            depth: 1u64,
+            link_kind: "call",
+            from_symbol: "z_other",
+            from_layer: LAYER_SERVICE,
+            from_path: "huge.py",
+            from_line: 7u64,
+            to_symbol: "fan_target",
+            to_layer: LAYER_SERVICE,
+            to_path: "huge.py",
+            to_line: 1u64,
+            evidence: "return fan_target()",
+            in_loop: false,
+            loop_cardinality_hint: "",
+            storage_effect: "",
+            mocked: false,
+            whole_output_assertion: false,
+        },
+    ]
+    let rep = CrossTraceReport {
+        target: "fan_target",
+        direction: "both",
+        depth: 4u64,
+        layers_touched: [LAYER_SERVICE],
+        seeds: [TraceSeed { name: "fan_target", layer: LAYER_SERVICE, kind: "fn", file_path: "huge.py", line: 1u64 }],
+        upstream_hops: hops.clone(),
+        downstream_hops: [],
+        hops,
+        returned_hops: 2u64,
+        total_hops: 2u64,
+        truncated: false,
+        index_truncated: false,
+        next_cursor: .None,
+        loop_hazards: [],
+        storage_effects: [],
+        reaching_tests: [],
+        mocked_boundaries: [],
+        whole_output_assertions: [],
+        index_source: "bidx",
+        fresh: true,
+        stale: false,
+        refreshed_in_ms: 0.0,
+        files_updated: 0u64,
+        follow_ups: [],
+        latency_ms: 1.0,
+    }
+    let txt = format_cross_trace_text(rep)
+    assert txt.len() <= TRACE_MAX_TEXT_BYTES
+    assert txt.contains("UPSTREAM (2)")
+    assert txt.contains("buyer_xxx")
+    assert txt.contains("...")
+    assert txt.contains("z_other")
+
+    // UTF-8 boundary safety on multibyte characters
+    let utf_s = ""
+    for _ in 0u64..200u64 { utf_s.push("é—") }
+    let trunc_u = truncate_trace_text(utf_s, 100u64)
+    assert trunc_u.len() <= 100u64
+    assert trunc_u.ends_with("...")
 }
 
 test "seed-heavy trace text formatting caps seeds and preserves hops" {
