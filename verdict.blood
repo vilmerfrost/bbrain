@@ -301,20 +301,43 @@ fn is_decl_or_import_line(lt: str, short: str) -> bool {
     has_word(lt, short)
 }
 
+fn inline_test_body_tail(lt: str) -> str {
+    let is_test_decl = lt.starts_with("def test_") || lt.starts_with("async def test_")
+        || lt.starts_with("fn test_") || lt.starts_with("function test_")
+        || lt.starts_with("async function test_") || lt.starts_with("func Test")
+    if !is_test_decl { return "" }
+    if lt.starts_with("def ") || lt.starts_with("async def ") {
+        if (try lt.find("):")) is .Ok(pos) && pos + 2u64 < lt.len() {
+            return lt[(pos + 2u64)..lt.len()].trim()
+        }
+        return ""
+    }
+    if (try lt.find("{")) is .Ok(pos) && pos + 1u64 < lt.len() {
+        return lt[(pos + 1u64)..lt.len()].trim()
+    }
+    ""
+}
+
 fn line_calls_or_refs_symbol(lt: str, short: str) -> bool {
     if lt.is_empty() || !has_word(lt, short) { return false }
-    if is_decl_or_import_line(lt, short) { return false }
-    lt.contains("$short(")
-        || lt.contains(".$short(")
-        || lt.contains("::$short(")
-        || lt.contains("$short<")
-        || lt.contains("($short")
-        || lt.contains(", $short")
-        || lt.contains("= $short")
-        || lt.contains(" $short.")
-        || lt.contains("return $short")
-        || lt.contains("assert $short")
-        || lt.contains("assert($short")
+    let check_lt = if is_decl_or_import_line(lt, short) {
+        let tail = inline_test_body_tail(lt)
+        if tail.is_empty() || !has_word(tail, short) { return false }
+        tail
+    } else {
+        lt
+    }
+    check_lt.contains("$short(")
+        || check_lt.contains(".$short(")
+        || check_lt.contains("::$short(")
+        || check_lt.contains("$short<")
+        || check_lt.contains("($short")
+        || check_lt.contains(", $short")
+        || check_lt.contains("= $short")
+        || check_lt.contains(" $short.")
+        || check_lt.contains("return $short")
+        || check_lt.contains("assert $short")
+        || check_lt.contains("assert($short")
 }
 
 struct TestRefCheck {
@@ -426,7 +449,15 @@ priv fn collect_posting_test_paths(
     }
 }
 
-priv fn find_reaching_test_evidence_inner(
+pub struct ReachingTestWitness {
+    pub ref_id: str,
+    pub repo: str,
+    pub path: str,
+    pub line: i64,
+    pub test_location: str,
+}
+
+priv fn find_reaching_test_witness_inner(
     mut db: bsqlite.Database,
     mut st_post: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
@@ -434,9 +465,9 @@ priv fn find_reaching_test_evidence_inner(
     fallback_repo: str,
     symbols: Vec<(str, str, str, i64)>,
     filter_low: str,
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<ReachingTestWitness> needs { std.sys.Fs } {
     let stem_cache: Map<str, Vec<str>> = Map.new()
-    let sym_limit = std.num.min(symbols.len(), 3u64)
+    let sym_limit = std.num.min(symbols.len(), 6u64)
 
     for si in 0u64..sym_limit {
         let (ref_id, repo, path, sym_line) = symbols[si]
@@ -458,7 +489,13 @@ priv fn find_reaching_test_evidence_inner(
             if test_file_references_symbol(TestRefCheck {
                 root: root.clone(), test_rel: cpath.clone(), target_path: path.clone(), short: short.clone(), target_line: sym_line,
             }) is .Some(hit_line) {
-                return .Some("$cpath:$hit_line")
+                return .Some(ReachingTestWitness {
+                    ref_id: ref_id.clone(),
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    line: sym_line,
+                    test_location: "$cpath:$hit_line",
+                })
             }
         }
 
@@ -511,7 +548,13 @@ priv fn find_reaching_test_evidence_inner(
             if test_file_references_symbol(TestRefCheck {
                 root: root.clone(), test_rel: cpath.clone(), target_path: path.clone(), short: short.clone(), target_line: sym_line,
             }) is .Some(hit_line) {
-                return .Some("$cpath:$hit_line")
+                return .Some(ReachingTestWitness {
+                    ref_id: ref_id.clone(),
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    line: sym_line,
+                    test_location: "$cpath:$hit_line",
+                })
             }
         }
     }
@@ -520,14 +563,14 @@ priv fn find_reaching_test_evidence_inner(
 
 /// Fast (< 2 ms) check whether a genuine test file reaches one of the concrete production symbols
 /// `(ref_id, repo, path, line)` via an actual body call or reference (never name-only or self-declaration!).
-/// Uses pure covering-index `idx_postings_term` seeks + PK lookups (ZERO unindexed SQL JOINs!).
-pub fn find_reaching_test_evidence(
+/// Returns a witness bound strictly to the exact symbol `(ref_id, repo, path, line)` that was reached.
+pub fn find_reaching_test_witness(
     mut db: bsqlite.Database,
     meta: Map<str, str>,
     fallback_repo: str,
     symbols: Vec<(str, str, str, i64)>,
     repo_filter: str = "",
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<ReachingTestWitness> needs { std.sys.Fs } {
     if symbols.is_empty() { return .None }
     let filter_low = to_lower_ascii(repo_filter.trim())
     let st_post = match try db.prepare(
@@ -543,10 +586,113 @@ pub fn find_reaching_test_evidence(
             return .None
         }
     }
-    let res = find_reaching_test_evidence_inner(mut db, mut st_post, mut st_item, meta, fallback_repo, symbols, filter_low)
+    let res = find_reaching_test_witness_inner(mut db, mut st_post, mut st_item, meta, fallback_repo, symbols, filter_low)
     close_stmt(move st_item, mut db)
     close_stmt(move st_post, mut db)
     res
+}
+
+/// Convenience wrapper returning only the reaching test `path:line` string.
+pub fn find_reaching_test_evidence(
+    mut db: bsqlite.Database,
+    meta: Map<str, str>,
+    fallback_repo: str,
+    symbols: Vec<(str, str, str, i64)>,
+    repo_filter: str = "",
+) -> Option<str> needs { std.sys.Fs } {
+    match find_reaching_test_witness(mut db, meta, fallback_repo, symbols, repo_filter) {
+        .Some(w) => .Some(w.test_location),
+        .None => .None,
+    }
+}
+
+priv fn is_bare_symbol_token(s: str) -> bool {
+    if s.len() < 2u64 || s.len() > 128u64 { return false }
+    if s.contains(" ") || s.contains("/") || s.contains("\\") { return false }
+    if s.starts_with(".") || s.ends_with(".") { return false }
+    let has_alpha = false
+    for b in std.bytes.of_str(s).view_of() {
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            has_alpha = true
+        } else if !(is_ident_byte(b) || b == 46u8 || b == 58u8) {
+            return false
+        }
+    }
+    has_alpha
+}
+
+/// Extract exact symbol names explicitly requested by `target`.
+/// Returns `(exact_full_low, exact_short_low, is_single_code_ident, is_qualified_query)`.
+priv fn extract_exact_target_symbols(target: str) -> (Vec<str>, Vec<str>, bool, bool) {
+    let full_names: Vec<str> = []
+    let short_names: Vec<str> = []
+    let explicit_files = extract_explicit_filenames(target)
+    let hints = extract_symbol_hints(target)
+
+    let cleaned = target.trim().replace("\"", "").replace("'", "").replace("`", "")
+    let had_parens = cleaned.ends_with("()")
+    let bare = if had_parens && cleaned.len() > 2u64 {
+        cleaned[0u64..(cleaned.len() - 2u64)].trim()
+    } else {
+        cleaned
+    }
+    let is_single_bare = explicit_files.is_empty() && is_bare_symbol_token(bare)
+    let is_single_code_ident = false
+    let is_qualified = false
+    if is_single_bare {
+        let bare_low = to_lower_ascii(bare)
+        let short_low = to_lower_ascii(short_symbol_name(bare))
+        if !full_names.contains(bare_low) { full_names.push(bare_low.clone()) }
+        if !short_names.contains(short_low) { short_names.push(short_low.clone()) }
+        if bare.contains(".") || bare.contains("::") {
+            is_qualified = true
+            is_single_code_ident = true
+        } else if !hints.is_empty() || had_parens {
+            is_single_code_ident = true
+        }
+    }
+    for h in hints {
+        if !full_names.contains(h) { full_names.push(h.clone()) }
+        if !short_names.contains(h) { short_names.push(h.clone()) }
+    }
+    (full_names, short_names, is_single_code_ident, is_qualified)
+}
+
+/// When `target` names an exact symbol (e.g. `run_file_path`), never let a DIFFERENT partial/fuzzy
+/// candidate symbol (e.g. `run_path` or `abs_paths`) stand in for it or upgrade it to `VERIFIED_PRESENT`.
+priv fn filter_exact_symbol_candidates(
+    move concrete: Vec<(str, str, str, i64, str)>,
+    target: str,
+) -> Vec<(str, str, str, i64, str)> {
+    if concrete.is_empty() { return concrete }
+    let (full_names, short_names, is_single_code_ident, is_qualified) = extract_exact_target_symbols(target)
+    if full_names.is_empty() && short_names.is_empty() {
+        return concrete
+    }
+    let exact_full: Vec<(str, str, str, i64, str)> = []
+    let exact_short: Vec<(str, str, str, i64, str)> = []
+    for item in concrete {
+        let rid_low = to_lower_ascii(item.0)
+        let sh_low = to_lower_ascii(short_symbol_name(item.0))
+        if full_names.contains(rid_low) {
+            exact_full.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3, item.4.clone()))
+        } else if short_names.contains(sh_low) {
+            exact_short.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3, item.4.clone()))
+        }
+    }
+    if !exact_full.is_empty() {
+        if !is_qualified && !exact_short.is_empty() {
+            for item in move exact_short { exact_full.push(move item) }
+        }
+        return exact_full
+    }
+    if !exact_short.is_empty() {
+        return exact_short
+    }
+    if is_single_code_ident {
+        return []
+    }
+    concrete
 }
 
 /// Extract explicit filenames mentioned in `target` (e.g., `foo.py`, `src/router.ts`).
@@ -692,7 +838,8 @@ pub fn evaluate_query_proof_verdict(
     }
 
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
-    let concrete = concrete_symbols_for_hits(mut db, built, query, repo_filter)
+    let raw_concrete = concrete_symbols_for_hits(mut db, built, query, repo_filter)
+    let concrete = filter_exact_symbol_candidates(move raw_concrete, query)
     let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
     if !dyn_caveat.is_empty() {
         return ProofVerdict {
@@ -721,10 +868,10 @@ pub fn evaluate_query_proof_verdict(
             dynamic_dispatch_caveat: "",
         }
     }
-    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
-        .Some(test_ev) => ProofVerdict {
+    match find_reaching_test_witness(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
+        .Some(w) => ProofVerdict {
             verdict: VERDICT_VERIFIED_PRESENT,
-            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",
+            evidence: "concrete symbol ${w.ref_id} (${w.path}:${w.line}) reached by test ${w.test_location}",
             dynamic_dispatch_caveat: "",
         },
         .None => ProofVerdict {
@@ -803,37 +950,33 @@ pub fn evaluate_dupes_proof_verdict(
     has_ref_conflict: bool = false,
     repo_filter: str = "",
 ) -> ProofVerdict needs { std.sys.Fs } {
-    if matches.is_empty() {
-        return ProofVerdict {
-            verdict: VERDICT_NOT_FOUND,
-            evidence: "no matching todo, spec, commit, or implementation symbol found",
-            dynamic_dispatch_caveat: "",
-        }
-    }
     let filter_low = to_lower_ascii(repo_filter.trim())
+    let has_matches = !matches.is_empty()
     let has_open = false
     let has_done = false
     let has_superseded_or_rev = false
     let cand_paths: Vec<str> = []
-    for m in matches {
-        if !repo_matches_filter(m.repo, filter_low) { continue }
-        if m.kind == "todo_open" || m.kind == "todo_doing" { has_open = true }
-        if m.kind == "todo_done" || m.kind == "commit" { has_done = true }
-        if m.live_status == "reverted" || m.live_status == "superseded" || m.live_status == "flag OFF" || m.status == "superseded" {
-            has_superseded_or_rev = true
+    if has_matches {
+        for m in matches {
+            if !repo_matches_filter(m.repo, filter_low) { continue }
+            if m.kind == "todo_open" || m.kind == "todo_doing" { has_open = true }
+            if m.kind == "todo_done" || m.kind == "commit" { has_done = true }
+            if m.live_status == "reverted" || m.live_status == "superseded" || m.live_status == "flag OFF" || m.status == "superseded" {
+                has_superseded_or_rev = true
+            }
+            if !m.path.is_empty() && !cand_paths.contains(m.path) { cand_paths.push(m.path.clone()) }
         }
-        if !m.path.is_empty() && !cand_paths.contains(m.path) { cand_paths.push(m.path.clone()) }
-    }
-    if has_ref_conflict || (has_open && has_done) || (has_superseded_or_rev && (has_done || has_open)) {
-        return ProofVerdict {
-            verdict: VERDICT_CONTRADICTORY,
-            evidence: "conflicting todo/commit records (e.g. open vs done or superseded/reverted)",
-            dynamic_dispatch_caveat: "",
+        if has_ref_conflict || (has_open && has_done) || (has_superseded_or_rev && (has_done || has_open)) {
+            return ProofVerdict {
+                verdict: VERDICT_CONTRADICTORY,
+                evidence: "conflicting todo/commit records (e.g. open vs done or superseded/reverted)",
+                dynamic_dispatch_caveat: "",
+            }
         }
     }
 
     // Look up concrete non-test production symbols STRICTLY matching the queried target/path AND `repo_filter`
-    // (exact symbol name matches ALWAYS outrank loose substring/partial matches, with ZERO SQL JOINs!).
+    // (exact symbol name matches ALWAYS run before returning `NOT_FOUND` and ALWAYS outrank loose matches!).
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
     let concrete: Vec<(str, str, str, i64, str)> = []
     let seen: Set<str> = Set.new()
@@ -842,6 +985,7 @@ pub fn evaluate_dupes_proof_verdict(
     let q_toks = dedup_strings(tokenize_query(title))
     let exact_hints = extract_symbol_hints(title)
     let explicit_files = extract_explicit_filenames(title)
+    let (_, exact_short_probes, _, _) = extract_exact_target_symbols(title)
 
     if !explicit_files.is_empty() {
         for ef in explicit_files {
@@ -869,14 +1013,13 @@ pub fn evaluate_dupes_proof_verdict(
             }
         }
     } else {
-        // 1. Exact `ref_key` symbol lookup FIRST via `idx_items_ref_key` (O(log N), guarantees exact match wins!)
+        // 1. Exact `ref_key` symbol lookup FIRST via `idx_items_ref_key` (O(log N), runs even when todo/commit matches are empty!)
         let ref_probes: Vec<str> = []
-        if !title_low.is_empty() && !title_low.contains(" ") {
-            ref_probes.push(title_low.clone())
+        for sp in exact_short_probes {
+            if !sp.is_empty() && !ref_probes.contains(sp) { ref_probes.push(sp.clone()) }
         }
-        for h in exact_hints {
-            let hl = to_lower_ascii(h)
-            if !hl.is_empty() && !ref_probes.contains(hl) { ref_probes.push(hl) }
+        if !title_low.is_empty() && !title_low.contains(" ") && !ref_probes.contains(title_low) {
+            ref_probes.push(title_low.clone())
         }
         for rk in ref_probes {
             let rows_res = if !filter_low.is_empty() {
@@ -904,35 +1047,37 @@ pub fn evaluate_dupes_proof_verdict(
                 }
             }
         }
-        // 2. Symbols from matched code file paths
-        for p in cand_paths {
-            if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
-            let rows_res = if !filter_low.is_empty() {
-                try db.query_params(
-                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 8",
-                    [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(filter_low)],
-                )
-            } else {
-                try db.query_params(
-                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 8",
-                    [bsqlite.OwnedVal.text(p)],
-                )
-            }
-            if rows_res is .Ok(rows) {
-                for r in 0u64..rows.len() {
-                    let rid = cell_text(rows, r, 0u64)
-                    let rrepo = cell_text(rows, r, 1u64)
-                    let rp = cell_text(rows, r, 2u64)
-                    if !repo_matches_filter(rrepo, filter_low) { continue }
-                    if !symbol_matches_target(rid, rp, title) { continue }
-                    if seen.insert("$rrepo:$rp:$rid") {
-                        concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+        // 2. Symbols from matched code file paths (only when todo/spec/commit matches exist)
+        if has_matches {
+            for p in cand_paths {
+                if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
+                let rows_res = if !filter_low.is_empty() {
+                    try db.query_params(
+                        "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 8",
+                        [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(filter_low)],
+                    )
+                } else {
+                    try db.query_params(
+                        "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 8",
+                        [bsqlite.OwnedVal.text(p)],
+                    )
+                }
+                if rows_res is .Ok(rows) {
+                    for r in 0u64..rows.len() {
+                        let rid = cell_text(rows, r, 0u64)
+                        let rrepo = cell_text(rows, r, 1u64)
+                        let rp = cell_text(rows, r, 2u64)
+                        if !repo_matches_filter(rrepo, filter_low) { continue }
+                        if !symbol_matches_target(rid, rp, title) { continue }
+                        if seen.insert("$rrepo:$rp:$rid") {
+                            concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                        }
                     }
                 }
             }
         }
-        // 3. Indexed covering-index posting probe (NO SQL JOIN!) when no exact symbol match was found yet
-        if concrete.is_empty() {
+        // 3. Indexed covering-index posting probe (NO SQL JOIN!) when matches exist but no symbol was found yet
+        if has_matches && concrete.is_empty() {
             let post_sql = if !filter_low.is_empty() {
                 "SELECT item_id FROM postings WHERE term = ? AND prio = 0 AND kind_code = 6 LIMIT 256"
             } else {
@@ -1029,6 +1174,22 @@ pub fn evaluate_dupes_proof_verdict(
         }
     }
 
+    concrete = filter_exact_symbol_candidates(move concrete, title)
+
+    if concrete.is_empty() {
+        if !has_matches {
+            return ProofVerdict {
+                verdict: VERDICT_NOT_FOUND,
+                evidence: "no matching todo, spec, commit, or implementation symbol found",
+                dynamic_dispatch_caveat: "",
+            }
+        }
+        return ProofVerdict {
+            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
+            evidence: "matching todo/spec/commit found without concrete live implementation symbol",
+            dynamic_dispatch_caveat: "",
+        }
+    }
     let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
     if !dyn_caveat.is_empty() {
         return ProofVerdict {
@@ -1037,19 +1198,12 @@ pub fn evaluate_dupes_proof_verdict(
             dynamic_dispatch_caveat: dyn_caveat,
         }
     }
-    if concrete.is_empty() {
-        return ProofVerdict {
-            verdict: VERDICT_PARTIAL_OR_UNPROVEN,
-            evidence: "matching todo/spec/commit found without concrete live implementation symbol",
-            dynamic_dispatch_caveat: "",
-        }
-    }
     let sym_tuples: Vec<(str, str, str, i64)> = []
     for (rid, rp, p, ln, _) in concrete { sym_tuples.push((rid.clone(), rp.clone(), p.clone(), ln)) }
-    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
-        .Some(test_ev) => ProofVerdict {
+    match find_reaching_test_witness(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
+        .Some(w) => ProofVerdict {
             verdict: VERDICT_VERIFIED_PRESENT,
-            evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",
+            evidence: "concrete symbol ${w.ref_id} (${w.path}:${w.line}) reached by test ${w.test_location}",
             dynamic_dispatch_caveat: "",
         },
         .None => ProofVerdict {

@@ -32,14 +32,41 @@ fn mcp_tool_text_result(id_raw: str, text_payload: str, is_error: bool) -> str {
     mcp_result_json(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":$qtext}],\"isError\":$err_s}")
 }
 
-fn cursor_opt_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if (try c.opt_field(key)) is .Ok(.Some(arr_c)) {
-        if (try arr_c.decode<Vec<str>>()) is .Ok(v) {
-            return v
-        }
+priv fn mcp_str_arg(c: std.json.Cursor, key: str, fallback: str = "") -> str fails { BrainError } {
+    match try c.str_or(key, fallback) {
+        .Ok(v) => v,
+        .Err(_) => fail BrainError.Usage("argument '$key' must be a JSON string"),
     }
-    out
+}
+
+priv fn mcp_u64_arg(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { BrainError } {
+    match try c.u64_or(key, fallback) {
+        .Ok(v) => v,
+        .Err(_) => fail BrainError.Usage("argument '$key' must be a non-negative integer"),
+    }
+}
+
+priv fn mcp_bool_arg(c: std.json.Cursor, key: str, fallback: bool = false) -> bool fails { BrainError } {
+    match try c.bool_or(key, fallback) {
+        .Ok(v) => v,
+        .Err(_) => fail BrainError.Usage("argument '$key' must be a JSON boolean"),
+    }
+}
+
+priv fn mcp_str_array_arg(c: std.json.Cursor, key: str) -> Vec<str> fails { BrainError } {
+    match try c.opt_field(key) {
+        .Ok(.Some(arr_c)) => {
+            if (try arr_c.kind()) is .Ok(.Null) {
+                return []
+            }
+            match try arr_c.decode<Vec<str>>() {
+                .Ok(v) => v,
+                .Err(_) => fail BrainError.Usage("argument '$key' must be an array of strings"),
+            }
+        }
+        .Ok(.None) => [],
+        .Err(_) => fail BrainError.Usage("invalid JSON in arguments for '$key'"),
+    }
 }
 
 // Every session pays for this text, so shared properties are described once and briefly.
@@ -60,7 +87,8 @@ fn mcp_tools_list_payload() -> str {
     "{\"tools\":[$ask$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"question\"]}},$map_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$list_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"kind\"]}},$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}},$callers$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$trace$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"target\"]}},$impact$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$can_del$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}}]}"
 }
 
-/// Resolve `(db_path, auto_index_repo, explicit_db)` for one MCP tool call.
+/// Resolve `(db_path, auto_index_repo, explicit_db, error)` for one MCP tool call.
+/// Always validates an explicit `repo` argument as an existing directory on disk (even when `db` is also provided).
 /// Precedence: per-call `db` (verbatim) > per-call `repo` (git-common-dir default DB) >
 /// startup `default_db` > cwd (git-common-dir default DB for global `bbrain mcp`).
 priv fn resolve_mcp_call_db(
@@ -69,21 +97,33 @@ priv fn resolve_mcp_call_db(
     startup_repo: str,
     home_dir: str,
 ) -> (str, str, bool, str) needs { std.sys.Fs } {
-    let db_override = (args_c.str_or("db", "") ?? "").trim()
-    if !db_override.is_empty() {
-        return (expand_tilde_with_home(db_override, home_dir), "", true, "")
+    let db_override = match try mcp_str_arg(args_c, "db", "") {
+        .Ok(v) => v.trim(),
+        .Err(e) => return ("", "", false, brain_error_message(e)),
     }
-    let repo_override = (args_c.str_or("repo", "") ?? "").trim()
+    let repo_override = match try mcp_str_arg(args_c, "repo", "") {
+        .Ok(v) => v.trim(),
+        .Err(e) => return ("", "", false, brain_error_message(e)),
+    }
+    let resolved_repo = ""
     if !repo_override.is_empty() {
         let expanded = expand_tilde_with_home(repo_override, home_dir)
-        if !(std.sys.Fs.exists(expanded) ?? false) {
+        if !is_dir_path(expanded) {
+            if std.sys.Fs.exists(expanded) ?? false {
+                return ("", "", false, "repo path is not a directory: $repo_override")
+            }
             return ("", "", false, "repo path not found: $repo_override")
         }
+        resolved_repo = git_root(expanded)
+    }
+    if !db_override.is_empty() {
+        return (expand_tilde_with_home(db_override, home_dir), resolved_repo, true, "")
+    }
+    if !resolved_repo.is_empty() {
         if home_dir.is_empty() {
             return ("", "", false, "HOME is not set, so there is no default index file. Pass db.")
         }
-        let repo_root = git_root(expanded)
-        return (default_db_path(repo_root, home_dir), repo_root, false, "")
+        return (default_db_path(resolved_repo, home_dir), resolved_repo, false, "")
     }
     if !default_db.is_empty() {
         return (expand_tilde_with_home(default_db, home_dir), startup_repo.clone(), startup_repo.is_empty(), "")
@@ -103,17 +143,20 @@ priv struct McpV200Ctx {
     format: str,
 }
 
-priv fn mcp_exec_v200_tool(
+priv fn mcp_exec_v200_tool_inner(
     tool_name: str,
     args_c: std.json.Cursor,
     ctx: McpV200Ctx,
-) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let repo_override = (args_c.str_or("repo", "") ?? "").trim()
-    let rf_arg = (args_c.str_or("repo_filter", "") ?? "").trim()
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo_override = mcp_str_arg(args_c, "repo", "")?.trim()
+    let rf_arg = mcp_str_arg(args_c, "repo_filter", "")?.trim()
     let effective_repo = if !repo_override.is_empty() {
         let expanded = expand_tilde_with_home(repo_override, ctx.home_dir)
-        if !(std.sys.Fs.exists(expanded) ?? false) {
-            return ("{\"error\":${json_quote_str("repo path not found: $repo_override")}}", true)
+        if !is_dir_path(expanded) {
+            if std.sys.Fs.exists(expanded) ?? false {
+                fail BrainError.Usage("repo path is not a directory: $repo_override")
+            }
+            fail BrainError.Usage("repo path not found: $repo_override")
         }
         git_root(expanded)
     } else if !rf_arg.is_empty() && !ctx.db_path.is_empty() {
@@ -124,41 +167,39 @@ priv fn mcp_exec_v200_tool(
     } else {
         resolve_db_repo_root(ctx.db_path, "", git_root("."))
     }
-    let no_refresh = args_c.bool_or("no_refresh", false) ?? false
-    let explicit_db_arg = (args_c.str_or("db", "") ?? "").trim()
+    let no_refresh = mcp_bool_arg(args_c, "no_refresh", false)?
+    let explicit_db_arg = mcp_str_arg(args_c, "db", "")?.trim()
     let fctx = with_follow_up_repo_filter(build_follow_up_ctx(effective_repo, repo_override, explicit_db_arg), rf_arg)
     if tool_name == "bbrain_list" {
-        let kind = (args_c.str_or("kind", "") ?? "").trim()
-        if kind.is_empty() { return ("{\"error\":\"bbrain_list requires kind (routes|tables|cli|auth|env|jobs|tests)\"}", true) }
-        return match try run_inventory(InventoryOptions {
+        let kind = mcp_str_arg(args_c, "kind", "")?.trim()
+        if kind.is_empty() { fail BrainError.Usage("bbrain_list requires kind (routes|tables|cli|auth|env|jobs|tests)") }
+        let rep = run_inventory(InventoryOptions {
             repo: effective_repo,
             db_path: ctx.db_path.clone(),
             kind,
-            focus: (args_c.str_or("focus", "") ?? "").trim(),
-            target: (args_c.str_or("target", "") ?? "").trim(),
-            missing_auth: args_c.bool_or("missing_auth", false) ?? false,
-            max: args_c.u64_or("max", 50u64) ?? 50u64,
-            cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+            focus: mcp_str_arg(args_c, "focus", "")?.trim(),
+            target: mcp_str_arg(args_c, "target", "")?.trim(),
+            missing_auth: mcp_bool_arg(args_c, "missing_auth", false)?,
+            max: mcp_u64_arg(args_c, "max", 50u64)?,
+            cursor: mcp_str_arg(args_c, "cursor", "")?.trim(),
             no_refresh,
-        }, fctx) {
-            .Ok(rep) => (if ctx.format == "text" { format_inventory_text(rep) } else { std.json.encode<InventoryReport>(rep) }, false),
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
-        }
+        }, fctx)?
+        return if ctx.format == "text" { format_inventory_text(rep) } else { std.json.encode<InventoryReport>(rep) }
     }
     if tool_name == "bbrain_ask" {
-        let q = (args_c.str_or("question", "") ?? "").trim()
-        if q.is_empty() { q = (args_c.str_or("query", "") ?? "").trim() }
-        if q.is_empty() { return ("{\"error\":\"bbrain_ask requires question\"}", true) }
-        let raw_todos = cursor_opt_str_array(args_c, "todos_dirs")
+        let q = mcp_str_arg(args_c, "question", "")?.trim()
+        if q.is_empty() { q = mcp_str_arg(args_c, "query", "")?.trim() }
+        if q.is_empty() { fail BrainError.Usage("bbrain_ask requires question") }
+        let raw_todos = mcp_str_array_arg(args_c, "todos_dirs")?
         let expanded_todos: Vec<str> = []
         for td in raw_todos {
             let ep = expand_tilde_with_home(td, ctx.home_dir)
             if std.sys.Fs.exists(ep) ?? false { expanded_todos.push(move ep) }
         }
-        let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
-        let explicit_db = ctx.explicit_db || !(args_c.str_or("db", "") ?? "").trim().is_empty()
+        let repo_filter = rf_arg.clone()
+        let explicit_db = ctx.explicit_db || !explicit_db_arg.is_empty()
         let now_s = unix_seconds()
-        let rf = match try ensure_fresh_db(FreshDbOptions {
+        let rf = match ensure_fresh_db(FreshDbOptions {
             db_path: ctx.db_path.clone(),
             repo: effective_repo.clone(),
             shared_default: !explicit_db,
@@ -168,25 +209,22 @@ priv fn mcp_exec_v200_tool(
             no_refresh,
             no_auto_index: false,
             now_s,
-        }) {
-            .Ok(.Some(r)) => r,
-            .Ok(.None) => return ("{\"error\":${json_quote_str("no index yet at ${ctx.db_path}. Build it with: bbrain index --repo .")}}", true),
-            .Err(e) => return ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        })? {
+            .Some(r) => r,
+            .None => fail BrainError.Usage("no index yet at ${ctx.db_path}. Build it with: bbrain index --repo ."),
         }
-        if (try require_repo_filter("bbrain_ask", ctx.db_path, repo_filter)) is .Err(err) {
-            return ("{\"error\":${json_quote_str(brain_error_message(err))}}", true)
-        }
-        let budget_lines = args_c.u64_or("max_lines", 0u64) ?? 0u64
-        if budget_lines == 0u64 { budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64 }
-        let raw_depth = args_c.u64_or("depth", 999u64) ?? 999u64
+        require_repo_filter("bbrain_ask", ctx.db_path, repo_filter)?
+        let budget_lines = mcp_u64_arg(args_c, "max_lines", 0u64)?
+        if budget_lines == 0u64 { budget_lines = mcp_u64_arg(args_c, "budget_lines", 0u64)? }
+        let raw_depth = mcp_u64_arg(args_c, "depth", 999u64)?
         let explicit_depth = raw_depth != 999u64
         let ask_depth = if explicit_depth { raw_depth } else { 6u64 }
-        return match try run_ask(AskOptions {
+        let rep = run_ask(AskOptions {
             repo: effective_repo.clone(),
             db_path: ctx.db_path.clone(),
             question: q,
             repo_filter,
-            max_results: args_c.u64_or("max_results", 6u64) ?? 6u64,
+            max_results: mcp_u64_arg(args_c, "max_results", 6u64)?,
             depth: ask_depth,
             explicit_depth,
             budget_lines,
@@ -194,21 +232,17 @@ priv fn mcp_exec_v200_tool(
             now_s,
             no_refresh,
             fctx,
-        }) {
-            .Ok(rep) => {
-                rep.auto_indexed = rf.auto_indexed
-                if rf.refreshed {
-                    rep.refreshed_in_ms = round_score_f64(rep.refreshed_in_ms + rf.refreshed_in_ms)
-                    rep.files_updated = rep.files_updated + rf.files_updated
-                }
-                rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
-                (if ctx.format == "text" { format_ask_brief(rep, budget_lines) } else { std.json.encode<AskReport>(rep) }, false)
-            }
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        })?
+        rep.auto_indexed = rf.auto_indexed
+        if rf.refreshed {
+            rep.refreshed_in_ms = round_score_f64(rep.refreshed_in_ms + rf.refreshed_in_ms)
+            rep.files_updated = rep.files_updated + rf.files_updated
         }
+        rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
+        return if ctx.format == "text" { format_ask_brief(rep, budget_lines) } else { std.json.encode<AskReport>(rep) }
     }
     if tool_name == "bbrain_map" {
-        let explicit_db = ctx.explicit_db || !(args_c.str_or("db", "") ?? "").trim().is_empty()
+        let explicit_db = ctx.explicit_db || !explicit_db_arg.is_empty()
         let now_s = unix_seconds()
         let rf = match try ensure_fresh_db(FreshDbOptions {
             db_path: ctx.db_path.clone(),
@@ -223,94 +257,91 @@ priv fn mcp_exec_v200_tool(
             .Ok(.None) => AutoRefreshResult {},
             .Err(_) => AutoRefreshResult {},
         }
-        let budget_lines = args_c.u64_or("max_lines", 0u64) ?? 0u64
-        if budget_lines == 0u64 { budget_lines = args_c.u64_or("budget_lines", 0u64) ?? 0u64 }
-        return match try run_repo_map(RepoMapOptions {
+        let budget_lines = mcp_u64_arg(args_c, "max_lines", 0u64)?
+        if budget_lines == 0u64 { budget_lines = mcp_u64_arg(args_c, "budget_lines", 0u64)? }
+        let rep = run_repo_map(RepoMapOptions {
             repo: effective_repo,
             db_path: ctx.db_path.clone(),
-            focus: (args_c.str_or("focus", "") ?? "").trim(),
-            depth: args_c.u64_or("depth", 2u64) ?? 2u64,
-            max_items: args_c.u64_or("max_items", 8u64) ?? 8u64,
+            focus: mcp_str_arg(args_c, "focus", "")?.trim(),
+            depth: mcp_u64_arg(args_c, "depth", 2u64)?,
+            max_items: mcp_u64_arg(args_c, "max_items", 8u64)?,
             budget_lines,
             now_s,
             no_refresh,
-        }) {
-            .Ok(rep) => {
-                if rf.refreshed {
-                    rep.refreshed_in_ms = round_score_f64(rep.refreshed_in_ms + rf.refreshed_in_ms)
-                    rep.files_updated = rep.files_updated + rf.files_updated
-                }
-                rep.follow_ups = build_map_follow_ups_ctx(rep, fctx)
-                rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
-                (if ctx.format == "text" { format_repo_map_text(rep, budget_lines) } else { std.json.encode<RepoMapReport>(rep) }, false)
-            }
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
+        })?
+        if rf.refreshed {
+            rep.refreshed_in_ms = round_score_f64(rep.refreshed_in_ms + rf.refreshed_in_ms)
+            rep.files_updated = rep.files_updated + rf.files_updated
         }
+        rep.follow_ups = build_map_follow_ups_ctx(rep, fctx)
+        rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
+        return if ctx.format == "text" { format_repo_map_text(rep, budget_lines) } else { std.json.encode<RepoMapReport>(rep) }
     }
     if tool_name == "bbrain_callers" {
-        let sym = (args_c.str_or("symbol", "") ?? "").trim()
-        if sym.is_empty() { return ("{\"error\":\"bbrain_callers requires symbol\"}", true) }
-        return match try run_callers(CallersOptions {
+        let sym = mcp_str_arg(args_c, "symbol", "")?.trim()
+        if sym.is_empty() { fail BrainError.Usage("bbrain_callers requires symbol") }
+        let rep = run_callers(CallersOptions {
             repo: effective_repo,
             db_path: ctx.db_path.clone(),
             symbol: sym,
-            lang_filter: (args_c.str_or("lang", "") ?? "").trim(),
-            path_filter: (args_c.str_or("path", "") ?? "").trim(),
-            depth: args_c.u64_or("depth", 1u64) ?? 1u64,
-            limit: args_c.u64_or("limit", 50u64) ?? 50u64,
-            cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+            lang_filter: mcp_str_arg(args_c, "lang", "")?.trim(),
+            path_filter: mcp_str_arg(args_c, "path", "")?.trim(),
+            depth: mcp_u64_arg(args_c, "depth", 1u64)?,
+            limit: mcp_u64_arg(args_c, "limit", 50u64)?,
+            cursor: mcp_str_arg(args_c, "cursor", "")?.trim(),
             no_refresh,
-        }) {
-            .Ok(rep) => (if ctx.format == "text" { format_callers_text(rep) } else { std.json.encode<CallersReport>(rep) }, false),
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
-        }
+        })?
+        return if ctx.format == "text" { format_callers_text(rep) } else { std.json.encode<CallersReport>(rep) }
     }
     if tool_name == "bbrain_can_delete" {
-        let sym = (args_c.str_or("symbol", "") ?? "").trim()
-        if sym.is_empty() { return ("{\"error\":\"bbrain_can_delete requires symbol\"}", true) }
-        return match try run_can_delete_opts(effective_repo, ctx.db_path, sym, no_refresh) {
-            .Ok(rep) => (if ctx.format == "text" { format_can_delete_text(rep) } else { std.json.encode<CanDeleteReport>(rep) }, false),
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
-        }
+        let sym = mcp_str_arg(args_c, "symbol", "")?.trim()
+        if sym.is_empty() { fail BrainError.Usage("bbrain_can_delete requires symbol") }
+        let rep = run_can_delete_opts(effective_repo, ctx.db_path, sym, no_refresh)?
+        return if ctx.format == "text" { format_can_delete_text(rep) } else { std.json.encode<CanDeleteReport>(rep) }
     }
     if tool_name == "bbrain_trace" {
-        let tgt = (args_c.str_or("target", "") ?? "").trim()
-        if tgt.is_empty() { return ("{\"error\":\"bbrain_trace requires target\"}", true) }
+        let tgt = mcp_str_arg(args_c, "target", "")?.trim()
+        if tgt.is_empty() { fail BrainError.Usage("bbrain_trace requires target") }
         let trace_depth = match try args_c.u64_or("depth", 4u64) {
             .Ok(v) => v,
-            .Err(_) => return ("{\"error\":\"trace: --depth must be between 1 and 8\"}", true),
+            .Err(_) => fail BrainError.Usage("trace: --depth must be between 1 and 8"),
         }
         let trace_max_hops = match try args_c.u64_or("max_hops", TRACE_DEFAULT_MAX_HOPS) {
             .Ok(v) => v,
-            .Err(_) => return ("{\"error\":\"trace: --max-hops must be between 1 and 5000\"}", true),
+            .Err(_) => fail BrainError.Usage("trace: --max-hops must be between 1 and 5000"),
         }
-        return match try run_cross_trace(CrossTraceOptions {
+        let rep = run_cross_trace(CrossTraceOptions {
             repo: effective_repo,
             db_path: ctx.db_path.clone(),
             target: tgt,
-            direction: (args_c.str_or("direction", "both") ?? "both").trim(),
+            direction: mcp_str_arg(args_c, "direction", "both")?.trim(),
             depth: trace_depth,
             max_hops: trace_max_hops,
-            cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+            cursor: mcp_str_arg(args_c, "cursor", "")?.trim(),
             no_refresh,
             max_text_bytes: if ctx.format == "text" { TRACE_MAX_TEXT_BYTES } else { 0u64 },
             fctx,
-        }) {
-            .Ok(rep) => {
-                (if ctx.format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }, false)
-            }
-            .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
-        }
+        })?
+        return if ctx.format == "text" { format_cross_trace_text(rep) } else { std.json.encode<CrossTraceReport>(rep) }
     }
-    match try run_changed_impact(ImpactOptions {
+    let rep = run_changed_impact(ImpactOptions {
         repo: effective_repo,
         db_path: ctx.db_path.clone(),
-        base_ref: (args_c.str_or("base", "") ?? "").trim(),
-        limit: args_c.u64_or("limit", 50u64) ?? 50u64,
-        cursor: (args_c.str_or("cursor", "") ?? "").trim(),
+        base_ref: mcp_str_arg(args_c, "base", "")?.trim(),
+        limit: mcp_u64_arg(args_c, "limit", 50u64)?,
+        cursor: mcp_str_arg(args_c, "cursor", "")?.trim(),
         no_refresh,
-    }) {
-        .Ok(rep) => (if ctx.format == "text" { format_impact_text(rep) } else { std.json.encode<ImpactReport>(rep) }, false),
+    })?
+    if ctx.format == "text" { format_impact_text(rep) } else { std.json.encode<ImpactReport>(rep) }
+}
+
+priv fn mcp_exec_v200_tool(
+    tool_name: str,
+    args_c: std.json.Cursor,
+    ctx: McpV200Ctx,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match try mcp_exec_v200_tool_inner(tool_name, args_c, ctx) {
+        .Ok(payload) => (payload, false),
         .Err(e) => ("{\"error\":${json_quote_str(brain_error_message(e))}}", true),
     }
 }
@@ -413,7 +444,7 @@ priv fn resolve_mcp_stale_repo(args_c: std.json.Cursor, db_path: str, home_dir: 
     let repo_override = (args_c.str_or("repo", "") ?? "").trim()
     if !repo_override.is_empty() {
         let expanded = expand_tilde_with_home(repo_override, home_dir)
-        if std.sys.Fs.exists(expanded) ?? false {
+        if is_dir_path(expanded) {
             return canonical_bidx_repo_root(expanded).0
         }
     }
@@ -423,6 +454,67 @@ priv fn resolve_mcp_stale_repo(args_c: std.json.Cursor, db_path: str, home_dir: 
     }
     defer db.close()
     resolve_overlay_repo_from_db(mut db, "", "")
+}
+
+priv struct McpLegacyArgs {
+    query: str = "",
+    have_clauses: Vec<str> = [],
+    want_clauses: Vec<str> = [],
+    title: str = "",
+    excludes: Vec<str> = [],
+    action: str = "",
+    target: str = "",
+    exceptions: bool = false,
+    diff: bool = false,
+    cross_language: bool = false,
+    no_refresh: bool = false,
+    base_ref: str = "",
+    raw_todos: Vec<str> = [],
+    format: str = "json",
+    repo_filter: str = "",
+    explicit_repo: bool = false,
+    max_results: u64 = 5u64,
+}
+
+priv fn parse_mcp_legacy_args(tool_name: str, args_c: std.json.Cursor) -> McpLegacyArgs fails { BrainError } {
+    let default_fmt = if tool_name == "bbrain_investigate" { "text" } else { "json" }
+    let format = mcp_str_arg(args_c, "format", default_fmt)?
+    if format != "json" && format != "text" {
+        fail BrainError.Usage("format must be json or text")
+    }
+    let out = McpLegacyArgs {
+        no_refresh: mcp_bool_arg(args_c, "no_refresh", false)?,
+        base_ref: mcp_str_arg(args_c, "base", "")?.trim(),
+        cross_language: mcp_bool_arg(args_c, "cross_language", false)?,
+        raw_todos: mcp_str_array_arg(args_c, "todos_dirs")?,
+        format,
+        repo_filter: mcp_str_arg(args_c, "repo_filter", "")?.trim(),
+        explicit_repo: !mcp_str_arg(args_c, "repo", "")?.trim().is_empty(),
+        max_results: mcp_u64_arg(args_c, "max_results", if tool_name == "bbrain_dupes" { 3u64 } else { 5u64 })?,
+    }
+    if tool_name == "bbrain_query" {
+        out.query = mcp_str_arg(args_c, "query", "")?
+        out.have_clauses = mcp_str_array_arg(args_c, "have")?
+        out.want_clauses = mcp_str_array_arg(args_c, "want")?
+        if out.query.trim().is_empty() && out.have_clauses.is_empty() && out.want_clauses.is_empty() {
+            fail BrainError.Usage("bbrain_query requires query or have/want")
+        }
+    } else if tool_name == "bbrain_investigate" {
+        out.action = mcp_str_arg(args_c, "action", "")?.trim()
+        out.target = mcp_str_arg(args_c, "target", "")?
+        out.exceptions = mcp_bool_arg(args_c, "exceptions", false)?
+        out.diff = mcp_bool_arg(args_c, "diff", false)?
+        if out.action.is_empty() || out.target.trim().is_empty() {
+            fail BrainError.Usage("bbrain_investigate requires action and target")
+        }
+    } else {
+        out.title = mcp_str_arg(args_c, "title", "")?
+        out.excludes = mcp_str_array_arg(args_c, "exclude")?
+        if out.title.trim().is_empty() {
+            fail BrainError.Usage("bbrain_dupes requires title")
+        }
+    }
+    out
 }
 
 // An empty label means this frame is outside tools/call. Default to failure
@@ -540,8 +632,13 @@ priv fn handle_tracked_ex(
             ))
         }
         let args_c = match try params_c.opt_field("arguments") {
-            .Ok(.Some(a)) => a,
-            _ => std.json.Cursor.new("{}"),
+            .Ok(.Some(a)) => match try a.kind() {
+                .Ok(.Object) => a,
+                .Ok(.Null) => std.json.Cursor.new("{}"),
+                _ => return .Some(mcp_error_json(id_raw, -32602, "invalid arguments: expected JSON object")),
+            },
+            .Ok(.None) => std.json.Cursor.new("{}"),
+            .Err(_) => return .Some(mcp_error_json(id_raw, -32602, "invalid arguments")),
         }
 
         if tool_name == "bbrain_ask" || tool_name == "bbrain_map" || tool_name == "bbrain_list" || tool_name == "bbrain_callers" || tool_name == "bbrain_trace" || tool_name == "bbrain_impact" || tool_name == "bbrain_can_delete" {
@@ -550,7 +647,10 @@ priv fn handle_tracked_ex(
                 let msg = json_quote_str(db_err)
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
             }
-            let format = args_c.str_or("format", "json") ?? "json"
+            let format = match try mcp_str_arg(args_c, "format", "json") {
+                .Ok(f) => f,
+                .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
+            }
             if format != "json" && format != "text" {
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
@@ -569,40 +669,29 @@ priv fn handle_tracked_ex(
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
             }
 
-            if tool_name == "bbrain_query" {
-                let q = args_c.str_or("query", "") ?? ""
-                let have_clauses = cursor_opt_str_array(args_c, "have")
-                let want_clauses = cursor_opt_str_array(args_c, "want")
-                if q.trim().is_empty() && have_clauses.is_empty() && want_clauses.is_empty() {
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_query requires query or have/want\"}", true))
-                }
-            } else if tool_name == "bbrain_investigate" {
-                if (args_c.str_or("action", "") ?? "").trim().is_empty() || (args_c.str_or("target", "") ?? "").trim().is_empty() {
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_investigate requires action and target\"}", true))
-                }
-            } else {
-                let title = args_c.str_or("title", "") ?? ""
-                if title.trim().is_empty() {
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"bbrain_dupes requires title\"}", true))
+            let parsed = match try parse_mcp_legacy_args(tool_name, args_c) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    let emsg = brain_error_message(e)
+                    if emsg == "format must be json or text" {
+                        return .Some(mcp_tool_text_result(id_raw, emsg, true))
+                    }
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(emsg)}}", true))
                 }
             }
 
             let did_auto = false
             let auto_ms: f64 = 0.0
-            let no_refresh = args_c.bool_or("no_refresh", false) ?? false
-            let base_ref = (args_c.str_or("base", "") ?? "").trim()
-            let cross_language = args_c.bool_or("cross_language", false) ?? false
-            let raw_todos = cursor_opt_str_array(args_c, "todos_dirs")
+            let no_refresh = parsed.no_refresh
+            let base_ref = parsed.base_ref.clone()
+            let cross_language = parsed.cross_language
             let expanded_todos: Vec<str> = []
-            for td in raw_todos {
+            for td in parsed.raw_todos {
                 let ep = expand_tilde_with_home(td, home_dir)
                 if std.sys.Fs.exists(ep) ?? false { expanded_todos.push(move ep) }
             }
-            let format = args_c.str_or("format", if tool_name == "bbrain_investigate" { "text" } else { "json" }) ?? "json"
-            if format != "json" && format != "text" {
-                return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
-            }
-            let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
+            let format = parsed.format.clone()
+            let repo_filter = parsed.repo_filter.clone()
             let complete = if no_refresh && (tool_name == "bbrain_query" || tool_name == "bbrain_dupes") {
                 std.sys.Fs.exists(db_path) ?? false
             } else {
@@ -626,7 +715,7 @@ priv fn handle_tracked_ex(
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
             } else {
-                let explicit_repo = !(args_c.str_or("repo", "") ?? "").trim().is_empty()
+                let explicit_repo = parsed.explicit_repo
                 let (head_stale, stale_repos, _, _) = collect_stale_indexed_repos(db_path, auto_repo, repo_filter)
                 if head_stale || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) || (repo_filter.is_empty() && db_extract_rev_stale(db_path)) {
                     need_auto_targets = resolve_refresh_targets(stale_repos, auto_repo, !explicit_db, explicit_repo, repo_filter)
@@ -659,10 +748,10 @@ priv fn handle_tracked_ex(
             }
 
             if tool_name == "bbrain_investigate" {
-                let action = (args_c.str_or("action", "") ?? "").trim()
+                let action = parsed.action.clone()
                 let made = try draft_brief(BriefOptions {
-                    db_path, action: action.clone(), target: args_c.str_or("target", "") ?? "",
-                    repo_filter, fallback_repo: auto_repo, exceptions: args_c.bool_or("exceptions", false) ?? false,
+                    db_path, action: action.clone(), target: parsed.target.clone(),
+                    repo_filter, fallback_repo: auto_repo, exceptions: parsed.exceptions,
                     cross_language, no_refresh, base_ref: base_ref.clone(), now_s,
                 })
                 let draft = match move made {
@@ -670,7 +759,7 @@ priv fn handle_tracked_ex(
                     .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
                 }
                 if did_auto { draft.brief.lock_state = LOCK_REFRESHED }
-                let want_diff = (args_c.bool_or("diff", false) ?? false) || (action == "verify" && !base_ref.is_empty())
+                let want_diff = parsed.diff || (action == "verify" && !base_ref.is_empty())
                 let work: Option<WorkDiff> = if want_diff { .Some(read_diff(draft.root, base_ref)) } else { .None }
                 let brief = finish_brief(move draft, work)
                 info.code = 0
@@ -678,17 +767,13 @@ priv fn handle_tracked_ex(
             }
 
             if tool_name == "bbrain_query" {
-                let q = args_c.str_or("query", "") ?? ""
-                let have_clauses = cursor_opt_str_array(args_c, "have")
-                let want_clauses = cursor_opt_str_array(args_c, "want")
-                let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
                 return match try run_query_with_drift(QueryOptions {
                     db_path: db_path.clone(),
-                    query: q,
-                    have_clauses,
-                    want_clauses,
+                    query: parsed.query,
+                    have_clauses: parsed.have_clauses,
+                    want_clauses: parsed.want_clauses,
                     repo_filter,
-                    max_results,
+                    max_results: parsed.max_results,
                     budget_lines: 0u64,
                     fallback_repo: auto_repo,
                     now_s,
@@ -706,7 +791,7 @@ priv fn handle_tracked_ex(
                         for h in rep.related { hits.insert(h.repo.clone()) }
                         for h in rep.decisions { hits.insert(h.repo.clone()) }
                         rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
-                    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
+                        if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
                         info.code = 0
                         let encoded = if format == "text" { format_query_card(rep, 0u64) } else { std.json.encode<QueryReport>(rep) }
                         .Some(mcp_tool_text_result(id_raw, encoded, false))
@@ -718,15 +803,12 @@ priv fn handle_tracked_ex(
                 }
             }
 
-            let title = args_c.str_or("title", "") ?? ""
-            let excludes = cursor_opt_str_array(args_c, "exclude")
-            let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
             return match try run_dupes_with_drift(DupeOptions {
                 db_path: db_path.clone(),
-                title,
-                excludes,
+                title: parsed.title,
+                excludes: parsed.excludes,
                 repo_filter,
-                max_results,
+                max_results: parsed.max_results,
                 fallback_repo: auto_repo,
                 now_s,
                 no_refresh,

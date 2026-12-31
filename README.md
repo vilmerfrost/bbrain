@@ -17,7 +17,7 @@ bbrain ask "which routes are missing auth?"            # routes inventory questi
 bbrain callers parse_header --depth 2 --limit 25 --json # complete paginated callers + V14 cursor + edge evidence
 bbrain can-delete legacy_helper --json                 # safe deletion verdict (refuses stale/truncated snapshots)
 bbrain query "http retry with backoff"                 # auto-indexes & auto-refreshes incrementally on HEAD/dirty/non-git changes
-bbrain query --no-refresh "http retry with backoff"    # instant read-only snapshot (<50 ms) with honest fresh/stale tracking
+bbrain query --no-refresh "http retry with backoff"    # instant read-only snapshot (typically <50 ms on lightly loaded hosts, depending on workload) with honest fresh/stale tracking
 bbrain dupes "Add HTTP retry with backoff"             # proof-backed verdict (not blind ALREADY_BUILT)
 bbrain trace discount_cents --direction both --json    # bidirectional cross-stack UI <-> API <-> service <-> SQL <-> queue <-> test trace
 bbrain impact --base main --json                       # V10 changed-symbol cross-stack impact + reaching tests
@@ -39,7 +39,7 @@ On the first `ask`, `map`, `query`, or `dupes`, bbrain builds a missing index an
 - `bbrain map` (alias `bbrain onboard`, optional `--focus PATH`, `--depth 1..6`, `--budget-lines N`) builds an instant polyglot architecture map: language breakdown, ASCII stack diagram, subsystems, call-graph centrality hubs, public entrypoints/routes/tables, multi-commit Git churn hotspots, test suites, key invariants, and tailored `Explore deeper:` drill-down commands.
 - Every primary command (`ask`, `map`, `list`, `query`, `callers`, `trace`, `impact`, `can-delete`) emits contextual `Explore deeper:` commands in text output and `follow_ups[]` in `--json` (preserving shell-quoted `--repo`/`--db` and omitting `HEAD~1` in single-commit repos), mixing `bbrain` and `bcode read`/`bcode search` next steps.
 
-**Upgrading to 2.0.0** `bbrain 2.0.0` syncs the V06 shared Pure-Blood codebase index (`bsafe.index` committed `snapshot.bidx` + per-worktree `wt-<hash>.overlay.bidx` under `<git-common-dir>/blood-index/v1/`, or beside `--db` outside Git) on every `index` / `refresh` so `bbrain`, `bcode`, `bedit`, `bsynth`, `blint`, and `btest` share the exact same sub-50 ms lock-free snapshot while keeping linked worktree edits isolated, canonicalizing subdirectory `--repo` calls to the Git root, and never persisting truncated snapshots or returning `SAFE_TO_DELETE` on truncated indexes (`TRUNCATED_INDEX`). New commands: `bbrain ask`, `bbrain list`, `bbrain map` / `bbrain onboard`, `bbrain callers`, `bbrain can-delete`, bidirectional cross-stack `bbrain trace`, and `bbrain impact --base <ref>`.
+**Upgrading to 2.0.0** `bbrain 2.0.0` syncs the V06 shared Pure-Blood codebase index (`bsafe.index` committed `snapshot.bidx` + per-worktree `wt-<hash>.overlay.bidx` under `<git-common-dir>/blood-index/v1/`, or beside `--db` outside Git) on every `index` / `refresh` so `bbrain`, `bcode`, `bedit`, `bsynth`, `blint`, and `btest` share the exact same lock-free snapshot (typically `< 50 ms` warm on lightly loaded hosts, depending on workload) while keeping linked worktree edits isolated, canonicalizing subdirectory `--repo` calls to the Git root, and never persisting truncated snapshots or returning `SAFE_TO_DELETE` on truncated indexes (`TRUNCATED_INDEX`). New commands: `bbrain ask`, `bbrain list`, `bbrain map` / `bbrain onboard`, `bbrain callers`, `bbrain can-delete`, bidirectional cross-stack `bbrain trace`, and `bbrain impact --base <ref>`.
 
 ### MCP
 
@@ -201,7 +201,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (75 tests). Build the release and run `./bbrain torture-check --all` (77 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (79 tests). Build the release and run `./bbrain torture-check --all` (78 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

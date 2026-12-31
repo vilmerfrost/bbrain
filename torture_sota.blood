@@ -9,6 +9,7 @@ namespace bbrain
 //   #75: QA Re-Check #1 regression suite (all 6 must-fix + 2 minor items: secret redaction, auth FN/FP, extractors, E2E ask flow, universal truncation, feature tests, live as_of_sha)
 //   #76: Real-World 9+/10 Upgrade (all 5 pillars: scoped call graph + capped trace + no MD symbols, ask brain + multi-clause, /api proxy + zero ghost SQL, shebang/plist/cron/Blood/C/aliased env, utf8/redact safety + --repo + multi-repo isolation)
 //   #77: Stress Test #2 hardening (601/721 lossless trace pagination, non-Git .bidx isolation, quoted SQL CTEs + SELECT DISTINCT literal, mounted FastAPI route dedup in trace/map, --max-hops 1..5000 + MCP schema, dupes exact-symbol ranking)
+//   #78: Stress Test #3 finisher (cross-candidate witness attribution + exact-symbol filter, dupes directly-tested exact implementation + multi-repo isolation, MCP strict cursor/argument type validation, MCP explicit repo directory validation across all tools)
 
 pub fn run_sota_torture_checks(
     root: str,
@@ -22,6 +23,7 @@ pub fn run_sota_torture_checks(
     check_sota_qa_recheck_1_regressions(root, mut cases)?
     check_sota_real_world_9plus_pillars(root, mut cases)?
     check_sota_stress2_six_findings(root, mut cases)?
+    check_sota_stress3_four_findings(root, mut cases)?
 }
 
 // ============================================================================
@@ -4618,6 +4620,140 @@ priv fn check_sota_stress2_six_findings(
     )
 }
 
+priv fn check_sota_stress3_four_findings(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base = std.path.join(root, "sota78_stress3")
+    let home = std.path.join(base, "home")
+    make_fixture_dir(home)?
+
+    // --- 1. P0: No cross-candidate witness attribution (run_file_path vs run_path) ---
+    let r1 = std.path.join(base, "p0_cross_cand")
+    let db1 = std.path.join(base, "p0.db")
+    make_fixture_dir(r1)?
+    write_fixture_file(std.path.join(r1, "ops.py"), "\"\"\"run_file_path utility to run file path.\"\"\"\ndef run_file_path(): return 0\ndef run_path(): return 1\n")?
+    write_fixture_file(std.path.join(r1, "test_ops.py"), "from ops import run_path\ndef test_other(): assert run_path() == 1\n")?
+    let _ = dispatch_with_home(["index", "--repo", r1.clone(), "--db", db1.clone(), "--json"], home)?
+
+    let q1_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "run_file_path", "--repo", r1.clone(), "--db", db1.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q1_cli") }
+    let d1_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo", r1.clone(), "--db", db1.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d1_cli") }
+    let q1_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"run_file_path\",\"repo\":${json_quote_str(r1)},\"db\":${json_quote_str(db1)},\"no_refresh\":true}}}",
+        db1, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let d1_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"run_file_path\",\"repo\":${json_quote_str(r1)},\"db\":${json_quote_str(db1)},\"no_refresh\":true}}}",
+        db1, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let q1_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(q1_mcp_raw)) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q1_mcp") }
+    let d1_mcp = match try std.json.decode<DupeReport>(mcp_extract_text_76(d1_mcp_raw)) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d1_mcp") }
+    // Positive control: `run_path` IS genuinely tested by `test_ops.py`
+    let q1_pos = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "run_path", "--repo", r1.clone(), "--db", db1.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q1_pos") }
+    let d1_pos = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_path", "--repo", r1.clone(), "--db", db1.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d1_pos") }
+    let p0_ok = q1_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q1_cli.verdict_evidence.contains("test_ops.py")
+        && d1_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d1_cli.verdict_evidence.contains("test_ops.py")
+        && q1_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q1_mcp.verdict_evidence.contains("test_ops.py")
+        && d1_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d1_mcp.verdict_evidence.contains("test_ops.py")
+        && q1_pos.verdict == VERDICT_VERIFIED_PRESENT && q1_pos.verdict_evidence.contains("run_path") && q1_pos.verdict_evidence.contains("test_ops.py")
+        && d1_pos.verdict == VERDICT_VERIFIED_PRESENT && d1_pos.verdict_evidence.contains("run_path") && d1_pos.verdict_evidence.contains("test_ops.py")
+
+    // --- 2. P1: dupes finds directly tested implementations without todo/commit + multi-repo isolation ---
+    let r2 = std.path.join(base, "p1_direct")
+    let r2_empty = std.path.join(base, "p1_empty")
+    let db2 = std.path.join(base, "p1.db")
+    let db2_multi = std.path.join(base, "p1_multi.db")
+    make_fixture_dir(r2)?
+    make_fixture_dir(r2_empty)?
+    write_fixture_file(std.path.join(r2, "ops.py"), "def run_file_path(): return 0\n")?
+    write_fixture_file(std.path.join(r2, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+    write_fixture_file(std.path.join(r2_empty, "other.py"), "def unrelated_fn(): return 1\n")?
+    let _ = dispatch_with_home(["index", "--repo", r2.clone(), "--db", db2.clone(), "--json"], home)?
+    let _ = dispatch_with_home(["index", "--repo", r2_empty.clone(), "--repo", r2.clone(), "--db", db2_multi.clone(), "--json"], home)?
+
+    let q2_cli = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "run_file_path", "--repo", r2.clone(), "--db", db2.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q2_cli") }
+    let d2_cli = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo", r2.clone(), "--db", db2.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_cli") }
+    let d2_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"run_file_path\",\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":true}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let d2_mcp = match try std.json.decode<DupeReport>(mcp_extract_text_76(d2_mcp_raw)) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_mcp") }
+    let d2_nf = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "totally_missing_fn_99", "--repo", r2.clone(), "--db", db2.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_nf") }
+    let d2_iso_empty = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo-filter", "p1_empty", "--db", db2_multi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_iso_empty") }
+    let d2_iso_direct = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo-filter", "p1_direct", "--db", db2_multi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_iso_direct") }
+    let p1_dupes_ok = q2_cli.verdict == VERDICT_VERIFIED_PRESENT
+        && d2_cli.verdict == VERDICT_VERIFIED_PRESENT && d2_cli.verdict_evidence.contains("run_file_path") && d2_cli.verdict_evidence.contains("test_ops.py")
+        && d2_mcp.verdict == VERDICT_VERIFIED_PRESENT && d2_mcp.verdict_evidence.contains("run_file_path") && d2_mcp.verdict_evidence.contains("test_ops.py")
+        && d2_nf.verdict == VERDICT_NOT_FOUND
+        && d2_iso_empty.verdict == VERDICT_NOT_FOUND && !d2_iso_empty.verdict_evidence.contains("ops.py")
+        && d2_iso_direct.verdict == VERDICT_VERIFIED_PRESENT && d2_iso_direct.verdict_evidence.contains("test_ops.py")
+
+    // --- 3. P1: MCP rejects invalid cursor type & wrong-typed arguments ---
+    let tr_bad_cur = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"target\":\"run_file_path\",\"cursor\":123}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let tr_null_cur = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"target\":\"run_file_path\",\"cursor\":null}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let list_bad_cur = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_list\",\"arguments\":{\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"kind\":\"tests\",\"cursor\":123}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let cal_bad_lim = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_callers\",\"arguments\":{\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"symbol\":\"run_file_path\",\"limit\":\"ten\"}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let q_bad_nr = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(r2)},\"db\":${json_quote_str(db2)},\"no_refresh\":\"yes\",\"query\":\"run_file_path\"}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let p1_cursor_ok = tr_bad_cur.contains("\"isError\":true") && tr_bad_cur.contains("cursor")
+        && tr_null_cur.contains("\"isError\":false")
+        && list_bad_cur.contains("\"isError\":true") && list_bad_cur.contains("cursor")
+        && cal_bad_lim.contains("\"isError\":true") && cal_bad_lim.contains("limit")
+        && q_bad_nr.contains("\"isError\":true") && q_bad_nr.contains("no_refresh")
+
+    // --- 4. P1: MCP rejects missing or non-directory explicit repo path across ALL tools even when db exists ---
+    let missing_repo = "/nonexistent-bbrain-review-repo-78"
+    let file_as_repo = std.path.join(r2, "ops.py")
+    let repo_calls: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"query\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"title\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"target\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_map\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_ask\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"question\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_list\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"kind\":\"tests\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_callers\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"symbol\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_can_delete\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"symbol\":\"run_file_path\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_impact\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_investigate\",\"arguments\":{\"repo\":${json_quote_str(missing_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"action\":\"investigate\",\"target\":\"run_file_path\"}}}",
+    ]
+    let p1_repo_ok = true
+    for req in repo_calls {
+        let resp = handle_mcp_request_auto(req, db2, false, home, 1_700_000_000u64) ?? ""
+        if !resp.contains("\"isError\":true") || resp.contains("VERIFIED_PRESENT") {
+            p1_repo_ok = false
+        }
+    }
+    let file_repo_resp = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(file_as_repo)},\"db\":${json_quote_str(db2)},\"no_refresh\":true,\"query\":\"run_file_path\"}}}",
+        db2, false, home, 1_700_000_000u64,
+    ) ?? ""
+    if !file_repo_resp.contains("\"isError\":true") || !file_repo_resp.contains("not a directory") {
+        p1_repo_ok = false
+    }
+
+    let all_ok = p0_ok && p1_dupes_ok && p1_cursor_ok && p1_repo_ok
+    check_case(
+        mut cases,
+        "sota78_stress3_four_findings",
+        all_ok,
+        "p0_cross_candidate=$p0_ok p1_dupes_direct=$p1_dupes_ok p1_mcp_cursor_types=$p1_cursor_ok p1_mcp_missing_repo=$p1_repo_ok",
+    )
+}
+
 test "quoted sql cte identifiers and select distinct literal" {
     let q_sql = "WITH \"recent orders\" AS (SELECT 1 AS id),\n`daily totals` AS (SELECT 2 AS id),\n[monthly summary] AS (SELECT 3 AS id)\nSELECT * FROM \"recent orders\" JOIN `daily totals` ON 1=1 JOIN [monthly summary] ON 1=1;\n"
     let spans = collect_sql_cte_spans_for_lang(q_sql, true)
@@ -4806,5 +4942,136 @@ test "dupes proof verdict enforces repo_filter and isolates cross-repo evidence"
         assert rep_b.verdict == VERDICT_VERIFIED_PRESENT
         assert rep_b.verdict_evidence.contains("beta_plan.py")
         assert rep_b.verdict_evidence.contains("test_beta_plan.py")
+    }
+}
+
+test "verdict binds reaching-test witness to exact symbol and rejects cross-candidate attribution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s3-p0-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "ops_repo")
+        let db = std.path.join(tmp.path(), "ops.db")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "ops.py"), "\"\"\"run_file_path utility to run file path.\"\"\"\ndef run_file_path(): return 0\ndef run_path(): return 1\n")?
+        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_path\ndef test_other(): assert run_path() == 1\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let q_rfp = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_rfp = run_dupes(DupeOptions { db_path: db.clone(), title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert q_rfp.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        assert !q_rfp.verdict_evidence.contains("test_ops.py")
+        assert d_rfp.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        assert !d_rfp.verdict_evidence.contains("test_ops.py")
+
+        let q_rp = run_query(QueryOptions { db_path: db.clone(), query: "run_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        let d_rp = run_dupes(DupeOptions { db_path: db, title: "run_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
+        assert q_rp.verdict == VERDICT_VERIFIED_PRESENT && q_rp.verdict_evidence.contains("run_path") && q_rp.verdict_evidence.contains("test_ops.py")
+        assert d_rp.verdict == VERDICT_VERIFIED_PRESENT && d_rp.verdict_evidence.contains("run_path") && d_rp.verdict_evidence.contains("test_ops.py")
+    }
+}
+
+test "dupes verifies directly tested exact implementation and preserves multi-repo isolation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s3-dupes-")?
+        defer tmp.close()?
+        let r_impl = std.path.join(tmp.path(), "impl_repo")
+        let r_empty = std.path.join(tmp.path(), "empty_repo")
+        let db = std.path.join(tmp.path(), "single.db")
+        let db_multi = std.path.join(tmp.path(), "multi.db")
+        std.sys.Fs.make_dir_all(r_impl)?
+        std.sys.Fs.make_dir_all(r_empty)?
+        std.sys.write_text(std.path.join(r_impl, "ops.py"), "def run_file_path(): return 0\n")?
+        std.sys.write_text(std.path.join(r_impl, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        std.sys.write_text(std.path.join(r_empty, "util.py"), "def other_helper(): return 1\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [r_impl.clone()], todos_dirs: [], decisions_paths: [] })?
+        let _ = run_index(IndexOptions { db_path: db_multi.clone(), repos: [r_empty, r_impl.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let d_single = run_dupes(DupeOptions { db_path: db.clone(), title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: r_impl, no_refresh: true })?
+        assert d_single.verdict == VERDICT_VERIFIED_PRESENT
+        assert d_single.verdict_evidence.contains("run_file_path")
+        assert d_single.verdict_evidence.contains("test_ops.py")
+
+        let d_nf = run_dupes(DupeOptions { db_path: db, title: "nonexistent_symbol_xyz", excludes: [], max_results: 3u64, no_refresh: true })?
+        assert d_nf.verdict == VERDICT_NOT_FOUND
+
+        let d_empty = run_dupes(DupeOptions { db_path: db_multi.clone(), title: "run_file_path", excludes: [], repo_filter: "empty_repo", max_results: 3u64, no_refresh: true })?
+        assert d_empty.verdict == VERDICT_NOT_FOUND
+        let d_impl = run_dupes(DupeOptions { db_path: db_multi, title: "run_file_path", excludes: [], repo_filter: "impl_repo", max_results: 3u64, no_refresh: true })?
+        assert d_impl.verdict == VERDICT_VERIFIED_PRESENT && d_impl.verdict_evidence.contains("test_ops.py")
+    }
+}
+
+test "mcp rejects non-string cursor and wrong-typed arguments across tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s3-mcp-types-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r")
+        let db = std.path.join(tmp.path(), "r.db")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let r_cur_num = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"target\":\"run_file_path\",\"cursor\":123}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_cur_num.contains("\"isError\":true") && r_cur_num.contains("cursor")
+
+        let r_cur_null = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"target\":\"run_file_path\",\"cursor\":null}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_cur_null.contains("\"isError\":false")
+
+        let r_mh_str = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"target\":\"run_file_path\",\"max_hops\":\"60\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_mh_str.contains("\"isError\":true")
+
+        let r_nr_str = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":\"true\",\"query\":\"run_file_path\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_nr_str.contains("\"isError\":true") && r_nr_str.contains("no_refresh")
+
+        let r_lim_str = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_callers\",\"arguments\":{\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"symbol\":\"run_file_path\",\"limit\":\"50\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_lim_str.contains("\"isError\":true") && r_lim_str.contains("limit")
+    }
+}
+
+test "mcp rejects missing or non-directory explicit repo path even when db exists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s3-mcp-repo-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r")
+        let db = std.path.join(tmp.path(), "r.db")
+        std.sys.Fs.make_dir_all(repo)?
+        let ops_file = std.path.join(repo, "ops.py")
+        std.sys.write_text(ops_file, "def run_file_path(): return 0\n")?
+        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo], todos_dirs: [], decisions_paths: [] })?
+
+        let missing = "/nonexistent-bbrain-unit-repo"
+        let r_q = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(missing)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"query\":\"run_file_path\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_q.contains("\"isError\":true") && !r_q.contains("VERIFIED_PRESENT")
+
+        let r_d = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"repo\":${json_quote_str(missing)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"title\":\"run_file_path\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_d.contains("\"isError\":true") && !r_d.contains("VERIFIED_PRESENT")
+
+        let r_file = handle_mcp_request_auto(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"repo\":${json_quote_str(ops_file)},\"db\":${json_quote_str(db)},\"no_refresh\":true,\"query\":\"run_file_path\"}}}",
+            db, false, tmp.path(), 1_700_000_000u64,
+        ) ?? ""
+        assert r_file.contains("\"isError\":true") && r_file.contains("not a directory")
     }
 }
