@@ -16,6 +16,7 @@ pub const EDGE_SUBPROCESS: str = "subprocess"
 pub const EDGE_IMPORT: str = "import"
 pub const EDGE_REEXPORT: str = "reexport"
 pub const EDGE_ALIASED_CALL: str = "aliased_call"
+pub const EDGE_TEMPLATE_BINDING: str = "template_binding"
 
 pub const DELETE_SAFE: str = "SAFE_TO_DELETE"
 pub const DELETE_HAS_CALLERS: str = "HAS_CALLERS"
@@ -346,7 +347,8 @@ priv fn is_def_line_for(trimmed: str, sym: str) -> bool {
         "def $sym(", "async def $sym(", "class $sym(", "class $sym:",
         "fn $sym(", "pub fn $sym(", "priv fn $sym(", "fn $sym<", "pub fn $sym<",
         "function $sym(", "export function $sym(", "export async function $sym(", "async function $sym(",
-        "const $sym =", "pub const $sym:", "struct $sym ", "pub struct $sym ", "enum $sym ", "pub enum $sym ",
+        "const $sym =", "export const $sym =", "const $sym:", "export const $sym:",
+        "pub const $sym:", "struct $sym ", "pub struct $sym ", "enum $sym ", "pub enum $sym ",
         "$sym() {", "function $sym {",
     ]
     for pref in prefixes {
@@ -379,6 +381,225 @@ priv fn is_in_quotes(line: str, pos: u64) -> bool {
         i += 1u64
     }
     in_sq || in_dq
+}
+
+@derive(Copy)
+enum TokenPosContext {
+    Code,
+    TemplateExpr,
+    PassiveString,
+    Comment,
+}
+
+@derive(Copy)
+struct PyStrFrame {
+    quote: u8,
+    triple: bool,
+    is_f: bool,
+    brace_depth: u64,
+}
+
+priv fn is_py_str_prefix_byte(b: u8) -> bool {
+    b == 'f' || b == 'F' || b == 'r' || b == 'R' || b == 'u' || b == 'U' || b == 'b' || b == 'B'
+}
+
+priv fn is_py_fstring_prefix_before(line: str, quote_pos: u64) -> bool {
+    if quote_pos == 0u64 { return false }
+    let start = quote_pos
+    let has_f = false
+    let count: u64 = 0u64
+    while start > 0u64 && count < 2u64 && is_py_str_prefix_byte(line.byte(start - 1u64)) {
+        start -= 1u64
+        count += 1u64
+        let c = line.byte(start)
+        if c == 'f' || c == 'F' { has_f = true }
+    }
+    if !has_f { return false }
+    start == 0u64 || !is_ident_byte(line.byte(start - 1u64))
+}
+
+/// Classify whether `pos` in a Python line is executable code (including `{ ... }` inside
+/// `f"..."` / `f'...'` / `rf"..."` / `fr"..."` f-strings), a passive string literal, or a comment.
+priv fn python_token_context(line: str, pos: u64) -> TokenPosContext {
+    let stack: Vec<PyStrFrame> = []
+    let i: u64 = 0u64
+    let lim = std.num.min(pos, line.len())
+    while i < lim {
+        let b = line.byte(i)
+        if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
+            let top_idx = stack.len() - 1u64
+            let top = stack[top_idx]
+            if b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == top.quote {
+                if top.triple {
+                    if i + 2u64 < line.len() && line.byte(i + 1u64) == top.quote && line.byte(i + 2u64) == top.quote {
+                        stack = stack.slice(0u64, top_idx)
+                        i += 3u64
+                        continue
+                    }
+                } else {
+                    stack = stack.slice(0u64, top_idx)
+                    i += 1u64
+                    continue
+                }
+            }
+            if top.is_f {
+                if b == '{' {
+                    if i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
+                        i += 2u64
+                        continue
+                    }
+                    stack[top_idx].brace_depth = 1u64
+                    i += 1u64
+                    continue
+                }
+                if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+                    i += 2u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        if stack.is_empty() && b == '#' {
+            return .Comment
+        }
+        if b == '\'' || b == '"' {
+            let is_f = is_py_fstring_prefix_before(line, i)
+            let triple = i + 2u64 < line.len() && line.byte(i + 1u64) == b && line.byte(i + 2u64) == b
+            stack.push(PyStrFrame { quote: b, triple, is_f, brace_depth: 0u64 })
+            i += if triple { 3u64 } else { 1u64 }
+            continue
+        }
+        if !stack.is_empty() {
+            let top_idx = stack.len() - 1u64
+            if b == '{' {
+                stack[top_idx].brace_depth += 1u64
+            } else if b == '}' && stack[top_idx].brace_depth > 0u64 {
+                stack[top_idx].brace_depth -= 1u64
+            }
+        }
+        i += 1u64
+    }
+    if !stack.is_empty() && stack[stack.len() - 1u64].brace_depth == 0u64 {
+        return .PassiveString
+    }
+    .Code
+}
+
+priv fn is_vue_attr_name_byte(b: u8) -> bool {
+    b != ' ' && b != '\t' && b != '<' && b != '>' && b != '/' && b != '=' && b != '"' && b != '\''
+}
+
+priv fn is_vue_directive_attr_before(line: str, quote_pos: u64) -> bool {
+    let i = quote_pos
+    while i > 0u64 && (line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') { i -= 1u64 }
+    if i == 0u64 || line.byte(i - 1u64) != '=' { return false }
+    i -= 1u64
+    while i > 0u64 && (line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') { i -= 1u64 }
+    let end = i
+    while i > 0u64 && is_vue_attr_name_byte(line.byte(i - 1u64)) { i -= 1u64 }
+    if end <= i { return false }
+    if i > 0u64 && line.byte(i - 1u64) != ' ' && line.byte(i - 1u64) != '\t' { return false }
+    let attr = to_lower_ascii(line[i..end].clone())
+    if attr.len() >= 2u64 && (attr.byte(0u64) == '@' || attr.byte(0u64) == ':') { return true }
+    if attr == "v-on" || attr.starts_with("v-on:") || attr == "v-bind" || attr.starts_with("v-bind:") { return true }
+    if attr == "v-if" || attr == "v-else-if" || attr == "v-show" || attr == "v-for"
+        || attr == "v-text" || attr == "v-html" || attr == "v-memo" { return true }
+    if attr == "v-model" || attr.starts_with("v-model:") || attr.starts_with("v-model.") { return true }
+    if attr == "v-slot" || attr.starts_with("v-slot:") { return true }
+    false
+}
+
+/// Classify whether `pos` in a `.vue` line sits inside a Vue template expression
+/// (`@event="..."`, `v-on:...="..."`, `:prop="..."`, `v-bind:...="..."`, `v-if="..."`,
+/// `v-for="..."`, `{{ ... }}`), a passive string/attribute, a comment, or `<script>` code.
+priv fn vue_token_context(line: str, pos: u64) -> TokenPosContext {
+    let in_html_comment = false
+    let in_attr_expr = false
+    let attr_quote: u8 = 0u8
+    let in_sq = false
+    let in_dq = false
+    let in_mustache = false
+    let i: u64 = 0u64
+    let lim = std.num.min(pos, line.len())
+    while i < lim {
+        let b = line.byte(i)
+        if in_html_comment {
+            if i + 2u64 < line.len() && b == '-' && line.byte(i + 1u64) == '-' && line.byte(i + 2u64) == '>' {
+                in_html_comment = false
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_attr_expr {
+            if !in_sq && !in_dq {
+                if b == attr_quote {
+                    in_attr_expr = false
+                    attr_quote = 0u8
+                } else if b == '\'' {
+                    in_sq = true
+                } else if b == '"' {
+                    in_dq = true
+                }
+                i += 1u64
+                continue
+            }
+            if b == '\\' { i += 2u64; continue }
+            if in_sq && b == '\'' { in_sq = false }
+            else if in_dq && b == '"' { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if in_sq || in_dq {
+            if b == '\\' { i += 2u64; continue }
+            if in_sq && b == '\'' { in_sq = false }
+            else if in_dq && b == '"' { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if i + 3u64 < line.len() && b == '<' && line.byte(i + 1u64) == '!' && line.byte(i + 2u64) == '-' && line.byte(i + 3u64) == '-' {
+            in_html_comment = true
+            i += 4u64
+            continue
+        }
+        if !in_mustache && b == '/' && i + 1u64 < line.len() && line.byte(i + 1u64) == '/' {
+            return .Comment
+        }
+        if !in_mustache && b == '{' && i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
+            in_mustache = true
+            i += 2u64
+            continue
+        }
+        if in_mustache && b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
+            in_mustache = false
+            i += 2u64
+            continue
+        }
+        if b == '"' || b == '\'' {
+            if !in_mustache && is_vue_directive_attr_before(line, i) {
+                in_attr_expr = true
+                attr_quote = b
+            } else if b == '\'' {
+                in_sq = true
+            } else {
+                in_dq = true
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    if in_html_comment { return .Comment }
+    if in_sq || in_dq { return .PassiveString }
+    if in_attr_expr || in_mustache { return .TemplateExpr }
+    .Code
 }
 
 priv fn is_comment_before(line: str, pos: u64, lang: bsafe.index.IndexLang) -> bool {
@@ -504,17 +725,31 @@ priv fn classify_line_evidence(
     let search_from: u64 = 0u64
     while find_ident_pos(line, target_sym, search_from) is .Some(pos) {
         search_from = pos + target_sym.len()
-        if is_comment_before(line, pos, lang) { continue }
-        let quoted = is_in_quotes(line, pos)
-        if quoted {
-            if hint_edge is .Some(.StringDispatch)
-                || low.contains("getattr(") || low.contains("hasattr(") || low.contains("globals()")
-                || low.contains("locals()") || low.contains("dispatch") || low.contains("emit(")
-                || low.contains("registry") || low.contains("handler") || low.contains("importlib")
-                || low.contains(".on(") || low.contains("eval(") || low.contains("[") {
-                return .Some(EDGE_STRING_DISPATCH)
+        let ctx = match lang {
+            .Python => python_token_context(line, pos),
+            .Vue => vue_token_context(line, pos),
+            _ => if is_comment_before(line, pos, lang) {
+                TokenPosContext.Comment
+            } else if is_in_quotes(line, pos) {
+                TokenPosContext.PassiveString
+            } else {
+                TokenPosContext.Code
+            },
+        }
+        match ctx {
+            .Comment => continue,
+            .TemplateExpr => return .Some(EDGE_TEMPLATE_BINDING),
+            .PassiveString => {
+                if hint_edge is .Some(.StringDispatch)
+                    || low.contains("getattr(") || low.contains("hasattr(") || low.contains("globals()")
+                    || low.contains("locals()") || low.contains("dispatch") || low.contains("emit(")
+                    || low.contains("registry") || low.contains("handler") || low.contains("importlib")
+                    || low.contains(".on(") || low.contains("eval(") || low.contains("[") {
+                    return .Some(EDGE_STRING_DISPATCH)
+                }
+                continue
             }
-            continue
+            .Code => (),
         }
         let after = pos + target_sym.len()
         while after < line.len() && line.byte(after) == ' ' { after += 1u64 }

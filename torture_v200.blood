@@ -1,6 +1,6 @@
 namespace bbrain
 
-// Torture checks #61-#63 for bbrain v2.0.0:
+// Torture checks #61-#69 for bbrain v2.0.0:
 //   #61: V06 shared `.bidx` snapshot + dirty overlay sync across two worktrees + <100 ms warm latency
 //   #62: F43 paginated `callers` with V14 opaque cursors (stale-tree & scope rejection, zero drops),
 //        edge evidence (wrappers, string dispatch, fixtures, exceptions, cleanup, writers/readers, subprocess),
@@ -8,6 +8,10 @@ namespace bbrain
 //   #63: F46 / V10 realistic 6-layer full-stack fixture (Vue -> TS API client -> FastAPI route -> Python
 //        service with loop DB write -> SQL migration -> queue consumer -> pytest test + mock + snapshot)
 //        proving bidirectional `trace` + loop cardinality + storage effects + `impact` + CLI/MCP contract
+//   #64-#68: B1-B6 regressions (HEAD/worktree freshness, multi-commit worktree isolation, aliases/reexports/NOT_FOUND,
+//        300-caller pagination/no-truncation, deleted function surviving callers)
+//   #69: Python f-string interpolations (`f"..."`, `f'...'`, `rf"..."`) & Vue template bindings
+//        (`@event`, `v-on:`, `:prop`, `v-bind:`, `v-if`, `v-for`, `{{ ... }}`) in `callers` & `can-delete`
 
 priv fn check_v200_bidx_worktree_sync_and_latency(root: str, mut cases: Vec<TortureCaseResult>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
@@ -734,16 +738,166 @@ priv fn check_v200_b6_impact_deleted_function_surviving_callers(root: str, mut c
         "doomed_del=$has_doomed_del file_fn_del=$has_file_fn_del uses_doomed=$has_uses_doomed uses_old=$has_uses_old help=$help_ok")
 }
 
-pub fn run_v200_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+priv fn check_v200_fstring_and_vue_template_callers(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "v200-fstring-vue")?
+    make_fixture_dir("$repo/src")?
+    make_fixture_dir("$repo/web")?
+    let db = "$root/v200-fstring-vue.db"
+
+    commit_fixture(repo, [
+        ("src/fmt.py", """
+def fmt_total():
+    return "100"
+
+def fmt_raw():
+    return "raw"
+
+def passive_only():
+    return "unused"
+
+def render_summary():
+    return f"total {fmt_total()}"
+
+def render_raw():
+    return rf"raw {fmt_raw()}"
+
+def mention_passive():
+    a = "passive_only"
+    b = "total {passive_only()}"
+    c = f"passive_only"
+    d = f"{{passive_only()}}"
+    return a + b + c + d
+"""),
+        ("src/m.py", """
+def xfile():
+    return "cross"
+"""),
+        ("src/html_view.py", """
+import m
+
+def render_html():
+    return f'<b>{m.xfile()}</b>'
+"""),
+        ("web/OrderPanel.vue", """
+<template>
+  <button @click="saveOrder">Save</button>
+  <button v-on:click="saveAlt">Save Alt</button>
+  <Badge :label="fmtLabel()" :value="computeVal()" />
+  <div v-if="isReady()" v-for="item in loadItems()">{{ renderBadge() }}</div>
+  <div class="vue_passive" data-name="vue_passive">static</div>
+</template>
+<script setup lang="ts">
+function saveOrder() {
+  return 1;
+}
+function saveAlt() {
+  return 2;
+}
+function fmtLabel() {
+  return "ok";
+}
+function computeVal() {
+  return 42;
+}
+function isReady() {
+  return true;
+}
+function loadItems() {
+  return [];
+}
+function renderBadge() {
+  return "badge";
+}
+function vue_passive() {
+  return 0;
+}
+</script>
+"""),
+    ], [], "feat: python f-string and vue template binding fixture")?
+
+    sync_bidx_for_repo(repo, db, 1_800_000_065u64)
+
+    // Python f-strings (same-file direct, raw f-string, cross-file dotted `m.xfile()`)
+    let c_fmt = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "fmt_total" })?
+    let cd_fmt = run_can_delete(repo, db, "fmt_total")?
+    let fmt_ev_ok = for e in c_fmt.callers {
+        if e.file_path == "src/fmt.py" && e.edge_evidence == EDGE_DIRECT { break true }
+    } else { false }
+
+    let cd_raw = run_can_delete(repo, db, "fmt_raw")?
+
+    let c_xfile = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "xfile" })?
+    let cd_xfile = run_can_delete(repo, db, "xfile")?
+    let xfile_ev_ok = for e in c_xfile.callers {
+        if e.file_path == "src/html_view.py" && e.edge_evidence == EDGE_METHOD { break true }
+    } else { false }
+
+    // Plain non-f-string / escaped-brace / outside-brace mentions must remain passive!
+    let c_passive = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "passive_only" })?
+    let cd_passive = run_can_delete(repo, db, "passive_only")?
+
+    let py_ok = fmt_ev_ok && cd_fmt.verdict == DELETE_HAS_CALLERS && !cd_fmt.safe_to_delete
+        && cd_raw.verdict == DELETE_HAS_CALLERS && !cd_raw.safe_to_delete
+        && xfile_ev_ok && cd_xfile.verdict == DELETE_HAS_CALLERS && !cd_xfile.safe_to_delete
+        && c_passive.total == 0u64 && cd_passive.verdict == DELETE_SAFE && cd_passive.safe_to_delete
+
+    // Vue template bindings (`@click`, `v-on:`, `:label`, `:value`, `v-if`, `v-for`, `{{ ... }}`)
+    let c_save = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "saveOrder" })?
+    let cd_save = run_can_delete(repo, db, "saveOrder")?
+    let save_ev_ok = for e in c_save.callers {
+        if e.file_path == "web/OrderPanel.vue" && e.edge_evidence == EDGE_TEMPLATE_BINDING { break true }
+    } else { false }
+
+    let c_label = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "fmtLabel" })?
+    let cd_label = run_can_delete(repo, db, "fmtLabel")?
+    let label_ev_ok = for e in c_label.callers {
+        if e.file_path == "web/OrderPanel.vue" && e.edge_evidence == EDGE_TEMPLATE_BINDING { break true }
+    } else { false }
+
+    let cd_alt = run_can_delete(repo, db, "saveAlt")?
+    let cd_val = run_can_delete(repo, db, "computeVal")?
+    let cd_ready = run_can_delete(repo, db, "isReady")?
+    let cd_items = run_can_delete(repo, db, "loadItems")?
+    let cd_badge = run_can_delete(repo, db, "renderBadge")?
+    let c_vue_passive = run_callers(CallersOptions { repo: repo.clone(), db_path: db.clone(), symbol: "vue_passive" })?
+    let cd_vue_passive = run_can_delete(repo, db, "vue_passive")?
+
+    let vue_ok = save_ev_ok && cd_save.verdict == DELETE_HAS_CALLERS && !cd_save.safe_to_delete
+        && label_ev_ok && cd_label.verdict == DELETE_HAS_CALLERS && !cd_label.safe_to_delete
+        && cd_alt.verdict == DELETE_HAS_CALLERS && !cd_alt.safe_to_delete
+        && cd_val.verdict == DELETE_HAS_CALLERS && !cd_val.safe_to_delete
+        && cd_ready.verdict == DELETE_HAS_CALLERS && !cd_ready.safe_to_delete
+        && cd_items.verdict == DELETE_HAS_CALLERS && !cd_items.safe_to_delete
+        && cd_badge.verdict == DELETE_HAS_CALLERS && !cd_badge.safe_to_delete
+        && c_vue_passive.total == 0u64 && cd_vue_passive.verdict == DELETE_SAFE && cd_vue_passive.safe_to_delete
+
+    let ok = py_ok && vue_ok
+    check_case(mut cases, "v200_fstring_and_vue_template_callers", ok,
+        "py_fmt=${cd_fmt.verdict}/$fmt_ev_ok py_xfile=${cd_xfile.verdict}/$xfile_ev_ok py_passive=${cd_passive.verdict} vue_save=${cd_save.verdict}/$save_ev_ok vue_label=${cd_label.verdict}/$label_ev_ok vue_passive=${cd_vue_passive.verdict}")
+}
+
+fn run_v200_core_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     check_v200_bidx_worktree_sync_and_latency(root, mut cases)?
     check_v200_callers_cursors_evidence_and_can_delete(root, mut cases)?
     check_v200_cross_stack_trace_and_impact(root, mut cases)?
     check_v200_b1_bidx_head_and_worktree_freshness(root, mut cases)?
     check_v200_b2_worktrees_different_commits_isolated(root, mut cases)?
+}
+
+fn run_v200_regression_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     check_v200_b3_b4_can_delete_aliases_reexports_and_not_found(root, mut cases)?
     check_v200_b5_impact_and_trace_300_callers(root, mut cases)?
     check_v200_b6_impact_deleted_function_surviving_callers(root, mut cases)?
+    check_v200_fstring_and_vue_template_callers(root, mut cases)?
+}
+
+pub fn run_v200_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    run_v200_core_torture_checks(root, mut cases)?
+    run_v200_regression_torture_checks(root, mut cases)?
 }
 
 test "v200_field_variants_and_path_glob_filters" {
