@@ -1489,6 +1489,7 @@ priv struct CsGraph {
     sql_tables: Map<str, str>,
     sql_columns: Map<str, Vec<str>>,
     sym_ids_by_short: Map<str, Vec<str>>,
+    truncated: bool = false,
 }
 
 priv fn cs_add_node(mut g: CsGraph, node: CsNode) {
@@ -1705,21 +1706,27 @@ priv fn collect_trace_relevant_files(
     view: bsafe.index.MergedIndexView,
     seed_variants: Vec<str>,
     file_lang_map: Map<str, bsafe.index.IndexLang>,
-) -> (Set<str>, bool) {
+    direction: str = "both",
+    depth: u64 = 4u64,
+) -> (Set<str>, bool, bool) {
     let relevant: Set<str> = Set.new()
     let frontier_files: Set<str> = Set.new()
     let seed_shorts: Vec<str> = []
     let needs_routes = false
+    let scope_truncated = false
 
     for sv in seed_variants {
         let sh = short_symbol_name(sv)
         if !sh.is_empty() && !seed_shorts.contains(sh) { seed_shorts.push(sh) }
         if sv.starts_with("/") { needs_routes = true }
     }
-    if seed_shorts.is_empty() || needs_routes { return (relevant, needs_routes) }
+    if seed_shorts.is_empty() || needs_routes { return (relevant, needs_routes, false) }
 
-    // 1. Direct definitions and callers of the target seed(s) in O(log N)
+    // 1. Direct definitions and ALL direct callers of the target seed(s) in O(log N + K)
+    //    Never artificially cap direct caller files (181+ or 512+ files must all be visited cleanly!).
     let caller_syms: Vec<str> = []
+    let caller_syms_set: Set<str> = Set.new()
+    let extra_caller_syms_seen: Set<str> = Set.new()
     for sh in seed_shorts {
         for s in view.find_symbols(sh) {
             if s.kind == .Heading { continue }
@@ -1734,55 +1741,90 @@ priv fn collect_trace_relevant_files(
                 needs_routes = true
             }
         }
-        for ce in view.find_callers(sh) {
-            relevant.insert(ce.file_path.clone())
-            if !ce.caller_sym.is_empty() && caller_syms.len() < 40u64 {
-                let csh = short_symbol_name(ce.caller_sym)
-                if !csh.is_empty() && !is_builtin_or_generic_method(csh) && !caller_syms.contains(csh) {
-                    caller_syms.push(csh)
+        if direction != "down" {
+            for ce in view.find_callers(sh) {
+                relevant.insert(ce.file_path.clone())
+                if depth >= 2u64 && !ce.caller_sym.is_empty() {
+                    let csh = short_symbol_name(ce.caller_sym)
+                    if !csh.is_empty() && !is_builtin_or_generic_method(csh) {
+                        if caller_syms.len() < 200u64 {
+                            if caller_syms_set.insert(csh.clone()) {
+                                caller_syms.push(csh)
+                            }
+                        } else if !caller_syms_set.contains(csh) && !scope_truncated && extra_caller_syms_seen.insert(csh.clone()) {
+                            // Only flag truncation if a skipped hop-1 caller actually has hop-2 callers in unincluded files.
+                            for ce2 in view.find_callers(csh) {
+                                if !relevant.contains(ce2.file_path) {
+                                    scope_truncated = true
+                                    break
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if relevant.len() >= 180u64 { break }
         }
     }
-    if relevant.is_empty() { return (relevant, false) }
+    if relevant.is_empty() { return (relevant, false, false) }
 
     // 2. Hop-2 upstream callers (catches test -> helper -> target & route -> service -> target)
-    for csh in caller_syms {
-        if relevant.len() >= 140u64 { break }
-        for ce in view.find_callers(csh) {
-            relevant.insert(ce.file_path.clone())
-            if relevant.len() >= 140u64 { break }
+    if direction != "down" && depth >= 2u64 {
+        let hop2_added: u64 = 0u64
+        for csh in caller_syms {
+            for ce in view.find_callers(csh) {
+                if relevant.contains(ce.file_path) { continue }
+                if hop2_added >= 200u64 {
+                    scope_truncated = true
+                    break
+                }
+                relevant.insert(ce.file_path.clone())
+                hop2_added += 1u64
+            }
+            if scope_truncated { break }
         }
     }
 
     // 3. Downstream callers from production seed files (catches handler -> service -> repo -> SQL/queue)
-    let cur_frontier = frontier_files
-    for _round in 0u64..2u64 {
-        if cur_frontier.is_empty() || relevant.len() >= 160u64 { break }
-        let callees: Set<str> = Set.new()
-        for ce in view.calls() {
-            if !cur_frontier.contains(ce.file_path) { continue }
-            let csh = short_symbol_name(ce.callee_name)
-            if !csh.is_empty() && !is_builtin_or_generic_method(csh) {
-                callees.insert(csh)
-                if callees.len() >= 80u64 { break }
-            }
-        }
-        let next_frontier: Set<str> = Set.new()
-        for csh in callees.items_view() {
-            if relevant.len() >= 160u64 { break }
-            for s in view.find_symbols(csh) {
-                if s.kind == .Heading || s.is_test { continue }
-                let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
-                if lang == .Markdown { continue }
-                if relevant.insert(s.file_path.clone()) {
-                    next_frontier.insert(s.file_path.clone())
+    if direction != "up" {
+        let cur_frontier = frontier_files
+        let down_added: u64 = 0u64
+        for _round in 0u64..2u64 {
+            if cur_frontier.is_empty() { break }
+            let callees: Set<str> = Set.new()
+            let callees_capped = for ce in view.calls() {
+                if !cur_frontier.contains(ce.file_path) { continue }
+                let csh = short_symbol_name(ce.callee_name)
+                if !csh.is_empty() && !is_builtin_or_generic_method(csh) {
+                    if callees.contains(csh) { continue }
+                    if callees.len() >= 120u64 {
+                        break true
+                    }
+                    callees.insert(csh)
                 }
-                if relevant.len() >= 160u64 { break }
+            } else {
+                false
             }
+            if callees_capped { scope_truncated = true }
+            let next_frontier: Set<str> = Set.new()
+            for csh in callees.items_view() {
+                for s in view.find_symbols(csh) {
+                    if s.kind == .Heading || s.is_test { continue }
+                    let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
+                    if lang == .Markdown { continue }
+                    if relevant.contains(s.file_path) { continue }
+                    if down_added >= 200u64 {
+                        scope_truncated = true
+                        break
+                    }
+                    relevant.insert(s.file_path.clone())
+                    next_frontier.insert(s.file_path.clone())
+                    down_added += 1u64
+                }
+                if scope_truncated { break }
+            }
+            cur_frontier = move next_frontier
+            if scope_truncated { break }
         }
-        cur_frontier = move next_frontier
     }
 
     // 4. If any seed file is a web/API file, include UI API clients + matching views & SQL migrations so full 6-layer stitching stays fast!
@@ -1796,22 +1838,34 @@ priv fn collect_trace_relevant_files(
                 if lp.contains("migration") || lp.contains("alembic") {
                     relevant.insert(f.rel_path.clone())
                 }
-            } else if (f.lang == .TypeScript || f.lang == .JavaScript) && !f.is_test && ui_added < 50u64 {
+            } else if (f.lang == .TypeScript || f.lang == .JavaScript) && !f.is_test {
                 let lp = to_lower_ascii(f.rel_path)
                 if lp.contains("/api/") || lp.contains("api.") || lp.contains("client") || lp.contains("http") {
-                    relevant.insert(f.rel_path.clone())
-                    ui_added += 1u64
+                    if !relevant.contains(f.rel_path) {
+                        if ui_added < 50u64 {
+                            relevant.insert(f.rel_path.clone())
+                            ui_added += 1u64
+                        } else {
+                            scope_truncated = true
+                        }
+                    }
                 }
-            } else if f.lang == .Vue && ui_added < 50u64 {
+            } else if f.lang == .Vue {
                 let lp = to_lower_ascii(f.rel_path)
                 if lp.contains("view") || lp.contains("page") || lp.contains("job") || lp.contains("admin") || lp.contains("auth") || lp.contains("login") {
-                    relevant.insert(f.rel_path.clone())
-                    ui_added += 1u64
+                    if !relevant.contains(f.rel_path) {
+                        if ui_added < 50u64 {
+                            relevant.insert(f.rel_path.clone())
+                            ui_added += 1u64
+                        } else {
+                            scope_truncated = true
+                        }
+                    }
                 }
             }
         }
     }
-    (relevant, needs_routes)
+    (relevant, needs_routes, scope_truncated)
 }
 
 priv fn wire_cross_stack_http_edges(
@@ -1921,8 +1975,11 @@ priv fn wire_cross_stack_call_edges(
         for sv in seed_variants {
             let sh = short_symbol_name(sv)
             for ce in view.find_callers(sh) {
+                if seed_fast_edges.len() >= 1_500u64 {
+                    g.truncated = true
+                    break
+                }
                 seed_fast_edges.push(ce.to_owned())
-                if seed_fast_edges.len() >= 1_500u64 { break }
             }
             for s in view.find_symbols(sh) {
                 seed_files.insert(s.file_path.clone())
@@ -1930,10 +1987,12 @@ priv fn wire_cross_stack_call_edges(
         }
         if !seed_files.is_empty() {
             for ce in view.calls() {
-                if seed_fast_edges.len() >= 3_000u64 { break }
-                if seed_files.contains(ce.file_path) {
-                    seed_fast_edges.push(ce.clone())
+                if !seed_files.contains(ce.file_path) { continue }
+                if seed_fast_edges.len() >= 3_000u64 {
+                    g.truncated = true
+                    break
                 }
+                seed_fast_edges.push(ce.clone())
             }
         }
     }
@@ -2091,6 +2150,8 @@ priv fn build_cross_stack_graph(
     mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
     mut whole_asserts: Vec<WholeOutputAssertionInfo>,
     fast_mode: bool = false,
+    direction: str = "both",
+    depth: u64 = 4u64,
 ) -> CsGraph needs { std.sys.Fs } {
     let g = CsGraph {
         nodes: Map.new(),
@@ -2102,6 +2163,7 @@ priv fn build_cross_stack_graph(
         sql_tables: Map.new(),
         sql_columns: Map.new(),
         sym_ids_by_short: Map.new(),
+        truncated: false,
     }
 
     // 0. Pre-index file languages once (O(F) instead of O(C log F) during Step 4).
@@ -2111,16 +2173,18 @@ priv fn build_cross_stack_graph(
     }
 
     // 0b. On large repos (> 15k calls), when tracing a specific target, scope the graph to its
-    //     demand-driven multi-hop + cross-stack neighborhood so `trace` finishes in < 500 ms!
+    //     demand-driven multi-hop + cross-stack neighborhood while preserving ALL direct caller files
+    //     and propagating `g.truncated = true` whenever any secondary scope bound is hit.
     let scoped_files: Set<str> = Set.new()
     let scoped_needs_routes = true
     let use_scoped_files = false
     if !seed_variants.is_empty() && extra_nodes.is_empty() && view.calls().len() > 15_000u64 {
-        let (rf, nr) = collect_trace_relevant_files(view, seed_variants, file_lang_map)
+        let (rf, nr, st) = collect_trace_relevant_files(view, seed_variants, file_lang_map, direction, depth)
         if !rf.is_empty() {
             scoped_files = move rf
             scoped_needs_routes = nr
             use_scoped_files = true
+            if st { g.truncated = true }
         }
     }
 
@@ -2186,9 +2250,12 @@ priv fn build_cross_stack_graph(
     let disk_scan_cap: u64 = if fast_mode && view.files().len() > 400u64 { 200u64 } else { std.u64.MAX }
 
     for f in view.files() {
-        if files_scanned_disk >= disk_scan_cap { break }
         if f.lang == .Markdown || f.lang == .Other { continue }
         if use_scoped_files && !scoped_files.contains(f.rel_path) { continue }
+        if files_scanned_disk >= disk_scan_cap {
+            g.truncated = true
+            break
+        }
         let rel = f.rel_path.clone()
         let full = std.path.join(repo_root, rel)
         let txt = match read_text_bounded(full, 1_048_576u64) {
@@ -2774,7 +2841,7 @@ pub fn run_cross_trace_with_view(
     let whole_asserts: Vec<WholeOutputAssertionInfo> = []
 
     let seed_vars = field_variants(target)
-    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], seed_vars, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts, opts.fast_mode)
+    let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], seed_vars, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts, opts.fast_mode, dir, opts.depth)
     let seed_ids = find_cross_trace_seeds(g, loaded.view, file_texts, target)
 
     let seeds: Vec<TraceSeed> = []
@@ -2837,7 +2904,7 @@ pub fn run_cross_trace_with_view(
         if h.direction == "up" { up_hops.push(h.clone()) } else { down_hops.push(h.clone()) }
     }
     let total_hops_n = std.num.max(up_total + down_total, all_combined.len())
-    let paged_trunc = end_h < all_combined.len() || up_trunc || down_trunc
+    let paged_trunc = end_h < all_combined.len() || up_trunc || down_trunc || g.truncated
     let next_cursor: Option<str> = if end_h < all_combined.len() {
         let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end_h, page_max_hops, short_symbol_name(target))
         .Some(bsafe.handle.encode_cursor(tok))
@@ -2971,7 +3038,7 @@ pub fn run_cross_trace_with_view(
             all_combined,
             start_h,
             page_max_hops,
-            up_trunc || down_trunc,
+            up_trunc || down_trunc || g.truncated,
             loaded.truncated,
             scope,
             tree_fp,

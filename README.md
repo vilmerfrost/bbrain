@@ -43,7 +43,7 @@ On the first `ask`, `map`, `query`, or `dupes`, bbrain builds a missing index an
 
 ### MCP
 
-Run `bbrain mcp` to use the current repository or supply `repo` per call. Default indexes refresh when missing or stale unless `"no_refresh": true` is passed. Explicit database paths stay under your control. Tools support `repo_filter`, `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
+Run `bbrain mcp` to use the current repository or supply `repo` per call (`bbrain mcp` speaks JSON-RPC 2.0 on stdio and rejects `--json` with exit `2`). Both default indexes and explicit `db` + `repo` calls refresh automatically when missing or stale (including Git HEAD moves, dirty worktree edits, and non-Git same-size edits) unless `"no_refresh": true` is passed (which returns `fresh: false` when disk drifted). Explicit database paths are not auto-created if missing. Tools support `repo_filter`, `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
 
 - `bbrain_ask`: `question` (required), `todos_dirs`, `max_results`, `depth` (1–8), `max_lines`, `no_refresh`, `format`.
 - `bbrain_map`: `focus`, `depth` (1–6), `max_items`, `max_lines`, `no_refresh`, `format`.
@@ -62,7 +62,7 @@ Every `query`, `dupes`, and `investigate`/`verify` JSON response includes a proo
 
 | Verdict | Proof required |
 |---|---|
-| `VERIFIED_PRESENT` | Concrete non-test implementation symbol **and** reaching test evidence, with zero contradictions and no dynamic-dispatch-only uncertainty |
+| `VERIFIED_PRESENT` | Concrete non-test implementation symbol **and** reaching test evidence (binding class methods to their receiver class, resolving simple Python/TS import aliases, and checking module qualifiers), with zero contradictions and no dynamic-dispatch-only uncertainty |
 | `PARTIAL_OR_UNPROVEN` | Symbol, commit, doc, or todo match found without reaching test evidence, or when dynamic dispatch / reflection uncertainty (`getattr`, `importlib`, `eval`, `Reflect`, registry tables, etc.) is detected |
 | `CONTRADICTORY` | Conflicting records/todos (e.g., open vs. done, or superseded/reverted/excluded/flag-OFF conflicting with live code or active veto) |
 | `NOT_FOUND` | No matching implementation symbol, todo, spec, or commit |
@@ -131,7 +131,7 @@ Each command answers in one text of at most about 4 KB: symbols and files, calle
 | `TESTED` | A test reaches the code by static calls. bbrain does not run tests |
 | `VERIFIED` | A person recorded a verification in `bbrain web`, and those function bodies have not changed since |
 
-The call graph comes from the current files, not from a compiler. It matches calls by name, so dynamic calls are missing and equal names can mix. Very common method names are left out. The scan stops at 8,000 files or 48 MiB, and the brief then says so.
+The call graph comes from the current files, not from a compiler. It matches calls by name, so dynamic calls are missing and equal names can mix. Very common method names are left out. The brief scan stops at 8,000 files or 48 MiB, and the brief then says so. Bidirectional `bbrain trace` visits all direct caller files without a 180-file cutoff and paginates up to a 50,000-hop ceiling, always reporting `truncated: true` whenever any ceiling or scope limit omits hops or files.
 
 ## The local page
 
@@ -201,7 +201,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (82 tests). Build the release and run `./bbrain torture-check --all` (78 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (86 tests). Build the release and run `./bbrain torture-check --all` (79 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 
@@ -221,9 +221,9 @@ Index one or more repos, keep the DB fresh automatically, query or expose via MC
 ./bbrain torture-check --all
 ```
 
-`--todos-dir`, `--decisions`, `--vetoes`, and `--repo-filter` are optional. Run `index` again after changes (or run `watch`); unchanged files are skipped automatically. Add `--json` to any command for scripts or agents, and set `BBRAIN_OFF=1` to turn off the MCP tools. `bbrain COMMAND --help` lists the flags, an example and the exit codes.
+`--todos-dir`, `--decisions`, `--vetoes`, and `--repo-filter` are optional. Run `index` again after changes (or run `watch`); unchanged files are skipped automatically. Add `--json` to any CLI reporting command for scripts or agents (`bbrain mcp` speaks JSON-RPC 2.0 on stdio and rejects `--json` with exit `2`; `bbrain web` serves HTTP), and set `BBRAIN_OFF=1` to turn off the MCP tools. `bbrain COMMAND --help` lists the flags, an example and the exit codes.
 
-Exit `0` is an answer, also when the answer is `GAP`. Exit `1` means that the output could not be written. Exit `2` is a wrong flag or value, a missing path or index, or a database error; the message names the problem and the next command.
+Exit `0` is an answer, also when the answer is `GAP`. Exit `1` means that the output could not be written. Exit `2` is a wrong flag or value, a missing path or non-directory `--repo`, a missing index, or a database error; the message names the problem and the next command.
 
 [How it works](DESIGN.md) · [Plan](PLAN.md) · [What works](STATUS.md)
 

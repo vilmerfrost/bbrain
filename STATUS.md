@@ -2,14 +2,14 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`82/82` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`78/78` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`86/86` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`79/79` torture checks).
 
 ## 2.0.0
 
 - **V06 shared Pure-Blood `.bidx` index sync (`bidx_sync.blood`):** `bbrain index` and `refresh` atomically write `<git-common-dir>/blood-index/v1/snapshot.bidx` (committed `HEAD`) + per-worktree `wt-<hash>.overlay.bidx` (or beside `--db` outside Git) using `bsafe.index 0.4.0`. `callers`, `can-delete`, `trace`, and `impact` load the merged view (typically `< 50 ms` warm on lightly loaded hosts, depending on workload; `0` locks, strict worktree isolation preserved).
 - **F43 paginated `callers` & `can-delete` (`callers_engine.blood`):** Complete paginated callers with V14 opaque read-revalidated `bsafe.handle` cursors (`StaleTree` & `ScopeMismatch` rejection, zero dropped edges), rich edge-evidence labels (`direct`, `method`, `wrapper_as_value`, `string_dispatch`, `fixture`, `exception`, `cleanup`, `writer`, `reader`, `subprocess`, `import`, `reexport`, `aliased_call`, `template_binding`), Python f-string & Vue template binding support, `--lang`/`--path`/`--depth 1..5` (cycle-safe), and structured `can-delete` verdicts (`SAFE_TO_DELETE`, `HAS_CALLERS`, `DYNAMIC_DISPATCH_RISK`, `TEST_ONLY_REFS`, `NOT_FOUND`, `STALE_INDEX`).
 - **F46 bidirectional cross-stack `trace` & V10 changed-symbol `impact` (`cross_trace.blood`, `mcp.blood`):** Bidirectional tracer across Vue/TS UI ↔ API routes ↔ Python/TS/Blood services ↔ SQL/migrations ↔ queues ↔ mocks/tests with loop cardinality hints (`potential_n_plus_1`), storage effects (`read`, `write`, `delete`, `schema_migration`), reaching tests, mocked boundaries, and whole-output assertion flags; `--base <ref>` changed-symbol impact with V14 cursors; and 4 new MCP tools (`bbrain_callers`, `bbrain_trace`, `bbrain_impact`, `bbrain_can_delete`).
-- **Torture checks `#61–#78` (`torture_v200.blood`, `torture_sota.blood`):** Full `78/78` adversarial verification covering shared `.bidx` worktree isolation + per-DB non-Git `.bidx` isolation + warm latency, V14 cursor revalidation + edge evidence + `can-delete`, 6-layer cross-stack `trace` (with lossless `>600`-hop pagination, `--max-hops 1..5000`, mounted FastAPI route dedup, and `<= 24 KiB` text pagination) + `impact`, B1–B6 regressions, Python f-string / Vue template binding callers, SOTA `ask`/`map`/`list` synthesis, auto-freshness, truncation guards, byte-offset quoted SQL CTE + `SELECT DISTINCT` precision, Alembic DDL tracing, zero-JOIN indexed `query`/`verdict` speed with exact-symbol witness binding & direct-implementation `dupes`, and strict MCP cursor/type/repo-directory validation.
+- **Torture checks `#61–#79` (`torture_v200.blood`, `torture_sota.blood`):** Full `79/79` adversarial verification covering shared `.bidx` worktree isolation + per-DB non-Git `.bidx` isolation + warm latency, V14 cursor revalidation + edge evidence + `can-delete`, 6-layer cross-stack `trace` (with lossless `>180`-file / `>600`-hop pagination, honest `truncated: true` at the 50,000-hop ceiling or any scope limit, `--max-hops 1..5000`, mounted FastAPI route dedup, and `<= 24 KiB` text pagination) + `impact`, B1–B6 regressions, Python f-string / Vue template binding callers, SOTA `ask`/`map`/`list` synthesis, CLI & MCP auto-freshness parity (including 425-file non-Git same-size edits), truncation guards, byte-offset quoted SQL CTE + `SELECT DISTINCT` precision, Alembic DDL tracing, zero-JOIN indexed `query`/`verdict` speed with class/receiver-bound reaching-test witnesses, multi-segment `mod.Class.method` `dupes` lookup, Python/TS import alias resolution, and strict CLI `--repo` & MCP cursor/type/repo-directory validation.
 
 ## 1.8.0
 
@@ -66,7 +66,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-The offline suite covers 78 cases.
+The offline suite covers 79 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
