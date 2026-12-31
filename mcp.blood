@@ -309,7 +309,7 @@ pub fn handle_mcp_request_with_home(
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let info = CallInfo {}
     handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
-        { _db, _repo, _todos => (false, 0.0) },
+        { _db, _repo, _todos, _shared => (false, 0.0) },
         { _root, _base => WorkDiff { problem: "Git is not available in this mode" } },
         { _db, _repo, base => if base.is_empty() { "" } else { "--base '$base' requires Git process access" } },
         { tool, _args, _db, _repo, _fmt => ("{\"error\":\"$tool requires process access\"}", true) },
@@ -327,7 +327,7 @@ pub fn handle_mcp_request_auto(
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
     handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
-        { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
+        { db, repo, todos, shared => mcp_auto_index_repo(db, repo, todos, shared, now_s) },
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
         { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },
@@ -352,13 +352,19 @@ priv fn mcp_validate_base_ref(db_path: str, auto_repo: str, base_ref: str) -> st
     }
 }
 
-priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    if db_path.is_empty() || repo_root.is_empty() || !is_repo_root_dir(repo_root) {
+priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, shared_default: bool, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if db_path.is_empty() || repo_root.is_empty() {
+        return (false, 0.0)
+    }
+    if shared_default && !is_repo_root_dir(repo_root) {
+        return (false, 0.0)
+    }
+    if !(std.sys.Fs.exists(repo_root) ?? false) {
         return (false, 0.0)
     }
     match try run_index(IndexOptions {
         db_path: db_path.clone(),
-        shared_default: true,
+        shared_default,
         repos: [repo_root.clone()],
         todos_dirs: todos_dirs.clone(),
         decisions_paths: [],
@@ -367,6 +373,22 @@ priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, 
         .Ok(s) => (true, s.elapsed_ms),
         .Err(_) => (false, 0.0),
     }
+}
+
+priv fn resolve_mcp_stale_repo(args_c: std.json.Cursor, db_path: str, home_dir: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let repo_override = (args_c.str_or("repo", "") ?? "").trim()
+    if !repo_override.is_empty() {
+        let expanded = expand_tilde_with_home(repo_override, home_dir)
+        if std.sys.Fs.exists(expanded) ?? false {
+            return canonical_bidx_repo_root(expanded).0
+        }
+    }
+    let db = match try open_db_ro(db_path) {
+        .Ok(d) => d,
+        .Err(_) => return "",
+    }
+    defer db.close()
+    resolve_overlay_repo_from_db(mut db, "", "")
 }
 
 // An empty label means this frame is outside tools/call. Default to failure
@@ -398,7 +420,7 @@ priv fn handle_tracked_ex(
     home_dir: str,
     now_s: u64,
     mut info: CallInfo,
-    try_auto_index: (str, str, Vec<str>) -> (bool, f64),
+    try_auto_index: (str, str, Vec<str>, bool) -> (bool, f64),
     read_diff: (str, str) -> WorkDiff,
     validate_base: (str, str, str) -> str,
     exec_v200: (str, std.json.Cursor, str, str, str) -> (str, bool),
@@ -550,9 +572,16 @@ priv fn handle_tracked_ex(
                     let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
-            } else if !complete || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) {
-                if !explicit_db && !auto_repo.is_empty() {
-                    let (ok_a, ms_a) = try_auto_index(db_path, auto_repo, expanded_todos)
+            } else if !complete || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) || (complete && db_extract_rev_stale(db_path)) {
+                let refresh_repo = if !auto_repo.is_empty() {
+                    auto_repo.clone()
+                } else if complete {
+                    resolve_mcp_stale_repo(args_c, db_path, home_dir)
+                } else {
+                    ""
+                }
+                if (!explicit_db || complete) && !refresh_repo.is_empty() {
+                    let (ok_a, ms_a) = try_auto_index(db_path, refresh_repo, expanded_todos, !explicit_db)
                     if ok_a {
                         did_auto = true
                         auto_ms = ms_a
@@ -560,7 +589,7 @@ priv fn handle_tracked_ex(
                         let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                         return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                     }
-                } else {
+                } else if !complete {
                     let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
@@ -870,7 +899,7 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                         let start = std.sys.Clock.now()
                         let now_s = unix_seconds()
                         if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info,
-                            { db, repo, todos => mcp_auto_index_repo(db, repo, todos, now_s) },
+                            { db, repo, todos, shared => mcp_auto_index_repo(db, repo, todos, shared, now_s) },
                             { root, base => read_work_diff(root, base) },
                             { db, repo, base => mcp_validate_base_ref(db, repo, base) },
                             { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },

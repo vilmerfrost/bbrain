@@ -19,6 +19,7 @@ pub struct IndexOptions {
     /// Only the implicit cache follows the most recently indexed checkout.
     pub shared_default: bool = false,
     pub full: bool = false,
+    pub bypass_blob_cache: bool = false,
     pub repo_names: Map<str, str> = Map.new(),
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
@@ -194,6 +195,22 @@ pub fn kind_code_to_name(code: i64) -> str {
 }
 
 pub const SCHEMA_VERSION: str = "6"
+
+pub fn meta_extract_rev_stale(meta: Map<str, str>) -> bool {
+    if meta.is_empty() { return false }
+    let rev = meta.get_view("extract_rev") ?? ""
+    if rev != EXTRACT_REV { return true }
+    let fmt = meta.get_view("index_format") ?? ""
+    !fmt.is_empty() && fmt != BBRAIN_VERSION
+}
+
+pub fn db_extract_rev_stale(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if path.is_empty() || path == ":memory:" || !(std.sys.Fs.exists(path) ?? false) { return false }
+    let db = match try open_db_ro(path) { .Ok(d) => d, .Err(_) => return false }
+    defer db.close()
+    let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => return false }
+    meta_extract_rev_stale(meta)
+}
 
 const BUSY_ATTEMPTS: u64 = 80
 
@@ -4618,7 +4635,7 @@ priv fn collect_jsonl_updates(
     }
 }
 
-fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
+fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>, force_all: bool,
     mut active_roots: Set<str>, mut seen_paths: Set<str>, mut files_scanned: u64,
     mut files_skipped: u64, mut files_indexed: u64, mut updates: Vec<FileUpdate>) needs { std.sys.Fs } {
     // 1B. Todos & specs
@@ -4639,7 +4656,7 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
             let mtime_ns = st.modified.ns
             let size = st.len.to_i64()
             if existing_sources.get_view(df.full_path) is .Some(prev) {
-                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                if !force_all && prev.mtime_ns == mtime_ns && prev.size == size {
                     files_skipped = files_skipped + 1u64
                     continue
                 }
@@ -4696,7 +4713,7 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
             let mtime_ns = st.modified.ns
             let size = st.len.to_i64()
             if existing_sources.get_view(fp) is .Some(prev) {
-                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                if !force_all && prev.mtime_ns == mtime_ns && prev.size == size {
                     files_skipped = files_skipped + 1u64
                     continue
                 }
@@ -4748,7 +4765,7 @@ fn collect_documents(opts: IndexOptions, existing_sources: Map<str, SourceMeta>,
             let mtime_ns = st.modified.ns
             let size = st.len.to_i64()
             if existing_sources.get_view(fp) is .Some(prev) {
-                if !opts.full && prev.mtime_ns == mtime_ns && prev.size == size {
+                if !force_all && prev.mtime_ns == mtime_ns && prev.size == size {
                     files_skipped = files_skipped + 1u64
                     continue
                 }
@@ -4898,6 +4915,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 set_meta(mut d, "count_decisions", dcs)?
                 set_meta(mut d, "schema_version", SCHEMA_VERSION)?
                 set_meta(mut d, "index_format", BBRAIN_VERSION)?
+                set_meta(mut d, "extract_rev", EXTRACT_REV)?
                 let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
                 let total_f = if src_rows.cell(0u64, 0u64) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0u64 }
                 set_meta(mut d, "count_files", "$total_f")?
@@ -4948,9 +4966,10 @@ fn probe_index(opts: IndexOptions, t0: u64, mut existing_sources: Map<str, Sourc
                 if ver == SCHEMA_VERSION {
                     need_schema_init = false
                 }
+                let rev_stale = meta_extract_rev_stale(m)
                 meta_map = move m
                 // Skip loading all `sources` rows if `--git-only` and every repo HEAD is unchanged!
-                let skip_sources = if !opts.full && opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none() && !opts.repos.is_empty() {
+                let skip_sources = if !opts.full && !rev_stale && opts.git_only && opts.todos_dirs.is_empty() && opts.decisions_paths.is_empty() && opts.vetoes_paths.is_empty() && opts.jsonl_paths.is_empty() && opts.jsonl_stdin_text.is_none() && !opts.repos.is_empty() {
                     let max_str_fast: str = ""
                     std.text.push_u64(mut max_str_fast, opts.max_commits)
                     for raw_repo in opts.repos {
@@ -5285,13 +5304,15 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
     // first build adds every item without removing the ones that are there.
     if complete { upgrade_schema(opts.db_path)? }
     let obsolete = if complete { obsolete_checkouts(opts) } else { [] }
-    if !complete || (!opts.git_only && (opts.full || !obsolete.is_empty()) && db_roots_covered_by_opts(opts, obsolete)) {
+    let rev_stale = if complete { db_extract_rev_stale(opts.db_path) } else { false }
+    if !complete || (!opts.git_only && (opts.full || rev_stale || !obsolete.is_empty()) && db_roots_covered_by_opts(opts, obsolete)) {
         let tmp_db = "${opts.db_path}.tmp.${t0}"
         let tmp_opts = IndexOptions {
             db_path: tmp_db.clone(),
             shared_default: opts.shared_default,
             repos: opts.repos.clone(),
             full: false,
+            bypass_blob_cache: opts.full || opts.bypass_blob_cache,
             repo_names: opts.repo_names.clone(),
             todos_dirs: opts.todos_dirs.clone(),
             decisions_paths: opts.decisions_paths.clone(),
@@ -5458,7 +5479,9 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
     let pending_items_cnt: u64 = 0u64
     let chunks_flushed: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
-    let blob_cache = open_blob_cache(if opts.shared_default { opts.db_path.clone() } else { "" })
+    let rev_stale = meta_extract_rev_stale(meta_map)
+    if rev_stale { meta_updates.push(("extract_rev", EXTRACT_REV)) }
+    let blob_cache = open_blob_cache_opts(if opts.shared_default { opts.db_path.clone() } else { "" }, opts.full || opts.bypass_blob_cache)
     let blob_ro: Option<bsqlite.Database> = .None
     let pending_overlays: Vec<(str, str, WorktreeStatus)> = []
     for old in obsolete {
@@ -5776,7 +5799,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
     close_db_opt(move blob_ro)
     blob_cache_flush(mut blob_cache)
     let files_reindexed = files_indexed
-    collect_documents(opts, existing_sources, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
+    collect_documents(opts, existing_sources, opts.full || rev_stale, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
 
     // 1E. Structured JSONL memory ingest (`--jsonl PATH` or `--jsonl -` stdin)
     if (try collect_jsonl_updates(
@@ -6229,6 +6252,10 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
             set_meta(mut d, "count_symbols", sys)?
             set_meta(mut d, "count_decisions", dcs)?
             set_meta(mut d, "schema_version", SCHEMA_VERSION)?
+            if base_docs == 0u64 {
+                set_meta(mut d, "index_format", BBRAIN_VERSION)?
+                set_meta(mut d, "extract_rev", EXTRACT_REV)?
+            }
             if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?
             if git_updated > 0u64 { refresh_sha_label(mut d)? }

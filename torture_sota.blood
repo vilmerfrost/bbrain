@@ -2154,6 +2154,182 @@ priv fn verify_qa_recheck_5_blockers_75(
     (ok, "min=$minor_ok fm=$forms_ok ctl=$controls_ok env=$env_minor_ok nol=$zero_leaks sc=$sidecar_clean")
 }
 
+priv fn db_meta_extract_rev_75(db_path: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let db = match try open_db_ro(db_path) { .Ok(d) => d, .Err(_) => return "" }
+    defer db.close()
+    match try db.query("SELECT v FROM meta WHERE k = 'extract_rev'") {
+        .Ok(rows) => if rows.len() > 0u64 { cell_text(rows, 0u64, 0u64) } else { "" },
+        .Err(_) => "",
+    }
+}
+
+priv fn poison_old_v200_artifacts_75(repo: str, db_path: str, rel_file: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    // 1. Mutate main SQLite DB: remove `extract_rev` and inject plaintext secret into `read_names` summary.
+    let d_res = try {
+        let db = open_db_rw(db_path)?
+        defer db.close()
+        let _ = db.exec("DELETE FROM meta WHERE k = 'extract_rev';")?
+        let _ = db.exec("UPDATE items SET summary = summary || ' leakn_old_idx_secret' WHERE ref_id LIKE '%read_names%';")?
+        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+    }
+    if d_res is .Err(e) { fail BrainError.Db(e) }
+
+    // 2. Poison `.blobs.db` with an old pre-fix `2.0.0` key (no `extract_rev`) containing plaintext leak.
+    let blobs_p = blob_store_path(db_path)
+    if !blobs_p.is_empty() && (std.sys.Fs.exists(blobs_p) ?? false) {
+        let full_src = std.path.join(repo, rel_file)
+        let txt = match read_text_bounded(full_src, 1_048_576u64) {
+            .Some(t) => t,
+            .None => fail BrainError.Usage("missing fixture source $rel_file"),
+        }
+        let cur_key = blob_content_key(rel_file, txt)
+        let h1 = std.hash.fnv1a(std.bytes.of_str("$BBRAIN_VERSION\x00$rel_file\x00$txt").view_of())
+        let h2 = std.hash.fnv1a(std.bytes.of_str("v180:$txt\x00$rel_file").view_of())
+        let old_key = "$BBRAIN_VERSION:${txt.len()}:$h1:$h2"
+        let b_res = try {
+            let bdb = open_db_rw(blobs_p)?
+            defer bdb.close()
+            let rows = bdb.query_params("SELECT payload FROM blobs WHERE blob_key = ?", [bsqlite.OwnedVal.text(cur_key)])?
+            let base_payload = if rows.len() > 0u64 { cell_text(rows, 0u64, 0u64) } else { "" }
+            if !base_payload.is_empty() {
+                let poisoned = base_payload.replace("SSHPASS", "SSHPASS leakn_old_idx_secret")
+                let _ = bdb.exec("DELETE FROM blobs;")?
+                let _ = bdb.exec_params("INSERT OR REPLACE INTO blobs (blob_key, payload) VALUES (?, ?)", [
+                    bsqlite.OwnedVal.text(old_key),
+                    bsqlite.OwnedVal.text(poisoned),
+                ])?
+            }
+            let _ = bdb.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+        }
+        if b_res is .Err(e) { fail BrainError.Db(e) }
+    }
+
+    // 3. Remove `.extract_rev` stamp from `.bidx` directory (simulating pre-fix `.bidx` snapshot).
+    let bdir = bidx_dir_for(repo, db_path)
+    remove_file_if_exists_quiet(std.path.join(bdir, ".extract_rev"))
+    if read_git_head_fast(repo) is .Some(head_sha) {
+        if !head_sha.is_empty() {
+            remove_file_if_exists_quiet(std.path.join(std.path.join(std.path.join(bdir, "commits"), head_sha), ".extract_rev"))
+        }
+    }
+}
+
+priv fn verify_qa_recheck_6_blockers_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fp.repo
+    let home6 = std.path.join(fp.root, "sota75_rc6_home")
+    make_fixture_dir(home6)?
+    let rel_rc5 = "backend/config/fn_body_rc5.py"
+
+    // Build initial default shared cache (`shared_default == true` so `.blobs.db` + `.bidx` are active).
+    let _ = dispatch_with_home(["index", "--repo", repo.clone()], home6)?
+    let def_db = default_db_path(git_root(repo), home6)
+    let blobs_p = blob_store_path(def_db)
+    let blobs_present = std.sys.Fs.exists(blobs_p) ?? false
+
+    // (a) `query read_names --json` on stale pre-fix 2.0.0 index auto-rebuilds -> 0 leaks!
+    poison_old_v200_artifacts_75(repo, def_db, rel_rc5)?
+    let poisoned_rev_empty = db_meta_extract_rev_75(def_db).is_empty()
+    let q_a = dispatch_with_home(["query", "--repo", repo.clone(), "read_names", "--json"], home6)?
+    let sc_a = poisoned_rev_empty
+        && !q_a.contains("leakn_old_idx_secret")
+        && !q_a.contains("leakn_fn_apikey2")
+        && !q_a.contains("leakn_fn_sshpass")
+        && q_a.contains("read_names")
+        && db_meta_extract_rev_75(def_db) == EXTRACT_REV
+
+    // (a-mcp) MCP `bbrain_query` on stale pre-fix 2.0.0 index auto-rebuilds -> 0 leaks!
+    poison_old_v200_artifacts_75(repo, def_db, rel_rc5)?
+    let mcp_q = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":756,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"read_names\",\"repo\":${json_quote_str(repo)}}}}",
+        "", false, home6, 1_800_000_000u64,
+    ) ?? ""
+    let sc_mcp = !mcp_q.contains("leakn_old_idx_secret")
+        && !mcp_q.contains("leakn_fn_apikey2")
+        && mcp_q.contains("read_names")
+        && db_meta_extract_rev_75(def_db) == EXTRACT_REV
+
+    // (b) `bbrain index` on stale pre-fix 2.0.0 index rebuilds cleanly -> 0 leaks (verified with `--no-refresh`)!
+    poison_old_v200_artifacts_75(repo, def_db, rel_rc5)?
+    let _ = dispatch_with_home(["index", "--repo", repo.clone()], home6)?
+    let q_b = dispatch_with_home(["query", "--repo", repo.clone(), "--no-refresh", "read_names", "--json"], home6)?
+    let sc_b = !q_b.contains("leakn_old_idx_secret")
+        && !q_b.contains("leakn_fn_apikey2")
+        && !q_b.contains("leakn_fn_sshpass")
+        && q_b.contains("read_names")
+        && db_meta_extract_rev_75(def_db) == EXTRACT_REV
+
+    // (c) `bbrain index --full` on stale pre-fix 2.0.0 index + poisoned `.blobs.db` -> 0 leaks!
+    poison_old_v200_artifacts_75(repo, def_db, rel_rc5)?
+    let _ = dispatch_with_home(["index", "--full", "--repo", repo.clone()], home6)?
+    let q_c = dispatch_with_home(["query", "--repo", repo.clone(), "--no-refresh", "read_names", "--json"], home6)?
+    let sc_c = !q_c.contains("leakn_old_idx_secret")
+        && !q_c.contains("leakn_fn_apikey2")
+        && !q_c.contains("leakn_fn_sshpass")
+        && q_c.contains("read_names")
+        && db_meta_extract_rev_75(def_db) == EXTRACT_REV
+
+    // (d) Delete `.db`, keep poisoned old `.blobs.db`, run `bbrain index` -> 0 leaks!
+    poison_old_v200_artifacts_75(repo, def_db, rel_rc5)?
+    remove_file_if_exists_quiet(def_db)
+    remove_db_sidecars_quiet(def_db)
+    let blobs_kept = std.sys.Fs.exists(blobs_p) ?? false
+    let _ = dispatch_with_home(["index", "--repo", repo.clone()], home6)?
+    let q_d = dispatch_with_home(["query", "--repo", repo.clone(), "--no-refresh", "read_names", "--json"], home6)?
+    let sc_d = blobs_kept
+        && !q_d.contains("leakn_old_idx_secret")
+        && !q_d.contains("leakn_fn_apikey2")
+        && !q_d.contains("leakn_fn_sshpass")
+        && q_d.contains("read_names")
+        && db_meta_extract_rev_75(def_db) == EXTRACT_REV
+
+    // (e) `.bidx` missing `.extract_rev` is detected as stale under `--no-refresh` and auto-rebuilt on `callers`!
+    let bdir = bidx_dir_for(repo, def_db)
+    remove_file_if_exists_quiet(std.path.join(bdir, ".extract_rev"))
+    if read_git_head_fast(repo) is .Some(hsha) {
+        if !hsha.is_empty() {
+            remove_file_if_exists_quiet(std.path.join(std.path.join(std.path.join(bdir, "commits"), hsha), ".extract_rev"))
+        }
+    }
+    let stale_bidx = load_bidx_view_opts(repo, def_db, true)?
+    let cal_e = dispatch_with_home(["callers", "--repo", repo.clone(), "connect_rc5"], home6)?
+    let fresh_bidx = load_bidx_view_opts(repo, def_db, true)?
+    let sc_bidx = stale_bidx.stale && !fresh_bidx.stale && !cal_e.contains("leakp_kwarg_pw")
+
+    // Minor: 24-line context lookback in `sanitize_code_line_in_context` (14 lines between key and secret) + control
+    let long_sens: Vec<str> = [
+        "val = fetch_cfg(",
+        "    \"API_KEY2\",",
+        "    opt1=1,",
+        "    opt2=2,",
+        "    opt3=3,",
+        "    opt4=4,",
+        "    opt5=5,",
+        "    opt6=6,",
+        "    opt7=7,",
+        "    opt8=8,",
+        "    opt9=9,",
+        "    opt10=10,",
+        "    opt11=11,",
+        "    opt12=12,",
+        "    opt13=13,",
+        "    \"leak_24line_secret\",",
+        ")",
+    ]
+    let red24 = sanitize_code_line_in_context(long_sens.view_of(), 15u64, 160u64)
+    let long_ctrl = long_sens.clone()
+    long_ctrl[1u64] = "    \"LOG_PATH\","
+    long_ctrl[15u64] = "    \"/var/log/line16.log\","
+    let ctrl24 = sanitize_code_line_in_context(long_ctrl.view_of(), 15u64, 160u64)
+    let lookback24_ok = !red24.contains("leak_24line_secret")
+        && red24.contains("<redacted>")
+        && ctrl24.contains("/var/log/line16.log")
+
+    let ok = blobs_present && sc_a && sc_mcp && sc_b && sc_c && sc_d && sc_bidx && lookback24_ok
+    (ok, "bl=$blobs_present a=$sc_a mcp=$sc_mcp b=$sc_b c=$sc_c d=$sc_d bidx=$sc_bidx lb24=$lookback24_ok")
+}
+
 priv fn check_sota_qa_recheck_1_regressions(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -2171,11 +2347,12 @@ priv fn check_sota_qa_recheck_1_regressions(
     let (ok_rc3, det_rc3) = verify_qa_recheck_3_blockers_75(fp)?
     let (ok_rc4, det_rc4) = verify_qa_recheck_4_blockers_75(fp)?
     let (ok_rc5, det_rc5) = verify_qa_recheck_5_blockers_75(fp)?
+    let (ok_rc6, det_rc6) = verify_qa_recheck_6_blockers_75(fp)?
     check_case(
         mut cases,
         "sota_qa_recheck_1_all_8_regressions",
-        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3 && ok_rc4 && ok_rc5,
-        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3) rc4=($det_rc4) rc5=($det_rc5)",
+        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3 && ok_rc4 && ok_rc5 && ok_rc6,
+        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3) rc4=($det_rc4) rc5=($det_rc5) rc6=($det_rc6)",
     )
 }
 

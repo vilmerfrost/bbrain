@@ -44,6 +44,7 @@ pub struct BlobCache {
     pending: Vec<(str, str)>,
     hits: u64,
     misses: u64,
+    skip_read: bool = false,
 }
 
 pub fn blob_store_path(db_path: str) -> str {
@@ -73,13 +74,17 @@ fn hex12_hash(key: str) -> str {
 }
 
 pub fn blob_content_key(rel_path: str, text: str) -> str {
-    let h1 = std.hash.fnv1a(std.bytes.of_str("$BBRAIN_VERSION\x00$rel_path\x00$text").view_of())
-    let h2 = std.hash.fnv1a(std.bytes.of_str("v180:$text\x00$rel_path").view_of())
-    "$BBRAIN_VERSION:${text.len()}:$h1:$h2"
+    let h1 = std.hash.fnv1a(std.bytes.of_str("$BBRAIN_VERSION\x00$EXTRACT_REV\x00$rel_path\x00$text").view_of())
+    let h2 = std.hash.fnv1a(std.bytes.of_str("v180:$EXTRACT_REV:$text\x00$rel_path").view_of())
+    "$BBRAIN_VERSION:r$EXTRACT_REV:${text.len()}:$h1:$h2"
+}
+
+pub fn open_blob_cache_opts(db_path: str, skip_read: bool) -> BlobCache {
+    BlobCache { db_path: blob_store_path(db_path), pending: [], hits: 0u64, misses: 0u64, skip_read }
 }
 
 pub fn open_blob_cache(db_path: str) -> BlobCache {
-    BlobCache { db_path: blob_store_path(db_path), pending: [], hits: 0u64, misses: 0u64 }
+    open_blob_cache_opts(db_path, false)
 }
 
 fn init_blob_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -92,7 +97,7 @@ pub fn blob_cache_lookup(
     sf: SourceFile,
     text: str,
 ) -> Option<(Vec<PendingItem>, Vec<PendingSignal>)> needs { std.sys.Clock, std.sys.Fs } {
-    if cache.db_path.is_empty() || text.len() < 16u64 { return .None }
+    if cache.skip_read || cache.db_path.is_empty() || text.len() < 16u64 { return .None }
     if ro_opt.is_none() {
         if !(std.sys.Fs.exists(cache.db_path) ?? false) { return .None }
         match try open_db_ro(cache.db_path) {
@@ -227,10 +232,15 @@ pub fn blob_cache_flush(mut cache: BlobCache) needs { std.sys.Clock, std.sys.Fs 
         cache.pending.clear()
         return
     }
+    let sql = if cache.skip_read {
+        "INSERT OR REPLACE INTO blobs (blob_key, payload) VALUES (?, ?)"
+    } else {
+        "INSERT OR IGNORE INTO blobs (blob_key, payload) VALUES (?, ?)"
+    }
     match try {
         db.transaction_immediate(|mut d| {
             for (k, v) in cache.pending {
-                let _ = d.exec_params("INSERT OR IGNORE INTO blobs (blob_key, payload) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
+                let _ = d.exec_params(sql, [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
             }
             0u64
         })?
@@ -494,6 +504,7 @@ pub fn sync_worktree_overlay(
                 ("dirty_count", "$dirty_total"),
                 ("worktree_sig", wt_sig.clone()),
                 ("overlay_file_hashes", ov_hashes_encoded.clone()),
+                ("extract_rev", EXTRACT_REV),
                 ("updated_at_s", "$now_s"),
             ] {
                 let _ = d.exec_params("INSERT OR REPLACE INTO overlay_meta (k, v) VALUES (?, ?)", [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
@@ -509,6 +520,7 @@ pub fn sync_worktree_overlay(
 pub struct LoadedOverlay {
     pub active: bool = false,
     pub base_head: str = "",
+    pub extract_rev: str = "",
     pub dirty_count: u64 = 0u64,
     pub worktree_sig: str = "",
     pub overridden_paths: Set<str> = Set.new(),
@@ -534,11 +546,13 @@ pub fn load_worktree_overlay(db_path: str, worktree_root: str) -> LoadedOverlay 
             let k = cell_text(mrows, i, 0u64)
             let v = cell_text(mrows, i, 1u64)
             if k == "base_head" { ov.base_head = v }
+            else if k == "extract_rev" { ov.extract_rev = v }
             else if k == "dirty_count" { ov.dirty_count = std.num.parse_u64(v) ?? 0u64 }
             else if k == "worktree_sig" { ov.worktree_sig = v }
             else if k == "overlay_file_hashes" { ov.file_hashes = parse_file_hashes_meta(v) }
         }
     }
+    if ov.extract_rev != EXTRACT_REV { return empty }
     if (try db.query("SELECT rel_path, deleted FROM overlay_paths")) is .Ok(prows) {
         for i in 0u64..prows.len() {
             let p = cell_text(prows, i, 0u64)
@@ -672,6 +686,7 @@ pub fn shared_db_matches_committed_head(db_path: str, repo: str, head: str) -> b
     }
     if (meta.get_view("schema_version") ?? "") != SCHEMA_VERSION { return false }
     if (meta.get_view("index_format") ?? "") != BBRAIN_VERSION { return false }
+    if (meta.get_view("extract_rev") ?? "") != EXTRACT_REV { return false }
     if (meta.get_view("committed_head:$common_key") ?? "") == head { return true }
     for k in meta.keys_view() {
         if !k.starts_with("git_head:") { continue }
@@ -799,7 +814,8 @@ priv fn collect_stale_indexed_repos(db_path: str, fallback_repo: str, repo_filte
         .Ok(meta) => meta,
         .Err(_) => return (false, stale_repos, single_repo, single_name),
     }
-    let head_stale = indexed_stale(mut db, fallback_repo, repo_filter)
+    let rev_stale = meta_extract_rev_stale(m)
+    let head_stale = rev_stale || indexed_stale(mut db, fallback_repo, repo_filter)
     let wanted = repo_filter.trim().lower()
     let repo_count: u64 = 0u64
     for key in m.keys_view() {
@@ -818,7 +834,7 @@ priv fn collect_stale_indexed_repos(db_path: str, fallback_repo: str, repo_filte
         }
         if head_stale {
             let saved = m.get_view("git_head:$r") ?? ""
-            if (std.sys.Fs.exists(r) ?? false) && (read_git_head_fast(r) ?? "") != saved {
+            if (std.sys.Fs.exists(r) ?? false) && (rev_stale || (read_git_head_fast(r) ?? "") != saved) {
                 if !stale_repos.contains(r) { stale_repos.push(r) }
             }
         }
@@ -1119,6 +1135,11 @@ pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs 
         if ov.active {
             remove_worktree_overlay_quiet(db_path, check_repo)
             purged_cnt = ov.dirty_count
+        } else {
+            let ov_p = worktree_overlay_path(db_path, check_repo)
+            if !ov_p.is_empty() && (std.sys.Fs.exists(ov_p) ?? false) {
+                remove_worktree_overlay_quiet(db_path, check_repo)
+            }
         }
         // If `--db` previously indexed dirty files directly into SQLite (or disk drifted from sources after revert),
         // reindex cleanly so reverted/deleted functions immediately vanish from `query` and `ask`!

@@ -216,9 +216,28 @@ priv fn commit_snap_dir(bidx_dir: str, commit_sha: str) -> str {
     std.path.join(std.path.join(bidx_dir, "commits"), commit_sha)
 }
 
+priv fn bidx_extract_rev_path(dir: str) -> str {
+    std.path.join(dir, ".extract_rev")
+}
+
+priv fn bidx_extract_rev_current(dir: str) -> bool needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(bidx_extract_rev_path(dir))
+    match txt_opt {
+        .Some(txt) => txt.trim() == EXTRACT_REV,
+        .None => false,
+    }
+}
+
+priv fn write_bidx_extract_rev_quiet(dir: str) needs { std.sys.Fs } {
+    match try std.sys.write_text(bidx_extract_rev_path(dir), "$EXTRACT_REV\n") {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
 priv fn write_snapshot_quiet(dir: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
     try {
         bsafe.index.write_snapshot(dir, snap)?
+        write_bidx_extract_rev_quiet(dir)
         true
     } catch {
         bsafe.index.IndexErr.Missing
@@ -271,12 +290,17 @@ priv fn write_commit_snapshot_quiet(dir: str, snap: bsafe.index.CodeSnapshot) ->
 
 priv fn read_snapshot_for_commit(dir: str, commit_sha: str) -> Option<bsafe.index.CodeSnapshot> needs { std.sys.Fs } {
     if is_valid_commit_sha(commit_sha) {
-        if (try bsafe.index.read_snapshot(commit_snap_dir(dir, commit_sha))) is .Ok(snap) {
-            if snap.commit_sha == commit_sha { return .Some(move snap) }
+        let cdir = commit_snap_dir(dir, commit_sha)
+        if bidx_extract_rev_current(cdir) {
+            if (try bsafe.index.read_snapshot(cdir)) is .Ok(snap) {
+                if snap.commit_sha == commit_sha { return .Some(move snap) }
+            }
         }
     }
-    if (try bsafe.index.read_snapshot(dir)) is .Ok(snap) {
-        if snap.commit_sha == commit_sha { return .Some(move snap) }
+    if bidx_extract_rev_current(dir) {
+        if (try bsafe.index.read_snapshot(dir)) is .Ok(snap) {
+            if snap.commit_sha == commit_sha { return .Some(move snap) }
+        }
     }
     .None
 }
@@ -549,8 +573,10 @@ pub fn sync_bidx_for_repo(repo: str, db_path: str, now_s: u64) needs { std.sys.C
         return
     }
 
-    if (try bsafe.index.read_snapshot(dir)) is .Ok(existing_nogit) {
-        if existing_nogit.commit_sha == "nogit" && nogit_matches_snapshot(resolved, existing_nogit) { return }
+    if bidx_extract_rev_current(dir) {
+        if (try bsafe.index.read_snapshot(dir)) is .Ok(existing_nogit) {
+            if existing_nogit.commit_sha == "nogit" && nogit_matches_snapshot(resolved, existing_nogit) { return }
+        }
     }
     let (snap, _, trunc, _) = build_nogit_snapshot_with_limits(resolved, ts_ms, BIDX_MAX_FILES, BIDX_TOTAL_BUDGET_MS)
     if trunc { return }
@@ -679,12 +705,16 @@ pub fn load_bidx_view_with_limits(
             return merge_bidx_or_fail(move snap, move fresh_ov, MergeBidxMeta { resolved, scope_prefix, dir, source: src, truncated: ov_trunc, truncated_reason: ov_trunc_reason, refreshed_in_ms: ref_ms, files_updated: updated })?
         }
 
-        // No snapshot exists for current HEAD commit.
+        // No snapshot exists for current HEAD commit (or its extraction revision is outdated).
         if no_refresh {
             if (try bsafe.index.read_snapshot(dir)) is .Ok(old_snap) {
                 let old_sha = old_snap.commit_sha.clone()
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, old_sha)
-                let reason = "snapshot commit ${truncate_utf8(old_sha, 12u64)} does not match HEAD ${truncate_utf8(wt.head, 12u64)}"
+                let reason = if old_sha == wt.head && !bidx_extract_rev_current(dir) {
+                    "snapshot extraction revision is outdated"
+                } else {
+                    "snapshot commit ${truncate_utf8(old_sha, 12u64)} does not match HEAD ${truncate_utf8(wt.head, 12u64)}"
+                }
                 return merge_bidx_or_fail(move old_snap, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot_stale", stale: true, stale_reason: reason })?
             }
             fail BrainError.Usage("no .bidx snapshot yet for $resolved (--no-refresh); run `bbrain index --repo $resolved` or omit --no-refresh")
@@ -729,14 +759,16 @@ pub fn load_bidx_view_with_limits(
     // Non-Git repository (or Git repo with no commits yet).
     if (try bsafe.index.read_snapshot(dir)) is .Ok(snap) {
         if snap.commit_sha == "nogit" {
-            let fresh_ok = nogit_matches_snapshot(resolved, snap)
+            let rev_ok = bidx_extract_rev_current(dir)
+            let fresh_ok = rev_ok && nogit_matches_snapshot(resolved, snap)
             if fresh_ok {
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
                 return merge_bidx_or_fail(move snap, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot" })?
             }
             if no_refresh {
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
-                return merge_bidx_or_fail(move snap, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot_stale", stale: true, stale_reason: "working tree files changed since .bidx snapshot was written" })?
+                let reason = if !rev_ok { "snapshot extraction revision is outdated" } else { "working tree files changed since .bidx snapshot was written" }
+                return merge_bidx_or_fail(move snap, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot_stale", stale: true, stale_reason: reason })?
             }
         } else if no_refresh {
             let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
@@ -749,10 +781,12 @@ pub fn load_bidx_view_with_limits(
     let t_ref = std.perf.now_ns()
     let lock_opt = acquire_bidx_lock(dir, BIDX_LOCK_WAIT_MS)
     defer release_bidx_lock(move lock_opt)
-    if (try bsafe.index.read_snapshot(dir)) is .Ok(snap2) {
-        if snap2.commit_sha == "nogit" && nogit_matches_snapshot(resolved, snap2) {
-            let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap2.commit_sha)
-            return merge_bidx_or_fail(move snap2, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot" })?
+    if bidx_extract_rev_current(dir) {
+        if (try bsafe.index.read_snapshot(dir)) is .Ok(snap2) {
+            if snap2.commit_sha == "nogit" && nogit_matches_snapshot(resolved, snap2) {
+                let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap2.commit_sha)
+                return merge_bidx_or_fail(move snap2, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot" })?
+            }
         }
     }
     let (snap, snap_files, snap_trunc, snap_trunc_reason) = build_nogit_snapshot_with_limits(resolved, ts_ms, max_files, budget_ms)
