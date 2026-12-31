@@ -21,7 +21,8 @@ pub struct AskOptions {
     pub question: str,
     pub repo_filter: str = "",
     pub max_results: u64 = 6u64,
-    pub depth: u64 = 4u64,
+    pub depth: u64 = 6u64,
+    pub explicit_depth: bool = false,
     pub budget_lines: u64 = 0u64,
     pub fallback_repo: str = "",
     pub now_s: u64 = 0u64,
@@ -698,7 +699,7 @@ priv fn read_line_snippet(repo_root: str, rel_path: str, line_1: u64) -> str nee
     }
     let lines = txt.lines()
     if line_1 <= lines.len() {
-        bsafe.redact.redact(clean_one_line(lines[line_1 - 1u64].trim(), 120u64))
+        sanitize_code_snippet(lines[line_1 - 1u64].trim(), 120u64)
     } else {
         ""
     }
@@ -740,7 +741,59 @@ priv fn flow_node_key(sym: str, loc: str) -> str {
     "$fp|$sym"
 }
 
-/// Select ONE clean connected path (UI -> API -> Service -> DB/Queue) from traced flow steps,
+priv fn is_fused_flow_step(s: AskFlowStep) -> bool {
+    s.link_kind == "api_to_service" && s.from_layer == LAYER_API_ROUTE && s.to_layer == LAYER_API_ROUTE
+}
+
+/// Multi-hop shortest-path BFS from any already-visited node in `chain_nodes` to a node
+/// in `want_layer` (`sql` or `queue`), keeping total path depth from the root `<= max_depth`.
+priv fn find_shortest_sink_path(
+    steps: Vec<AskFlowStep>,
+    out_edges: Map<str, Vec<u64>>,
+    chain_nodes: Vec<str>,
+    node_depth: Map<str, u64>,
+    already_visited: Set<str>,
+    want_layer: str,
+    max_depth: u64,
+) -> Vec<u64> {
+    if max_depth == 0u64 || chain_nodes.is_empty() { return [] }
+    let seen = already_visited.clone()
+    // Queue entries: `(node_key, path_edge_indices, depth_from_root)`
+    let queue: Vec<(str, Vec<u64>, u64)> = []
+    for nk in chain_nodes {
+        let d0 = node_depth.get_view_str(nk) ?? max_depth
+        if d0 < max_depth {
+            queue.push((nk.clone(), [], d0))
+        }
+    }
+    let qi: u64 = 0u64
+    let step_limit: u64 = 0u64
+    while qi < queue.len() && step_limit < 256u64 {
+        let cur_nk = queue[qi].0.clone()
+        let cur_path = queue[qi].1.clone()
+        let cur_depth = queue[qi].2
+        qi += 1u64
+        step_limit += 1u64
+        if cur_depth >= max_depth { continue }
+        for ei in (out_edges.get_view_str(cur_nk) ?? []) {
+            let st = steps[ei]
+            let tk = flow_node_key(st.to_symbol, st.to_loc)
+            if seen.contains(tk) { continue }
+            let next_depth = cur_depth + (if is_fused_flow_step(st) { 0u64 } else { 1u64 })
+            if next_depth > max_depth { continue }
+            let next_path = cur_path.clone()
+            next_path.push(ei)
+            if st.to_layer == want_layer {
+                return next_path
+            }
+            seen.insert(tk.clone())
+            queue.push((tk, move next_path, next_depth))
+        }
+    }
+    []
+}
+
+/// Select ONE clean connected path (UI -> API -> Service -> Repo -> DB & Queue) from traced flow steps,
 /// rather than printing a bag of unrelated disconnected edges!
 priv fn select_connected_flow_chain(
     steps: Vec<AskFlowStep>,
@@ -748,7 +801,8 @@ priv fn select_connected_flow_chain(
     max_edges: u64,
 ) -> Vec<AskFlowStep> {
     if steps.is_empty() || max_edges == 0u64 { return [] }
-    let cap_edges = std.num.min(max_edges, 12u64)
+    let cap_budget = std.num.min(max_edges, 12u64)
+    let hard_edge_cap = std.num.min(cap_budget + 6u64, 16u64)
     let out_edges: Map<str, Vec<u64>> = Map.new()
     let in_deg: Map<str, u64> = Map.new()
     let node_layer: Map<str, str> = Map.new()
@@ -790,6 +844,9 @@ priv fn select_connected_flow_chain(
     for ri in 0u64..root_limit {
         let cur = roots[ri].clone()
         let chain: Vec<u64> = []
+        let cur_depth: u64 = 0u64
+        let node_depth: Map<str, u64> = Map.new()
+        node_depth.insert(cur.clone(), 0u64)
         let visited: Set<str> = Set.new()
         visited.insert(cur.clone())
         let layers_hit: Set<str> = Set.new()
@@ -797,7 +854,7 @@ priv fn select_connected_flow_chain(
         if !cur_l.is_empty() { layers_hit.insert(cur_l) }
         let hits_primary = !primary_low.is_empty() && to_lower_ascii(cur).contains(primary_low)
 
-        while chain.len() < cap_edges {
+        while cur_depth < cap_budget && chain.len() < hard_edge_cap {
             let cands = out_edges.get_view_str(cur) ?? []
             if cands.is_empty() { break }
             let pick_idx: Option<u64> = .None
@@ -809,6 +866,7 @@ priv fn select_connected_flow_chain(
                 let sc: u64 = 1u64
                 if !layers_hit.contains(st.to_layer) { sc += 10u64 }
                 if layer_rank(st.to_layer) >= layer_rank(st.from_layer) { sc += 4u64 }
+                if is_fused_flow_step(st) { sc += 5u64 }
                 if !primary_low.is_empty() && to_lower_ascii(st.to_symbol).contains(primary_low) { sc += 6u64 }
                 if (out_edges.get_view_str(tk) ?? []).len() > 0u64 { sc += 3u64 }
                 if pick_idx.is_none() || sc > pick_score {
@@ -819,8 +877,10 @@ priv fn select_connected_flow_chain(
             let .Some(chosen_ei) = pick_idx else { break }
             let chosen = steps[chosen_ei]
             chain.push(chosen_ei)
+            if !is_fused_flow_step(chosen) { cur_depth += 1u64 }
             let next_k = flow_node_key(chosen.to_symbol, chosen.to_loc)
             visited.insert(next_k.clone())
+            node_depth.insert(next_k.clone(), cur_depth)
             layers_hit.insert(chosen.to_layer.clone())
             if !primary_low.is_empty() && to_lower_ascii(chosen.to_symbol).contains(primary_low) {
                 hits_primary = true
@@ -828,9 +888,12 @@ priv fn select_connected_flow_chain(
             cur = next_k
         }
 
-        // If the chain still has edge budget and a visited node also fans out to an uncovered
-        // terminal storage/queue layer (e.g. Service writes SQL AND enqueues a Queue job), attach it!
-        if chain.len() < cap_edges && (!layers_hit.contains(LAYER_SQL) || !layers_hit.contains(LAYER_QUEUE)) {
+        // Multi-hop downstream attachment for uncovered terminal storage/queue layers
+        // (e.g. Service calls BOTH a Repository -> SQL AND a Queue -> Consumer),
+        // keeping every attached branch's depth from root `<= cap_budget`!
+        for want_layer in [LAYER_SQL, LAYER_QUEUE] {
+            if layers_hit.contains(want_layer) { continue }
+            if chain.len() >= hard_edge_cap { break }
             let chain_nodes: Vec<str> = []
             for ei in chain {
                 let st = steps[ei]
@@ -839,24 +902,42 @@ priv fn select_connected_flow_chain(
                 if !chain_nodes.contains(fk) { chain_nodes.push(fk) }
                 if !chain_nodes.contains(tk) { chain_nodes.push(tk) }
             }
-            for nk in chain_nodes {
-                if chain.len() >= cap_edges { break }
-                for ei in (out_edges.get_view_str(nk) ?? []) {
-                    if chain.len() >= cap_edges { break }
-                    let st = steps[ei]
-                    let is_sink_layer = st.to_layer == LAYER_SQL || st.to_layer == LAYER_QUEUE
-                    if !is_sink_layer || layers_hit.contains(st.to_layer) { continue }
-                    let tk = flow_node_key(st.to_symbol, st.to_loc)
-                    if visited.contains(tk) { continue }
-                    chain.push(ei)
-                    visited.insert(tk)
-                    layers_hit.insert(st.to_layer.clone())
+            let branch = find_shortest_sink_path(steps, out_edges, chain_nodes, node_depth, visited, want_layer, cap_budget)
+            if !branch.is_empty() && chain.len() + branch.len() <= hard_edge_cap {
+                let last_tk = ""
+                let last_d: u64 = cap_budget
+                for bei in branch {
+                    let bst = steps[bei]
+                    let bfk = flow_node_key(bst.from_symbol, bst.from_loc)
+                    let fd = node_depth.get_view_str(bfk) ?? cap_budget
+                    let td = fd + (if is_fused_flow_step(bst) { 0u64 } else { 1u64 })
+                    chain.push(bei)
+                    last_tk = flow_node_key(bst.to_symbol, bst.to_loc)
+                    last_d = td
+                    visited.insert(last_tk.clone())
+                    node_depth.insert(last_tk.clone(), td)
+                    layers_hit.insert(bst.to_layer.clone())
+                }
+                // For a newly attached queue topic, also attach its consumer hop if within depth budget
+                if want_layer == LAYER_QUEUE && !last_tk.is_empty() && last_d < cap_budget && chain.len() < hard_edge_cap {
+                    for cei in (out_edges.get_view_str(last_tk) ?? []) {
+                        let cst = steps[cei]
+                        let ctk = flow_node_key(cst.to_symbol, cst.to_loc)
+                        if cst.link_kind == "queue_to_consumer" && !visited.contains(ctk) {
+                            chain.push(cei)
+                            visited.insert(ctk.clone())
+                            node_depth.insert(ctk, last_d + 1u64)
+                            break
+                        }
+                    }
                 }
             }
         }
 
         if !chain.is_empty() {
-            let score = layers_hit.len() * 20u64 + chain.len() * 5u64 + (if hits_primary { 15u64 } else { 0u64 })
+            let ui_bonus: u64 = if layers_hit.contains(LAYER_UI) { 12u64 } else { 0u64 }
+            let dual_sink_bonus: u64 = if layers_hit.contains(LAYER_SQL) && layers_hit.contains(LAYER_QUEUE) { 10u64 } else { 0u64 }
+            let score = layers_hit.len() * 25u64 + ui_bonus + dual_sink_bonus + chain.len() * 4u64 + (if hits_primary { 15u64 } else { 0u64 })
             if score > best_score {
                 best_score = score
                 best_chain = move chain
@@ -1056,7 +1137,7 @@ priv fn collect_bidx_code_refs(
                             file_path: h.path.clone(),
                             line: ln,
                             end_line: 0u64,
-                            snippet: if !h.snippet.trim().is_empty() { clean_one_line(h.snippet.trim(), 120u64) } else { read_line_snippet(repo_root, h.path, ln) },
+                            snippet: if !h.snippet.trim().is_empty() { sanitize_code_snippet(h.snippet.trim(), 120u64) } else { read_line_snippet(repo_root, h.path, ln) },
                         })
                     }
                     break
@@ -1190,7 +1271,7 @@ priv fn collect_bidx_code_refs(
         let lang = bsafe.index.language_of(h.path)
         let layer = infer_layer_from_path(h.path, lang, h.is_test)
         let snip = if !h.snippet.trim().is_empty() {
-            clean_one_line(h.snippet.trim(), 120u64)
+            sanitize_code_snippet(h.snippet.trim(), 120u64)
         } else {
             read_line_snippet(repo_root, h.path, ln)
         }
@@ -1338,7 +1419,7 @@ priv fn collect_ask_docs_and_commits(
                     title: clean_one_line(h.title, 90u64),
                     file_path: h.path.clone(),
                     line: if h.line > 0 { h.line.to_u64() } else { 0u64 },
-                    snippet: clean_one_line(h.snippet, 120u64),
+                    snippet: sanitize_code_snippet(h.snippet, 120u64),
                 })
             }
         }
@@ -1416,10 +1497,15 @@ priv fn synthesize_ask_summary(
     for c in code_refs {
         if !layers_seen.contains(c.layer) { layers_seen.push(c.layer.clone()) }
     }
+    let flow_layers: Vec<str> = []
     for f in flow {
         if !layers_seen.contains(f.from_layer) { layers_seen.push(f.from_layer.clone()) }
         if !layers_seen.contains(f.to_layer) { layers_seen.push(f.to_layer.clone()) }
+        if !flow_layers.contains(f.from_layer) { flow_layers.push(f.from_layer.clone()) }
+        if !flow_layers.contains(f.to_layer) { flow_layers.push(f.to_layer.clone()) }
     }
+    layers_seen.sort_by(|a, b| layer_rank(a).cmp(layer_rank(b)))
+    flow_layers.sort_by(|a, b| layer_rank(a).cmp(layer_rank(b)))
 
     let top = code_refs[0u64]
     let lead = if plan.intent == "impact_change" {
@@ -1427,7 +1513,8 @@ priv fn synthesize_ask_summary(
     } else if plan.intent == "invalidation_lifecycle" {
         "Found ${top.symbol} at ${top.file_path}:${top.line} with $callers_total reference/mutation site(s) across the repo and ${tests.len()} covering test(s)."
     } else if plan.intent == "cross_stack_flow" && !flow.is_empty() {
-        "Verified cross-stack flow spans ${std.text.join(layers_seen, " -> ")} anchored at ${top.symbol} (${top.file_path}:${top.line}) with ${flow.len()} connected hop(s) and ${tests.len()} covering test(s)."
+        // Strictly derive claimed flow layers from `flow` itself — NEVER claim layers absent from the rendered chain!
+        "Verified cross-stack flow spans ${std.text.join(flow_layers, " -> ")} anchored at ${top.symbol} (${top.file_path}:${top.line}) with ${flow.len()} connected hop(s) and ${tests.len()} covering test(s)."
     } else {
         "Implemented around ${top.symbol} (${top.file_path}:${top.line}) across ${code_refs.len()} verified entrypoint(s) (${std.text.join(layers_seen, ", ")}), $callers_total caller(s), and ${tests.len()} covering test(s)."
     }
@@ -1621,7 +1708,13 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
     }
     let plan = decompose_question(question)
     let cap = if opts.max_results == 0u64 { 6u64 } else { std.num.min(opts.max_results, 20u64) }
-    let trace_depth = opts.depth
+    // Default depth is generous enough for full-stack E2E flows (UI -> API client -> route ->
+    // handler -> service -> repo -> SQL + queue) without requiring `--depth`; explicit `--depth` is honored strictly!
+    let trace_depth = if !opts.explicit_depth && (plan.intent == "cross_stack_flow" || plan.intent == "how_it_works") {
+        std.num.max(opts.depth, 8u64)
+    } else {
+        opts.depth
+    }
 
     // Fast path 1: Inventory questions (`"where are all the API routes?"`, `"which routes are missing auth?"`, etc.)
     if plan.intent == "inventory" {
@@ -1773,7 +1866,7 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
                 }
                 let up_added: u64 = 0u64
                 for h in tr.upstream_hops {
-                    if up_added >= 24u64 { break }
+                    if up_added >= 48u64 { break }
                     if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
                     let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
                     if seen_flow.insert(fkey) {
@@ -1792,7 +1885,7 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
                 }
                 let down_added: u64 = 0u64
                 for h in tr.downstream_hops {
-                    if down_added >= 24u64 { break }
+                    if down_added >= 48u64 { break }
                     if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
                     let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
                     if seen_flow.insert(fkey) {
@@ -1826,7 +1919,11 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
                     let g = "${lh.hint} at ${lh.file_path}:${lh.line}"
                     if !trace_gotchas.contains(g) && trace_gotchas.len() < 4u64 { trace_gotchas.push(g) }
                 }
-                if tr.layers_touched.len() >= 3u64 { break }
+                if tr.layers_touched.contains(LAYER_UI)
+                    && tr.layers_touched.contains(LAYER_SQL)
+                    && tr.layers_touched.contains(LAYER_QUEUE) {
+                    break
+                }
             }
         }
     }

@@ -364,9 +364,39 @@ priv fn detect_vue_or_ts_import_path(trimmed: str) -> Option<str> {
     .None
 }
 
+priv fn is_js_ts_vue_path(rel_path: str) -> bool {
+    let low = to_lower_ascii(rel_path)
+    low.ends_with(".ts") || low.ends_with(".tsx")
+        || low.ends_with(".js") || low.ends_with(".jsx")
+        || low.ends_with(".mjs") || low.ends_with(".cjs")
+        || low.ends_with(".vue")
+}
+
+priv fn extract_js_named_imports(trimmed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !trimmed.starts_with("import ") { return out }
+    let fp = match try trimmed.find(" from ") {
+        .Ok(p) => p,
+        .Err(_) => return out,
+    }
+    let lhs = trimmed[7u64..fp].trim()
+    let cleaned = lhs.replace("{", "").replace("}", "").replace("* as ", "").trim()
+    for part in cleaned.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let orig = if (try p.find(" as ")) is .Ok(ap) { p[0u64..ap].trim() } else { p }
+        if !orig.is_empty() && !orig.contains(" ") && !out.contains(orig) {
+            out.push(orig)
+        }
+    }
+    out
+}
+
 priv fn build_file_basename_index(view: bsafe.index.MergedIndexView) -> Map<str, str> {
+    // Restrict strictly to JS/TS/Vue files so JS/TS/Vue imports NEVER resolve to `.py` or other languages!
     let idx: Map<str, str> = Map.with_capacity(view.files().len())
     for f in view.files() {
+        if !is_js_ts_vue_path(f.rel_path) { continue }
         let fb = to_lower_ascii(path_basename(f.rel_path))
         if !idx.contains(fb) { idx.insert(fb.clone(), f.rel_path.clone()) }
         let stem = strip_extension(fb)
@@ -375,14 +405,61 @@ priv fn build_file_basename_index(view: bsafe.index.MergedIndexView) -> Map<str,
     idx
 }
 
-priv fn resolve_imported_module_file(file_by_base: Map<str, str>, spec: str) -> Option<str> {
+priv fn resolve_imported_module_file(
+    cur_file: str,
+    file_by_base: Map<str, str>,
+    view: bsafe.index.MergedIndexView,
+    spec: str,
+) -> Option<str> {
     let clean = spec.trim()
     if clean.is_empty() { return .None }
+    let exts: Vec<str> = [
+        "", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue",
+        "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs", "/index.vue",
+    ]
+    // 1. Relative JS/TS/Vue imports (`./...`, `../...`): resolve strictly against `cur_file`'s directory
+    // and ONLY match JS/TS/Vue extensions — NEVER fall back to basename or `.py` files!
+    if clean.starts_with("./") || clean.starts_with("../") || clean == "." || clean == ".." {
+        let cur_dir = std.path.parent(cur_file) ?? ""
+        if cur_dir == "." { cur_dir = "" }
+        let segs: Vec<str> = if cur_dir.is_empty() { [] } else { cur_dir.split("/") }
+        for part in clean.split("/") {
+            if part.is_empty() || part == "." { continue }
+            if part == ".." {
+                if !segs.is_empty() { segs = segs.slice(0u64, segs.len() - 1u64) }
+            } else {
+                segs.push(part.clone())
+            }
+        }
+        let norm = std.text.join(segs, "/")
+        if norm.is_empty() { return .None }
+        for f in view.files() {
+            if !is_js_ts_vue_path(f.rel_path) { continue }
+            for ext in exts {
+                if f.rel_path == "$norm$ext" { return .Some(f.rel_path.clone()) }
+            }
+        }
+        return .None
+    }
+    // 2. Alias imports (`@/...`, `~/...`): match JS/TS/Vue suffix only
+    if clean.starts_with("@/") || clean.starts_with("~/") {
+        let sub = clean[2u64..clean.len()].clone()
+        if sub.is_empty() { return .None }
+        for f in view.files() {
+            if !is_js_ts_vue_path(f.rel_path) { continue }
+            for ext in exts {
+                let cand = "$sub$ext"
+                if f.rel_path == cand || f.rel_path.ends_with("/$cand") { return .Some(f.rel_path.clone()) }
+            }
+        }
+        return .None
+    }
+    // 3. Bare module spec: only match indexed JS/TS/Vue files (never `.py`!)
     let base = path_basename(clean)
     if base.is_empty() { return .None }
     let low_base = to_lower_ascii(base)
     if file_by_base.get_view_str(low_base) is .Some(found) { return .Some(found.to_owned()) }
-    for ext in [".ts", ".tsx", ".js", ".vue"] {
+    for ext in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue"] {
         if file_by_base.get_view_str("$low_base$ext") is .Some(found) { return .Some(found.to_owned()) }
     }
     .None
@@ -910,7 +987,7 @@ priv fn build_cross_stack_graph(
     let pending_queue_ops: Vec<(bool, str, str, u64, str, bool)> = []
     let pending_sql_ops: Vec<(str, str, str, u64, str, bool)> = []
     let pending_depends: Vec<(str, str, u64, str)> = []
-    let pending_vue_imports: Vec<(str, str, u64, str)> = []
+    let pending_vue_imports: Vec<(str, str, Vec<str>, u64, str)> = []
     let file_by_base = build_file_basename_index(view)
 
     for f in view.files() {
@@ -935,10 +1012,11 @@ priv fn build_cross_stack_graph(
             if trimmed.is_empty() { continue }
             if f.lang == .Vue || f.lang == .TypeScript || f.lang == .JavaScript {
                 if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
-                    if resolve_imported_module_file(file_by_base, spec) is .Some(target_rel) {
+                    if resolve_imported_module_file(rel, file_by_base, view, spec) is .Some(target_rel) {
                         if target_rel != rel {
                             let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
-                            pending_vue_imports.push((caller_id, target_rel, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64))))
+                            let imp_names = extract_js_named_imports(trimmed)
+                            pending_vue_imports.push((caller_id, target_rel, imp_names, ln, sanitize_code_snippet(trimmed, 140u64)))
                         }
                     }
                 }
@@ -946,7 +1024,7 @@ priv fn build_cross_stack_graph(
             if f.lang == .Python && trimmed.contains("Depends(") {
                 let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
                 for dep_sym in detect_fastapi_depends(trimmed) {
-                    pending_depends.push((caller_id.clone(), dep_sym.clone(), ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64))))
+                    pending_depends.push((caller_id.clone(), dep_sym.clone(), ln, sanitize_code_snippet(trimmed, 140u64)))
                 }
             }
             if f.lang == .Python && trimmed.contains("__tablename__") {
@@ -967,9 +1045,9 @@ priv fn build_cross_stack_graph(
                         line: ln,
                         table_or_target: tbl,
                         effect: "schema_model",
-                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
                     })
-                    pending_sql_ops.push((caller_id, sql_id, "schema_model", ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), false))
+                    pending_sql_ops.push((caller_id, sql_id, "schema_model", ln, sanitize_code_snippet(trimmed, 140u64), false))
                 }
             }
             let has_paren_slash = trimmed.contains("(") && trimmed.contains("/")
@@ -980,7 +1058,7 @@ priv fn build_cross_stack_graph(
                 if detect_http_client_call(trimmed) is .Some((call_method, url)) {
                     let (_, caller_id) = ensure_caller_node(mut g, view, rel, ln, f.lang, f.is_test)
                     let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
-                    pending_http_calls.push((caller_id, call_method, url, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                    pending_http_calls.push((caller_id, call_method, url, ln, sanitize_code_snippet(trimmed, 140u64), in_loop))
                 }
             }
 
@@ -1005,10 +1083,10 @@ priv fn build_cross_stack_graph(
                         line: ln,
                         table_or_target: tbl.clone(),
                         effect: effect.clone(),
-                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
                     })
                     if f.lang != .Sql {
-                        pending_sql_ops.push((caller_id, sql_id, effect, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                        pending_sql_ops.push((caller_id, sql_id, effect, ln, sanitize_code_snippet(trimmed, 140u64), in_loop))
                     }
                 }
             } else if f.lang == .Sql && !active_sql_table.is_empty() {
@@ -1055,7 +1133,7 @@ priv fn build_cross_stack_graph(
                     } else {
                         caller_id.clone()
                     }
-                    pending_queue_ops.push((is_consumer, target_sym_id, qid, ln, bsafe.redact.redact(clean_one_line(trimmed, 140u64)), in_loop))
+                    pending_queue_ops.push((is_consumer, target_sym_id, qid, ln, sanitize_code_snippet(trimmed, 140u64), in_loop))
                 }
             }
 
@@ -1069,7 +1147,7 @@ priv fn build_cross_stack_graph(
                         file_path: rel.clone(),
                         line: ln,
                         mocked_target: mtarget,
-                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
                     })
                     mocks_by_test.insert(caller_id, move mlist)
                 }
@@ -1079,7 +1157,7 @@ priv fn build_cross_stack_graph(
                         test_name: caller,
                         file_path: rel.clone(),
                         line: ln,
-                        evidence: bsafe.redact.redact(clean_one_line(trimmed, 140u64)),
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
                     })
                 }
             }
@@ -1193,24 +1271,45 @@ priv fn build_cross_stack_graph(
             })
         }
     }
-    for (caller_id, target_rel, ln, ev) in move pending_vue_imports {
-        let tid = "file:$target_rel"
-        if !g.nodes.contains(tid) {
-            let tlang = bsafe.index.language_of(target_rel)
-            cs_add_node(mut g, CsNode { id: tid.clone(), name: target_rel.clone(), layer: infer_layer_from_path(target_rel, tlang, bsafe.index.is_test_path(target_rel)), kind: "file", file_path: target_rel.clone(), line: 1u64 })
+    for (caller_id, target_rel, imp_names, ln, ev) in move pending_vue_imports {
+        let linked_sym = false
+        for imp_n in imp_names {
+            let sid = "sym:$target_rel:$imp_n"
+            if g.nodes.contains(sid) {
+                linked_sym = true
+                cs_add_edge(mut g, CsEdge {
+                    from_id: caller_id.clone(),
+                    to_id: sid,
+                    link_kind: "ui_import",
+                    line: ln,
+                    evidence: ev.clone(),
+                    in_loop: false,
+                    loop_hint: "",
+                    storage_effect: "",
+                    mocked: false,
+                    whole_output: false,
+                })
+            }
         }
-        cs_add_edge(mut g, CsEdge {
-            from_id: caller_id.clone(),
-            to_id: tid,
-            link_kind: "ui_import",
-            line: ln,
-            evidence: ev,
-            in_loop: false,
-            loop_hint: "",
-            storage_effect: "",
-            mocked: false,
-            whole_output: false,
-        })
+        if !linked_sym {
+            let tid = "file:$target_rel"
+            if !g.nodes.contains(tid) {
+                let tlang = bsafe.index.language_of(target_rel)
+                cs_add_node(mut g, CsNode { id: tid.clone(), name: target_rel.clone(), layer: infer_layer_from_path(target_rel, tlang, bsafe.index.is_test_path(target_rel)), kind: "file", file_path: target_rel.clone(), line: 1u64 })
+            }
+            cs_add_edge(mut g, CsEdge {
+                from_id: caller_id.clone(),
+                to_id: tid,
+                link_kind: "ui_import",
+                line: ln,
+                evidence: ev,
+                in_loop: false,
+                loop_hint: "",
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
     }
 
     // 4. Wire call edges from `bsafe.index`
@@ -1248,7 +1347,7 @@ priv fn build_cross_stack_graph(
                 to_id: tid.clone(),
                 link_kind: lk,
                 line: ce.line,
-                evidence: bsafe.redact.redact(clean_one_line(raw_line, 140u64)),
+                evidence: sanitize_code_snippet(raw_line, 140u64),
                 in_loop: !loop_hint.is_empty(),
                 loop_hint,
                 storage_effect: "",
@@ -1350,12 +1449,16 @@ priv fn walk_cs_direction(
 
     for d in 1u64..(max_depth + 1u64) {
         let next: Vec<str> = []
-        for cur in frontier {
+        let cur_idx: u64 = 0u64
+        while cur_idx < frontier.len() {
+            let cur = frontier[cur_idx].clone()
+            cur_idx += 1u64
             let edges = if is_up { g.up.get_view_str(cur) ?? [] } else { g.down.get_view_str(cur) ?? [] }
             for e in edges {
                 let peer = if is_up { e.from_id.clone() } else { e.to_id.clone() }
                 let from_n = match g.nodes.get_view_str(e.from_id) { .Some(n) => n, .None => continue }
                 let to_n = match g.nodes.get_view_str(e.to_id) { .Some(n) => n, .None => continue }
+                let is_fused = e.link_kind == "api_to_service" && from_n.kind == "route"
                 total_found += 1u64
                 if max_hops == 0u64 || hops.len() < max_hops {
                     let mocked = mocks_by_test.contains(e.from_id) || mocks_by_test.contains(e.to_id)
@@ -1384,7 +1487,13 @@ priv fn walk_cs_direction(
                     was_truncated = true
                 }
                 if visited.insert(peer.clone()) {
-                    next.push(peer)
+                    // Treat route-decorator <-> handler as 0-hop fused so full UI -> API client ->
+                    // route -> handler -> service -> repo -> SQL + queue stacks stay within default depth!
+                    if is_fused {
+                        frontier.push(peer)
+                    } else {
+                        next.push(peer)
+                    }
                 }
             }
         }

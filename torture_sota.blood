@@ -956,8 +956,9 @@ priv fn check_sota_inventory_and_qa_blockers(
 
 priv fn setup_qa_recheck_fixture_75(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     for sub in [
-        "backend/auth", "backend/api", "backend/services", "backend/workers",
-        "backend/config", "alembic/versions", "express", "frontend", "cli", "tests",
+        "backend/auth", "backend/api", "backend/services", "backend/repositories",
+        "backend/routes", "backend/workers", "backend/config", "alembic/versions",
+        "express", "frontend/api", "frontend/config", "cli", "tests",
     ] {
         make_fixture_dir(std.path.join(repo, sub))?
     }
@@ -965,7 +966,8 @@ priv fn setup_qa_recheck_fixture_75(repo: str) needs { std.sys.Fs, std.sys.Proce
     run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
     run_git_cmd(repo, ["config", "user.name", "Torture"])?
 
-    // Item 2B + Item 3A: Auth dependencies, non-auth false friends (`get_author`, `get_tokenizer`, `get_scoped_session`),
+    // Item 2B + Item 3A + Re-Check #2 Blocker 3B: Auth dependencies, non-auth false friends
+    // (`get_author`, `get_tokenizer`, `get_scoped_session`, `get_token_count`, `token_budget`),
     // and Python `TypeAlias = Annotated[dict, Depends(get_current_user)]`
     write_fixture_file(std.path.join(repo, "backend/auth/deps.py"), """
 from typing import Annotated, TypeAlias
@@ -977,11 +979,20 @@ def get_current_user():
 def verify_token():
     return True
 
+def decode_token():
+    return {"sub": "u1"}
+
 def get_author():
     return "author_name"
 
 def get_tokenizer():
     return None
+
+def get_token_count():
+    return 42
+
+def token_budget():
+    return 4096
 
 def get_scoped_session():
     return None
@@ -989,12 +1000,27 @@ def get_scoped_session():
 CurrentUser: TypeAlias = Annotated[dict, Depends(get_current_user)]
 """)?
 
-    // Item 4.2 (nested include_router) + Item 5 (E2E billing flow)
-    write_fixture_file(std.path.join(repo, "backend/services/billing_service.py"), """
-def process_billing_charge(amount: int) -> bool:
+    // Re-Check #2 Blocker 2: Multi-hop repository layer (SQL) + queue fan-out from service!
+    write_fixture_file(std.path.join(repo, "backend/repositories/billing_repo.py"), """
+def save_invoice(amount: int) -> bool:
     sql = "INSERT INTO invoices (amount) VALUES (%s)"
-    publish("billing.charged")
     return bool(sql and amount > 0)
+""")?
+
+    // Decoy `.py` module with stem `billing` (Minor Fix: Vue `./api/billing` must NEVER resolve here!)
+    write_fixture_file(std.path.join(repo, "backend/routes/billing.py"), """
+def legacy_billing_py_decoy():
+    return "decoy"
+""")?
+
+    // Item 4.2 (nested include_router) + Item 5 / Re-Check #2 Blocker 2 (E2E billing flow)
+    write_fixture_file(std.path.join(repo, "backend/services/billing_service.py"), """
+from backend.repositories.billing_repo import save_invoice
+
+def process_billing_charge(amount: int) -> bool:
+    ok = save_invoice(amount)
+    publish("billing.charged")
+    return bool(ok and amount > 0)
 """)?
 
     write_fixture_file(std.path.join(repo, "backend/workers/billing_worker.py"), """
@@ -1028,7 +1054,7 @@ api_router.include_router(billing_router, prefix="/billing")
     write_fixture_file(std.path.join(repo, "backend/api/app.py"), """
 from typing import Annotated
 from fastapi import FastAPI, APIRouter, Depends
-from backend.auth.deps import get_current_user, verify_token, get_author, get_tokenizer, get_scoped_session, CurrentUser
+from backend.auth.deps import get_current_user, verify_token, decode_token, get_author, get_tokenizer, get_token_count, token_budget, get_scoped_session, CurrentUser
 from backend.api.v1_router import api_router
 
 LocalCurrentUser = Annotated[dict, Depends(get_current_user)]
@@ -1059,6 +1085,18 @@ def tokenizer_open(t = Depends(get_tokenizer)):
 @app.get("/scoped-open")
 def scoped_open(s = Depends(get_scoped_session)):
     return {"s": s}
+
+@app.get("/token-count-open")
+def token_count_open(n = Depends(get_token_count)):
+    return {"n": n}
+
+@app.get("/token-budget-open")
+def token_budget_open(b = Depends(token_budget)):
+    return {"b": b}
+
+@app.get("/decode-token-closed")
+def decode_token_closed(t = Depends(decode_token)):
+    return {"t": t}
 
 @app.get("/alias-local")
 def alias_local(u: LocalCurrentUser):
@@ -1119,7 +1157,12 @@ export function postChained(_req: any, res: any) { return res.json({}) }
 
 const app = express()
 // app.use(requireAuth)
+/*
+app.use(requireAuth);
+app.get('/block-commented-route', beforeMw);
+*/
 app.get('/before-mw', beforeMw)
+app.get('/after-block-comment', beforeMw)
 app.get('/proxy-inline', async (_req: any, res: any) => {
   const a = await fetch('https://example.invalid/a')
   const b = await axios.post('https://example.invalid/b', {})
@@ -1144,12 +1187,30 @@ prefApp.get('/open-sibling', beforeMw)
 export { app, prefApp }
 """)?
 
-    // Item 5: Vue frontend calling `/api/v1/billing/charge`
+    // Item 5 + Re-Check #2 Blocker 2 & Minor Fix: Vue -> API client module -> FastAPI route -> handler -> service -> repo (SQL) + queue
+    write_fixture_file(std.path.join(repo, "frontend/api/billing.ts"), """
+export async function chargeBilling(amount: number) {
+  return api.post('/api/v1/billing/charge', { amount })
+}
+""")?
+
     write_fixture_file(std.path.join(repo, "frontend/BillingView.vue"), """
 <template><button @click="submitCharge">Pay</button></template>
 <script setup lang="ts">
+import { chargeBilling } from './api/billing'
 export async function submitCharge() {
-  return api.post('/api/v1/billing/charge')
+  return chargeBilling(100)
+}
+</script>
+""")?
+
+    // Minor Fix repro: relative JS/TS/Vue import whose stem only exists as a `.py` file must NEVER link to `.py`!
+    write_fixture_file(std.path.join(repo, "frontend/BrokenImportView.vue"), """
+<template><button @click="triggerGhost">Ghost</button></template>
+<script setup lang="ts">
+import { charge_endpoint } from './api/billing_router'
+export function triggerGhost() {
+  return charge_endpoint
 }
 </script>
 """)?
@@ -1192,15 +1253,16 @@ def deploy_bill(
     return (env, dry_run, retries)
 """)?
 
-    // Item 1 (secret redaction by env var name) + Item 4.5 (multi-read per line, multi-line, bare imports)
+    // Item 1 + Re-Check #2 Blocker 1 (secret redaction in snippets across Python/TS) + Item 4.5
     write_fixture_file(std.path.join(repo, "backend/config/env_cfg.py"), """
 import os
 from os import getenv, environ
 
 DB_PASSWORD = os.getenv("DB_PASSWORD", "hunter2-Prod!")
 JWT_SIGNING_SECRET = os.getenv("JWT_SIGNING_SECRET", "s3cr3t-jwt-val")
-GITHUB_PAT = os.getenv("GITHUB_PAT", "ghp_plain_pat_val")
+GITHUB_PAT = getenv("GITHUB_PAT", "plainpat")
 API_KEY = os.getenv("API_KEY", "ak_live_plain")
+DIRECT_SECRET_TOKEN = "directplainsecret"
 LOG_PATH = os.getenv("LOG_PATH", "/var/log/billing.log")
 PAIR = os.getenv("FIRST_ON_LINE", "one") or os.getenv("SECOND_ON_LINE", "two")
 MULTI = os.getenv(
@@ -1210,6 +1272,27 @@ MULTI = os.getenv(
 BARE_G = getenv("BARE_GETENV", "bg_def")
 BARE_R = environ["BARE_REQUIRED"]
 BARE_E = environ.get("BARE_ENV_GET", "beg_def")
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/config/use_cfg.py"), """
+from backend.config.env_cfg import GITHUB_PAT, DIRECT_SECRET_TOKEN, LOG_PATH
+
+def read_pat():
+    return (GITHUB_PAT, DIRECT_SECRET_TOKEN, LOG_PATH)
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/config/api_key.ts"), """
+export const API_KEY = process.env.API_KEY ?? "tsplainkey"
+export function getApiHeader() {
+  return process.env.API_KEY ?? "tsplainkey"
+}
+""")?
+
+    write_fixture_file(std.path.join(repo, "frontend/config/use_api_key.ts"), """
+import { API_KEY, getApiHeader } from './api_key'
+export function authHeaders() {
+  return { key: API_KEY, h: getApiHeader() }
+}
 """)?
 
     // Item 7a: Billing tests for `bbrain list tests --target billing`
@@ -1267,8 +1350,8 @@ priv fn verify_qa_recheck_items_1_to_4_75(
     }
     let no_secret_leak = !env_json.contains("hunter2-Prod!") && !env_text.contains("hunter2-Prod!")
         && !ask_env_text.contains("hunter2-Prod!") && !mcp_env.contains("hunter2-Prod!")
-        && !env_json.contains("s3cr3t-jwt-val") && !env_json.contains("ghp_plain_pat_val")
-        && !env_json.contains("ak_live_plain")
+        && !env_json.contains("s3cr3t-jwt-val") && !env_json.contains("plainpat")
+        && !env_json.contains("ak_live_plain") && !env_json.contains("tsplainkey")
     let item1_ok = no_secret_leak
         && (match find_env_item_75(env_rep.env_vars, "DB_PASSWORD") { .Some(e) => e.default_val == "<redacted>", .None => false })
         && (match find_env_item_75(env_rep.env_vars, "JWT_SIGNING_SECRET") { .Some(e) => e.default_val == "<redacted>", .None => false })
@@ -1454,6 +1537,160 @@ priv fn verify_qa_recheck_items_5_to_7_75(
     (ok, "i5=$item5_ok(d2=${a_d2.architecture_flow.len()},d6=${a_d6.architecture_flow.len()}) i6=$item6_ok tests7=$tests7_ok sha7=$sha_ok(${inv_ask.as_of_sha})")
 }
 
+priv fn verify_qa_recheck_2_blockers_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+
+    // Blocker 1: Redact sensitive env defaults in ALL code snippets (`ask`, `callers`, `trace`, `query`, MCP)
+    let ask_pat_txt = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is GITHUB_PAT"], home)?
+    let ask_pat_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is GITHUB_PAT", "--json"], home)?
+    let mcp_pat = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":751,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_ask\",\"arguments\":{\"question\":\"where is GITHUB_PAT\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let ask_key_txt = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is API_KEY"], home)?
+    let ask_key_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is API_KEY", "--json"], home)?
+    let ask_dir_txt = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is DIRECT_SECRET_TOKEN"], home)?
+    let ask_log_txt = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "where is LOG_PATH"], home)?
+    let cal_pat_txt = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "GITHUB_PAT"], home)?
+    let cal_key_txt = dispatch_with_home(["callers", "--repo", repo.clone(), "--db", db.clone(), "API_KEY"], home)?
+    let mcp_cal_key = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":752,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_callers\",\"arguments\":{\"symbol\":\"API_KEY\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let q_pat_json = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "GITHUB_PAT", "--json"], home)?
+    let q_key_json = dispatch_with_home(["query", "--repo", repo.clone(), "--db", db.clone(), "API_KEY", "--json"], home)?
+    let tr_key_json = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "API_KEY", "--json"], home)?
+
+    let all_secret_out = "$ask_pat_txt\n$ask_pat_json\n$mcp_pat\n$ask_key_txt\n$ask_key_json\n$ask_dir_txt\n$cal_pat_txt\n$cal_key_txt\n$mcp_cal_key\n$q_pat_json\n$q_key_json\n$tr_key_json"
+    let b1_ok = !all_secret_out.contains("plainpat")
+        && !all_secret_out.contains("tsplainkey")
+        && !all_secret_out.contains("directplainsecret")
+        && !all_secret_out.contains("ak_live_plain")
+        && (ask_pat_txt.contains("<redacted>") || ask_key_txt.contains("<redacted>"))
+        && ask_log_txt.contains("/var/log/billing.log")
+        && redact_sensitive_env_defaults_in_snippet("LOG_PATH = os.getenv(\"LOG_PATH\", \"/var/log/app.log\")").contains("/var/log/app.log")
+
+    // Blocker 2: Connected E2E flow at DEFAULT depth (NO `--depth` flag!) across
+    // Vue -> API client -> FastAPI route -> handler -> service -> repository (SQL) AND queue,
+    // plus honest summary matching ONLY emitted flow layers!
+    let ask_def_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "How does billing work end to end?", "--json"], home)?
+    let ask_def_txt = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "How does billing work end to end?"], home)?
+    let a_def = match try std.json.decode<AskReport>(ask_def_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode ask default depth 75"),
+    }
+    let def_layers: Set<str> = Set.new()
+    let def_nodes: Set<str> = Set.new()
+    let def_connected = true
+    let has_vue_step = false
+    let has_api_client_step = false
+    let has_repo_step = false
+    for fi in 0u64..a_def.architecture_flow.len() {
+        let st = a_def.architecture_flow[fi]
+        def_layers.insert(st.from_layer.clone())
+        def_layers.insert(st.to_layer.clone())
+        if st.from_loc.contains("BillingView.vue") || st.to_loc.contains("BillingView.vue") { has_vue_step = true }
+        if st.from_loc.contains("frontend/api/billing.ts") || st.to_loc.contains("frontend/api/billing.ts") { has_api_client_step = true }
+        if st.from_loc.contains("billing_repo.py") || st.to_loc.contains("billing_repo.py") { has_repo_step = true }
+        let f_file = if (try st.from_loc.rfind(":")) is .Ok(c) { st.from_loc[0u64..c].clone() } else { st.from_loc.clone() }
+        let t_file = if (try st.to_loc.rfind(":")) is .Ok(c) { st.to_loc[0u64..c].clone() } else { st.to_loc.clone() }
+        let fk = "$f_file|${st.from_symbol}"
+        let tk = "$t_file|${st.to_symbol}"
+        if fi > 0u64 && !def_nodes.contains(fk) { def_connected = false }
+        def_nodes.insert(fk)
+        def_nodes.insert(tk)
+    }
+    let ask_d5_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "--depth", "5", "How does billing work end to end?", "--json"], home)?
+    let a_d5 = match try std.json.decode<AskReport>(ask_d5_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode ask d5 75"),
+    }
+    let d5_has_ui = for st in a_d5.architecture_flow {
+        if st.from_layer == LAYER_UI || st.to_layer == LAYER_UI { break true }
+    } else { false }
+    // Honest summary check at shallow explicit `--depth 2`: summary MUST NOT claim `sql` or `queue` if absent from flow!
+    let ask_d2_json = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "--depth", "2", "How does billing work end to end?", "--json"], home)?
+    let a_d2 = match try std.json.decode<AskReport>(ask_d2_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode ask d2 honest 75"),
+    }
+    let d2_has_sql = for st in a_d2.architecture_flow { if st.from_layer == LAYER_SQL || st.to_layer == LAYER_SQL { break true } } else { false }
+    let d2_has_q = for st in a_d2.architecture_flow { if st.from_layer == LAYER_QUEUE || st.to_layer == LAYER_QUEUE { break true } } else { false }
+    let d2_summary_honest = (d2_has_sql || !a_d2.summary.contains("sql")) && (d2_has_q || !a_d2.summary.contains("queue"))
+    let b2_ok = def_connected
+        && has_vue_step && has_api_client_step && has_repo_step
+        && def_layers.contains(LAYER_UI)
+        && def_layers.contains(LAYER_API_ROUTE)
+        && def_layers.contains(LAYER_SERVICE)
+        && def_layers.contains(LAYER_SQL)
+        && def_layers.contains(LAYER_QUEUE)
+        && !ask_def_txt.contains("[gap] no downstream SQL/queue")
+        && !ask_def_txt.contains("[gap] no UI -> API")
+        && a_def.summary.contains("ui") && a_def.summary.contains("sql") && a_def.summary.contains("queue")
+        && d5_has_ui && d2_summary_honest
+
+    // Blocker 3: Multi-line `/* ... */` block comments in Express + tighter `token` auth match
+    let r_json = dispatch_with_home(["list", "routes", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let r_rep = match try std.json.decode<InventoryReport>(r_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode routes b3 75"),
+    }
+    let no_block_comment_route = for r in r_rep.routes {
+        if r.full_path == "/block-commented-route" { break false }
+    } else { true }
+    let after_block_open = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/after-block-comment", handler: "beforeMw", auth_want: "none" })
+    let token_auth_ok = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/token-count-open", handler: "token_count_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/token-budget-open", handler: "token_budget_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/decode-token-closed", handler: "decode_token_closed", auth_want: "decode_token" })
+        && !is_auth_dependency("get_token_count")
+        && !is_auth_dependency("count_tokens")
+        && !is_auth_dependency("token_budget")
+        && !is_auth_dependency("token_limit")
+        && !is_auth_dependency("tokenize")
+        && !is_auth_dependency("tokenizer")
+        && is_auth_dependency("verify_token")
+        && is_auth_dependency("validate_token")
+        && is_auth_dependency("decode_token")
+        && is_auth_dependency("check_token")
+        && is_auth_dependency("require_token")
+        && is_auth_dependency("access_token")
+        && is_auth_dependency("bearer_token")
+        && is_auth_dependency("csrf_token")
+        && is_auth_dependency("api_token")
+        && is_auth_dependency("id_token")
+        && is_auth_dependency("token")
+    let b3_ok = no_block_comment_route && after_block_open && token_auth_ok
+
+    // Minor Fix: Vue relative imports (`./api/billing`, `./api/billing_router`) MUST NEVER resolve to `.py` files!
+    let tr_ghost_json = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "--depth", "1", "triggerGhost", "--json"], home)?
+    let tr_ghost = match try std.json.decode<CrossTraceReport>(tr_ghost_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode trace ghost 75"),
+    }
+    let tr_bv_json = dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "--depth", "1", "submitCharge", "--json"], home)?
+    let tr_bv = match try std.json.decode<CrossTraceReport>(tr_bv_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode trace bv 75"),
+    }
+    let no_vue_to_py_ghost = for h in tr_ghost.hops {
+        if h.link_kind == "ui_import" && h.to_path.ends_with(".py") { break false }
+    } else { true }
+    let no_vue_to_py_bv = for h in tr_bv.hops {
+        if h.to_path == "backend/routes/billing.py" || (h.link_kind == "ui_import" && h.to_path.ends_with(".py")) { break false }
+    } else { true }
+    let bv_links_ts = for h in tr_bv.hops {
+        if h.to_path == "frontend/api/billing.ts" { break true }
+    } else { false }
+    let minor_ok = no_vue_to_py_ghost && no_vue_to_py_bv && bv_links_ts
+
+    let ok = b1_ok && b2_ok && b3_ok && minor_ok
+    (ok, "b1=$b1_ok b2=$b2_ok(vue=$has_vue_step,api=$has_api_client_step,repo=$has_repo_step,n=${a_def.architecture_flow.len()},d5ui=$d5_has_ui,d2h=$d2_summary_honest) b3=$b3_ok(blk=$no_block_comment_route,aft=$after_block_open,tok=$token_auth_ok) minor=$minor_ok(gh=$no_vue_to_py_ghost,bv=$no_vue_to_py_bv,ts=$bv_links_ts)")
+}
+
 priv fn check_sota_qa_recheck_1_regressions(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -1467,11 +1704,12 @@ priv fn check_sota_qa_recheck_1_regressions(
     let fp = FixturePaths74 { root: root.clone(), repo, db, home }
     let (ok_1_4, det_1_4) = verify_qa_recheck_items_1_to_4_75(fp)?
     let (ok_5_7, det_5_7) = verify_qa_recheck_items_5_to_7_75(fp)?
+    let (ok_rc2, det_rc2) = verify_qa_recheck_2_blockers_75(fp)?
     check_case(
         mut cases,
         "sota_qa_recheck_1_all_8_regressions",
-        ok_1_4 && ok_5_7,
-        "p1=($det_1_4) p2=($det_5_7)",
+        ok_1_4 && ok_5_7 && ok_rc2,
+        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2)",
     )
 }
 

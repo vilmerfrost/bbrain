@@ -222,6 +222,71 @@ priv fn strip_line_comments_for_parse(line: str, strip_hash: bool, strip_slashes
     (out.to_str() ?? "").trim()
 }
 
+/// Strip multi-line `/* ... */` block comments across JS/TS/Vue source text while preserving
+/// exact newline count so 1-based `file:line` numbers remain 100% accurate.
+pub fn strip_js_block_comments_preserve_lines(txt: str) -> str {
+    if !txt.contains("/*") { return txt.clone() }
+    let n = txt.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_q: u8 = 0u8
+    let in_line_comment = false
+    let in_block_comment = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = txt.byte(i)
+        if in_block_comment {
+            if b == '*' && i + 1u64 < n && txt.byte(i + 1u64) == '/' {
+                in_block_comment = false
+                out.push_byte(' ')
+                out.push_byte(' ')
+                i += 2u64
+                continue
+            }
+            if b == '\n' { out.push_byte('\n') } else { out.push_byte(' ') }
+            i += 1u64
+            continue
+        }
+        if in_line_comment {
+            out.push_byte(b)
+            if b == '\n' { in_line_comment = false }
+            i += 1u64
+            continue
+        }
+        if in_q != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(txt.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == in_q { in_q = 0u8 }
+            else if b == '\n' && in_q != '`' { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n {
+            let nxt = txt.byte(i + 1u64)
+            if nxt == '*' {
+                in_block_comment = true
+                out.push_byte(' ')
+                out.push_byte(' ')
+                i += 2u64
+                continue
+            }
+            if nxt == '/' {
+                in_line_comment = true
+                out.push_byte(b)
+                i += 1u64
+                continue
+            }
+        }
+        if b == '"' || b == '\'' || b == '`' { in_q = b }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? txt.clone()
+}
+
 /// Collect a possibly multi-line parenthesized call/signature starting at `start_idx`,
 /// stripping `# ...` / `// ...` / `/* ... */` comments outside quotes so commented-out code never leaks.
 pub fn collect_balanced_call(lines: [str], start_idx: u64, max_span: u64) -> (str, u64) {
@@ -345,7 +410,8 @@ pub fn is_auth_dependency(raw_name: str) -> bool {
         match t {
             "auth" | "authn" | "authz" | "authenticate" | "authenticated" | "authentication"
             | "authorize" | "authorized" | "authorization" | "oauth" | "oauth2" | "oidc" | "sso" | "saml"
-            | "login" | "signin" | "jwt" | "bearer" | "token" | "tokens" | "idtoken" | "accesstoken"
+            | "login" | "signin" | "jwt" | "bearer" | "idtoken" | "accesstoken"
+            | "refreshtoken" | "bearertoken" | "csrftoken" | "apitoken" | "jwttoken" | "authtoken" | "sessiontoken"
             | "perm" | "perms" | "permission" | "permissions"
             | "role" | "roles" | "admin" | "admins" | "superuser"
             | "guard" | "guards" | "acl" | "rbac" | "abac" | "policy" | "policies"
@@ -356,10 +422,37 @@ pub fn is_auth_dependency(raw_name: str) -> bool {
         }
     }
 
-    // 2. Compound multi-token auth guards (distinguishing `verifySession` from `get_scoped_session`!)
+    // 2. Compound multi-token auth guards (distinguishing `verifySession` from `get_scoped_session`,
+    // and `verify_token`/`access_token` from `get_token_count`/`token_budget`/`token_limit`!)
     let has_enforce = toks.contains("require") || toks.contains("requires") || toks.contains("required")
         || toks.contains("verify") || toks.contains("verified") || toks.contains("check") || toks.contains("validate")
         || toks.contains("ensure") || toks.contains("enforce")
+    let has_token_word = toks.contains("token") || toks.contains("tokens")
+    if has_token_word {
+        let non_auth_token = toks.contains("count") || toks.contains("counts") || toks.contains("counter")
+            || toks.contains("budget") || toks.contains("budgets")
+            || toks.contains("limit") || toks.contains("limits")
+            || toks.contains("len") || toks.contains("length")
+            || toks.contains("size") || toks.contains("usage")
+            || toks.contains("cost") || toks.contains("costs")
+            || toks.contains("estimate") || toks.contains("estimator")
+            || toks.contains("bucket") || toks.contains("window")
+            || toks.contains("max") || toks.contains("total")
+            || toks.contains("tokenize") || toks.contains("tokenizer")
+            || toks.contains("encoder") || toks.contains("encoding")
+        if !non_auth_token {
+            if toks.len() == 1u64 && toks[0u64] == "token" { return true }
+            if has_enforce
+                || toks.contains("decode")
+                || toks.contains("auth") || toks.contains("access") || toks.contains("refresh")
+                || toks.contains("bearer") || toks.contains("jwt") || toks.contains("session")
+                || toks.contains("csrf") || toks.contains("xsrf") || toks.contains("api")
+                || toks.contains("id") || toks.contains("oauth") || toks.contains("security")
+                || toks.contains("user") {
+                return true
+            }
+        }
+    }
     if toks.contains("user") && (toks.contains("current") || toks.contains("active") || has_enforce) {
         return true
     }
@@ -494,9 +587,12 @@ priv fn resolve_js_import_file(
         }
     }
     let norm = std.text.join(segs, "/")
-    let cands: Vec<str> = [norm.clone(), "$norm.ts", "$norm.js", "$norm.tsx", "$norm.jsx", "$norm/index.ts", "$norm/index.js"]
+    let cands: Vec<str> = [
+        norm.clone(), "$norm.ts", "$norm.tsx", "$norm.js", "$norm.jsx", "$norm.mjs", "$norm.cjs", "$norm.vue",
+        "$norm/index.ts", "$norm/index.tsx", "$norm/index.js", "$norm/index.jsx", "$norm/index.mjs", "$norm/index.cjs", "$norm/index.vue",
+    ]
     for f in view.files() {
-        if f.lang != .TypeScript && f.lang != .JavaScript { continue }
+        if f.lang != .TypeScript && f.lang != .JavaScript && f.lang != .Vue { continue }
         for c in cands {
             if f.rel_path == c { return .Some(f.rel_path.clone()) }
         }
@@ -861,9 +957,14 @@ priv fn collect_router_mounts(
     for f in view.files() {
         if f.is_test || (f.lang != .Python && f.lang != .TypeScript && f.lang != .JavaScript) { continue }
         let full = std.path.join(repo_root, f.rel_path)
-        let txt = match read_text_bounded(full, 1_048_576u64) {
+        let raw_txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
             .None => continue,
+        }
+        let txt = if f.lang == .TypeScript || f.lang == .JavaScript || f.lang == .Vue {
+            strip_js_block_comments_preserve_lines(raw_txt)
+        } else {
+            raw_txt
         }
         if f.lang == .Python && txt.contains("Annotated[") && (txt.contains("Depends(") || txt.contains("Security(")) {
             let ta = parse_py_auth_type_aliases_in_lines(txt.lines().view_of())
@@ -2236,6 +2337,274 @@ pub fn is_sensitive_env_name(name: str) -> bool {
     false
 }
 
+priv fn skip_ws_idx(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+    i
+}
+
+priv fn is_quote_byte(b: u8) -> bool {
+    b == '"' || b == '\'' || b == '`'
+}
+
+/// If `s` starts with a quoted literal at `q_pos`, return `(replacement_quoted_literal, end_pos_after_quote)`.
+/// Leaves empty strings and `"<redacted>"` intact; redacts any non-empty literal value to `<redacted>`.
+priv fn redact_quoted_literal_at(s: str, q_pos: u64) -> Option<(str, u64)> {
+    if q_pos >= s.len() || !is_quote_byte(s.byte(q_pos)) { return .None }
+    let q = s.byte(q_pos)
+    let q_ch = s[q_pos..(q_pos + 1u64)].clone()
+    let j = q_pos + 1u64
+    while j < s.len() && s.byte(j) != q {
+        if s.byte(j) == '\\' && j + 1u64 < s.len() { j += 2u64; continue }
+        j += 1u64
+    }
+    let inner = s[(q_pos + 1u64)..j].clone()
+    let end_after = if j < s.len() { j + 1u64 } else { s.len() }
+    if inner.is_empty() || inner == "<redacted>" {
+        return .Some((s[q_pos..end_after].clone(), end_after))
+    }
+    .Some(("${q_ch}<redacted>${q_ch}", end_after))
+}
+
+/// Redact a trailing fallback operator + string literal (`?? "..."`, `|| "..."`, or Python `or "..."`)
+/// starting at `from`. Returns `.Some((rewritten_segment, new_pos))` if matched.
+priv fn redact_fallback_op_after(s: str, from: u64) -> Option<(str, u64)> {
+    let ws1 = skip_ws_idx(s, from)
+    if ws1 >= s.len() { return .None }
+    let op_end: u64 = 0u64
+    if ws1 + 1u64 < s.len() && ((s.byte(ws1) == '?' && s.byte(ws1 + 1u64) == '?')
+        || (s.byte(ws1) == '|' && s.byte(ws1 + 1u64) == '|')) {
+        op_end = ws1 + 2u64
+    } else if ws1 + 2u64 <= s.len() && s[ws1..(ws1 + 2u64)] == "or" {
+        let after_or = ws1 + 2u64
+        if after_or < s.len() && !is_ident_byte(s.byte(after_or)) {
+            op_end = after_or
+        }
+    }
+    if op_end == 0u64 { return .None }
+    let q_pos = skip_ws_idx(s, op_end)
+    if redact_quoted_literal_at(s, q_pos) is .Some((rep, end_p)) {
+        return .Some(("${s[from..q_pos]}$rep", end_p))
+    }
+    .None
+}
+
+priv fn redact_env_getter_calls(line: str) -> str {
+    let pats: Vec<str> = ["os.getenv(", "os.environ.get(", "environ.get(", "getenv(", "env.get(", "Env.var(", "Env.get("]
+    let out = ""
+    let pos: u64 = 0u64
+    while pos < line.len() {
+        let best_at = line.len()
+        let best_len: u64 = 0u64
+        for pat in pats {
+            if (try line[pos..line.len()].find(pat)) is .Ok(rel) {
+                let abs = pos + rel
+                let ok_prev = abs == 0u64 || !is_ident_byte(line.byte(abs - 1u64))
+                if ok_prev && (abs < best_at || (abs == best_at && pat.len() > best_len)) {
+                    best_at = abs
+                    best_len = pat.len()
+                }
+            }
+        }
+        if best_at >= line.len() {
+            out.push(line[pos..line.len()])
+            break
+        }
+        let open_p = best_at + best_len - 1u64
+        let close_p = find_matching_paren(line, open_p) ?? line.len()
+        let inner = line[(open_p + 1u64)..close_p].clone()
+        // Extract 1st quoted env var name before first top-level comma
+        let first_comma = inner.len()
+        let depth: i64 = 0i64
+        let in_q: u8 = 0u8
+        let ci: u64 = 0u64
+        while ci < inner.len() {
+            let b = inner.byte(ci)
+            if in_q != 0u8 {
+                if b == '\\' { ci += 2u64; continue }
+                if b == in_q { in_q = 0u8 }
+                ci += 1u64
+                continue
+            }
+            if is_quote_byte(b) { in_q = b }
+            else if b == '(' || b == '[' || b == '{' { depth += 1i64 }
+            else if b == ')' || b == ']' || b == '}' { depth -= 1i64 }
+            else if b == ',' && depth == 0i64 { first_comma = ci; break }
+            ci += 1u64
+        }
+        let env_opt = extract_quoted_allow_empty(inner[0u64..first_comma].clone(), 0u64)
+        let is_sens = match env_opt {
+            .Some((en, _)) => is_sensitive_env_name(en),
+            .None => false,
+        }
+        if !is_sens {
+            out.push(line[pos..(open_p + 1u64)])
+            pos = open_p + 1u64
+            continue
+        }
+        // Sensitive env getter! Redact 2nd arg literal (`"..."` or `default="..."`) and trailing `or`/`??`/`||` literal.
+        out.push(line[pos..(open_p + 1u64)])
+        if first_comma < inner.len() {
+            let arg1_and_comma = inner[0u64..(first_comma + 1u64)].clone()
+            let arg2 = inner[(first_comma + 1u64)..inner.len()].clone()
+            out.push(arg1_and_comma)
+            let p2 = skip_ws_idx(arg2, 0u64)
+            // Optional keyword `default=`
+            if p2 + 7u64 < arg2.len() && arg2[p2..(p2 + 7u64)] == "default" {
+                let eq_i = skip_ws_idx(arg2, p2 + 7u64)
+                if eq_i < arg2.len() && arg2.byte(eq_i) == '=' {
+                    p2 = skip_ws_idx(arg2, eq_i + 1u64)
+                }
+            }
+            if redact_quoted_literal_at(arg2, p2) is .Some((rep, end2)) {
+                out.push(arg2[0u64..p2])
+                out.push(rep)
+                out.push(arg2[end2..arg2.len()])
+            } else {
+                out.push(arg2)
+            }
+        } else {
+            out.push(inner)
+        }
+        let after_call = if close_p < line.len() {
+            out.push(")")
+            close_p + 1u64
+        } else {
+            line.len()
+        }
+        if redact_fallback_op_after(line, after_call) is .Some((fb_rep, fb_end)) {
+            out.push(fb_rep)
+            pos = fb_end
+        } else {
+            pos = after_call
+        }
+    }
+    out
+}
+
+priv fn redact_process_env_fallbacks(line: str) -> str {
+    let pats: Vec<str> = ["process.env", "import.meta.env", "os.environ[", "environ["]
+    let out = ""
+    let pos: u64 = 0u64
+    while pos < line.len() {
+        let best_at = line.len()
+        let best_pat = ""
+        for pat in pats {
+            if (try line[pos..line.len()].find(pat)) is .Ok(rel) {
+                let abs = pos + rel
+                let ok_prev = abs == 0u64 || (!is_ident_byte(line.byte(abs - 1u64)) && (pat != "environ[" || line.byte(abs - 1u64) != '.'))
+                if ok_prev && (abs < best_at || (abs == best_at && pat.len() > best_pat.len())) {
+                    best_at = abs
+                    best_pat = pat.clone()
+                }
+            }
+        }
+        if best_at >= line.len() {
+            out.push(line[pos..line.len()])
+            break
+        }
+        let after_pat = best_at + best_pat.len()
+        let env_name = ""
+        let expr_end = after_pat
+        if best_pat.ends_with("[") {
+            if extract_quoted_allow_empty(line, after_pat) is .Some((en, end_q)) {
+                env_name = en
+                expr_end = match try line[end_q..line.len()].find("]") {
+                    .Ok(rel) => end_q + rel + 1u64,
+                    .Err(_) => end_q,
+                }
+            }
+        } else if after_pat < line.len() && line.byte(after_pat) == '.' {
+            let st = after_pat + 1u64
+            let en_end = st
+            while en_end < line.len() && is_ident_byte(line.byte(en_end)) { en_end += 1u64 }
+            if en_end > st {
+                env_name = line[st..en_end].clone()
+                expr_end = en_end
+            }
+        } else if after_pat < line.len() && line.byte(after_pat) == '[' {
+            if extract_quoted_allow_empty(line, after_pat + 1u64) is .Some((en, end_q)) {
+                env_name = en
+                expr_end = match try line[end_q..line.len()].find("]") {
+                    .Ok(rel) => end_q + rel + 1u64,
+                    .Err(_) => end_q,
+                }
+            }
+        }
+        out.push(line[pos..expr_end])
+        if !env_name.is_empty() && is_sensitive_env_name(env_name) {
+            if redact_fallback_op_after(line, expr_end) is .Some((fb_rep, fb_end)) {
+                out.push(fb_rep)
+                pos = fb_end
+                continue
+            }
+        }
+        pos = expr_end
+    }
+    out
+}
+
+priv fn redact_direct_sensitive_assignment(line: str) -> str {
+    let i = skip_ws_idx(line, 0u64)
+    let changed = true
+    while changed && i < line.len() {
+        changed = false
+        for kw in ["export ", "pub ", "const ", "let ", "var ", "final ", "static ", "readonly "] {
+            if line[i..line.len()].starts_with(kw) {
+                i = skip_ws_idx(line, i + kw.len())
+                changed = true
+                break
+            }
+        }
+    }
+    if i < line.len() && (line[i..line.len()].starts_with("self.") || line[i..line.len()].starts_with("this.")) {
+        i += 5u64
+    }
+    let id_start = i
+    while i < line.len() && is_ident_byte(line.byte(i)) { i += 1u64 }
+    if i == id_start { return line.clone() }
+    let lhs = line[id_start..i].clone()
+    if !is_sensitive_env_name(lhs) { return line.clone() }
+    let eq_pos = skip_ws_idx(line, i)
+    // Optional type annotation `: str` before `=`
+    if eq_pos < line.len() && line.byte(eq_pos) == ':' {
+        let j = eq_pos + 1u64
+        while j < line.len() && line.byte(j) != '=' {
+            let b = line.byte(j)
+            if b == '(' || b == ')' || b == '{' || b == '}' || b == ';' { return line.clone() }
+            j += 1u64
+        }
+        eq_pos = j
+    }
+    if eq_pos >= line.len() || line.byte(eq_pos) != '=' { return line.clone() }
+    if eq_pos + 1u64 < line.len() && (line.byte(eq_pos + 1u64) == '=' || line.byte(eq_pos + 1u64) == '>') {
+        return line.clone()
+    }
+    let rhs_pos = skip_ws_idx(line, eq_pos + 1u64)
+    if redact_quoted_literal_at(line, rhs_pos) is .Some((rep, end_p)) {
+        return "${line[0u64..rhs_pos]}$rep${line[end_p..line.len()]}"
+    }
+    line.clone()
+}
+
+/// Redact string-literal default/fallback values for sensitive env vars and secret assignments
+/// across Python/JS/TS/Blood snippets while keeping non-sensitive defaults (e.g. `LOG_PATH`) visible.
+pub fn redact_sensitive_env_defaults_in_snippet(line: str) -> str {
+    if line.is_empty() { return "" }
+    let s1 = redact_env_getter_calls(line)
+    let s2 = redact_process_env_fallbacks(s1)
+    redact_direct_sensitive_assignment(s2)
+}
+
+/// Shared single-line code snippet sanitizer: redacts sensitive env defaults AND pattern-based secrets
+/// BEFORE clipping to `max_bytes` so truncated literals never leak.
+pub fn sanitize_code_snippet(raw: str, max_bytes: u64) -> str {
+    if raw.is_empty() { return "" }
+    let one = clean_one_line(raw, std.num.max(max_bytes, 512u64))
+    let red = bsafe.redact.redact(redact_sensitive_env_defaults_in_snippet(one))
+    clean_one_line(red, max_bytes)
+}
+
 priv fn record_env_site(
     mut by_name: Map<str, EnvInventoryItem>,
     name: str,
@@ -2384,9 +2753,14 @@ priv fn extract_repo_env(
         if !focus.is_empty() && !matches_path_filter(f.rel_path, focus) { continue }
         if is_secret_fenced_path(f.rel_path) { continue }
         let full = std.path.join(repo_root, f.rel_path)
-        let txt = match read_text_bounded(full, 1_048_576u64) {
+        let raw_txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
             .None => continue,
+        }
+        let txt = if f.lang == .TypeScript || f.lang == .JavaScript || f.lang == .Vue {
+            strip_js_block_comments_preserve_lines(raw_txt)
+        } else {
+            raw_txt
         }
         let might_env = txt.contains("os.environ") || txt.contains("os.getenv")
             || txt.contains("getenv(") || txt.contains("environ[") || txt.contains("environ.get(")
@@ -2513,9 +2887,14 @@ priv fn extract_repo_jobs(
     for f in view.files() {
         if f.is_test || (f.lang != .Python && f.lang != .TypeScript && f.lang != .JavaScript) { continue }
         let full = std.path.join(repo_root, f.rel_path)
-        let txt = match read_text_bounded(full, 1_048_576u64) {
+        let raw_txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
             .None => continue,
+        }
+        let txt = if f.lang == .TypeScript || f.lang == .JavaScript || f.lang == .Vue {
+            strip_js_block_comments_preserve_lines(raw_txt)
+        } else {
+            raw_txt
         }
         let might_job = txt.contains(".task") || txt.contains("shared_task") || txt.contains("on_event(")
             || txt.contains("lifespan") || txt.contains("scheduled_job") || txt.contains("periodic_task")
