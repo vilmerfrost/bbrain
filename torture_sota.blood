@@ -1,11 +1,12 @@
 namespace bbrain
 
-// Adversarial torture checks #70–#74 for the Golden-Boy SOTA upgrade:
+// Adversarial torture checks #70–#75 for the Golden-Boy SOTA upgrade:
 //   #70: P0 non-hanging extraction of complex TS/Vue/SQL (bsafe df3439f4) + concurrent lock coalescing
 //   #71: P1 incremental auto-refresh on HEAD move & dirty working-tree edits + freshness metadata
 //   #72: Flagship `bbrain ask` multi-hop synthesis, ASCII flow, invariants, churn, gaps & onboarding
 //   #73: `bbrain map`/`onboard`, `--focus`, progressive `follow_ups[]` across all commands & MCP parity
 //   #74: Fixed-inventory acceptance (all 7 kinds + MCP + ask inventory + missing-auth) + all 5 QA blockers & should-fixes
+//   #75: QA Re-Check #1 regression suite (all 6 must-fix + 2 minor items: secret redaction, auth FN/FP, extractors, E2E ask flow, universal truncation, feature tests, live as_of_sha)
 
 pub fn run_sota_torture_checks(
     root: str,
@@ -16,6 +17,7 @@ pub fn run_sota_torture_checks(
     check_sota_ask_synthesis_and_flow(root, mut cases)?
     check_sota_map_followups_and_mcp(root, mut cases)?
     check_sota_inventory_and_qa_blockers(root, mut cases)?
+    check_sota_qa_recheck_1_regressions(root, mut cases)?
 }
 
 // ============================================================================
@@ -948,13 +950,538 @@ priv fn check_sota_inventory_and_qa_blockers(
     )
 }
 
-test "sota torture suite #70-#74 passes cleanly" {
+// ============================================================================
+// Torture #75: QA Re-Check #1 Regressions (All 6 Must-Fix + 2 Minor Items)
+// ============================================================================
+
+priv fn setup_qa_recheck_fixture_75(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    for sub in [
+        "backend/auth", "backend/api", "backend/services", "backend/workers",
+        "backend/config", "alembic/versions", "express", "frontend", "cli", "tests",
+    ] {
+        make_fixture_dir(std.path.join(repo, sub))?
+    }
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    // Item 2B + Item 3A: Auth dependencies, non-auth false friends (`get_author`, `get_tokenizer`, `get_scoped_session`),
+    // and Python `TypeAlias = Annotated[dict, Depends(get_current_user)]`
+    write_fixture_file(std.path.join(repo, "backend/auth/deps.py"), """
+from typing import Annotated, TypeAlias
+from fastapi import Depends
+
+def get_current_user():
+    return {"id": "u1"}
+
+def verify_token():
+    return True
+
+def get_author():
+    return "author_name"
+
+def get_tokenizer():
+    return None
+
+def get_scoped_session():
+    return None
+
+CurrentUser: TypeAlias = Annotated[dict, Depends(get_current_user)]
+""")?
+
+    // Item 4.2 (nested include_router) + Item 5 (E2E billing flow)
+    write_fixture_file(std.path.join(repo, "backend/services/billing_service.py"), """
+def process_billing_charge(amount: int) -> bool:
+    sql = "INSERT INTO invoices (amount) VALUES (%s)"
+    publish("billing.charged")
+    return bool(sql and amount > 0)
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/workers/billing_worker.py"), """
+@subscribe("billing.charged")
+def handle_billing_event(payload: dict):
+    return payload
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/billing_router.py"), """
+from fastapi import APIRouter
+from backend.auth.deps import CurrentUser
+from backend.services.billing_service import process_billing_charge
+
+billing_router = APIRouter()
+
+@billing_router.post("/charge")
+def charge_endpoint(amount: int, user: CurrentUser):
+    return {"ok": process_billing_charge(amount), "u": user}
+""")?
+
+    write_fixture_file(std.path.join(repo, "backend/api/v1_router.py"), """
+from fastapi import APIRouter
+from backend.api.billing_router import billing_router
+
+api_router = APIRouter()
+api_router.include_router(billing_router, prefix="/billing")
+""")?
+
+    // Item 2A (commented Depends), Item 2B (false-friend deps), Item 3A (same-file & imported TypeAlias),
+    // Item 3B (FastAPI app-level dependencies), Item 4.2 (nested + same-file include_router)
+    write_fixture_file(std.path.join(repo, "backend/api/app.py"), """
+from typing import Annotated
+from fastapi import FastAPI, APIRouter, Depends
+from backend.auth.deps import get_current_user, verify_token, get_author, get_tokenizer, get_scoped_session, CurrentUser
+from backend.api.v1_router import api_router
+
+LocalCurrentUser = Annotated[dict, Depends(get_current_user)]
+
+app = FastAPI()
+app.include_router(api_router, prefix="/api/v1")
+
+v2_router = APIRouter()
+
+@v2_router.get("/ping")
+def ping_v2():
+    return {"pong": True}
+
+app.include_router(v2_router, prefix="/v2")
+
+@app.get("/comment-open")  # add Depends(get_current_user) later
+def comment_open():  # add Depends(get_current_user) later
+    return {"open": True}
+
+@app.get("/author-open")
+def author_open(a = Depends(get_author)):
+    return {"a": a}
+
+@app.get("/tokenizer-open")
+def tokenizer_open(t = Depends(get_tokenizer)):
+    return {"t": t}
+
+@app.get("/scoped-open")
+def scoped_open(s = Depends(get_scoped_session)):
+    return {"s": s}
+
+@app.get("/alias-local")
+def alias_local(u: LocalCurrentUser):
+    return {"u": u}
+
+@app.get("/alias-imported")
+def alias_imported(u: CurrentUser):
+    return {"u": u}
+
+guarded_app = FastAPI(dependencies=[Depends(verify_token)])
+
+@guarded_app.get("/guarded-root")
+def guarded_root():
+    return {"ok": True}
+
+child_guarded = APIRouter()
+
+@child_guarded.get("/leaf")
+def guarded_leaf():
+    return {"ok": True}
+
+guarded_app.include_router(child_guarded, prefix="/guarded")
+""")?
+
+    // Item 4.3: Flask bare decorators without parentheses (`@login_required`, `@cache`)
+    write_fixture_file(std.path.join(repo, "backend/api/flask_views.py"), """
+from flask import Flask
+flask_app = Flask(__name__)
+
+def login_required(fn):
+    return fn
+
+def cache(fn):
+    return fn
+
+@flask_app.route("/closed")
+@login_required
+def closed():
+    return "secret"
+
+@cache
+@login_required
+@flask_app.route("/cached-closed")
+def cached_closed():
+    return "cached-secret"
+""")?
+
+    // Item 2C (Express line-order `.use`), Item 4.1 (inline fetch/client/axios, custom router var `api`, chained `.route()`)
+    write_fixture_file(std.path.join(repo, "express/routes.ts"), """
+import express from 'express'
+export function requireAuth(_req: any, _res: any, next: any) { return next() }
+export function requireAdmin(_req: any, _res: any, next: any) { return next() }
+export function beforeMw(_req: any, res: any) { return res.json({ ok: true }) }
+export function afterMw(_req: any, res: any) { return res.json({ ok: true }) }
+export function listWidgets(_req: any, res: any) { return res.json([]) }
+export function getChained(_req: any, res: any) { return res.json({}) }
+export function postChained(_req: any, res: any) { return res.json({}) }
+
+const app = express()
+// app.use(requireAuth)
+app.get('/before-mw', beforeMw)
+app.get('/proxy-inline', async (_req: any, res: any) => {
+  const a = await fetch('https://example.invalid/a')
+  const b = await axios.post('https://example.invalid/b', {})
+  const c = await client.get('https://example.invalid/c')
+  return res.json({ a, b, c })
+})
+app.route('/chained')
+  .get(getChained)
+  .post(requireAuth, postChained)
+
+app.use(requireAuth)
+app.get('/after-mw', afterMw)
+
+const api = express.Router()
+api.get('/widgets', listWidgets)
+app.use('/custom', api)
+
+const prefApp = express()
+prefApp.use('/admin', requireAdmin)
+prefApp.get('/admin/panel', afterMw)
+prefApp.get('/open-sibling', beforeMw)
+export { app, prefApp }
+""")?
+
+    // Item 5: Vue frontend calling `/api/v1/billing/charge`
+    write_fixture_file(std.path.join(repo, "frontend/BillingView.vue"), """
+<template><button @click="submitCharge">Pay</button></template>
+<script setup lang="ts">
+export async function submitCharge() {
+  return api.post('/api/v1/billing/charge')
+}
+</script>
+""")?
+
+    // Item 4.6: Alembic migration with `op.create_table`
+    write_fixture_file(std.path.join(repo, "alembic/versions/001_invoices.py"), """
+from alembic import op
+import sqlalchemy as sa
+
+def upgrade():
+    op.create_table(
+        "invoices",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("amount", sa.Integer(), nullable=False),
+    )
+""")?
+
+    // Item 4.4 (argparse reused var `p`) + Item 4.6 (Typer `--flag` options)
+    write_fixture_file(std.path.join(repo, "cli/argparse_reused.py"), """
+import argparse
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers()
+p = sub.add_parser("cmd1")
+p.add_argument("--alpha")
+p = sub.add_parser("cmd2")
+p.add_argument("--beta")
+""")?
+
+    write_fixture_file(std.path.join(repo, "cli/typer_tool.py"), """
+from typing import Annotated
+import typer
+cli_app = typer.Typer()
+
+@cli_app.command()
+def deploy_bill(
+    env: str = typer.Option("staging", "--env", "-e"),
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    retries: int = 3,
+):
+    return (env, dry_run, retries)
+""")?
+
+    // Item 1 (secret redaction by env var name) + Item 4.5 (multi-read per line, multi-line, bare imports)
+    write_fixture_file(std.path.join(repo, "backend/config/env_cfg.py"), """
+import os
+from os import getenv, environ
+
+DB_PASSWORD = os.getenv("DB_PASSWORD", "hunter2-Prod!")
+JWT_SIGNING_SECRET = os.getenv("JWT_SIGNING_SECRET", "s3cr3t-jwt-val")
+GITHUB_PAT = os.getenv("GITHUB_PAT", "ghp_plain_pat_val")
+API_KEY = os.getenv("API_KEY", "ak_live_plain")
+LOG_PATH = os.getenv("LOG_PATH", "/var/log/billing.log")
+PAIR = os.getenv("FIRST_ON_LINE", "one") or os.getenv("SECOND_ON_LINE", "two")
+MULTI = os.getenv(
+    "MULTI_LINE_ENV",
+    "ml_default",
+)
+BARE_G = getenv("BARE_GETENV", "bg_def")
+BARE_R = environ["BARE_REQUIRED"]
+BARE_E = environ.get("BARE_ENV_GET", "beg_def")
+""")?
+
+    // Item 7a: Billing tests for `bbrain list tests --target billing`
+    write_fixture_file(std.path.join(repo, "tests/test_billing.py"), """
+from backend.services.billing_service import process_billing_charge
+
+def test_billing_charge():
+    assert process_billing_charge(100) is True
+""")?
+
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "feat: add QA re-check #1 adversarial fixture"])?
+}
+
+priv fn find_env_item_75(vars: Vec<EnvInventoryItem>, name: str) -> Option<EnvInventoryItem> {
+    for e in vars { if e.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+priv struct RouteExpect75 {
+    method: str,
+    full_path: str,
+    handler: str,
+    auth_want: str,
+}
+
+priv fn has_route_75(routes: Vec<RouteInventoryItem>, exp: RouteExpect75) -> bool {
+    for r in routes {
+        if r.method == exp.method && r.full_path == exp.full_path {
+            let h_ok = exp.handler.is_empty() || r.handler == exp.handler
+            let a_ok = if exp.auth_want == "none" { r.auth_guard == "none" } else { r.auth_guard.contains(exp.auth_want) }
+            if h_ok && a_ok { return true }
+        }
+    }
+    false
+}
+
+priv fn verify_qa_recheck_items_1_to_4_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+    // Item 1: Secret redaction by var name across `list env` (JSON + text), `ask`, AND MCP `bbrain_list`!
+    let env_json = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let env_text = dispatch_with_home(["list", "env", "--repo", repo.clone(), "--db", db.clone()], home)?
+    let ask_env_text = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "list all env vars"], home)?
+    let mcp_env = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_list\",\"arguments\":{\"kind\":\"env\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+        "", false, home, 1_800_000_000u64,
+    ) ?? ""
+    let env_rep = match try std.json.decode<InventoryReport>(env_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode env 75"),
+    }
+    let no_secret_leak = !env_json.contains("hunter2-Prod!") && !env_text.contains("hunter2-Prod!")
+        && !ask_env_text.contains("hunter2-Prod!") && !mcp_env.contains("hunter2-Prod!")
+        && !env_json.contains("s3cr3t-jwt-val") && !env_json.contains("ghp_plain_pat_val")
+        && !env_json.contains("ak_live_plain")
+    let item1_ok = no_secret_leak
+        && (match find_env_item_75(env_rep.env_vars, "DB_PASSWORD") { .Some(e) => e.default_val == "<redacted>", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "JWT_SIGNING_SECRET") { .Some(e) => e.default_val == "<redacted>", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "GITHUB_PAT") { .Some(e) => e.default_val == "<redacted>", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "API_KEY") { .Some(e) => e.default_val == "<redacted>", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "LOG_PATH") { .Some(e) => e.default_val == "/var/log/billing.log", .None => false })
+
+    // Item 4.5: Env extraction completeness (two on one line, multi-line, bare imports)
+    let env45_ok = (match find_env_item_75(env_rep.env_vars, "FIRST_ON_LINE") { .Some(e) => e.default_val == "one", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "SECOND_ON_LINE") { .Some(e) => e.default_val == "two", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "MULTI_LINE_ENV") { .Some(e) => e.default_val == "ml_default", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "BARE_GETENV") { .Some(e) => e.default_val == "bg_def", .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "BARE_REQUIRED") { .Some(e) => e.required, .None => false })
+        && (match find_env_item_75(env_rep.env_vars, "BARE_ENV_GET") { .Some(e) => e.default_val == "beg_def", .None => false })
+
+    // Items 2, 3, 4.1, 4.2, 4.3: Routes & auth checks
+    let r_json = dispatch_with_home(["list", "routes", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let r_rep = match try std.json.decode<InventoryReport>(r_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode routes 75"),
+    }
+    // Item 2: false negatives (commented Depends, false-friend deps, Express route BEFORE `.use`, prefix mismatch)
+    let item2_ok = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/comment-open", handler: "comment_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/author-open", handler: "author_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/tokenizer-open", handler: "tokenizer_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/scoped-open", handler: "scoped_open", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/before-mw", handler: "beforeMw", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/after-mw", handler: "afterMw", auth_want: "requireAuth" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/admin/panel", handler: "afterMw", auth_want: "requireAdmin" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/open-sibling", handler: "beforeMw", auth_want: "none" })
+
+    // Item 3: false positives (TypeAlias Annotated Depends local + imported, FastAPI app-level dependencies)
+    let item3_ok = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/alias-local", handler: "alias_local", auth_want: "get_current_user" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/alias-imported", handler: "alias_imported", auth_want: "get_current_user" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "POST", full_path: "/api/v1/billing/charge", handler: "charge_endpoint", auth_want: "get_current_user" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/guarded-root", handler: "guarded_root", auth_want: "verify_token" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/guarded/leaf", handler: "guarded_leaf", auth_want: "verify_token" })
+
+    // Item 4.1 (Express inline fetch/axios/client, custom `api` router var, chained `.route()`),
+    // Item 4.2 (FastAPI nested + same-file `include_router`), Item 4.3 (Flask bare decorators)
+    let flask_closed_ok = for r in r_rep.routes {
+        if r.full_path == "/closed" && r.handler == "closed" && r.auth_guard == "login_required" { break true }
+    } else { false }
+    let flask_cached_ok = for r in r_rep.routes {
+        if r.full_path == "/cached-closed" && r.handler == "cached_closed" && r.auth_guard == "login_required" { break true }
+    } else { false }
+    let routes4_ok = has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/proxy-inline", handler: "(inline)", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/custom/widgets", handler: "listWidgets", auth_want: "requireAuth" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/chained", handler: "getChained", auth_want: "none" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "POST", full_path: "/chained", handler: "postChained", auth_want: "requireAuth" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "POST", full_path: "/api/v1/billing/charge", handler: "charge_endpoint", auth_want: "get_current_user" })
+        && has_route_75(r_rep.routes, RouteExpect75 { method: "GET", full_path: "/v2/ping", handler: "ping_v2", auth_want: "none" })
+        && flask_closed_ok && flask_cached_ok
+
+    // Item 4.4 (argparse reused `p`) + Item 4.6 (Typer `--flag` options + Alembic `op.create_table`)
+    let cli_json = dispatch_with_home(["list", "cli", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let cli_rep = match try std.json.decode<InventoryReport>(cli_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode cli 75"),
+    }
+    let has_cmd1 = for c in cli_rep.cli_commands { if c.command == "cmd1" && c.flags.contains("--alpha") { break true } } else { false }
+    let has_cmd2 = for c in cli_rep.cli_commands { if c.command == "cmd2" && c.flags.contains("--beta") { break true } } else { false }
+    let has_typer = for c in cli_rep.cli_commands {
+        if c.command == "deploy-bill" && c.flags.contains("--env") && c.flags.contains("-e")
+            && c.flags.contains("--dry-run") && c.flags.contains("--retries") { break true }
+    } else { false }
+
+    let tbl_json = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let tbl_rep = match try std.json.decode<InventoryReport>(tbl_json.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode tables 75"),
+    }
+    let has_alembic = for t in tbl_rep.tables {
+        if t.table == "invoices" && t.migrations.contains("alembic/versions/001_invoices.py") { break true }
+    } else { false }
+    let item4_ok = env45_ok && routes4_ok && has_cmd1 && has_cmd2 && has_typer && has_alembic
+
+    let ok = item1_ok && item2_ok && item3_ok && item4_ok
+    (ok, "i1=$item1_ok i2=$item2_ok i3=$item3_ok i4=$item4_ok(env=$env45_ok,rt=$routes4_ok,c1=$has_cmd1,c2=$has_cmd2,typer=$has_typer,alembic=$has_alembic)")
+}
+
+priv fn verify_qa_recheck_items_5_to_7_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let root = fp.root
+    let repo = fp.repo
+    let db = fp.db
+    let home = fp.home
+    // Item 7b: `as_of_sha` BEFORE SQLite DB is created MUST resolve real Git HEAD SHA (never `no-git`!)
+    let fresh_db = std.path.join(root, "sota75_unindexed.db")
+    let head_sha = (git_text(["git", "-C", repo.clone(), "rev-parse", "--short=7", "HEAD"]) ?? "").trim()
+    let inv_ask_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", fresh_db.clone(), "list all routes", "--json"], home)?
+    let inv_ask = match try std.json.decode<AskReport>(inv_ask_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode inv ask 75"),
+    }
+    let map_pre_raw = dispatch_with_home(["map", "--repo", repo.clone(), "--db", fresh_db, "--json"], home)?
+    let map_pre = match try std.json.decode<RepoMapReport>(map_pre_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode map pre 75"),
+    }
+    let sha_ok = !head_sha.is_empty() && inv_ask.as_of_sha == head_sha && map_pre.as_of_sha == head_sha
+
+    // Item 5: Connected End-to-End Flow in `ask` (UI -> API Route -> Handler -> Service -> DB & Queue) + `--depth` expansion!
+    let a_d2_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "--depth", "2", "How does billing work end to end?", "--json"], home)?
+    let a_d2 = match try std.json.decode<AskReport>(a_d2_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode ask d2 75"),
+    }
+    let a_d6_raw = dispatch_with_home(["ask", "--repo", repo.clone(), "--db", db.clone(), "--depth", "6", "How does billing work end to end?", "--json"], home)?
+    let a_d6 = match try std.json.decode<AskReport>(a_d6_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode ask d6 75"),
+    }
+    let flow_layers: Set<str> = Set.new()
+    for step in a_d6.architecture_flow {
+        flow_layers.insert(step.from_layer.clone())
+        flow_layers.insert(step.to_layer.clone())
+    }
+    // Verify EVERY hop after hop 0 connects to a previously visited `(file_path, symbol)` node!
+    let seen_flow_nodes: Set<str> = Set.new()
+    let all_connected = true
+    for fi in 0u64..a_d6.architecture_flow.len() {
+        let st = a_d6.architecture_flow[fi]
+        let f_file = if (try st.from_loc.rfind(":")) is .Ok(c) { st.from_loc[0u64..c].clone() } else { st.from_loc.clone() }
+        let t_file = if (try st.to_loc.rfind(":")) is .Ok(c) { st.to_loc[0u64..c].clone() } else { st.to_loc.clone() }
+        let fk = "$f_file|${st.from_symbol}"
+        let tk = "$t_file|${st.to_symbol}"
+        if fi > 0u64 && !seen_flow_nodes.contains(fk) { all_connected = false }
+        seen_flow_nodes.insert(fk)
+        seen_flow_nodes.insert(tk)
+    }
+    let item5_ok = a_d6.architecture_flow.len() >= 5u64
+        && all_connected
+        && a_d6.architecture_flow.len() > a_d2.architecture_flow.len()
+        && flow_layers.contains(LAYER_UI)
+        && flow_layers.contains(LAYER_API_ROUTE)
+        && flow_layers.contains(LAYER_SERVICE)
+        && flow_layers.contains(LAYER_SQL)
+        && flow_layers.contains(LAYER_QUEUE)
+
+    // Item 7a: `bbrain list tests --target billing` finds billing tests by feature/module/path/symbol!
+    let bt_raw = dispatch_with_home(["list", "tests", "--target", "billing", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let bt_rep = match try std.json.decode<InventoryReport>(bt_raw.trim()) {
+        .Ok(r) => r,
+        .Err(_) => fail BrainError.Usage("decode billing tests 75"),
+    }
+    let tests7_ok = for t in bt_rep.test_items { if t.test_name == "test_billing_charge" { break true } } else { false }
+
+    // Item 6: Propagate `truncated` honestly across `impact`, `map`, `callers`, AND `trace` (JSON + text)!
+    let tr_repo = std.path.join(root, "sota75_trunc_all")
+    let tr_db = std.path.join(root, "sota75_trunc_all.db")
+    make_fixture_dir(std.path.join(tr_repo, "aaa"))?
+    make_fixture_dir(std.path.join(tr_repo, "zzz"))?
+    run_git_cmd(tr_repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(tr_repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(tr_repo, ["config", "user.name", "Torture"])?
+    write_fixture_file(std.path.join(tr_repo, "aaa/a.py"), "def alpha_fn():\n    return 1\n")?
+    write_fixture_file(std.path.join(tr_repo, "aaa/b.py"), "def beta_fn():\n    return 2\n")?
+    write_fixture_file(std.path.join(tr_repo, "zzz/c.py"), "from aaa.a import alpha_fn\ndef gamma_fn():\n    return alpha_fn()\n")?
+    run_git_cmd(tr_repo, ["add", "."])?
+    run_git_cmd(tr_repo, ["commit", "-q", "-m", "init trunc all"])?
+    write_fixture_file(std.path.join(tr_repo, "aaa/a.py"), "def alpha_fn():\n    return 99\n")?
+
+    let t0 = std.perf.now_ns()
+    let t_loaded = load_bidx_view_with_limits(tr_repo, tr_db, false, 2u64, 30_000u64)?
+    let imp_rep = run_changed_impact_with_view(ImpactOptions { repo: tr_repo.clone(), db_path: tr_db.clone(), no_refresh: true }, t_loaded, t0)?
+    let imp_txt = format_impact_text(imp_rep)
+    let map_rep = run_repo_map_with_view(RepoMapOptions { repo: tr_repo.clone(), db_path: tr_db.clone(), no_refresh: true }, t_loaded, t0)?
+    let map_txt = format_repo_map_text(map_rep, 0u64)
+    let cal_rep = run_callers_with_view(CallersOptions { repo: tr_repo.clone(), db_path: tr_db.clone(), symbol: "alpha_fn", no_refresh: true }, t_loaded, t0)?
+    let cal_txt = format_callers_text(cal_rep)
+    let trc_rep = run_cross_trace_with_view(CrossTraceOptions { repo: tr_repo.clone(), db_path: tr_db.clone(), target: "alpha_fn", no_refresh: true }, t_loaded, t0)?
+    let trc_txt = format_cross_trace_text(trc_rep)
+
+    let item6_ok = t_loaded.truncated
+        && imp_rep.truncated && !imp_rep.fresh && imp_txt.contains("[TRUNCATED: index incomplete]") && !imp_txt.contains(", fresh")
+        && map_rep.truncated && !map_rep.fresh && map_txt.contains("[TRUNCATED: index incomplete]") && !map_txt.contains("[fresh")
+        && cal_rep.truncated && !cal_rep.fresh && cal_txt.contains("[TRUNCATED: index incomplete]") && !cal_txt.contains(", fresh")
+        && trc_rep.truncated && !trc_rep.fresh && trc_txt.contains("[TRUNCATED: index incomplete]") && !trc_txt.contains(", fresh")
+
+    let ok = item5_ok && item6_ok && tests7_ok && sha_ok
+    (ok, "i5=$item5_ok(d2=${a_d2.architecture_flow.len()},d6=${a_d6.architecture_flow.len()}) i6=$item6_ok tests7=$tests7_ok sha7=$sha_ok(${inv_ask.as_of_sha})")
+}
+
+priv fn check_sota_qa_recheck_1_regressions(
+    root: str,
+    mut cases: Vec<TortureCaseResult>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota75_qa")
+    let db = std.path.join(root, "sota75_qa.db")
+    let home = std.path.join(root, "sota75_home")
+    make_fixture_dir(home)?
+    setup_qa_recheck_fixture_75(repo)?
+
+    let fp = FixturePaths74 { root: root.clone(), repo, db, home }
+    let (ok_1_4, det_1_4) = verify_qa_recheck_items_1_to_4_75(fp)?
+    let (ok_5_7, det_5_7) = verify_qa_recheck_items_5_to_7_75(fp)?
+    check_case(
+        mut cases,
+        "sota_qa_recheck_1_all_8_regressions",
+        ok_1_4 && ok_5_7,
+        "p1=($det_1_4) p2=($det_5_7)",
+    )
+}
+
+test "sota torture suite #70-#75 passes cleanly" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-")?
         defer { let _ = try tmp.close() }
         let cases: Vec<TortureCaseResult> = []
         run_sota_torture_checks(tmp.path(), mut cases)?
-        assert cases.len() == 5u64
+        assert cases.len() == 6u64
         let all_ok = true
         for c in cases {
             if !c.passed {

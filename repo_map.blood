@@ -89,6 +89,7 @@ pub struct RepoMapReport {
     pub as_of_sha: str = "no-git",
     pub fresh: bool = true,
     pub stale: bool = false,
+    pub truncated: bool = false,
     pub refreshed_in_ms: f64 = 0.0,
     pub files_updated: u64 = 0u64,
     pub total_files: u64 = 0u64,
@@ -147,10 +148,24 @@ pub struct FileChurnStat {
     pub last_subject: str = "",
 }
 
+/// Always resolve the live short Git `HEAD` SHA when `db_sha` is empty/`"no-git"` inside a real Git repo.
+pub fn resolve_live_as_of_sha(repo_root: str, db_sha: str) -> str needs { std.sys.Fs } {
+    if !db_sha.is_empty() && db_sha != "no-git" {
+        return db_sha.clone()
+    }
+    if !repo_root.is_empty() {
+        if read_git_head_fast(repo_root) is .Some(head) {
+            if head.len() >= 7u64 { return head[0u64..7u64].clone() }
+            if !head.is_empty() { return head }
+        }
+    }
+    "no-git"
+}
+
 /// Fast (< 3 ms) per-file Git churn lookup directly from SQLite commit records (zero subprocesses).
 pub fn collect_file_churn_map(db_path: str, repo_root: str) -> (str, Map<str, FileChurnStat>) needs { std.sys.Clock, std.sys.Fs } {
     let out: Map<str, FileChurnStat> = Map.new()
-    let as_of_sha = "no-git"
+    let as_of_sha = resolve_live_as_of_sha(repo_root, "no-git")
     if db_path.is_empty() || !(std.sys.Fs.exists(db_path) ?? false) {
         return (as_of_sha, out)
     }
@@ -160,7 +175,8 @@ pub fn collect_file_churn_map(db_path: str, repo_root: str) -> (str, Map<str, Fi
     }
     defer db.close()
     if (try load_meta_map(mut db)) is .Ok(m) {
-        as_of_sha = match m.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => "no-git" }
+        let meta_sha = match m.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => "no-git" }
+        as_of_sha = resolve_live_as_of_sha(repo_root, meta_sha)
     }
     let repo_name = resolve_repo_identity(repo_root).0
     let rows = match try db.query_params(
@@ -440,9 +456,12 @@ priv fn is_generic_hub_name(raw_name: str) -> bool {
     }
 }
 
-/// Build an instant polyglot architecture map of `opts.repo` (optionally scoped to `--focus`).
-pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+/// Build an instant polyglot architecture map over an already-loaded `.bidx` view.
+pub fn run_repo_map_with_view(
+    opts: RepoMapOptions,
+    loaded: LoadedBidx,
+    t0: u64,
+) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     if opts.depth == 0u64 || opts.depth > 6u64 {
         fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
     }
@@ -450,7 +469,6 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
     let max_items = if opts.max_items == 0u64 { 8u64 } else { std.num.min(opts.max_items, 25u64) }
     let focus = strip_trailing_slash(opts.focus.trim())
 
-    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let repo_name = resolve_repo_identity(loaded.repo_root).0
     let cent = compute_symbol_centrality(loaded.view)
     let (as_of_sha, churn_map) = collect_file_churn_map(opts.db_path, loaded.repo_root)
@@ -723,8 +741,9 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
         repo_name,
         focus,
         as_of_sha,
-        fresh: !loaded.stale,
+        fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
+        truncated: loaded.truncated,
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
         total_files,
@@ -748,10 +767,22 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
     report
 }
 
+/// Build an instant polyglot architecture map of `opts.repo` (optionally scoped to `--focus`).
+pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    if opts.depth == 0u64 || opts.depth > 6u64 {
+        fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
+    }
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
+    run_repo_map_with_view(opts, loaded, t0)?
+}
+
 pub fn format_repo_map_text(rep: RepoMapReport, budget_lines: u64) -> str {
     let focus_part = if rep.focus.is_empty() { "" } else { " (focus: ${rep.focus})" }
     let fresh_tag = if rep.stale {
         "STALE"
+    } else if rep.truncated {
+        "TRUNCATED [TRUNCATED: index incomplete]"
     } else if rep.refreshed_in_ms > 0.0 {
         "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
     } else {

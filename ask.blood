@@ -726,11 +726,21 @@ priv fn concept_token_matches(hay_tok: str, q_tok: str) -> bool {
 // Connected End-to-End Flow Chain Selection & ASCII Diagram
 // ============================================================================
 
-priv fn flow_node_key(layer: str, sym: str, loc: str) -> str {
-    "$layer|$sym|$loc"
+priv fn flow_loc_file(loc: str) -> str {
+    if (try loc.rfind(":")) is .Ok(col) {
+        return loc[0u64..col].clone()
+    }
+    loc.clone()
 }
 
-/// Select ONE clean connected path (UI -> API -> Service -> Queue/SQL) from traced flow steps,
+/// Canonical flow node key `(file_path, symbol_name)` WITHOUT line number so definition
+/// lines (`L40`) and call-site lines (`L12`) stitch together into one connected E2E chain!
+priv fn flow_node_key(sym: str, loc: str) -> str {
+    let fp = flow_loc_file(loc)
+    "$fp|$sym"
+}
+
+/// Select ONE clean connected path (UI -> API -> Service -> DB/Queue) from traced flow steps,
 /// rather than printing a bag of unrelated disconnected edges!
 priv fn select_connected_flow_chain(
     steps: Vec<AskFlowStep>,
@@ -738,17 +748,20 @@ priv fn select_connected_flow_chain(
     max_edges: u64,
 ) -> Vec<AskFlowStep> {
     if steps.is_empty() || max_edges == 0u64 { return [] }
-    let cap_edges = std.num.min(max_edges, 6u64)
+    let cap_edges = std.num.min(max_edges, 12u64)
     let out_edges: Map<str, Vec<u64>> = Map.new()
     let in_deg: Map<str, u64> = Map.new()
+    let node_layer: Map<str, str> = Map.new()
     let all_starts: Vec<str> = []
     let seen_n: Set<str> = Set.new()
 
     for i in 0u64..steps.len() {
         let s = steps[i]
-        let fk = flow_node_key(s.from_layer, s.from_symbol, s.from_loc)
-        let tk = flow_node_key(s.to_layer, s.to_symbol, s.to_loc)
+        let fk = flow_node_key(s.from_symbol, s.from_loc)
+        let tk = flow_node_key(s.to_symbol, s.to_loc)
         if fk == tk { continue }
+        if !node_layer.contains(fk) { node_layer.insert(fk.clone(), s.from_layer.clone()) }
+        if !node_layer.contains(tk) { node_layer.insert(tk.clone(), s.to_layer.clone()) }
         let list = out_edges.remove(fk) ?? []
         list.push(i)
         out_edges.insert(fk.clone(), move list)
@@ -763,8 +776,8 @@ priv fn select_connected_flow_chain(
     }
     if roots.is_empty() { roots = all_starts.clone() }
     roots.sort_by(|a, b| {
-        let la = a.split("|")[0u64].clone()
-        let lb = b.split("|")[0u64].clone()
+        let la = match node_layer.get_view_str(a) { .Some(v) => v.to_owned(), .None => "" }
+        let lb = match node_layer.get_view_str(b) { .Some(v) => v.to_owned(), .None => "" }
         layer_rank(la).cmp(layer_rank(lb))
     })
 
@@ -772,15 +785,16 @@ priv fn select_connected_flow_chain(
     let best_chain: Vec<u64> = []
     let best_score: u64 = 0u64
 
-    // Bounded greedy-DFS from each candidate root to find the richest single connected chain!
-    let root_limit = std.num.min(roots.len(), 12u64)
+    // Bounded greedy-DFS from each candidate root to find the richest connected E2E chain!
+    let root_limit = std.num.min(roots.len(), 24u64)
     for ri in 0u64..root_limit {
         let cur = roots[ri].clone()
         let chain: Vec<u64> = []
         let visited: Set<str> = Set.new()
         visited.insert(cur.clone())
         let layers_hit: Set<str> = Set.new()
-        layers_hit.insert(cur.split("|")[0u64].clone())
+        let cur_l = match node_layer.get_view_str(cur) { .Some(v) => v.to_owned(), .None => "" }
+        if !cur_l.is_empty() { layers_hit.insert(cur_l) }
         let hits_primary = !primary_low.is_empty() && to_lower_ascii(cur).contains(primary_low)
 
         while chain.len() < cap_edges {
@@ -790,7 +804,7 @@ priv fn select_connected_flow_chain(
             let pick_score: u64 = 0u64
             for ei in cands {
                 let st = steps[ei]
-                let tk = flow_node_key(st.to_layer, st.to_symbol, st.to_loc)
+                let tk = flow_node_key(st.to_symbol, st.to_loc)
                 if visited.contains(tk) { continue }
                 let sc: u64 = 1u64
                 if !layers_hit.contains(st.to_layer) { sc += 10u64 }
@@ -805,13 +819,40 @@ priv fn select_connected_flow_chain(
             let .Some(chosen_ei) = pick_idx else { break }
             let chosen = steps[chosen_ei]
             chain.push(chosen_ei)
-            let next_k = flow_node_key(chosen.to_layer, chosen.to_symbol, chosen.to_loc)
+            let next_k = flow_node_key(chosen.to_symbol, chosen.to_loc)
             visited.insert(next_k.clone())
             layers_hit.insert(chosen.to_layer.clone())
             if !primary_low.is_empty() && to_lower_ascii(chosen.to_symbol).contains(primary_low) {
                 hits_primary = true
             }
             cur = next_k
+        }
+
+        // If the chain still has edge budget and a visited node also fans out to an uncovered
+        // terminal storage/queue layer (e.g. Service writes SQL AND enqueues a Queue job), attach it!
+        if chain.len() < cap_edges && (!layers_hit.contains(LAYER_SQL) || !layers_hit.contains(LAYER_QUEUE)) {
+            let chain_nodes: Vec<str> = []
+            for ei in chain {
+                let st = steps[ei]
+                let fk = flow_node_key(st.from_symbol, st.from_loc)
+                let tk = flow_node_key(st.to_symbol, st.to_loc)
+                if !chain_nodes.contains(fk) { chain_nodes.push(fk) }
+                if !chain_nodes.contains(tk) { chain_nodes.push(tk) }
+            }
+            for nk in chain_nodes {
+                if chain.len() >= cap_edges { break }
+                for ei in (out_edges.get_view_str(nk) ?? []) {
+                    if chain.len() >= cap_edges { break }
+                    let st = steps[ei]
+                    let is_sink_layer = st.to_layer == LAYER_SQL || st.to_layer == LAYER_QUEUE
+                    if !is_sink_layer || layers_hit.contains(st.to_layer) { continue }
+                    let tk = flow_node_key(st.to_symbol, st.to_loc)
+                    if visited.contains(tk) { continue }
+                    chain.push(ei)
+                    visited.insert(tk)
+                    layers_hit.insert(st.to_layer.clone())
+                }
+            }
         }
 
         if !chain.is_empty() {
@@ -832,16 +873,22 @@ priv fn build_ask_ascii_flow(flow: Vec<AskFlowStep>, tests: Vec<AskTestRef>, wan
     if flow.is_empty() { return "" }
     let lines: Vec<str> = []
     let layers_seen: Set<str> = Set.new()
+    let prev_to_key = ""
     for i in 0u64..flow.len() {
         let f = flow[i]
         layers_seen.insert(f.from_layer.clone())
         layers_seen.insert(f.to_layer.clone())
+        let fk = flow_node_key(f.from_symbol, f.from_loc)
+        let tk = flow_node_key(f.to_symbol, f.to_loc)
         if i == 0u64 {
             lines.push("  [${f.from_layer}] ${f.from_symbol} (${f.from_loc})")
+        } else if fk != prev_to_key {
+            lines.push("  (also from [${f.from_layer}] ${f.from_symbol} (${f.from_loc}))")
         }
         lines.push("    │ ${f.link_kind}")
         lines.push("    ▼")
         lines.push("  [${f.to_layer}] ${f.to_symbol} (${f.to_loc})")
+        prev_to_key = tk
     }
     if want_e2e {
         if !layers_seen.contains(LAYER_UI) && layers_seen.contains(LAYER_API_ROUTE) {
@@ -1457,7 +1504,7 @@ priv fn ask_inventory_fast_path(
             kind: "env",
             file_path: e.file_path.clone(),
             line: e.line,
-            snippet: if e.required { "required" } else { "optional default=${e.default_val}" },
+            snippet: if e.required { "required" } else if e.default_val.is_empty() { "optional" } else { "optional default=${e.default_val}" },
         })
     }
     for j in inv.jobs {
@@ -1619,8 +1666,8 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
         return AskReport {
             question: question.clone(),
             intent: "onboard",
-            confidence: if rm.stale { "low" } else { "high" },
-            evidence_tier: SOURCE_VERIFIED_CODE,
+            confidence: if rm.stale || rm.truncated { "low" } else { "high" },
+            evidence_tier: if rm.truncated { "TRUNCATED_INDEX" } else { SOURCE_VERIFIED_CODE },
             summary,
             fresh: rm.fresh,
             stale: rm.stale,
@@ -1693,68 +1740,93 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
     let seen_tests: Set<str> = Set.new()
     let trace_gotchas: Vec<str> = []
     if loaded_opt is .Some(lb_tr) && !trace_targets.is_empty() {
-        let tgt = trace_targets[0u64].clone()
-        if (try run_cross_trace_with_view(CrossTraceOptions {
-            repo: repo_root.clone(),
-            db_path: opts.db_path.clone(),
-            target: tgt,
-            direction: "both",
-            depth: trace_depth,
-            no_refresh: true,
-        }, lb_tr, t0)) is .Ok(tr) {
-            for s in tr.seeds {
-                if code_refs.len() < cap && s.layer != LAYER_TEST && !s.name.contains(" ") {
-                    let s_short = to_lower_ascii(short_symbol_name(s.name))
-                    let dup = for c in code_refs {
-                        if c.file_path == s.file_path && (to_lower_ascii(short_symbol_name(c.symbol)) == s_short || c.line == s.line) { break true }
-                    } else { false }
-                    if !dup {
-                        code_refs.push(AskCodeRef {
-                            source: SOURCE_VERIFIED_CODE,
-                            layer: s.layer.clone(),
-                            symbol: s.name.clone(),
-                            kind: s.kind.clone(),
-                            file_path: s.file_path.clone(),
-                            line: s.line,
-                            end_line: 0u64,
-                            snippet: read_line_snippet(repo_root, s.file_path, s.line),
+        let max_try = if plan.intent == "cross_stack_flow" { std.num.min(trace_targets.len(), 3u64) } else { 1u64 }
+        for ti in 0u64..max_try {
+            let tgt = trace_targets[ti].clone()
+            if (try run_cross_trace_with_view(CrossTraceOptions {
+                repo: repo_root.clone(),
+                db_path: opts.db_path.clone(),
+                target: tgt,
+                direction: "both",
+                depth: trace_depth,
+                no_refresh: true,
+            }, lb_tr, t0)) is .Ok(tr) {
+                for s in tr.seeds {
+                    if code_refs.len() < cap && s.layer != LAYER_TEST && !s.name.contains(" ") {
+                        let s_short = to_lower_ascii(short_symbol_name(s.name))
+                        let dup = for c in code_refs {
+                            if c.file_path == s.file_path && (to_lower_ascii(short_symbol_name(c.symbol)) == s_short || c.line == s.line) { break true }
+                        } else { false }
+                        if !dup {
+                            code_refs.push(AskCodeRef {
+                                source: SOURCE_VERIFIED_CODE,
+                                layer: s.layer.clone(),
+                                symbol: s.name.clone(),
+                                kind: s.kind.clone(),
+                                file_path: s.file_path.clone(),
+                                line: s.line,
+                                end_line: 0u64,
+                                snippet: read_line_snippet(repo_root, s.file_path, s.line),
+                            })
+                        }
+                    }
+                }
+                let up_added: u64 = 0u64
+                for h in tr.upstream_hops {
+                    if up_added >= 24u64 { break }
+                    if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
+                    let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
+                    if seen_flow.insert(fkey) {
+                        up_added += 1u64
+                        raw_flow.push(AskFlowStep {
+                            from_layer: h.from_layer.clone(),
+                            from_symbol: h.from_symbol.clone(),
+                            from_loc: "${h.from_path}:${h.from_line}",
+                            to_layer: h.to_layer.clone(),
+                            to_symbol: h.to_symbol.clone(),
+                            to_loc: "${h.to_path}:${h.to_line}",
+                            link_kind: h.link_kind.clone(),
+                            evidence: h.evidence.clone(),
                         })
                     }
                 }
-            }
-            for h in tr.hops {
-                if raw_flow.len() >= 24u64 { break }
-                if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
-                let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
-                if seen_flow.insert(fkey) {
-                    raw_flow.push(AskFlowStep {
-                        from_layer: h.from_layer.clone(),
-                        from_symbol: h.from_symbol.clone(),
-                        from_loc: "${h.from_path}:${h.from_line}",
-                        to_layer: h.to_layer.clone(),
-                        to_symbol: h.to_symbol.clone(),
-                        to_loc: "${h.to_path}:${h.to_line}",
-                        link_kind: h.link_kind.clone(),
-                        evidence: h.evidence.clone(),
-                    })
+                let down_added: u64 = 0u64
+                for h in tr.downstream_hops {
+                    if down_added >= 24u64 { break }
+                    if h.from_layer == LAYER_TEST || h.to_layer == LAYER_TEST { continue }
+                    let fkey = "${h.from_path}:${h.from_symbol}->${h.to_path}:${h.to_symbol}"
+                    if seen_flow.insert(fkey) {
+                        down_added += 1u64
+                        raw_flow.push(AskFlowStep {
+                            from_layer: h.from_layer.clone(),
+                            from_symbol: h.from_symbol.clone(),
+                            from_loc: "${h.from_path}:${h.from_line}",
+                            to_layer: h.to_layer.clone(),
+                            to_symbol: h.to_symbol.clone(),
+                            to_loc: "${h.to_path}:${h.to_line}",
+                            link_kind: h.link_kind.clone(),
+                            evidence: h.evidence.clone(),
+                        })
+                    }
                 }
-            }
-            for rt in tr.reaching_tests {
-                let tkey = "${rt.file_path}:${rt.test_name}"
-                if seen_tests.insert(tkey) && tests.len() < 8u64 {
-                    tests.push(AskTestRef {
-                        test_name: rt.test_name.clone(),
-                        file_path: rt.file_path.clone(),
-                        line: rt.line,
-                        mocked_boundaries: rt.mocked_boundaries.clone(),
-                        whole_output_assertion: rt.whole_output_assertion,
-                    })
+                for rt in tr.reaching_tests {
+                    let tkey = "${rt.file_path}:${rt.test_name}"
+                    if seen_tests.insert(tkey) && tests.len() < 8u64 {
+                        tests.push(AskTestRef {
+                            test_name: rt.test_name.clone(),
+                            file_path: rt.file_path.clone(),
+                            line: rt.line,
+                            mocked_boundaries: rt.mocked_boundaries.clone(),
+                            whole_output_assertion: rt.whole_output_assertion,
+                        })
+                    }
                 }
-            }
-            for lh in tr.loop_hazards {
-                if bsafe.index.is_test_path(lh.file_path) { continue }
-                let g = "${lh.hint} at ${lh.file_path}:${lh.line}"
-                if !trace_gotchas.contains(g) && trace_gotchas.len() < 4u64 { trace_gotchas.push(g) }
+                for lh in tr.loop_hazards {
+                    if bsafe.index.is_test_path(lh.file_path) { continue }
+                    let g = "${lh.hint} at ${lh.file_path}:${lh.line}"
+                    if !trace_gotchas.contains(g) && trace_gotchas.len() < 4u64 { trace_gotchas.push(g) }
+                }
+                if tr.layers_touched.len() >= 3u64 { break }
             }
         }
     }
@@ -1949,7 +2021,7 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
         summary,
         fresh: !is_stale && !bidx_truncated,
         stale: is_stale,
-        as_of_sha: qrep.as_of_sha,
+        as_of_sha: resolve_live_as_of_sha(repo_root, qrep.as_of_sha),
         index_age_s: qrep.index_age_s,
         refreshed_in_ms: bidx_ref_ms,
         files_updated: bidx_files_upd,
@@ -1977,6 +2049,8 @@ pub fn run_ask(opts: AskOptions) -> AskReport needs { std.sys.Clock, std.sys.Fs,
 pub fn format_ask_brief(rep: AskReport, budget_lines: u64 = 0u64) -> str {
     let fresh_tag = if rep.stale {
         "STALE"
+    } else if rep.evidence_tier == "TRUNCATED_INDEX" || !rep.fresh {
+        "TRUNCATED [TRUNCATED: index incomplete]"
     } else if rep.refreshed_in_ms > 0.0 {
         "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
     } else {

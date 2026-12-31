@@ -108,6 +108,7 @@ pub struct CrossTraceReport {
     pub hops: Vec<TraceHop> = [],
     pub total_hops: u64 = 0u64,
     pub truncated: bool = false,
+    pub index_truncated: bool = false,
     pub loop_hazards: Vec<LoopHazard> = [],
     pub storage_effects: Vec<StorageEffectInfo> = [],
     pub reaching_tests: Vec<TestReachInfo> = [],
@@ -169,6 +170,7 @@ pub struct ImpactReport {
     pub offset: u64 = 0u64,
     pub limit: u64 = 50u64,
     pub truncated: bool = false,
+    pub index_truncated: bool = false,
     pub next_cursor: Option<str> = .None,
     pub tree_fingerprint: str = "",
     pub index_source: str = "",
@@ -1552,7 +1554,8 @@ pub fn run_cross_trace_with_view(
         downstream_hops: down_hops,
         hops: combined,
         total_hops: up_total + down_total,
-        truncated: up_trunc || down_trunc,
+        truncated: up_trunc || down_trunc || loaded.truncated,
+        index_truncated: loaded.truncated,
         loop_hazards,
         storage_effects: storage_out,
         reaching_tests,
@@ -1708,14 +1711,15 @@ priv fn append_deleted_symbol_ref_surfaces(
     }
 }
 
-/// V10: Maps changed/deleted files and symbols since `--base <ref>` (or dirty worktree) to impacted callers,
-/// cross-stack UI/API/SQL/queue surfaces, and reaching tests — powered by `bsafe.index` + V14 cursors.
-pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let t0 = std.perf.now_ns()
+/// V10: Maps changed/deleted files and symbols since `--base <ref>` over an already-loaded `.bidx` view.
+pub fn run_changed_impact_with_view(
+    opts: ImpactOptions,
+    loaded: LoadedBidx,
+    t0: u64,
+) -> ImpactReport needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
     if opts.limit == 0u64 || opts.limit > 500u64 {
         fail BrainError.Usage("impact: --limit must be between 1 and 500, got ${opts.limit}")
     }
-    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
     let base_trimmed = opts.base_ref.trim()
     let resolved_base = if !base_trimmed.is_empty() {
         let _ = resolve_explicit_base_ref(loaded.repo_root, base_trimmed)?
@@ -1911,7 +1915,7 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     let end = std.num.min(start + page_limit, total)
     let page = all_impacted.slice(start, end)
     let returned = page.len()
-    let truncated = end < total || up_trunc || down_trunc
+    let truncated = end < total || up_trunc || down_trunc || loaded.truncated
     let next_cursor: Option<str> = if end < total {
         let tok = bsafe.handle.CursorToken.new(scope, tree_fp, end, page_limit, if base_trimmed.is_empty() { "HEAD" } else { base_trimmed })
         .Some(bsafe.handle.encode_cursor(tok))
@@ -1932,10 +1936,11 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
         offset: start,
         limit: page_limit,
         truncated,
+        index_truncated: loaded.truncated,
         next_cursor,
         tree_fingerprint: tree_fp,
-        index_source: loaded.source,
-        fresh: !loaded.stale,
+        index_source: loaded.source.clone(),
+        fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
@@ -1946,10 +1951,24 @@ pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.C
     report
 }
 
+/// V10: Maps changed/deleted files and symbols since `--base <ref>` (or dirty worktree) to impacted callers,
+/// cross-stack UI/API/SQL/queue surfaces, and reaching tests — powered by `bsafe.index` + V14 cursors.
+pub fn run_changed_impact(opts: ImpactOptions) -> ImpactReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    if opts.limit == 0u64 || opts.limit > 500u64 {
+        fail BrainError.Usage("impact: --limit must be between 1 and 500, got ${opts.limit}")
+    }
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
+    run_changed_impact_with_view(opts, loaded, t0)?
+}
+
 pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
     let layers = if rep.layers_touched.is_empty() { "(none)" } else { std.text.join(rep.layers_touched, " -> ") }
+    let idx_trunc = rep.index_truncated || (!rep.fresh && rep.truncated)
     let fresh_tag = if rep.stale {
         ", STALE"
+    } else if idx_trunc {
+        ", TRUNCATED [TRUNCATED: index incomplete]"
     } else if rep.refreshed_in_ms > 0.0 {
         ", fresh (refreshed ${rep.refreshed_in_ms} ms, ${rep.files_updated} file(s))"
     } else {
@@ -1959,6 +1978,9 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
     let lines: Vec<str> = [
         "TRACE ${rep.target} (direction=${rep.direction}, depth=${rep.depth}, hops=${rep.total_hops}$trunc_tag, layers=[$layers], ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
     ]
+    if idx_trunc {
+        lines.push("  [TRUNCATED: index incomplete — unscanned files may be missing from this trace]")
+    }
     if !rep.seeds.is_empty() {
         lines.push("SEEDS (${rep.seeds.len()})")
         for s in rep.seeds {
@@ -2006,8 +2028,11 @@ pub fn format_cross_trace_text(rep: CrossTraceReport) -> str {
 }
 
 pub fn format_impact_text(rep: ImpactReport) -> str {
+    let idx_trunc = rep.index_truncated || (!rep.fresh && rep.truncated)
     let fresh_tag = if rep.stale {
         ", STALE"
+    } else if idx_trunc {
+        ", TRUNCATED [TRUNCATED: index incomplete]"
     } else if rep.refreshed_in_ms > 0.0 {
         ", fresh (refreshed ${rep.refreshed_in_ms} ms, ${rep.files_updated} file(s))"
     } else {
@@ -2016,6 +2041,9 @@ pub fn format_impact_text(rep: ImpactReport) -> str {
     let lines: Vec<str> = [
         "IMPACT since ${rep.base_ref} (changed_files=${rep.changed_files.len()}, changed_symbols=${rep.changed_symbols.len()}, impacted=${rep.returned}/${rep.total}, ${rep.latency_ms} ms, source=${rep.index_source}$fresh_tag)",
     ]
+    if idx_trunc {
+        lines.push("  [TRUNCATED: index incomplete — blast radius may be missing unscanned files]")
+    }
     if !rep.changed_symbols.is_empty() {
         lines.push("CHANGED SYMBOLS")
         for cs in rep.changed_symbols {
