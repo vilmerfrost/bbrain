@@ -2,7 +2,7 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/blas`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`72/72` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`77/77` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`75/75` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`77/77` torture checks).
 
 ## 2.0.0
 

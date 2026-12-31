@@ -332,6 +332,8 @@ pub fn handle_mcp_request_with_home(
         { _root, _base => WorkDiff { problem: "Git is not available in this mode" } },
         { _db, _repo, base => if base.is_empty() { "" } else { "--base '$base' requires Git process access" } },
         { tool, _args, _db, _repo, _exp_db, _fmt => ("{\"error\":\"$tool requires process access\"}", true) },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
     )
 }
 
@@ -350,6 +352,8 @@ pub fn handle_mcp_request_auto(
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
         { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
     )
 }
 
@@ -454,6 +458,8 @@ priv fn handle_tracked_ex(
     read_diff: (str, str) -> WorkDiff,
     validate_base: (str, str, str) -> str,
     exec_v200: (str, std.json.Cursor, str, str, bool, str) -> (str, bool),
+    check_drift_q: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+    check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -597,7 +603,11 @@ priv fn handle_tracked_ex(
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
             let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
-            let complete = index_is_complete(db_path)
+            let complete = if no_refresh && (tool_name == "bbrain_query" || tool_name == "bbrain_dupes") {
+                std.sys.Fs.exists(db_path) ?? false
+            } else {
+                index_is_complete(db_path)
+            }
             let need_auto_targets: Vec<str> = []
             let need_auto_shared = !explicit_db
             let need_auto_already = complete
@@ -672,8 +682,8 @@ priv fn handle_tracked_ex(
                 let have_clauses = cursor_opt_str_array(args_c, "have")
                 let want_clauses = cursor_opt_str_array(args_c, "want")
                 let max_results = args_c.u64_or("max_results", 5u64) ?? 5u64
-                return match try run_query(QueryOptions {
-                    db_path,
+                return match try run_query_with_drift(QueryOptions {
+                    db_path: db_path.clone(),
                     query: q,
                     have_clauses,
                     want_clauses,
@@ -684,7 +694,7 @@ priv fn handle_tracked_ex(
                     now_s,
                     no_refresh,
                     base_ref,
-                }) {
+                }, { mut db, ov_repo, m, ov => check_drift_q(mut db, db_path, ov_repo, m, ov) }) {
                     .Ok(rep) => {
                         rep.auto_indexed = did_auto
                         rep.auto_index_ms = auto_ms
@@ -711,8 +721,8 @@ priv fn handle_tracked_ex(
             let title = args_c.str_or("title", "") ?? ""
             let excludes = cursor_opt_str_array(args_c, "exclude")
             let max_results = args_c.u64_or("max_results", 3u64) ?? 3u64
-            return match try run_dupes(DupeOptions {
-                db_path,
+            return match try run_dupes_with_drift(DupeOptions {
+                db_path: db_path.clone(),
                 title,
                 excludes,
                 repo_filter,
@@ -721,7 +731,7 @@ priv fn handle_tracked_ex(
                 now_s,
                 no_refresh,
                 base_ref,
-            }) {
+            }, { mut db, ov_repo, m, ov => check_drift_d(mut db, db_path, ov_repo, m, ov) }) {
                 .Ok(rep) => {
                     rep.auto_indexed = did_auto
                     rep.auto_index_ms = auto_ms
@@ -907,13 +917,23 @@ pub fn serve_mcp_stdio_with_flag(
     home_dir: str,
     startup_repo: str = "",
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
-    serve_recorded(default_db, startup_repo, disabled, home_dir, { _cmd, _us, _bytes, _code => () })?
+    serve_recorded_with_drift(default_db, startup_repo, disabled, home_dir,
+        { _cmd, _us, _bytes, _code => () },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
+        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
+    )?
 }
 
 @inline
-fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: str, record: (str, u64, u64, u8) -> ())
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError }
-{
+fn serve_recorded_with_drift(
+    default_db: str,
+    startup_repo: str,
+    disabled: bool,
+    home_dir: str,
+    record: (str, u64, u64, u8) -> (),
+    check_drift_q: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+    check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     let resolved_default = expand_tilde_with_home(default_db, home_dir)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -944,6 +964,8 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                             { root, base => read_work_diff(root, base) },
                             { db, repo, base => mcp_validate_base_ref(db, repo, base) },
                             { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
+                            { mut db, dbp, ov_repo, m, ov => check_drift_q(mut db, dbp, ov_repo, m, ov) },
+                            { mut db, dbp, ov_repo, m, ov => check_drift_d(mut db, dbp, ov_repo, m, ov) },
                         ) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)

@@ -267,12 +267,17 @@ pub struct WorktreeStatus {
     pub is_git: bool = false,
 }
 
+pub fn worktree_overlay_path_resolved(db_path: str, resolved_root: str) -> str {
+    if db_path.is_empty() || db_path == ":memory:" || resolved_root.is_empty() { return "" }
+    let base = db_path.clone()
+    if (try base.find(".tmp.")) is .Ok(pos) { base = base[0u64..pos].clone() }
+    "$base.wt-${hex12_hash(resolved_root)}.overlay.db"
+}
+
 pub fn worktree_overlay_path(db_path: str, worktree_root: str) -> str needs { std.sys.Fs } {
     if db_path.is_empty() || db_path == ":memory:" || worktree_root.is_empty() { return "" }
     let (resolved, _) = canonical_bidx_repo_root(worktree_root)
-    let base = db_path.clone()
-    if (try base.find(".tmp.")) is .Ok(pos) { base = base[0u64..pos].clone() }
-    "$base.wt-${hex12_hash(resolved)}.overlay.db"
+    worktree_overlay_path_resolved(db_path, resolved)
 }
 
 /// Parse `git status --porcelain=v2 --branch -z --untracked-files=all --no-renames` output into
@@ -535,11 +540,24 @@ pub struct LoadedOverlay {
     pub bodies: Vec<str> = [],
 }
 
+pub fn load_worktree_overlay_resolved(db_path: str, resolved_root: str) -> LoadedOverlay needs { std.sys.Clock, std.sys.Fs } {
+    let empty = LoadedOverlay {}
+    if db_path.is_empty() || resolved_root.is_empty() { return empty }
+    let ov_path = worktree_overlay_path_resolved(db_path, resolved_root)
+    if ov_path.is_empty() || !(std.sys.Fs.exists(ov_path) ?? false) { return empty }
+    load_worktree_overlay_at(ov_path)
+}
+
 pub fn load_worktree_overlay(db_path: str, worktree_root: str) -> LoadedOverlay needs { std.sys.Clock, std.sys.Fs } {
     let empty = LoadedOverlay {}
     if db_path.is_empty() || worktree_root.is_empty() { return empty }
     let ov_path = worktree_overlay_path(db_path, worktree_root)
     if ov_path.is_empty() || !(std.sys.Fs.exists(ov_path) ?? false) { return empty }
+    load_worktree_overlay_at(ov_path)
+}
+
+priv fn load_worktree_overlay_at(ov_path: str) -> LoadedOverlay needs { std.sys.Clock, std.sys.Fs } {
+    let empty = LoadedOverlay {}
     let db = match try open_db_ro(ov_path) {
         .Ok(d) => d,
         .Err(_) => return empty,
@@ -893,15 +911,10 @@ pub struct FreshDbOptions {
     pub now_s: u64 = 0u64,
 }
 
-/// Resolve the canonical checkout root associated with an open SQLite DB (either explicit `fallback_repo`
-/// or the single indexed repo stored in `meta`), for overlay loading and pure-Fs freshness verification.
-pub fn resolve_overlay_repo_from_db(mut db: bsqlite.Database, fallback_repo: str, repo_filter: str) -> str needs { std.sys.Fs } {
+/// Resolve the canonical checkout root using an already-loaded `meta` map (zero extra DB queries).
+pub fn resolve_overlay_repo_from_meta(m: Map<str, str>, fallback_repo: str, repo_filter: str) -> str needs { std.sys.Fs } {
     if !fallback_repo.is_empty() && (std.sys.Fs.exists(fallback_repo) ?? false) {
         return canonical_bidx_repo_root(fallback_repo).0
-    }
-    let m = match try load_meta_map(mut db) {
-        .Ok(meta) => meta,
-        .Err(_) => return "",
     }
     let wanted = repo_filter.trim().lower()
     let single = ""
@@ -919,6 +932,19 @@ pub fn resolve_overlay_repo_from_db(mut db: bsqlite.Database, fallback_repo: str
         return canonical_bidx_repo_root(single).0
     }
     ""
+}
+
+/// Resolve the canonical checkout root associated with an open SQLite DB (either explicit `fallback_repo`
+/// or the single indexed repo stored in `meta`), for overlay loading and pure-Fs freshness verification.
+pub fn resolve_overlay_repo_from_db(mut db: bsqlite.Database, fallback_repo: str, repo_filter: str) -> str needs { std.sys.Fs } {
+    if !fallback_repo.is_empty() && (std.sys.Fs.exists(fallback_repo) ?? false) {
+        return canonical_bidx_repo_root(fallback_repo).0
+    }
+    let m = match try load_meta_map(mut db) {
+        .Ok(meta) => meta,
+        .Err(_) => return "",
+    }
+    resolve_overlay_repo_from_meta(m, "", repo_filter)
 }
 
 priv fn walk_repo_code_files_bounded(
@@ -963,10 +989,233 @@ priv fn walk_repo_code_files_bounded(
     }
 }
 
+pub struct IndexedSourceEntry {
+    pub path: str,
+    pub rel: str,
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
+pub struct McpSourcesCache {
+    pub db_path: str = "",
+    pub meta_repo: str = "",
+    pub db_sig: str = "",
+    pub entries: Vec<IndexedSourceEntry> = [],
+}
+
+pub fn db_file_version_sig(db_path: str) -> str needs { std.sys.Fs } {
+    let s1 = match try std.sys.Fs.lstat(db_path) {
+        .Ok(st) => "${st.len}:${st.modified.ns}",
+        .Err(_) => "0:0",
+    }
+    let s2 = match try std.sys.Fs.lstat("$db_path-wal") {
+        .Ok(st) => "${st.len}:${st.modified.ns}",
+        .Err(_) => "0:0",
+    }
+    "$s1|$s2"
+}
+
+pub fn load_indexed_source_entries(
+    mut db: bsqlite.Database,
+    meta_repo: str,
+    resolved_repo: str,
+) -> Vec<IndexedSourceEntry> needs { std.sys.Fs } {
+    let out: Vec<IndexedSourceEntry> = []
+    let meta_prefix = "$meta_repo/"
+    let resolved_prefix = "$resolved_repo/"
+    let root_key = "repo:$meta_repo"
+    let meta_end = "${meta_repo}0"
+    let st = match try db.prepare(
+        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND kind = 'code' AND root = ?",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return out,
+    }
+    let q_res = try {
+        st.bind(1u32, bsqlite.OwnedVal.text(meta_prefix))?
+        st.bind(2u32, bsqlite.OwnedVal.text(meta_end))?
+        st.bind(3u32, bsqlite.OwnedVal.text(root_key))?
+        while st.step(mut db)? is .Row {
+            let p = st.column(0u32)?.as_str() ?? ""
+            if p.is_empty() { continue }
+            let rel = if p.starts_with(meta_prefix) {
+                p[meta_prefix.len()..p.len()].clone()
+            } else if p.starts_with(resolved_prefix) {
+                p[resolved_prefix.len()..p.len()].clone()
+            } else {
+                ""
+            }
+            let sz = st.column(1u32)?.as_i64() ?? 0
+            let mt = st.column(2u32)?.as_i64() ?? 0
+            out.push(IndexedSourceEntry { path: move p, rel: move rel, size: sz, mtime_ns: mt })
+        }
+    }
+    close_stmt(move st, mut db)
+    if q_res is .Err(_) { out.clear() }
+    out
+}
+
+pub fn check_indexed_entries_drifted_par(
+    entries: [IndexedSourceEntry],
+    ov: LoadedOverlay,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = entries.len
+    if n == 0u64 { return false }
+    let workers = std.num.min(8u64, std.num.max(std.tasks.Tasks.width(), 1u64))
+    if workers <= 1u64 || n <= 500u64 {
+        for i in 0u64..n {
+            let e = entries[i]
+            if ov.active && !e.rel.is_empty() && ov.overridden_paths.contains(e.rel) { continue }
+            match try std.sys.Fs.lstat(e.path) {
+                .Ok(fst) => {
+                    if !(fst.kind is .File) || fst.len.to_i64() != e.size || fst.modified.ns != e.mtime_ns {
+                        return true
+                    }
+                }
+                .Err(_) => return true,
+            }
+        }
+        return false
+    }
+    let drifted = std.sync.Atomic.new(false)
+    let chunk = (n + workers - 1u64) / workers
+    std.tasks.parallel_for(workers, |w| {
+        let start = w * chunk
+        if start >= n { return }
+        let end = std.num.min(start + chunk, n)
+        for i in start..end {
+            if (i & 15u64) == 0u64 && drifted.load(.Relaxed) { return }
+            let e = entries[i]
+            if ov.active && !e.rel.is_empty() && ov.overridden_paths.contains(e.rel) { continue }
+            match try std.sys.Fs.lstat(e.path) {
+                .Ok(fst) => {
+                    if !(fst.kind is .File) || fst.len.to_i64() != e.size || fst.modified.ns != e.mtime_ns {
+                        drifted.store(true, .Relaxed)
+                        return
+                    }
+                }
+                .Err(_) => {
+                    drifted.store(true, .Relaxed)
+                    return
+                }
+            }
+        }
+    })
+    drifted.load(.Relaxed)
+}
+
+pub fn db_disk_drifted_par(
+    mut db: bsqlite.Database,
+    db_path: str,
+    resolved_repo: str,
+    m: Map<str, str>,
+    ov: LoadedOverlay,
+    mut cache: McpSourcesCache,
+    use_cache: bool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if resolved_repo.is_empty() { return false }
+    let meta_repo = resolved_repo.clone()
+    if !m.contains("git_head:$meta_repo") && !m.contains("repo_name:$meta_repo") {
+        for r in meta_indexed_repos(m) {
+            if canonical_bidx_repo_root(r).0 == resolved_repo {
+                meta_repo = r.clone()
+                break
+            }
+        }
+    }
+    if ov.active {
+        for rel in ov.file_hashes.keys_view() {
+            let full = std.path.join(resolved_repo, rel)
+            let .Some(exp) = ov.file_hashes.get_view_str(rel) else { continue }
+            let .Some((cur_sz, cur_h)) = file_xxh64_bounded(full) else { return true }
+            if cur_sz != exp.0 || cur_h != exp.1 { return true }
+        }
+        for del_rel in ov.deleted_paths.items_view() {
+            let full = std.path.join(resolved_repo, del_rel)
+            if std.sys.Fs.exists(full) ?? false { return true }
+        }
+    }
+    if m.contains("git_head:$meta_repo") && meta_u64(m, "count_files") > 400u64 {
+        if use_cache {
+            let sig = db_file_version_sig(db_path)
+            if cache.db_path != db_path || cache.meta_repo != meta_repo || cache.db_sig != sig {
+                cache.entries = load_indexed_source_entries(mut db, meta_repo, resolved_repo)
+                cache.db_path = db_path.clone()
+                cache.meta_repo = meta_repo.clone()
+                cache.db_sig = sig
+            }
+            return check_indexed_entries_drifted_par(cache.entries.view_of(), ov)
+        }
+        let entries = load_indexed_source_entries(mut db, meta_repo, resolved_repo)
+        return check_indexed_entries_drifted_par(entries.view_of(), ov)
+    }
+    db_disk_drifted_fast_with_meta(mut db, resolved_repo, m, ov)
+}
+
+/// Fast metadata-only staleness check for large Git repos (> 400 files):
+/// streams indexed `sources` rows directly via PK range scan and `lstat()`s each indexed file,
+/// early-exiting on the first edited, renamed, or deleted file with ZERO directory walk
+/// into untracked/gitignored directories.
+priv fn db_indexed_sources_drifted_fast(
+    mut db: bsqlite.Database,
+    meta_repo: str,
+    resolved_repo: str,
+    ov: LoadedOverlay,
+) -> bool needs { std.sys.Fs } {
+    let meta_prefix = "$meta_repo/"
+    let resolved_prefix = "$resolved_repo/"
+    let root_key = "repo:$meta_repo"
+    let meta_end = "${meta_repo}0"
+    let st = match try db.prepare(
+        "SELECT path, size, mtime_ns FROM sources WHERE path >= ? AND path < ? AND kind = 'code' AND root = ?",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let drifted = false
+    let q_res = try {
+        st.bind(1u32, bsqlite.OwnedVal.text(meta_prefix))?
+        st.bind(2u32, bsqlite.OwnedVal.text(meta_end))?
+        st.bind(3u32, bsqlite.OwnedVal.text(root_key))?
+        while st.step(mut db)? is .Row {
+            let p = st.column(0u32)?.as_str() ?? ""
+            if p.is_empty() { continue }
+            if ov.active {
+                let rel = if p.starts_with(meta_prefix) {
+                    p[meta_prefix.len()..p.len()].clone()
+                } else if p.starts_with(resolved_prefix) {
+                    p[resolved_prefix.len()..p.len()].clone()
+                } else {
+                    ""
+                }
+                if !rel.is_empty() && ov.overridden_paths.contains(rel) { continue }
+            }
+            let sz = st.column(1u32)?.as_i64() ?? 0
+            let mt = st.column(2u32)?.as_i64() ?? 0
+            match try std.sys.Fs.lstat(p) {
+                .Ok(fst) => {
+                    if !(fst.kind is .File) || fst.len.to_i64() != sz || fst.modified.ns != mt {
+                        drifted = true
+                        break
+                    }
+                }
+                .Err(_) => {
+                    drifted = true
+                    break
+                }
+            }
+        }
+    }
+    close_stmt(move st, mut db)
+    if q_res is .Err(_) { return false }
+    drifted
+}
+
 /// Pure-`std.sys.Fs` (zero subprocess!) freshness check comparing live disk files against the SQLite DB's
 /// `sources` + `file_hashes:<repo>` + active worktree overlay. Detects:
 ///   - newly added files (including in non-Git folders!)
-///   - modified files (including same-size same-second edits via `xxh64`!)
+///   - modified files (including same-size same-second edits via `xxh64` in <= 400-file repos,
+///     and tracked edits/renames/deletions in repos of ANY size via `lstat()` of indexed `sources`!)
 ///   - deleted files & reverted files (`git checkout`)!
 pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverlay) -> bool needs { std.sys.Fs } {
     if repo.is_empty() || !(std.sys.Fs.exists(repo) ?? false) { return false }
@@ -974,6 +1223,26 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
     let m = match try load_meta_map(mut db) {
         .Ok(meta) => meta,
         .Err(_) => return false,
+    }
+    db_disk_drifted_fast_with_meta(mut db, resolved_repo, m, ov)
+}
+
+/// Same as `db_disk_drifted_fast`, reusing an already-resolved repo root and already-loaded `meta` map.
+pub fn db_disk_drifted_fast_with_meta(
+    mut db: bsqlite.Database,
+    resolved_repo: str,
+    m: Map<str, str>,
+    ov: LoadedOverlay,
+) -> bool needs { std.sys.Fs } {
+    if resolved_repo.is_empty() { return false }
+    let meta_repo = resolved_repo.clone()
+    if !m.contains("git_head:$meta_repo") && !m.contains("repo_name:$meta_repo") {
+        for r in meta_indexed_repos(m) {
+            if canonical_bidx_repo_root(r).0 == resolved_repo {
+                meta_repo = r.clone()
+                break
+            }
+        }
     }
     // 1. Check overlay paths first (catches reverted edits, re-edited dirty files, or restored deleted files!)
     if ov.active {
@@ -989,14 +1258,14 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         }
     }
 
-    // Fast path for large Git repositories (> 400 indexed files): avoid walking thousands of
-    // files without `.gitignore` rules on every `--no-refresh` read (prevents both 8+ ms I/O
-    // overhead and false `stale: true` on gitignored files; HEAD + overlay checks still run).
-    if m.contains("git_head:$resolved_repo") && meta_u64(m, "count_files") > 400u64 {
-        return false
+    // Fast path for large Git repositories (> 400 indexed files): lstat ONLY indexed `sources`
+    // directly with early-exit on first edit/rename/deletion — zero directory walk into
+    // untracked/gitignored build artifacts and zero false `stale: true` on clean repos!
+    if m.contains("git_head:$meta_repo") && meta_u64(m, "count_files") > 400u64 {
+        return db_indexed_sources_drifted_fast(mut db, meta_repo, resolved_repo, ov)
     }
 
-    let root_key = "repo:$resolved_repo"
+    let root_key = "repo:$meta_repo"
     let rows = match try db.query_params(
         "SELECT path, size, mtime_ns FROM sources WHERE kind = 'code' AND root = ?",
         [bsqlite.OwnedVal.text(root_key)],
@@ -1005,7 +1274,8 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         .Err(_) => return false,
     }
     let indexed: Map<str, (u64, i64)> = Map.with_capacity(rows.len())
-    let repo_prefix = "$resolved_repo/"
+    let repo_prefix = "$meta_repo/"
+    let resolved_prefix = "$resolved_repo/"
     for i in 0u64..rows.len() {
         let p = cell_text(rows, i, 0u64)
         let sz = cell_int(rows, i, 1u64)
@@ -1013,9 +1283,12 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         if p.starts_with(repo_prefix) {
             let rel = p[repo_prefix.len()..p.len()].clone()
             indexed.insert(rel, (if sz >= 0 { sz.to_u64() } else { 0u64 }, mt))
+        } else if p.starts_with(resolved_prefix) {
+            let rel = p[resolved_prefix.len()..p.len()].clone()
+            indexed.insert(rel, (if sz >= 0 { sz.to_u64() } else { 0u64 }, mt))
         }
     }
-    let stored_hashes = parse_file_hashes_meta(m.get("file_hashes:$resolved_repo") ?? "")
+    let stored_hashes = parse_file_hashes_meta(m.get("file_hashes:$meta_repo") ?? "")
 
     // 2. Bounded walk of live indexable files on disk (catches added/modified/deleted/reverted files!)
     let t0 = std.perf.now_ns()
@@ -1045,6 +1318,19 @@ pub fn db_disk_drifted_fast(mut db: bsqlite.Database, repo: str, ov: LoadedOverl
         for rel in indexed.keys_view() {
             if ov.active && ov.deleted_paths.contains(rel) { continue }
             if !seen_live.contains(rel) { return true }
+        }
+    } else {
+        for rel in indexed.keys_view() {
+            if seen_live.contains(rel) { continue }
+            if ov.active && ov.overridden_paths.contains(rel) { continue }
+            let .Some(idx_meta) = indexed.get_view_str(rel) else { continue }
+            let full = std.path.join(resolved_repo, rel)
+            match try std.sys.Fs.stat(full) {
+                .Ok(fst) => {
+                    if fst.len != idx_meta.0 || fst.modified.ns != idx_meta.1 { return true }
+                }
+                .Err(_) => return true,
+            }
         }
     }
     false

@@ -2612,7 +2612,7 @@ priv fn find_cross_trace_seeds(
 
 priv const TRACE_DEFAULT_MAX_HOPS: u64 = 60u64
 priv const TRACE_TRAVERSAL_MAX_HOPS: u64 = 10_000u64
-priv const TRACE_MAX_VISITED_NODES: u64 = 2_000u64
+priv const TRACE_MAX_VISITED_NODES: u64 = 8_000u64
 pub const TRACE_MAX_TEXT_BYTES: u64 = 24_576u64
 priv const TRACE_TEXT_MAX_SEEDS: u64 = 12u64
 priv const TRACE_TEXT_MAX_SEEDS_BYTES: u64 = 4_096u64
@@ -2635,6 +2635,7 @@ priv fn walk_cs_direction(
     let hops: Vec<TraceHop> = []
     let total_found: u64 = 0u64
     let was_truncated = false
+    let hit_node_cap = false
     let visited: Set<str> = Set.new()
     for s in seed_ids { visited.insert(s.clone()) }
     let frontier = seed_ids.clone()
@@ -2691,13 +2692,25 @@ priv fn walk_cs_direction(
                     was_truncated = true
                     break
                 }
-                if visited.len() < max_visited && visited.insert(peer.clone()) {
-                    // Treat route-decorator <-> handler as 0-hop fused so full UI -> API client ->
-                    // route -> handler -> service -> repo -> SQL + queue stacks stay within default depth!
-                    if is_fused {
-                        frontier.push(peer)
-                    } else {
-                        next.push(peer)
+                if !visited.contains(peer) {
+                    if visited.len() < max_visited {
+                        visited.insert(peer.clone())
+                        // Treat route-decorator <-> handler as 0-hop fused so full UI -> API client ->
+                        // route -> handler -> service -> repo -> SQL + queue stacks stay within default depth!
+                        if is_fused {
+                            frontier.push(peer)
+                        } else {
+                            next.push(peer)
+                        }
+                    } else if is_fused || d < max_depth {
+                        let peer_edges = if is_up { g.up.get_view_str(peer) ?? [] } else { g.down.get_view_str(peer) ?? [] }
+                        for pe in peer_edges {
+                            if g.nodes.contains(pe.from_id) && g.nodes.contains(pe.to_id) {
+                                hit_node_cap = true
+                                was_truncated = true
+                                break
+                            }
+                        }
                     }
                 }
             }
@@ -2705,7 +2718,7 @@ priv fn walk_cs_direction(
         if next.is_empty() || total_found >= scan_cap { break }
         frontier = move next
     }
-    (hops, total_found, was_truncated)
+    (hops, total_found, was_truncated || hit_node_cap)
 }
 
 /// F46: Bidirectional cross-stack tracer over an already-loaded `.bidx` view (avoids redundant disk/git loads).

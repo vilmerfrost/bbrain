@@ -330,6 +330,45 @@ struct TruncatedToken {
     seen: Set<i64>,
 }
 
+fn corpus_stats_from_meta(m: Map<str, str>) -> CorpusStats {
+    let total_docs: f64 = 1.0
+    let avg_dl: f64 = 12.0
+    let as_of_sha = "no-git"
+    let has_v3 = false
+    let has_v4 = false
+    let has_v5 = false
+    let has_v6 = false
+    let repo_bounds = ""
+    let indexed_at_s: u64 = 0u64
+    let specs_count: u64 = 0u64
+    if m.get_view("total_docs") is .Some(val) {
+        let n = std.num.parse_u64(val) ?? 0u64
+        if n > 0u64 { total_docs = n.to_f64() }
+    }
+    if m.get_view("avg_dl_x100") is .Some(val) {
+        let n = std.num.parse_u64(val) ?? 0u64
+        if n > 0u64 { avg_dl = n.to_f64() / 100.0 }
+    }
+    if m.get_view("as_of_sha") is .Some(val) && !val.is_empty() { as_of_sha = val.to_owned() }
+    if m.get_view("repo_bounds") is .Some(val) { repo_bounds = val.to_owned() }
+    if m.get_view("indexed_at_s") is .Some(val) { indexed_at_s = std.num.parse_u64(val) ?? 0u64 }
+    if m.get_view("count_specs") is .Some(val) { specs_count = std.num.parse_u64(val) ?? 0u64 }
+    if m.get_view("schema_version") is .Some(val) {
+        if val == "6" || val == "5" {
+            has_v6 = val == "6"
+            has_v3 = true
+            has_v4 = true
+            has_v5 = true
+        } else if val == "4" {
+            has_v3 = true
+            has_v4 = true
+        } else if val == "3" {
+            has_v3 = true
+        }
+    }
+    CorpusStats { total_docs, avg_dl, as_of_sha, has_v3, has_v4, has_v5, has_v6, repo_bounds, indexed_at_s, specs_count }
+}
+
 fn read_corpus_stats(mut db: bsqlite.Database) -> CorpusStats needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT k, v FROM meta WHERE k IN ('total_docs', 'avg_dl_x100', 'as_of_sha', 'schema_version', 'repo_bounds', 'indexed_at_s', 'count_specs')")?
     let total_docs: f64 = 1.0
@@ -413,8 +452,7 @@ pub fn is_index_stale_for_repo(repo_dir: str, as_of_sha: str) -> bool needs { st
 
 // The display label is abbreviated and can be filtered. Compare full per-checkout
 // watermarks, including the calling checkout when a linked tree shares its cache.
-fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool needs { std.sys.Fs } {
-    let m = match try load_meta_map(mut db) { .Ok(meta) => meta, .Err(_) => return true }
+fn indexed_stale_with_meta(m: Map<str, str>, fallback: str, filter: str) -> bool needs { std.sys.Fs } {
     let wanted = filter.trim().lower()
     let repos = meta_indexed_repos(m)
     if repos.is_empty() {
@@ -437,6 +475,11 @@ fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool n
     }
     if !matched_any && wanted.is_empty() && meta_extract_rev_stale(m) { return true }
     false
+}
+
+fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool needs { std.sys.Fs } {
+    let m = match try load_meta_map(mut db) { .Ok(meta) => meta, .Err(_) => return true }
+    indexed_stale_with_meta(m, fallback, filter)
 }
 
 pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
@@ -707,7 +750,7 @@ struct CallerCheckout {
     same_roots: Set<str> = Set.new(),
 }
 
-priv fn build_caller_checkout(mut db: bsqlite.Database, fallback_repo: str) -> CallerCheckout needs { std.sys.Fs } {
+priv fn build_caller_checkout_with_meta(meta: Map<str, str>, fallback_repo: str) -> CallerCheckout needs { std.sys.Fs } {
     if fallback_repo.is_empty() {
         return CallerCheckout {}
     }
@@ -718,17 +761,23 @@ priv fn build_caller_checkout(mut db: bsqlite.Database, fallback_repo: str) -> C
     if active_root != fallback_repo {
         same.insert(fallback_repo.clone())
     }
-    if (try load_meta_map(mut db)) is .Ok(meta) {
-        for key in meta.keys_view() {
-            let start = if key.starts_with("repo_name:") { 10u64 } else if key.starts_with("git_head:") { 9u64 } else { continue }
-            let idx_root = key[start..key.len()].clone()
-            if idx_root.is_empty() || same.contains(idx_root) { continue }
-            if idx_root == active_root || (!active_common.is_empty() && resolve_repo_identity(idx_root).1 == active_common) {
-                same.insert(move idx_root)
-            }
+    for key in meta.keys_view() {
+        let start = if key.starts_with("repo_name:") { 10u64 } else if key.starts_with("git_head:") { 9u64 } else { continue }
+        let idx_root = key[start..key.len()].clone()
+        if idx_root.is_empty() || same.contains(idx_root) { continue }
+        if idx_root == active_root || (!active_common.is_empty() && resolve_repo_identity(idx_root).1 == active_common) {
+            same.insert(move idx_root)
         }
     }
     CallerCheckout { repo: active_root, same_roots: same }
+}
+
+priv fn build_caller_checkout(mut db: bsqlite.Database, fallback_repo: str) -> CallerCheckout needs { std.sys.Fs } {
+    if fallback_repo.is_empty() {
+        return CallerCheckout {}
+    }
+    let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
+    build_caller_checkout_with_meta(meta, fallback_repo)
 }
 
 priv fn resolve_caller_source_path(source: str, rel_path: str, caller: CallerCheckout) -> str {
@@ -4865,8 +4914,16 @@ priv fn evaluate_query_clause(
 }
 
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    run_query_with_drift(opts, { mut db, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) })?
+}
+
+@inline
+pub fn run_query_with_drift(
+    opts: QueryOptions,
+    check_drift: (mut bsqlite.Database, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     for attempt in 1u64..13u64 {
-        match try run_query_once(opts) {
+        match try run_query_once(opts, check_drift) {
             .Ok(r) => return r.clone(),
             .Err(.Db(e)) => {
                 if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
@@ -4877,21 +4934,29 @@ pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.s
     fail BrainError.Db(bsqlite.Error.Busy)
 }
 
-priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+@inline
+priv fn run_query_once(
+    opts: QueryOptions,
+    check_drift: (mut bsqlite.Database, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
     }
     defer db.close()
-    let ov_repo = resolve_overlay_repo_from_db(mut db, opts.fallback_repo, opts.repo_filter)
-    let ov = load_worktree_overlay(opts.db_path, ov_repo)
-    let caller = build_caller_checkout(mut db, opts.fallback_repo)
-
-    let cstats = match try read_corpus_stats(mut db) {
-        .Ok(cs) => cs,
+    let meta_map = match try load_meta_map(mut db) {
+        .Ok(m) => m,
         .Err(e) => fail BrainError.Db(e),
     }
+    if opts.no_refresh && (meta_map.get_view("schema_version") ?? "").is_empty() {
+        fail BrainError.Usage("no index yet at ${opts.db_path}. Build it with: bbrain index --db ${shell_word(opts.db_path)} --repo .")
+    }
+    let ov_repo = resolve_overlay_repo_from_meta(meta_map, opts.fallback_repo, opts.repo_filter)
+    let ov = load_worktree_overlay_resolved(opts.db_path, ov_repo)
+    let caller = build_caller_checkout_with_meta(meta_map, opts.fallback_repo)
+
+    let cstats = corpus_stats_from_meta(meta_map)
     let total_docs = cstats.total_docs
     let avg_dl = cstats.avg_dl
     let raw_as_of_sha = cstats.as_of_sha
@@ -5095,8 +5160,8 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
 
     let (status, summary) = summarize_clauses(buckets.clause_results)
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
-    let prov = collect_index_provenance(mut db, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings)
+    let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
+    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings, opts.repo_filter)
     let omissions: Vec<str> = []
     let omitted: u64 = warnings_omitted
     if total_built_cand > already_built.len() {
@@ -5122,9 +5187,9 @@ priv fn run_query_once(opts: QueryOptions) -> QueryReport needs { std.sys.Clock,
     if omitted > 0u64 { cov.partial_reason = .Some("capped results/warnings") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
-    let is_stale = indexed_stale(mut db, opts.fallback_repo, opts.repo_filter)
+    let is_stale = indexed_stale_with_meta(meta_map, opts.fallback_repo, opts.repo_filter)
     if !is_stale && opts.no_refresh && !ov_repo.is_empty() {
-        is_stale = db_disk_drifted_fast(mut db, ov_repo, ov)
+        is_stale = check_drift(mut db, ov_repo, meta_map, ov)
     }
     let report = QueryReport {
         status,
@@ -5350,8 +5415,16 @@ fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
 }
 
 pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    run_dupes_with_drift(opts, { mut db, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) })?
+}
+
+@inline
+pub fn run_dupes_with_drift(
+    opts: DupeOptions,
+    check_drift: (mut bsqlite.Database, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     for attempt in 1u64..13u64 {
-        match try run_dupes_once(opts) {
+        match try run_dupes_once(opts, check_drift) {
             .Ok(r) => return r.clone(),
             .Err(.Db(e)) => {
                 if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
@@ -5362,21 +5435,29 @@ pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys
     fail BrainError.Db(bsqlite.Error.Busy)
 }
 
-priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+@inline
+priv fn run_dupes_once(
+    opts: DupeOptions,
+    check_drift: (mut bsqlite.Database, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(opts.db_path) {
         .Ok(d) => d,
         .Err(e) => fail BrainError.Db(e),
     }
     defer db.close()
-    let ov_repo = resolve_overlay_repo_from_db(mut db, opts.fallback_repo, opts.repo_filter)
-    let ov = load_worktree_overlay(opts.db_path, ov_repo)
-    let caller = build_caller_checkout(mut db, opts.fallback_repo)
-
-    let cstats = match try read_corpus_stats(mut db) {
-        .Ok(cs) => cs,
+    let meta_map = match try load_meta_map(mut db) {
+        .Ok(m) => m,
         .Err(e) => fail BrainError.Db(e),
     }
+    if opts.no_refresh && (meta_map.get_view("schema_version") ?? "").is_empty() {
+        fail BrainError.Usage("no index yet at ${opts.db_path}. Build it with: bbrain index --db ${shell_word(opts.db_path)} --repo .")
+    }
+    let ov_repo = resolve_overlay_repo_from_meta(meta_map, opts.fallback_repo, opts.repo_filter)
+    let ov = load_worktree_overlay_resolved(opts.db_path, ov_repo)
+    let caller = build_caller_checkout_with_meta(meta_map, opts.fallback_repo)
+
+    let cstats = corpus_stats_from_meta(meta_map)
     let total_docs = cstats.total_docs
     let avg_dl = cstats.avg_dl
     let raw_as_of_sha = cstats.as_of_sha
@@ -5667,8 +5748,8 @@ priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, s
     }
 
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
-    let prov = collect_index_provenance(mut db, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict)
+    let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
+    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict, opts.repo_filter)
     let omissions: Vec<str> = []
     let omitted: u64 = 0u64
     if matches.len() > capped.len() {
@@ -5680,9 +5761,9 @@ priv fn run_dupes_once(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, s
     if omitted > 0u64 { cov.partial_reason = .Some("capped matches") }
     let elapsed_ns = std.perf.now_ns() - t0
     let ms = round_ms_f64(elapsed_ns)
-    let is_stale = indexed_stale(mut db, opts.fallback_repo, opts.repo_filter)
+    let is_stale = indexed_stale_with_meta(meta_map, opts.fallback_repo, opts.repo_filter)
     if !is_stale && opts.no_refresh && !ov_repo.is_empty() {
-        is_stale = db_disk_drifted_fast(mut db, ov_repo, ov)
+        is_stale = check_drift(mut db, ov_repo, meta_map, ov)
     }
     DupeReport {
         title: opts.title.clone(),

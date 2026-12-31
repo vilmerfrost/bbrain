@@ -56,10 +56,10 @@ pub struct IndexProvenance {
     },
 }
 
-/// Read compact, public-safe provenance labels for every indexed source root in `db`,
-/// plus current `head_rev` and optional worktree overlay dirty counts.
-pub fn collect_index_provenance(
+/// Same as `collect_index_provenance`, reusing an already-loaded `meta` map (zero extra DB query).
+pub fn collect_index_provenance_with_meta(
     mut db: bsqlite.Database,
+    meta: Map<str, str>,
     fallback_repo: str,
     repo_filter: str,
     as_of_sha: str,
@@ -67,12 +67,7 @@ pub fn collect_index_provenance(
     ov: LoadedOverlay,
 ) -> IndexProvenance needs { std.sys.Fs } {
     let sources: Vec<str> = []
-    let scanned_files: u64 = 0u64
-    let meta = match try load_meta_map(mut db) {
-        .Ok(m) => m,
-        .Err(_) => Map.new(),
-    }
-    scanned_files = meta_u64(meta, "count_files")
+    let scanned_files: u64 = meta_u64(meta, "count_files")
     let has_non_repo_sources = meta_u64(meta, "count_todos") > 0u64 || meta_u64(meta, "count_decisions") > 0u64
     let meta_repos: Vec<str> = []
     if !has_non_repo_sources {
@@ -153,6 +148,23 @@ pub fn collect_index_provenance(
     }
 }
 
+/// Read compact, public-safe provenance labels for every indexed source root in `db`,
+/// plus current `head_rev` and optional worktree overlay dirty counts.
+pub fn collect_index_provenance(
+    mut db: bsqlite.Database,
+    fallback_repo: str,
+    repo_filter: str,
+    as_of_sha: str,
+    index_age_s: Option<u64>,
+    ov: LoadedOverlay,
+) -> IndexProvenance needs { std.sys.Fs } {
+    let meta = match try load_meta_map(mut db) {
+        .Ok(m) => m,
+        .Err(_) => Map.new(),
+    }
+    collect_index_provenance_with_meta(mut db, meta, fallback_repo, repo_filter, as_of_sha, index_age_s, ov)
+}
+
 /// Detect dynamic dispatch, reflection, or string-keyed registry invocation patterns in a text snippet or file window.
 pub fn find_dynamic_dispatch_pattern(text: str) -> str {
     let patterns: Vec<(str, str)> = [
@@ -183,21 +195,39 @@ pub fn find_dynamic_dispatch_pattern(text: str) -> str {
     ""
 }
 
+priv fn repo_matches_filter(repo: str, filter_low: str) -> bool {
+    filter_low.is_empty() || to_lower_ascii(repo) == filter_low
+}
+
+priv fn find_indexed_source_root_for_repo(meta: Map<str, str>, repo_name: str, fallback_root: str) -> str {
+    let want = to_lower_ascii(repo_name.trim())
+    if !want.is_empty() {
+        for k in meta.keys_view() {
+            if !k.starts_with("repo_name:") { continue }
+            if to_lower_ascii(meta.get(k) ?? "") == want {
+                return k[10u64..k.len()].clone()
+            }
+        }
+    }
+    fallback_root.clone()
+}
+
 /// Resolve the checkout root for `repo_name`, ALWAYS preferring the caller's `fallback_repo`
 /// when it belongs to the same repository (or linked worktree via `git-common-dir`).
 /// Prevents dirty working-tree files in worktree A from leaking into evidence reads for clean worktree B.
 fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: str) -> str needs { std.sys.Fs } {
+    let want = to_lower_ascii(repo_name)
     if !fallback_repo.is_empty() {
-        if repo_name.is_empty() || to_lower_ascii(path_basename(fallback_repo)) == to_lower_ascii(repo_name) {
+        if want.is_empty() || to_lower_ascii(path_basename(fallback_repo)) == want {
             return fallback_repo.clone()
         }
         let (fb_name, fb_common) = resolve_repo_identity(fallback_repo)
-        if to_lower_ascii(fb_name) == to_lower_ascii(repo_name) {
+        if to_lower_ascii(fb_name) == want {
             return fallback_repo.clone()
         }
         for k in meta.keys_view() {
             if !k.starts_with("repo_name:") { continue }
-            if (meta.get_view(k) ?? "") == repo_name {
+            if to_lower_ascii(meta.get(k) ?? "") == want {
                 let indexed_root = k[10u64..k.len()].clone()
                 let (_, idx_common) = resolve_repo_identity(indexed_root)
                 if fb_common == idx_common {
@@ -208,10 +238,10 @@ fn find_repo_root_for_name(meta: Map<str, str>, repo_name: str, fallback_repo: s
         }
         return fallback_repo.clone()
     }
-    if !repo_name.is_empty() {
+    if !want.is_empty() {
         for k in meta.keys_view() {
             if !k.starts_with("repo_name:") { continue }
-            if (meta.get_view(k) ?? "") == repo_name {
+            if to_lower_ascii(meta.get(k) ?? "") == want {
                 return k[10u64..k.len()].clone()
             }
         }
@@ -351,6 +381,8 @@ priv fn collect_posting_test_paths(
     mut st_post: bsqlite.Statement,
     mut st_item: bsqlite.Statement,
     low_short: str,
+    sym_repo_low: str,
+    filter_low: str,
     mut cand_files: Vec<str>,
 ) needs { std.sys.Fs } {
     for prio in [0i64, 1i64] {
@@ -371,14 +403,17 @@ priv fn collect_posting_test_paths(
         }
         let checked: u64 = 0u64
         for iid in ids {
-            if cand_files.len() >= 8u64 || checked >= 128u64 { break }
+            if cand_files.len() >= 8u64 || checked >= 256u64 { break }
             checked += 1u64
             let r_item = try {
                 st_item.bind(1u32, bsqlite.OwnedVal.Int(iid))?
                 if st_item.step(mut db)? is .Row {
-                    let tpath = st_item.column(0u32)?.as_str() ?? ""
-                    let extra = st_item.column(1u32)?.as_str() ?? ""
-                    if !tpath.is_empty() && extra.starts_with("test|") && is_test_path(tpath) && !cand_files.contains(tpath) {
+                    let irepo = st_item.column(0u32)?.as_str() ?? ""
+                    let tpath = st_item.column(1u32)?.as_str() ?? ""
+                    let extra = st_item.column(2u32)?.as_str() ?? ""
+                    let repo_ok = repo_matches_filter(irepo, filter_low)
+                        && (sym_repo_low.is_empty() || to_lower_ascii(irepo) == sym_repo_low)
+                    if repo_ok && !tpath.is_empty() && extra.starts_with("test|") && is_test_path(tpath) && !cand_files.contains(tpath) {
                         cand_files.push(tpath)
                     }
                 }
@@ -398,21 +433,24 @@ priv fn find_reaching_test_evidence_inner(
     meta: Map<str, str>,
     fallback_repo: str,
     symbols: Vec<(str, str, str, i64)>,
+    filter_low: str,
 ) -> Option<str> needs { std.sys.Fs } {
     let stem_cache: Map<str, Vec<str>> = Map.new()
     let sym_limit = std.num.min(symbols.len(), 3u64)
 
     for si in 0u64..sym_limit {
         let (ref_id, repo, path, sym_line) = symbols[si]
+        if !repo_matches_filter(repo, filter_low) { continue }
         let short = short_symbol_name(ref_id)
         if short.len() < 3u64 { continue }
         let root = find_repo_root_for_name(meta, repo, fallback_repo)
         if root.is_empty() { continue }
+        let sym_repo_low = to_lower_ascii(repo.trim())
         let low_short = to_lower_ascii(short)
         let cand_files: Vec<str> = []
 
         // 1. Collect candidate test files from indexed `test|` postings referencing `short` (O(log N) covering seek!)
-        collect_posting_test_paths(mut db, mut st_post, mut st_item, low_short, mut cand_files)
+        collect_posting_test_paths(mut db, mut st_post, mut st_item, low_short, sym_repo_low, filter_low, mut cand_files)
         // Check posting-matched test files FIRST so hits avoid scanning `sources` altogether!
         let checked_files: Set<str> = Set.new()
         for cpath in cand_files {
@@ -424,41 +462,44 @@ priv fn find_reaching_test_evidence_inner(
             }
         }
 
-        // 2. Collect stem-matching test files from `sources` (cached per stem across symbols!)
+        // 2. Collect stem-matching test files from `sources` scoped STRICTLY to this symbol's own repository root!
         let stem_files: Vec<str> = []
         let stem = to_lower_ascii(strip_extension(path_basename(path)))
+        let src_root = find_indexed_source_root_for_repo(meta, repo, root)
+        let stem_key = "$src_root:$stem"
         if stem.len() >= 2u64 {
-            if stem_cache.get_view_str(stem) is .Some(cached) {
+            if stem_cache.get_view_str(stem_key) is .Some(cached) {
                 stem_files = cached.to_owned()
             } else {
-                let src_res = try db.query_params(
-                    "SELECT path FROM sources WHERE kind = 'code' AND path LIKE ? LIMIT 12",
-                    [bsqlite.OwnedVal.text("%$stem%")],
-                )
+                let src_res = if !src_root.is_empty() {
+                    try db.query_params(
+                        "SELECT path FROM sources WHERE kind = 'code' AND root = ? AND path LIKE ? LIMIT 12",
+                        [bsqlite.OwnedVal.text("repo:$src_root"), bsqlite.OwnedVal.text("%$stem%")],
+                    )
+                } else {
+                    try db.query_params(
+                        "SELECT path FROM sources WHERE kind = 'code' AND path LIKE ? LIMIT 12",
+                        [bsqlite.OwnedVal.text("%$stem%")],
+                    )
+                }
                 if src_res is .Ok(srows) {
                     for r in 0u64..srows.len() {
                         if stem_files.len() >= 8u64 { break }
                         let spath = cell_text(srows, r, 0u64)
                         let srel = if spath.starts_with("$root/") {
                             rel_path_of(root, spath)
+                        } else if !src_root.is_empty() && spath.starts_with("$src_root/") {
+                            rel_path_of(src_root, spath)
                         } else {
                             let rel_guess = rel_path_of(root, spath)
-                            if rel_guess != spath { rel_guess } else {
-                                let stripped = ""
-                                for k in meta.keys_view() {
-                                    if !k.starts_with("repo_name:") { continue }
-                                    let ir = k[10u64..k.len()].clone()
-                                    if spath.starts_with("$ir/") { stripped = rel_path_of(ir, spath); break }
-                                }
-                                if stripped.is_empty() { spath } else { stripped }
-                            }
+                            if rel_guess != spath { rel_guess } else { spath }
                         }
                         if is_test_path(srel) && !stem_files.contains(srel) {
                             stem_files.push(move srel)
                         }
                     }
                 }
-                stem_cache.insert(stem.clone(), stem_files.clone())
+                stem_cache.insert(stem_key, stem_files.clone())
             }
         }
         // 3. Blood files can host inline `test "..."` blocks in the same file
@@ -485,22 +526,24 @@ pub fn find_reaching_test_evidence(
     meta: Map<str, str>,
     fallback_repo: str,
     symbols: Vec<(str, str, str, i64)>,
+    repo_filter: str = "",
 ) -> Option<str> needs { std.sys.Fs } {
     if symbols.is_empty() { return .None }
+    let filter_low = to_lower_ascii(repo_filter.trim())
     let st_post = match try db.prepare(
         "SELECT item_id FROM postings WHERE term = ? AND prio = ? AND kind_code = 6 LIMIT 256",
     ) {
         .Ok(s) => s,
         .Err(_) => return .None,
     }
-    let st_item = match try db.prepare("SELECT path, extra FROM items WHERE id = ?") {
+    let st_item = match try db.prepare("SELECT repo, path, extra FROM items WHERE id = ?") {
         .Ok(s) => s,
         .Err(_) => {
             close_stmt(move st_post, mut db)
             return .None
         }
     }
-    let res = find_reaching_test_evidence_inner(mut db, mut st_post, mut st_item, meta, fallback_repo, symbols)
+    let res = find_reaching_test_evidence_inner(mut db, mut st_post, mut st_item, meta, fallback_repo, symbols, filter_low)
     close_stmt(move st_item, mut db)
     close_stmt(move st_post, mut db)
     res
@@ -542,30 +585,49 @@ fn symbol_matches_target(ref_id: str, path: str, target: str) -> bool {
     false
 }
 
-/// Look up concrete non-test production symbols in `db` scoped strictly to the queried target/path.
+/// Look up concrete non-test production symbols in `db` scoped strictly to the queried target/path and repo.
 fn concrete_symbols_for_hits(
     mut db: bsqlite.Database,
     hits: Vec<QueryHit>,
     target: str,
+    repo_filter: str = "",
 ) -> Vec<(str, str, str, i64, str)> needs { std.sys.Fs } {
+    let filter_low = to_lower_ascii(repo_filter.trim())
     let out: Vec<(str, str, str, i64, str)> = []
     let seen: Set<str> = Set.new()
     for h in hits {
+        if !repo_matches_filter(h.repo, filter_low) { continue }
         if h.kind == "symbol" && !h.is_test {
             if !symbol_matches_target(h.ref_id, h.path, target) { continue }
-            let k = "${h.path}:${h.ref_id}"
+            let k = "${h.repo}:${h.path}:${h.ref_id}"
             if seen.insert(k) { out.push((h.ref_id.clone(), h.repo.clone(), h.path.clone(), h.line, h.snippet.clone())) }
         } else if !h.backed_by_path.is_empty() && !is_test_path(h.backed_by_path) {
-            if (try db.query_params(
-                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
-                [bsqlite.OwnedVal.text(h.backed_by_path)],
-            )) is .Ok(rows) {
+            let rows_res = if !filter_low.is_empty() {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 6",
+                    [bsqlite.OwnedVal.text(h.backed_by_path), bsqlite.OwnedVal.text(filter_low)],
+                )
+            } else if !h.repo.trim().is_empty() {
+                let hrepo_low = to_lower_ascii(h.repo.trim())
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 6",
+                    [bsqlite.OwnedVal.text(h.backed_by_path), bsqlite.OwnedVal.text(hrepo_low)],
+                )
+            } else {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
+                    [bsqlite.OwnedVal.text(h.backed_by_path)],
+                )
+            }
+            if rows_res is .Ok(rows) {
                 for r in 0u64..rows.len() {
                     let rid = cell_text(rows, r, 0u64)
+                    let rrepo = cell_text(rows, r, 1u64)
                     let rpath = cell_text(rows, r, 2u64)
+                    if !repo_matches_filter(rrepo, filter_low) { continue }
                     if !symbol_matches_target(rid, rpath, target) { continue }
-                    if seen.insert("$rpath:$rid") {
-                        out.push((rid, cell_text(rows, r, 1u64), rpath, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    if seen.insert("$rrepo:$rpath:$rid") {
+                        out.push((rid, rrepo, rpath, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
                 }
             }
@@ -585,6 +647,7 @@ pub fn evaluate_query_proof_verdict(
     in_flight: Vec<QueryHit>,
     related: Vec<QueryHit>,
     warnings: Vec<Warning>,
+    repo_filter: str = "",
 ) -> ProofVerdict needs { std.sys.Fs } {
     if status == "GAP" && built.is_empty() && in_flight.is_empty() && related.is_empty() {
         return ProofVerdict {
@@ -629,7 +692,7 @@ pub fn evaluate_query_proof_verdict(
     }
 
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
-    let concrete = concrete_symbols_for_hits(mut db, built, query)
+    let concrete = concrete_symbols_for_hits(mut db, built, query, repo_filter)
     let dyn_caveat = detect_dynamic_dispatch_in_hits(meta, fallback_repo, concrete)
     if !dyn_caveat.is_empty() {
         return ProofVerdict {
@@ -658,7 +721,7 @@ pub fn evaluate_query_proof_verdict(
             dynamic_dispatch_caveat: "",
         }
     }
-    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples) {
+    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
         .Some(test_ev) => ProofVerdict {
             verdict: VERDICT_VERIFIED_PRESENT,
             evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",
@@ -738,6 +801,7 @@ pub fn evaluate_dupes_proof_verdict(
     title: str,
     matches: Vec<DupeHit>,
     has_ref_conflict: bool = false,
+    repo_filter: str = "",
 ) -> ProofVerdict needs { std.sys.Fs } {
     if matches.is_empty() {
         return ProofVerdict {
@@ -746,11 +810,13 @@ pub fn evaluate_dupes_proof_verdict(
             dynamic_dispatch_caveat: "",
         }
     }
+    let filter_low = to_lower_ascii(repo_filter.trim())
     let has_open = false
     let has_done = false
     let has_superseded_or_rev = false
     let cand_paths: Vec<str> = []
     for m in matches {
+        if !repo_matches_filter(m.repo, filter_low) { continue }
         if m.kind == "todo_open" || m.kind == "todo_doing" { has_open = true }
         if m.kind == "todo_done" || m.kind == "commit" { has_done = true }
         if m.live_status == "reverted" || m.live_status == "superseded" || m.live_status == "flag OFF" || m.status == "superseded" {
@@ -766,7 +832,7 @@ pub fn evaluate_dupes_proof_verdict(
         }
     }
 
-    // Look up concrete non-test production symbols STRICTLY matching the queried target/path
+    // Look up concrete non-test production symbols STRICTLY matching the queried target/path AND `repo_filter`
     // (exact symbol name matches ALWAYS outrank loose substring/partial matches, with ZERO SQL JOINs!).
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => Map.new() }
     let concrete: Vec<(str, str, str, i64, str)> = []
@@ -779,15 +845,25 @@ pub fn evaluate_dupes_proof_verdict(
 
     if !explicit_files.is_empty() {
         for ef in explicit_files {
-            if (try db.query_params(
-                "SELECT ref_id, repo, path, line, summary FROM items WHERE (path = ? OR path LIKE ?) AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
-                [bsqlite.OwnedVal.text(ef), bsqlite.OwnedVal.text("%/$ef")],
-            )) is .Ok(rows) {
+            let rows_res = if !filter_low.is_empty() {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE (path = ? OR path LIKE ?) AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 6",
+                    [bsqlite.OwnedVal.text(ef), bsqlite.OwnedVal.text("%/$ef"), bsqlite.OwnedVal.text(filter_low)],
+                )
+            } else {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE (path = ? OR path LIKE ?) AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 6",
+                    [bsqlite.OwnedVal.text(ef), bsqlite.OwnedVal.text("%/$ef")],
+                )
+            }
+            if rows_res is .Ok(rows) {
                 for r in 0u64..rows.len() {
                     let rid = cell_text(rows, r, 0u64)
+                    let rrepo = cell_text(rows, r, 1u64)
                     let rp = cell_text(rows, r, 2u64)
-                    if seen.insert("$rp:$rid") {
-                        concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    if !repo_matches_filter(rrepo, filter_low) { continue }
+                    if seen.insert("$rrepo:$rp:$rid") {
+                        concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
                 }
             }
@@ -803,17 +879,27 @@ pub fn evaluate_dupes_proof_verdict(
             if !hl.is_empty() && !ref_probes.contains(hl) { ref_probes.push(hl) }
         }
         for rk in ref_probes {
-            if (try db.query_params(
-                "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 LIMIT 12",
-                [bsqlite.OwnedVal.text(rk)],
-            )) is .Ok(rows) {
+            let rows_res = if !filter_low.is_empty() {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 AND LOWER(repo) = ? LIMIT 12",
+                    [bsqlite.OwnedVal.text(rk), bsqlite.OwnedVal.text(filter_low)],
+                )
+            } else {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE ref_key = ? AND kind_code = 6 LIMIT 12",
+                    [bsqlite.OwnedVal.text(rk)],
+                )
+            }
+            if rows_res is .Ok(rows) {
                 for r in 0u64..rows.len() {
+                    let rrepo = cell_text(rows, r, 1u64)
+                    if !repo_matches_filter(rrepo, filter_low) { continue }
                     let extra = cell_text(rows, r, 5u64)
                     let rp = cell_text(rows, r, 2u64)
                     if extra.starts_with("test|") || is_test_path(rp) { continue }
                     let rid = cell_text(rows, r, 0u64)
-                    if seen.insert("$rp:$rid") {
-                        concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    if seen.insert("$rrepo:$rp:$rid") {
+                        concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
                 }
             }
@@ -821,25 +907,38 @@ pub fn evaluate_dupes_proof_verdict(
         // 2. Symbols from matched code file paths
         for p in cand_paths {
             if !is_code_file(path_basename(p)) || is_test_path(p) { continue }
-            if (try db.query_params(
-                "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 8",
-                [bsqlite.OwnedVal.text(p)],
-            )) is .Ok(rows) {
+            let rows_res = if !filter_low.is_empty() {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND LOWER(repo) = ? AND extra NOT LIKE 'test|%' LIMIT 8",
+                    [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(filter_low)],
+                )
+            } else {
+                try db.query_params(
+                    "SELECT ref_id, repo, path, line, summary FROM items WHERE path = ? AND kind_code = 6 AND extra NOT LIKE 'test|%' LIMIT 8",
+                    [bsqlite.OwnedVal.text(p)],
+                )
+            }
+            if rows_res is .Ok(rows) {
                 for r in 0u64..rows.len() {
                     let rid = cell_text(rows, r, 0u64)
+                    let rrepo = cell_text(rows, r, 1u64)
                     let rp = cell_text(rows, r, 2u64)
+                    if !repo_matches_filter(rrepo, filter_low) { continue }
                     if !symbol_matches_target(rid, rp, title) { continue }
-                    if seen.insert("$rp:$rid") {
-                        concrete.push((rid, cell_text(rows, r, 1u64), rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
+                    if seen.insert("$rrepo:$rp:$rid") {
+                        concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
                 }
             }
         }
         // 3. Indexed covering-index posting probe (NO SQL JOIN!) when no exact symbol match was found yet
         if concrete.is_empty() {
-            let st_p_opt: Option<bsqlite.Statement> = try db.prepare(
-                "SELECT item_id FROM postings WHERE term = ? AND prio = 0 AND kind_code = 6 LIMIT 48",
-            )
+            let post_sql = if !filter_low.is_empty() {
+                "SELECT item_id FROM postings WHERE term = ? AND prio = 0 AND kind_code = 6 LIMIT 256"
+            } else {
+                "SELECT item_id FROM postings WHERE term = ? AND prio = 0 AND kind_code = 6 LIMIT 48"
+            }
+            let st_p_opt: Option<bsqlite.Statement> = try db.prepare(post_sql)
             let st_i_opt: Option<bsqlite.Statement> = try db.prepare(
                 "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE id = ?",
             )
@@ -875,8 +974,8 @@ pub fn evaluate_dupes_proof_verdict(
                                         let ln = st_i.column(3u32)?.as_i64() ?? 0
                                         let sum = st_i.column(4u32)?.as_str() ?? ""
                                         let extra = st_i.column(5u32)?.as_str() ?? ""
-                                        if !extra.starts_with("test|") && !is_test_path(rp) && symbol_matches_target(rid, rp, title) {
-                                            if seen.insert("$rp:$rid") {
+                                        if repo_matches_filter(repo, filter_low) && !extra.starts_with("test|") && !is_test_path(rp) && symbol_matches_target(rid, rp, title) {
+                                            if seen.insert("$repo:$rp:$rid") {
                                                 concrete.push((rid, repo, rp, ln, sum))
                                             }
                                         }
@@ -947,7 +1046,7 @@ pub fn evaluate_dupes_proof_verdict(
     }
     let sym_tuples: Vec<(str, str, str, i64)> = []
     for (rid, rp, p, ln, _) in concrete { sym_tuples.push((rid.clone(), rp.clone(), p.clone(), ln)) }
-    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples) {
+    match find_reaching_test_evidence(mut db, meta, fallback_repo, sym_tuples, repo_filter) {
         .Some(test_ev) => ProofVerdict {
             verdict: VERDICT_VERIFIED_PRESENT,
             evidence: "concrete symbol ${concrete[0u64].0} (${concrete[0u64].2}:${concrete[0u64].3}) reached by test $test_ev",

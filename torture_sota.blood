@@ -4283,6 +4283,207 @@ priv fn verify_lossless_trace_pages(
     mcp_done && mcp_seen.len() == expected_callers
 }
 
+priv fn verify_qa7_large_repo_freshness(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let r = std.path.join(base, "qa7_401_git")
+    let db = std.path.join(base, "qa7_401_git.db")
+    make_fixture_dir(r)?
+    run_git_cmd(r, ["init", "-q"])?
+    run_git_cmd(r, ["config", "user.email", "qa@example.com"])?
+    run_git_cmd(r, ["config", "user.name", "QA"])?
+    write_fixture_file(std.path.join(r, ".gitignore"), "build/\n")?
+    for i in 0u64..401u64 {
+        write_fixture_file(std.path.join(r, "mod_$i.py"), "def tracked_sym_$i():\n    return $i\n")?
+    }
+    run_git_cmd(r, ["add", "."])?
+    run_git_cmd(r, ["commit", "-qm", "init 401"])?
+    // Add a gitignored build artifact on disk — clean repo must STILL report fresh=true, stale=false!
+    make_fixture_dir(std.path.join(r, "build"))?
+    write_fixture_file(std.path.join(r, "build/ignored_gen.py"), "def ignored_artifact():\n    return 0\n")?
+
+    let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
+    let clean_cli_raw = dispatch_with_home(["query", "tracked_sym_400", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let clean_cli = match try std.json.decode<QueryReport>(clean_cli_raw) { .Ok(v) => v, .Err(_) => return false }
+    let clean_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"tracked_sym_400\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        db, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let clean_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(clean_mcp_raw)) { .Ok(v) => v, .Err(_) => return false }
+    if clean_cli.stale || !clean_cli.fresh || clean_mcp.stale || !clean_mcp.fresh { return false }
+
+    // 1. Edit/rename a tracked symbol on disk -> BOTH CLI and MCP --no-refresh MUST report stale=true, fresh=false!
+    write_fixture_file(std.path.join(r, "mod_400.py"), "def renamed_sym_400_after_edit():\n    return 4000\n")?
+    let dirty_cli_raw = dispatch_with_home(["query", "tracked_sym_400", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let dirty_cli = match try std.json.decode<QueryReport>(dirty_cli_raw) { .Ok(v) => v, .Err(_) => return false }
+    let dirty_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"tracked_sym_400\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        db, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let dirty_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(dirty_mcp_raw)) { .Ok(v) => v, .Err(_) => return false }
+    if !dirty_cli.stale || dirty_cli.fresh || !dirty_mcp.stale || dirty_mcp.fresh { return false }
+
+    // 2. Reindex, then delete a tracked file -> BOTH CLI and MCP --no-refresh MUST report stale=true, fresh=false!
+    let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
+    remove_file_if_exists_quiet(std.path.join(r, "mod_399.py"))
+    let del_cli_raw = dispatch_with_home(["query", "tracked_sym_399", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let del_cli = match try std.json.decode<QueryReport>(del_cli_raw) { .Ok(v) => v, .Err(_) => return false }
+    let del_mcp_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"tracked_sym_399\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        db, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let del_mcp = match try std.json.decode<QueryReport>(mcp_extract_text_76(del_mcp_raw)) { .Ok(v) => v, .Err(_) => return false }
+    del_cli.stale && !del_cli.fresh && del_mcp.stale && !del_mcp.fresh
+}
+
+priv fn verify_qa7_trace_cap_truncation(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // 1. Astra's exact 2,004-caller / 4,008-hop graph now fits completely (zero silent drops!)
+    let r2k = std.path.join(base, "qa7_trace_2004")
+    let db2k = std.path.join(base, "qa7_trace_2004.db")
+    make_fixture_dir(r2k)?
+    write_fixture_file(std.path.join(r2k, "core.py"), "def leaf_2k():\n    return 1\n")?
+    for fi in 0u64..4u64 {
+        let s = "from core import leaf_2k\n"
+        let st = fi * 501u64
+        let en = st + 501u64
+        for i in st..en {
+            s.push("def mid_$i():\n    return leaf_2k()\n")
+            s.push("def top_$i():\n    return mid_$i()\n")
+        }
+        write_fixture_file(std.path.join(r2k, "c_$fi.py"), s)?
+    }
+    let _ = dispatch_with_home(["index", "--repo", r2k.clone(), "--db", db2k.clone(), "--json"], home)?
+    let tr2k_raw = dispatch_with_home(["trace", "leaf_2k", "--direction", "up", "--depth", "2", "--max-hops", "5000", "--repo", r2k.clone(), "--db", db2k.clone(), "--no-refresh", "--json"], home)?
+    let tr2k = std.json.decode<CrossTraceReport>(tr2k_raw) ?? CrossTraceReport { target: "", direction: "up", depth: 2u64 }
+    if tr2k.returned_hops != 4008u64 || tr2k.truncated || tr2k.next_cursor.is_some() { return false }
+
+    // 2. Exceed TRACE_MAX_VISITED_NODES (8,000) while staying under walk_cap (10,000):
+    //    m0..m7 define 8,005 callers of cap_leaf, and m7's last 1,000 callers each have an upstream caller top_i.
+    //    The 6 nodes past visited=8,000 in m7 drop their upstream hops -> final page MUST report truncated=true!
+    let rcap = std.path.join(base, "qa7_trace_cap")
+    let dbcap = std.path.join(base, "qa7_trace_cap.db")
+    make_fixture_dir(rcap)?
+    write_fixture_file(std.path.join(rcap, "core.py"), "def cap_leaf():\n    return 1\n")?
+    for fi in 0u64..8u64 {
+        let s = "from core import cap_leaf\n"
+        let st = fi * 1000u64
+        let en = if fi == 7u64 { 8005u64 } else { st + 1000u64 }
+        for i in st..en {
+            s.push("def cm_$i():\n    return cap_leaf()\n")
+            if fi == 7u64 {
+                s.push("def ct_$i():\n    return cm_$i()\n")
+            }
+        }
+        write_fixture_file(std.path.join(rcap, "m$fi.py"), s)?
+    }
+    let _ = dispatch_with_home(["index", "--repo", rcap.clone(), "--db", dbcap.clone(), "--json"], home)?
+
+    // Paginate CLI to final page (next_cursor == null)
+    let cur = ""
+    let cli_final_trunc = false
+    let cli_pages: u64 = 0u64
+    while cli_pages < 6u64 {
+        let argv: Vec<str> = ["trace", "cap_leaf", "--direction", "up", "--depth", "2", "--max-hops", "5000", "--repo", rcap.clone(), "--db", dbcap.clone(), "--no-refresh", "--json"]
+        if !cur.is_empty() {
+            argv.push("--cursor")
+            argv.push(cur.clone())
+        }
+        let raw = dispatch_with_home(argv, home)?
+        let rep = std.json.decode<CrossTraceReport>(raw) ?? CrossTraceReport { target: "", direction: "up", depth: 2u64 }
+        cli_pages += 1u64
+        match rep.next_cursor {
+            .Some(nc) => cur = nc,
+            .None => {
+                cli_final_trunc = rep.truncated
+                break
+            }
+        }
+    }
+    if !cli_final_trunc { return false }
+
+    // Paginate MCP to final page (next_cursor == null)
+    let mcur = ""
+    let mcp_final_trunc = false
+    let mcp_pages: u64 = 0u64
+    while mcp_pages < 6u64 {
+        let cur_part = if mcur.is_empty() { "" } else { ",\"cursor\":${json_quote_str(mcur)}" }
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_trace\",\"arguments\":{\"target\":\"cap_leaf\",\"direction\":\"up\",\"depth\":2,\"max_hops\":5000,\"repo\":${json_quote_str(rcap)},\"db\":${json_quote_str(dbcap)},\"no_refresh\":true$cur_part}}}"
+        let reply = handle_mcp_request_auto(req, dbcap, false, home, 1_700_000_000u64) ?? ""
+        let rep = std.json.decode<CrossTraceReport>(mcp_extract_text_76(reply)) ?? CrossTraceReport { target: "", direction: "up", depth: 2u64 }
+        mcp_pages += 1u64
+        match rep.next_cursor {
+            .Some(nc) => mcur = nc,
+            .None => {
+                mcp_final_trunc = rep.truncated
+                break
+            }
+        }
+    }
+    mcp_final_trunc
+}
+
+priv fn verify_qa7_dupes_repo_filter_isolation(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let alpha = std.path.join(base, "alpha")
+    let beta = std.path.join(base, "beta")
+    let db = std.path.join(base, "qa7_multirepo.db")
+    make_fixture_dir(alpha)?
+    make_fixture_dir(beta)?
+    write_fixture_file(std.path.join(alpha, "README.md"), "# Alpha Planner\n\nPlanned support for shard_plan scheduling.\n")?
+    write_fixture_file(std.path.join(alpha, "alpha_util.py"), "def alpha_only_helper():\n    return 1\n")?
+    write_fixture_file(std.path.join(beta, "README.md"), "# Beta Planner\n\nImplements shard_plan scheduling.\n")?
+    write_fixture_file(std.path.join(beta, "beta_sharding.py"), "def shard_plan(n):\n    return n * 2\n")?
+    make_fixture_dir(std.path.join(beta, "tests"))?
+    write_fixture_file(std.path.join(beta, "tests/test_beta_sharding.py"), "from beta_sharding import shard_plan\n\ndef test_shard_plan_beta():\n    assert shard_plan(3) == 6\n")?
+
+    let _ = dispatch_with_home(["index", "--repo", alpha.clone(), "--repo", beta.clone(), "--db", db.clone(), "--json"], home)?
+
+    // 1. alpha has ONLY README mention -> dupes --repo-filter alpha MUST NOT cite beta impl or tests!
+    let cli_a_raw = dispatch_with_home(["dupes", "shard_plan", "--repo-filter", "alpha", "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let cli_a = match try std.json.decode<DupeReport>(cli_a_raw) { .Ok(v) => v, .Err(_) => return false }
+    let mcp_a_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"shard_plan\",\"repo_filter\":\"alpha\",\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        db, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let mcp_a = match try std.json.decode<DupeReport>(mcp_extract_text_76(mcp_a_raw)) { .Ok(v) => v, .Err(_) => return false }
+    let no_beta_1 = cli_a.verdict != VERDICT_VERIFIED_PRESENT
+        && mcp_a.verdict != VERDICT_VERIFIED_PRESENT
+        && !cli_a.verdict_evidence.contains("beta_sharding")
+        && !cli_a.verdict_evidence.contains("test_beta_sharding")
+        && !mcp_a.verdict_evidence.contains("beta_sharding")
+        && !mcp_a.verdict_evidence.contains("test_beta_sharding")
+    if !no_beta_1 { return false }
+
+    // 2. Add untested shard_plan to alpha -> dupes --repo-filter alpha MUST stay PARTIAL_OR_UNPROVEN (never borrow beta's test!)
+    write_fixture_file(std.path.join(alpha, "alpha_plan.py"), "def shard_plan(n):\n    return n + 1\n")?
+    let _ = dispatch_with_home(["index", "--repo", alpha.clone(), "--repo", beta.clone(), "--db", db.clone(), "--json"], home)?
+    let cli_a2_raw = dispatch_with_home(["dupes", "shard_plan", "--repo-filter", "alpha", "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let cli_a2 = match try std.json.decode<DupeReport>(cli_a2_raw) { .Ok(v) => v, .Err(_) => return false }
+    let mcp_a2_raw = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"shard_plan\",\"repo_filter\":\"alpha\",\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        db, false, home, 1_700_000_000u64,
+    ) ?? ""
+    let mcp_a2 = match try std.json.decode<DupeReport>(mcp_extract_text_76(mcp_a2_raw)) { .Ok(v) => v, .Err(_) => return false }
+    let cli_b_raw = dispatch_with_home(["dupes", "shard_plan", "--repo-filter", "beta", "--db", db.clone(), "--no-refresh", "--json"], home)?
+    let cli_b = match try std.json.decode<DupeReport>(cli_b_raw) { .Ok(v) => v, .Err(_) => return false }
+
+    cli_a2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && cli_a2.verdict_evidence.contains("alpha_plan.py")
+        && !cli_a2.verdict_evidence.contains("beta")
+        && mcp_a2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        && mcp_a2.verdict_evidence.contains("alpha_plan.py")
+        && !mcp_a2.verdict_evidence.contains("beta")
+        && cli_b.verdict == VERDICT_VERIFIED_PRESENT
+        && cli_b.verdict_evidence.contains("beta_sharding.py")
+        && cli_b.verdict_evidence.contains("test_beta_sharding.py")
+}
+
 priv fn check_sota_stress2_six_findings(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -4402,12 +4603,18 @@ priv fn check_sota_stress2_six_findings(
         .Err(_) => false,
     }
 
+    // --- 7. QA7 P1: >400-file repo tracked edit/delete freshness, trace node-cap truncation, and multi-repo dupes filter ---
+    let qa7_fresh_ok = verify_qa7_large_repo_freshness(base, home)?
+    let qa7_trace_cap_ok = verify_qa7_trace_cap_truncation(base, home)?
+    let qa7_dupes_iso_ok = verify_qa7_dupes_repo_filter_isolation(base, home)?
+
     let all_ok = p1_ok && p2_ok && p3_ok && p4_ok && p5_ok && p6_ok
+        && qa7_fresh_ok && qa7_trace_cap_ok && qa7_dupes_iso_ok
     check_case(
         mut cases,
         "sota77_stress2_six_findings",
         all_ok,
-        "p1_paginate_601_721=$p1_ok p2_bidx_isolation=$p2_ok p3_quoted_cte_distinct=$p3_ok p4_fastapi_mounted=$p4_ok p5_max_hops_mcp_schema=$p5_ok p6_dupes_exact_symbol=$p6_ok",
+        "p1_paginate_601_721=$p1_ok p2_bidx_isolation=$p2_ok p3_quoted_cte_distinct=$p3_ok p4_fastapi_mounted=$p4_ok p5_max_hops_mcp_schema=$p5_ok p6_dupes_exact_symbol=$p6_ok qa7_401_fresh=$qa7_fresh_ok qa7_trace_cap=$qa7_trace_cap_ok qa7_dupes_repo_iso=$qa7_dupes_iso_ok",
     )
 }
 
@@ -4490,4 +4697,114 @@ test "trace max-hops validation, mcp schema, and dupes exact-symbol ranking" {
     let sc_exact = score_dupes_concrete_symbol("shard_plan", "sharding.blood", ctx)
     let sc_partial = score_dupes_concrete_symbol("ShardAnswer", "boat.blood", ctx)
     assert sc_exact > sc_partial
+}
+
+test "walk_cs_direction marks truncated when visited node cap or walk cap drops edges" {
+    let g = CsGraph {
+        nodes: Map.new(),
+        down: Map.new(),
+        up: Map.new(),
+        routes_by_url: Map.new(),
+        route_methods: Map.new(),
+        queue_nodes: Map.new(),
+        sql_tables: Map.new(),
+        sql_columns: Map.new(),
+        sym_ids_by_short: Map.new(),
+    }
+    let root_id = "sym:core.py:target"
+    cs_add_node(mut g, CsNode { id: root_id.clone(), name: "target", layer: LAYER_SERVICE, kind: "fn", file_path: "core.py", line: 1u64 })
+    for i in 0u64..10u64 {
+        let mid_id = "sym:m.py:mid_$i"
+        let top_id = "sym:t.py:top_$i"
+        cs_add_node(mut g, CsNode { id: mid_id.clone(), name: "mid_$i", layer: LAYER_SERVICE, kind: "fn", file_path: "m.py", line: i + 1u64 })
+        cs_add_node(mut g, CsNode { id: top_id.clone(), name: "top_$i", layer: LAYER_SERVICE, kind: "fn", file_path: "t.py", line: i + 1u64 })
+        cs_add_edge(mut g, CsEdge { from_id: mid_id.clone(), to_id: root_id.clone(), link_kind: "call", line: i + 1u64, evidence: "target()", in_loop: false, loop_hint: "", storage_effect: "", mocked: false, whole_output: false })
+        cs_add_edge(mut g, CsEdge { from_id: top_id, to_id: mid_id, link_kind: "call", line: i + 1u64, evidence: "mid_$i()", in_loop: false, loop_hint: "", storage_effect: "", mocked: false, whole_output: false })
+    }
+    let mocks: Map<str, Vec<MockBoundaryInfo>> = Map.new()
+    let asserts: Vec<WholeOutputAssertionInfo> = []
+    // Cap max_visited at 6 (root + 5 mids) -> 5 mids cannot expand their top_i callers -> MUST set truncated=true!
+    let (h_cap, _, trunc_cap) = walk_cs_direction(g, [root_id.clone()], "up", 2u64, mocks, asserts, 100u64, 6u64)
+    assert h_cap.len() == 15u64
+    assert trunc_cap
+    // Depth=1 with max_visited=6 collects all 10 reachable depth-1 hops without dropping any -> truncated=false!
+    let (h_d1, _, trunc_d1) = walk_cs_direction(g, [root_id.clone()], "up", 1u64, mocks, asserts, 100u64, 6u64)
+    assert h_d1.len() == 10u64
+    assert !trunc_d1
+    // Walk cap smaller than total reachable hops -> MUST set truncated=true!
+    let (h_wc, _, trunc_wc) = walk_cs_direction(g, [root_id.clone()], "up", 2u64, mocks, asserts, 12u64, 100u64)
+    assert h_wc.len() == 12u64
+    assert trunc_wc
+    // Uncapped -> all 20 hops returned and truncated=false!
+    let (h_all, _, trunc_all) = walk_cs_direction(g, [root_id], "up", 2u64, mocks, asserts, 100u64, 100u64)
+    assert h_all.len() == 20u64
+    assert !trunc_all
+}
+
+test "large git repo (>400 files) detects tracked edit and deletion on --no-refresh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-qa7-401-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "r401")
+        let db_path = std.path.join(tmp.path(), "r401.db")
+        std.sys.Fs.make_dir_all(repo)?
+        run_git_cmd(repo, ["init", "-q"])?
+        run_git_cmd(repo, ["config", "user.email", "t@example.com"])?
+        run_git_cmd(repo, ["config", "user.name", "T"])?
+        std.sys.write_text(std.path.join(repo, ".gitignore"), "ignored_out/\n")?
+        for i in 0u64..401u64 {
+            std.sys.write_text(std.path.join(repo, "f_$i.py"), "def fn_$i():\n    return $i\n")?
+        }
+        run_git_cmd(repo, ["add", "."])?
+        run_git_cmd(repo, ["commit", "-qm", "init"])?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "ignored_out"))?
+        std.sys.write_text(std.path.join(repo, "ignored_out/gen.py"), "def gen(): return 0\n")?
+
+        let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+        let q_clean = run_query(QueryOptions { db_path: db_path.clone(), query: "fn_400", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert !q_clean.stale && q_clean.fresh
+
+        std.sys.write_text(std.path.join(repo, "f_400.py"), "def fn_400_renamed():\n    return 999\n")?
+        let q_edit = run_query(QueryOptions { db_path: db_path.clone(), query: "fn_400", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert q_edit.stale && !q_edit.fresh
+
+        let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+        std.sys.Fs.remove(std.path.join(repo, "f_398.py"))?
+        let q_del = run_query(QueryOptions { db_path: db_path, query: "fn_398", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo, no_refresh: true })?
+        assert q_del.stale && !q_del.fresh
+    }
+}
+
+test "dupes proof verdict enforces repo_filter and isolates cross-repo evidence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-qa7-dupes-")?
+        defer tmp.close()?
+        let alpha = std.path.join(tmp.path(), "alpha")
+        let beta = std.path.join(tmp.path(), "beta")
+        let db_path = std.path.join(tmp.path(), "multi.db")
+        std.sys.Fs.make_dir_all(alpha)?
+        std.sys.Fs.make_dir_all(std.path.join(beta, "tests"))?
+        std.sys.write_text(std.path.join(alpha, "README.md"), "# Alpha\n\nUses shard_plan in future.\n")?
+        std.sys.write_text(std.path.join(beta, "README.md"), "# Beta\n\nImplements shard_plan scheduling.\n")?
+        std.sys.write_text(std.path.join(beta, "beta_plan.py"), "def shard_plan(x):\n    return x\n")?
+        std.sys.write_text(std.path.join(beta, "tests/test_beta_plan.py"), "from beta_plan import shard_plan\ndef test_sp():\n    assert shard_plan(1) == 1\n")?
+
+        let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [alpha.clone(), beta.clone()], todos_dirs: [], decisions_paths: [] })?
+        let rep_a = run_dupes(DupeOptions { db_path: db_path.clone(), title: "shard_plan", excludes: [], repo_filter: "alpha", max_results: 3u64, no_refresh: true })?
+        assert rep_a.verdict != VERDICT_VERIFIED_PRESENT
+        assert !rep_a.verdict_evidence.contains("beta_plan")
+        assert !rep_a.verdict_evidence.contains("test_beta_plan")
+
+        std.sys.write_text(std.path.join(alpha, "alpha_plan.py"), "def shard_plan(x):\n    return x + 1\n")?
+        let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [alpha, beta], todos_dirs: [], decisions_paths: [] })?
+        let rep_a2 = run_dupes(DupeOptions { db_path: db_path.clone(), title: "shard_plan", excludes: [], repo_filter: "alpha", max_results: 3u64, no_refresh: true })?
+        assert rep_a2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        assert rep_a2.verdict_evidence.contains("alpha_plan.py")
+        assert !rep_a2.verdict_evidence.contains("beta")
+
+        let rep_b = run_dupes(DupeOptions { db_path: db_path, title: "shard_plan", excludes: [], repo_filter: "beta", max_results: 3u64, no_refresh: true })?
+        assert rep_b.verdict == VERDICT_VERIFIED_PRESENT
+        assert rep_b.verdict_evidence.contains("beta_plan.py")
+        assert rep_b.verdict_evidence.contains("test_beta_plan.py")
+    }
 }

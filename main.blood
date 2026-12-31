@@ -216,6 +216,15 @@ fn cmd_list(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std
 }
 
 fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    cmd_query_ex(args, home, { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) })?
+}
+
+@inline
+fn cmd_query_ex(
+    args: Args,
+    home: str,
+    check_drift: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t_cmd = std.perf.now_ns()
     let query = std.text.join(args.words, " ")
     let have_clauses = flag_values(args, "--have")
@@ -229,9 +238,13 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         let _ = resolve_explicit_base_ref(target.repo, base_ref)?
     }
     let no_refresh = has_flag(args, "--no-refresh")
-    let rf = auto_refresh_if_needed(args, target, home)?
+    let rf = if no_refresh && (std.sys.Fs.exists(target.db) ?? false) {
+        AutoRefreshResult {}
+    } else {
+        auto_refresh_if_needed(args, target, home)?
+    }
     let budget_lines = flag_number(args, "--budget-lines", 0)
-    let report = match try run_query(QueryOptions {
+    let report = match try run_query_with_drift(QueryOptions {
         fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         db_path: target.db.clone(),
         query,
@@ -243,7 +256,7 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         now_s: unix_seconds(),
         no_refresh,
         base_ref,
-    }) {
+    }, { mut db, ov_repo, m, ov => check_drift(mut db, target.db, ov_repo, m, ov) }) {
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
@@ -263,6 +276,15 @@ fn cmd_query(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
 }
 
 fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    cmd_dupes_ex(args, home, { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) })?
+}
+
+@inline
+fn cmd_dupes_ex(
+    args: Args,
+    home: str,
+    check_drift: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t_cmd = std.perf.now_ns()
     let title = flag_value(args, "--title")
     if title.is_empty() {
@@ -279,8 +301,12 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         let _ = resolve_explicit_base_ref(target.repo, base_ref)?
     }
     let no_refresh = has_flag(args, "--no-refresh")
-    let rf = auto_refresh_if_needed(args, target, home)?
-    let report = match try run_dupes(DupeOptions {
+    let rf = if no_refresh && (std.sys.Fs.exists(target.db) ?? false) {
+        AutoRefreshResult {}
+    } else {
+        auto_refresh_if_needed(args, target, home)?
+    }
+    let report = match try run_dupes_with_drift(DupeOptions {
         fallback_repo: if has_flag(args, "--db") && !has_flag(args, "--repo") { "" } else { target.repo.clone() },
         db_path: target.db.clone(),
         title,
@@ -290,7 +316,7 @@ fn cmd_dupes(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
         now_s: unix_seconds(),
         no_refresh,
         base_ref,
-    }) {
+    }, { mut db, ov_repo, m, ov => check_drift(mut db, target.db, ov_repo, m, ov) }) {
         .Ok(r) => r,
         .Err(e) => fail explain_db_error(e, target, home),
     }
@@ -589,13 +615,13 @@ fn telemetry_command(args: Vec<str>) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys, std.tasks.PoolTasks } {
         run_measured(std.os.args())
     }
 }
 
 priv fn run_measured(args: Vec<str>) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process, btelemetry.TelemetrySys }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, btelemetry.TelemetrySys }
 {
     let span = btelemetry.begin("bbrain", telemetry_command(args))
     let out = std.sync.Atomic.new(0u64)
@@ -607,17 +633,33 @@ priv fn run_measured(args: Vec<str>) -> u8
 }
 
 fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { btelemetry.TelemetrySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process }
+    needs { btelemetry.TelemetrySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
 {
     provide { CountStdout(total) } {
         let out = try {
             if !args.is_empty() && args[0] == "mcp" && !wants_help(args) {
                 let home = std.sys.Env.var("HOME") ?? ""
                 let (db, repo) = mcp_startup_db(parse_args(args)?, home)?
-                serve_recorded(db, repo, is_bbrain_disabled(), home, { cmd, us, bytes, code =>
-                    btelemetry.record_call("bbrain", cmd, us, bytes, code)
-                })?
+                let src_cache_q = McpSourcesCache {}
+                let src_cache_d = McpSourcesCache {}
+                serve_recorded_with_drift(db, repo, is_bbrain_disabled(), home,
+                    { cmd, us, bytes, code => btelemetry.record_call("bbrain", cmd, us, bytes, code) },
+                    { mut d, dbp, ov_repo, m, ov => db_disk_drifted_par(mut d, dbp, ov_repo, m, ov, mut src_cache_q, true) },
+                    { mut d, dbp, ov_repo, m, ov => db_disk_drifted_par(mut d, dbp, ov_repo, m, ov, mut src_cache_d, true) },
+                )?
                 ""
+            } else if !args.is_empty() && args[0] == "query" && !wants_help(args) {
+                let home = std.sys.Env.var("HOME") ?? ""
+                let par_cache = McpSourcesCache {}
+                cmd_query_ex(parse_args(args)?, home, { mut db, dbp, ov_repo, m, ov =>
+                    db_disk_drifted_par(mut db, dbp, ov_repo, m, ov, mut par_cache, false)
+                })?
+            } else if !args.is_empty() && args[0] == "dupes" && !wants_help(args) {
+                let home = std.sys.Env.var("HOME") ?? ""
+                let par_cache = McpSourcesCache {}
+                cmd_dupes_ex(parse_args(args)?, home, { mut db, dbp, ov_repo, m, ov =>
+                    db_disk_drifted_par(mut db, dbp, ov_repo, m, ov, mut par_cache, false)
+                })?
             } else { dispatch_cli(args)? }
         } catch {
             e => {
