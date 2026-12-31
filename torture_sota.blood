@@ -3389,7 +3389,97 @@ priv fn verify_sota_9plus_cte_and_alembic_edges_76(
         && count_storage_effect_76(tr_mbc, "orders_mbc", "read") == 0u64
 
     let ok = list_ok && lc_ok && bc_ok && sl_ok && dml_ok && sr_ok && al_ok && nest_ok && ml_ok && mbc_ok
-    (ok, "list=$list_ok lc=$lc_ok bc=$bc_ok sl=$sl_ok dml=$dml_ok sr=$sr_ok al=$al_ok nest=$nest_ok ml=$ml_ok mbc=$mbc_ok")
+    let (qa4_ok, qa4_det) = verify_sota_9plus_qa4_sql_ts_edges_76(root, home)?
+    (ok && qa4_ok, "list=$list_ok lc=$lc_ok bc=$bc_ok sl=$sl_ok dml=$dml_ok sr=$sr_ok al=$al_ok nest=$nest_ok ml=$ml_ok mbc=$mbc_ok qa4=($qa4_det)")
+}
+
+priv fn verify_sota_9plus_qa4_sql_ts_edges_76(
+    root: str,
+    home: str,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let repo = std.path.join(root, "sota76_qa4_sql_ts")
+    let db = std.path.join(root, "sota76_qa4_sql_ts.db")
+    make_fixture_dir(std.path.join(repo, "ts"))?
+    make_fixture_dir(std.path.join(repo, "sql"))?
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Torture"])?
+
+    // 1. TS template-literal SQL queries (multiline `const`, single-line `export const`, `let`, `return`, arg; re-export excluded)
+    write_fixture_file(
+        std.path.join(repo, "ts/multiline_tpl.ts"),
+        "const q = `SELECT\n  *\nFROM orders_ts_ml`;\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "ts/export_tpl.ts"),
+        "export const sql = `SELECT * FROM orders_ts_exp`;\nexport { helper } from './not_a_table_reexp';\n",
+    )?
+    write_fixture_file(
+        std.path.join(repo, "ts/misc_tpl.ts"),
+        "export function loadAll(db: any) {\n  let q1 = `SELECT * FROM orders_ts_let`;\n  db.query(`SELECT\n    *\n  FROM orders_ts_arg`);\n  return `SELECT\n    *\n  FROM orders_ts_ret`;\n}\n",
+    )?
+    // 2. SQL string literals must never create false table readers
+    write_fixture_file(
+        std.path.join(repo, "sql/str_literal.sql"),
+        "CREATE TABLE orders_strlit (id INT);\nSELECT 'from orders_strlit' AS note;\nSELECT 'it''s from orders_strlit_ghost' AS note2;\n",
+    )?
+    // 3. Multiline EXTRACT/TRIM/SUBSTRING (... FROM ...) + EXTRACT (...) + IS [NOT] DISTINCT\nFROM col
+    write_fixture_file(
+        std.path.join(repo, "sql/fn_and_distinct.sql"),
+        "CREATE TABLE orders_col_ml (id INT);\nCREATE TABLE orders_col_sp (id INT);\nCREATE TABLE orders_col_dist (id INT);\nCREATE TABLE people_fn (id INT, orders_col_ml INT, orders_col_sp INT, orders_col_dist INT);\nSELECT EXTRACT(YEAR\nFROM orders_col_ml) FROM people_fn;\nSELECT EXTRACT (YEAR FROM orders_col_sp) FROM people_fn;\nSELECT * FROM people_fn WHERE id IS NOT DISTINCT\nFROM orders_col_dist;\n",
+    )?
+    // 4. Nested PostgreSQL /* /* */ */ block comments inside `(WITH orders ...)` CTE scope
+    write_fixture_file(
+        std.path.join(repo, "sql/nested_block_comment_cte.sql"),
+        "CREATE TABLE orders_nbc (id INT);\nSELECT (WITH orders_nbc AS (SELECT 1)\n SELECT * FROM orders_nbc /* /* */ ) */\n UNION SELECT * FROM orders_nbc);\n",
+    )?
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", "add QA4 SQL/TS repros"])?
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone()], home)?
+
+    let tb_raw = dispatch_with_home(["list", "tables", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let tb = match try std.json.decode<InventoryReport>(tb_raw.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode qa4 tables") }
+    let tnames: Vec<str> = [to_lower_ascii(t.table) for t in tb.tables]
+
+    let ts_list_ok = table_reader_count_76(tb, "orders_ts_ml") == 1u64
+        && table_reader_count_76(tb, "orders_ts_exp") == 1u64
+        && table_reader_count_76(tb, "orders_ts_let") == 1u64
+        && table_reader_count_76(tb, "orders_ts_arg") == 1u64
+        && table_reader_count_76(tb, "orders_ts_ret") == 1u64
+        && !tnames.contains("not_a_table_reexp")
+    let strlit_list_ok = tnames.contains("orders_strlit")
+        && table_reader_count_76(tb, "orders_strlit") == 0u64
+        && !tnames.contains("orders_strlit_ghost")
+    let fn_list_ok = table_reader_count_76(tb, "orders_col_ml") == 0u64
+        && table_reader_count_76(tb, "orders_col_sp") == 0u64
+        && table_reader_count_76(tb, "orders_col_dist") == 0u64
+        && table_reader_count_76(tb, "people_fn") == 3u64
+    let nbc_list_ok = tnames.contains("orders_nbc")
+        && table_reader_count_76(tb, "orders_nbc") == 0u64
+
+    let tr_ts_ml = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_ts_ml", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ts_ml") }
+    let tr_ts_exp = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_ts_exp", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode ts_exp") }
+    let tr_strlit = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_strlit", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode strlit") }
+    let tr_col_ml = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_col_ml", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode col_ml") }
+    let tr_col_sp = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_col_sp", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode col_sp") }
+    let tr_col_dist = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_col_dist", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode col_dist") }
+    let tr_people = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "people_fn", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode people_fn") }
+    let tr_nbc = match try std.json.decode<CrossTraceReport>(dispatch_with_home(["trace", "--repo", repo.clone(), "--db", db.clone(), "orders_nbc", "--json"], home)?.trim()) { .Ok(r) => r, .Err(_) => fail BrainError.Usage("decode nbc") }
+
+    let ts_tr_ok = count_storage_effect_76(tr_ts_ml, "orders_ts_ml", "read") == 1u64
+        && count_storage_effect_76(tr_ts_exp, "orders_ts_exp", "read") == 1u64
+    let strlit_tr_ok = has_storage_effect_76(tr_strlit, "orders_strlit", "schema_migration")
+        && count_storage_effect_76(tr_strlit, "orders_strlit", "read") == 0u64
+    let fn_tr_ok = count_storage_effect_76(tr_col_ml, "orders_col_ml", "read") == 0u64
+        && count_storage_effect_76(tr_col_sp, "orders_col_sp", "read") == 0u64
+        && count_storage_effect_76(tr_col_dist, "orders_col_dist", "read") == 0u64
+        && count_storage_effect_76(tr_people, "people_fn", "read") == 3u64
+    let nbc_tr_ok = has_storage_effect_76(tr_nbc, "orders_nbc", "schema_migration")
+        && count_storage_effect_76(tr_nbc, "orders_nbc", "read") == 0u64
+
+    let ok = ts_list_ok && strlit_list_ok && fn_list_ok && nbc_list_ok
+        && ts_tr_ok && strlit_tr_ok && fn_tr_ok && nbc_tr_ok
+    (ok, "ts=($ts_list_ok,$ts_tr_ok) strlit=($strlit_list_ok,$strlit_tr_ok) fn=($fn_list_ok,$fn_tr_ok) nbc=($nbc_list_ok,$nbc_tr_ok)")
 }
 
 @derive(std.Json)
@@ -4053,4 +4143,70 @@ test "sql nested CTE paren depth, multiline SELECT/FROM/JOIN, and multiline bloc
     assert is_sql_cte_at_byte(tpl_spans.view_of(), snap_pos, "snap")
     assert is_sql_cte_at_byte(tpl_spans.view_of(), ev_pos, "ev")
     assert !is_sql_cte_at_byte(tpl_spans.view_of(), ord_pos, "orders")
+}
+
+test "ts template literals, sql string literals, multiline extract/distinct, and nested pg block comments" {
+    // 1. TS multiline & `export const` template-literal SQL queries (while skipping ES re-exports)
+    let ts_src = "const q = `SELECT\n  *\nFROM orders`;\nexport const sql = `SELECT * FROM invoices`;\nexport { foo } from './fake_mod';\nexport const q2 = `SELECT\n  *\nFROM shipments`;\n"
+    let ts_masked = mask_sql_comments_and_literals_preserve_offsets(ts_src, false)
+    let ts_lines = ts_masked.lines()
+    let ts_starts = build_line_starts(ts_src)
+    let ts_ctx = SqlScanCtx { allow_backtick: true }
+    let ts_reads: Vec<str> = []
+    for idx in 0u64..ts_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(ts_lines[idx], ts_starts[idx], false, mut ts_ctx) {
+            if eff == "read" { ts_reads.push(tbl.clone()) }
+        }
+    }
+    assert ts_reads.len() == 3u64
+    assert ts_reads[0u64] == "orders" && ts_reads[1u64] == "invoices" && ts_reads[2u64] == "shipments"
+
+    // 2. SQL single-quoted string literals (including `''` escapes and multiline literals) never produce false readers
+    let lit_sql = "SELECT 'from orders' AS note;\nSELECT 'it''s from ghost' FROM real_tbl;\nSELECT 'multi\nfrom ghost2' AS note2;\n"
+    let lit_masked = mask_sql_comments_and_literals_preserve_offsets(lit_sql, true)
+    assert lit_masked.len() == lit_sql.len()
+    let lit_lines = lit_masked.lines()
+    let lit_starts = build_line_starts(lit_sql)
+    let lit_ctx = SqlScanCtx {}
+    let lit_reads: Vec<str> = []
+    for idx in 0u64..lit_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(lit_lines[idx], lit_starts[idx], true, mut lit_ctx) {
+            if eff == "read" { lit_reads.push(tbl.clone()) }
+        }
+    }
+    assert lit_reads.len() == 1u64
+    assert lit_reads[0u64] == "real_tbl"
+
+    // 3. Multiline EXTRACT/TRIM/SUBSTRING (... FROM col), space before `(`, and multiline IS [NOT] DISTINCT\nFROM col
+    let fn_sql = "SELECT EXTRACT(YEAR\nFROM orders) FROM people;\nSELECT EXTRACT (YEAR FROM orders) FROM people;\nSELECT TRIM (BOTH 'x'\nFROM orders) FROM people;\nSELECT SUBSTRING (name\nFROM orders FOR 2) FROM people;\nSELECT * FROM people WHERE id IS NOT DISTINCT\nFROM orders;\n"
+    let fn_masked = mask_sql_comments_and_literals_preserve_offsets(fn_sql, true)
+    let fn_lines = fn_masked.lines()
+    let fn_starts = build_line_starts(fn_sql)
+    let fn_ctx = SqlScanCtx {}
+    let fn_reads: Vec<str> = []
+    for idx in 0u64..fn_lines.len() {
+        for (eff, tbl, _) in detect_sql_effects_with_ctx(fn_lines[idx], fn_starts[idx], true, mut fn_ctx) {
+            if eff == "read" { fn_reads.push(tbl.clone()) }
+        }
+    }
+    assert fn_reads.len() == 5u64
+    for r in fn_reads { assert r == "people" }
+
+    // 4. Nested PostgreSQL `/* /* */ */` block comments inside `(WITH orders ...)` preserve CTE scope
+    let nbc_sql = "SELECT (WITH orders AS (SELECT 1)\n SELECT * FROM orders /* /* */ ) */\n UNION SELECT * FROM orders);\n"
+    let nbc_spans = collect_sql_cte_spans_for_lang(nbc_sql, true)
+    assert nbc_spans.len() == 1u64
+    let nbc_masked = mask_sql_comments_and_literals_preserve_offsets(nbc_sql, true)
+    let nbc_lines = nbc_masked.lines()
+    let nbc_starts = build_line_starts(nbc_sql)
+    let nbc_ctx = SqlScanCtx {}
+    let surviving_reads: u64 = 0u64
+    for idx in 0u64..nbc_lines.len() {
+        for (eff, tbl, ref_b) in detect_sql_effects_with_ctx(nbc_lines[idx], nbc_starts[idx], true, mut nbc_ctx) {
+            if eff == "read" && !is_sql_cte_at_byte(nbc_spans.view_of(), ref_b, to_lower_ascii(tbl)) {
+                surviving_reads += 1u64
+            }
+        }
+    }
+    assert surviving_reads == 0u64
 }

@@ -2080,7 +2080,24 @@ priv fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-priv fn skip_sql_ws_and_comments(s: str, from: u64) -> u64 {
+priv fn skip_sql_block_comment(s: str, open_pos: u64, limit: u64, nested: bool) -> u64 {
+    let i = open_pos + 2u64
+    let block_comment_depth: i32 = 1i32
+    while i + 1u64 < limit && block_comment_depth > 0i32 {
+        if nested && s.byte(i) == '/' && s.byte(i + 1u64) == '*' {
+            block_comment_depth += 1i32
+            i += 2u64
+        } else if s.byte(i) == '*' && s.byte(i + 1u64) == '/' {
+            block_comment_depth -= 1i32
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if block_comment_depth == 0i32 { i } else { limit }
+}
+
+priv fn skip_sql_ws_and_comments(s: str, from: u64, is_sql_file: bool = true) -> u64 {
     let i = from
     let n = s.len()
     while i < n {
@@ -2095,11 +2112,9 @@ priv fn skip_sql_ws_and_comments(s: str, from: u64) -> u64 {
             while i < n && s.byte(i) != '\n' { i += 1u64 }
             continue
         }
-        // SQL `/* ... */` block comment
+        // SQL `/* ... */` block comment (including nested PostgreSQL `/* /* */ */` comments)
         if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
-            i += 2u64
-            while i + 1u64 < n && !(s.byte(i) == '*' && s.byte(i + 1u64) == '/') { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 } else { i = n }
+            i = skip_sql_block_comment(s, i, n, is_sql_file)
             continue
         }
         // Host-language concatenated string boundary across lines (e.g. `"\n  "` or `' + '`)
@@ -2135,7 +2150,7 @@ priv fn match_sql_kw_at(low: str, pos: u64, kw: str) -> Option<u64> {
     .Some(after)
 }
 
-priv fn skip_balanced_sql_parens(s: str, open_pos: u64, max_span: u64) -> Option<u64> {
+priv fn skip_balanced_sql_parens(s: str, open_pos: u64, max_span: u64, is_sql_file: bool = true) -> Option<u64> {
     if open_pos >= s.len() || s.byte(open_pos) != '(' { return .None }
     let limit = std.num.min(s.len(), open_pos + max_span)
     let depth: u64 = 1u64
@@ -2148,9 +2163,7 @@ priv fn skip_balanced_sql_parens(s: str, open_pos: u64, max_span: u64) -> Option
             continue
         }
         if b == '/' && i + 1u64 < limit && s.byte(i + 1u64) == '*' {
-            i += 2u64
-            while i + 1u64 < limit && !(s.byte(i) == '*' && s.byte(i + 1u64) == '/') { i += 1u64 }
-            if i + 1u64 < limit { i += 2u64 } else { i = limit }
+            i = skip_sql_block_comment(s, i, limit, is_sql_file)
             continue
         }
         if b == '\'' {
@@ -2393,9 +2406,7 @@ priv fn find_sql_cte_statement_end(low: str, wpos: u64, after_last_cte: u64, is_
             continue
         }
         if b == '/' && i + 1u64 < n && low.byte(i + 1u64) == '*' {
-            i += 2u64
-            while i + 1u64 < n && !(low.byte(i) == '*' && low.byte(i + 1u64) == '/') { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 } else { i = n }
+            i = skip_sql_block_comment(low, i, n, is_sql_file)
             continue
         }
         if host_delim == "\"\"\"" && starts_with_ascii_at(low, i, "\"\"\"") { return i }
@@ -2565,6 +2576,10 @@ priv fn extract_cte_const_defs_from_txt(txt: str, mut cte_vars: Map<str, Vec<str
         let p = ls
         while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
         if p >= line_end { continue }
+        if starts_with_ascii_at(low, p, "export ") {
+            p += 7u64
+            while p < line_end && (low.byte(p) == ' ' || low.byte(p) == '\t') { p += 1u64 }
+        }
         if starts_with_ascii_at(low, p, "const ") { p += 6u64 }
         else if starts_with_ascii_at(low, p, "let ") { p += 4u64 }
         else if starts_with_ascii_at(low, p, "var ") { p += 4u64 }
@@ -2807,11 +2822,11 @@ priv fn collect_sql_cte_spans_for_lang_with_vars(
         let wpos = scan
         scan = after_with
 
-        let p = skip_sql_ws_and_comments(low, after_with)
+        let p = skip_sql_ws_and_comments(low, after_with, is_sql_file)
         let is_recursive = false
         if match_sql_kw_at(low, p, "recursive") is .Some(after_rec) {
             is_recursive = true
-            p = skip_sql_ws_and_comments(low, after_rec)
+            p = skip_sql_ws_and_comments(low, after_rec, is_sql_file)
         }
 
         let span_names: Vec<str> = []
@@ -2839,9 +2854,9 @@ priv fn collect_sql_cte_spans_for_lang_with_vars(
                     }
                     cte_count += 1u64
                     last_end_pos = after_brace
-                    p = skip_sql_ws_and_comments(low, after_brace)
+                    p = skip_sql_ws_and_comments(low, after_brace, is_sql_file)
                     if p < n && low.byte(p) == ',' {
-                        p = skip_sql_ws_and_comments(low, p + 1u64)
+                        p = skip_sql_ws_and_comments(low, p + 1u64, is_sql_file)
                         continue
                     }
                     break
@@ -2855,30 +2870,30 @@ priv fn collect_sql_cte_spans_for_lang_with_vars(
                 || cte_name == "ordinality" {
                 break
             }
-            p = skip_sql_ws_and_comments(low, after_name)
+            p = skip_sql_ws_and_comments(low, after_name, is_sql_file)
             // Optional CTE column list: `name (col1, col2)`
             if p < n && low.byte(p) == '(' {
-                let .Some(after_cols) = skip_balanced_sql_parens(low, p, 4_096u64) else { break }
-                p = skip_sql_ws_and_comments(low, after_cols)
+                let .Some(after_cols) = skip_balanced_sql_parens(low, p, 4_096u64, is_sql_file) else { break }
+                p = skip_sql_ws_and_comments(low, after_cols, is_sql_file)
             }
             let .Some(after_as) = match_sql_kw_at(low, p, "as") else { break }
-            p = skip_sql_ws_and_comments(low, after_as)
+            p = skip_sql_ws_and_comments(low, after_as, is_sql_file)
             // Optional PostgreSQL `NOT MATERIALIZED` / `MATERIALIZED`
             if match_sql_kw_at(low, p, "not") is .Some(after_not) {
-                let p2 = skip_sql_ws_and_comments(low, after_not)
+                let p2 = skip_sql_ws_and_comments(low, after_not, is_sql_file)
                 let .Some(after_mat) = match_sql_kw_at(low, p2, "materialized") else { break }
-                p = skip_sql_ws_and_comments(low, after_mat)
+                p = skip_sql_ws_and_comments(low, after_mat, is_sql_file)
             } else if match_sql_kw_at(low, p, "materialized") is .Some(after_mat) {
-                p = skip_sql_ws_and_comments(low, after_mat)
+                p = skip_sql_ws_and_comments(low, after_mat, is_sql_file)
             }
             if p >= n || low.byte(p) != '(' { break }
 
             // Walk balanced CTE body `(...)` to skip Python `with ctx as (a, b):` and advance to `,` for next CTE
             let body_open_pos = p
-            let next_after_body = skip_balanced_sql_parens(low, p, 32_768u64)
+            let next_after_body = skip_balanced_sql_parens(low, p, 32_768u64, is_sql_file)
             let is_python_with = match next_after_body {
                 .Some(after_close) => {
-                    let q = skip_sql_ws_and_comments(low, after_close)
+                    let q = skip_sql_ws_and_comments(low, after_close, is_sql_file)
                     q < n && low.byte(q) == ':' && !(q + 1u64 < n && low.byte(q + 1u64) == ':')
                 }
                 .None => false,
@@ -2901,9 +2916,9 @@ priv fn collect_sql_cte_spans_for_lang_with_vars(
             }
 
             let .Some(after_close) = next_after_body else { break }
-            p = skip_sql_ws_and_comments(low, after_close)
+            p = skip_sql_ws_and_comments(low, after_close, is_sql_file)
             if p < n && low.byte(p) == ',' {
-                p = skip_sql_ws_and_comments(low, p + 1u64)
+                p = skip_sql_ws_and_comments(low, p + 1u64, is_sql_file)
                 continue
             }
             break
@@ -2999,15 +3014,18 @@ priv fn extract_repo_tables(
         let has_dml = is_sql_file || txt.contains("SELECT ") || txt.contains("select ")
             || txt.contains("SELECT\n") || txt.contains("select\n")
             || txt.contains("SELECT\r") || txt.contains("select\r")
+            || txt.contains("SELECT\t") || txt.contains("select\t")
             || txt.contains("INSERT INTO") || txt.contains("insert into")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE FROM") || txt.contains("delete from")
             || txt.contains("DELETE\n") || txt.contains("delete\n")
+            || txt.contains("DELETE\r") || txt.contains("delete\r")
+            || txt.contains("DELETE\t") || txt.contains("delete\t")
         if !has_ddl && !has_dml { continue }
 
         let lines = txt.lines()
         let line_starts = build_line_starts(txt)
-        let masked_txt = mask_sql_comments_preserve_offsets(txt, is_sql_file)
+        let masked_txt = mask_sql_comments_and_literals_preserve_offsets(txt, is_sql_file)
         let masked_lines = masked_txt.lines()
         let sql_ctx = SqlScanCtx {
             allow_backtick: f.lang == .TypeScript || f.lang == .JavaScript || f.lang == .Vue || f.rel_path.ends_with(".go"),

@@ -612,13 +612,16 @@ priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
     .None
 }
 
-/// Mask `/* ... */` block comments (including multiline!) and `-- ...` line comments across the whole
-/// file buffer with ASCII spaces while preserving every `\n` / `\r` and exact byte offsets.
-/// In pure `.sql` files, string literals (`'...'`) and quoted identifiers (`"..."`) are preserved
-/// verbatim so `--` or `/*` inside SQL literals never starts a comment.
-priv fn mask_sql_comments_preserve_offsets(txt: str, is_sql_file: bool) -> str {
+/// Mask `/* ... */` block comments (including multiline and nested PostgreSQL block comments) and
+/// `-- ...` line comments across the whole file buffer with ASCII spaces while preserving every
+/// `\n` / `\r` and exact byte offsets. When `mask_sql_literals` is true (used for `.sql` effect
+/// scanning), single-quoted `'...'` SQL string literals (handling `''` and `\'` escapes) are also
+/// replaced with spaces so literals like `'from orders'` never produce false table references.
+priv fn mask_sql_preserve_offsets_impl(txt: str, is_sql_file: bool, mask_sql_literals: bool) -> str {
     let n = txt.len()
-    if !txt.contains("/*") && !txt.contains("--") {
+    let has_comments = txt.contains("/*") || txt.contains("--")
+    let has_sq = mask_sql_literals && is_sql_file && txt.contains("'")
+    if !has_comments && !has_sq {
         return txt.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
@@ -626,20 +629,29 @@ priv fn mask_sql_comments_preserve_offsets(txt: str, is_sql_file: bool) -> str {
     while i < n {
         let b = txt.byte(i)
         if is_sql_file && b == '\'' {
-            out.push_byte(b)
+            out.push_byte(if mask_sql_literals { ' ' } else { b })
             i += 1u64
             while i < n {
                 let c = txt.byte(i)
-                out.push_byte(c)
+                if mask_sql_literals {
+                    out.push_byte(if c == '\n' || c == '\r' { c } else { ' ' })
+                } else {
+                    out.push_byte(c)
+                }
                 i += 1u64
                 if c == '\\' && i < n {
-                    out.push_byte(txt.byte(i))
+                    let esc = txt.byte(i)
+                    if mask_sql_literals {
+                        out.push_byte(if esc == '\n' || esc == '\r' { esc } else { ' ' })
+                    } else {
+                        out.push_byte(esc)
+                    }
                     i += 1u64
                     continue
                 }
                 if c == '\'' {
                     if i < n && txt.byte(i) == '\'' {
-                        out.push_byte('\'')
+                        out.push_byte(if mask_sql_literals { ' ' } else { '\'' })
                         i += 1u64
                         continue
                     }
@@ -724,6 +736,14 @@ priv fn mask_sql_comments_preserve_offsets(txt: str, is_sql_file: bool) -> str {
     out.to_str() ?? txt.clone()
 }
 
+priv fn mask_sql_comments_preserve_offsets(txt: str, is_sql_file: bool) -> str {
+    mask_sql_preserve_offsets_impl(txt, is_sql_file, false)
+}
+
+priv fn mask_sql_comments_and_literals_preserve_offsets(txt: str, is_sql_file: bool) -> str {
+    mask_sql_preserve_offsets_impl(txt, is_sql_file, is_sql_file)
+}
+
 priv fn to_lower_ascii_tabs_as_spaces(s: str) -> str {
     let low = to_lower_ascii(s)
     if !low.contains("\t") { return low }
@@ -734,10 +754,113 @@ priv fn to_lower_ascii_tabs_as_spaces(s: str) -> str {
     out.to_str() ?? low
 }
 
-priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
+priv struct SqlScanCtx {
+    stmt_kind: str = "",
+    host_ml_delim: str = "",
+    allow_backtick: bool = false,
+    paren_depth: u64 = 0u64,
+    sql_fn_from_depths: Vec<u64> = [],
+    prev_ended_distinct: bool = false,
+    prev_ended_fn_from: bool = false,
+}
+
+priv fn reset_sql_stmt_ctx(mut ctx: SqlScanCtx) {
+    ctx.stmt_kind = ""
+    ctx.paren_depth = 0u64
+    ctx.sql_fn_from_depths = []
+    ctx.prev_ended_distinct = false
+    ctx.prev_ended_fn_from = false
+}
+
+priv fn advance_sql_from_state(
+    low: str,
+    start: u64,
+    end_pos: u64,
+    is_sql_file: bool,
+    mut paren_depth: u64,
+    mut fn_depths: Vec<u64>,
+    mut prev_distinct: bool,
+    mut prev_fn_from: bool,
+) {
+    let limit = std.num.min(end_pos, low.len())
+    let p = start
+    while p < limit {
+        let b = low.byte(p)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p += 1u64
+            continue
+        }
+        if is_ident_byte(b) {
+            let ws = p
+            while p < limit && is_ident_byte(low.byte(p)) { p += 1u64 }
+            let qualified = ws > 0u64 && low.byte(ws - 1u64) == '.'
+            let w = low[ws..p]
+            prev_distinct = !qualified && w == "distinct"
+            prev_fn_from = !qualified && (w == "extract" || w == "trim" || w == "substring")
+            continue
+        }
+        if b == '(' {
+            paren_depth += 1u64
+            if prev_fn_from {
+                fn_depths.push(paren_depth)
+            }
+            prev_distinct = false
+            prev_fn_from = false
+            p += 1u64
+            continue
+        }
+        if b == ')' {
+            if !fn_depths.is_empty() && fn_depths[fn_depths.len() - 1u64] == paren_depth {
+                fn_depths = fn_depths.slice(0u64, fn_depths.len() - 1u64)
+            }
+            if paren_depth > 0u64 { paren_depth -= 1u64 }
+            prev_distinct = false
+            prev_fn_from = false
+            p += 1u64
+            continue
+        }
+        if b == ';' {
+            paren_depth = 0u64
+            fn_depths = []
+            prev_distinct = false
+            prev_fn_from = false
+            p += 1u64
+            continue
+        }
+        if !is_sql_file && (b == '"' || b == '\'' || b == '`' || b == '+') {
+            p += 1u64
+            continue
+        }
+        prev_distinct = false
+        prev_fn_from = false
+        p += 1u64
+    }
+}
+
+priv fn is_es_reexport_line(low_trim: str) -> bool {
+    if !low_trim.starts_with("export ") { return false }
+    let rest = low_trim[7u64..low_trim.len()].trim()
+    rest.starts_with("{")
+        || rest.starts_with("*")
+        || rest.starts_with("type ")
+        || rest.starts_with("type{")
+        || rest.starts_with("type*")
+}
+
+priv fn extract_sql_words_after_with_ctx(
+    line: str,
+    kw: str,
+    is_sql_file: bool,
+    init_ctx: SqlScanCtx,
+) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
     let low = to_lower_ascii_tabs_as_spaces(line)
     let kw_starts_ws = !kw.is_empty() && kw.byte(0u64) == ' '
+    let p_depth = init_ctx.paren_depth
+    let fn_depths = init_ctx.sql_fn_from_depths.clone()
+    let prev_dist = init_ctx.prev_ended_distinct
+    let prev_fn = init_ctx.prev_ended_fn_from
+    let state_cursor: u64 = 0u64
     let search_from: u64 = 0u64
     while search_from < line.len() {
         let rel = match try low[search_from..low.len()].find(kw) {
@@ -752,8 +875,13 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
                 continue
             }
         }
-        // Skip `DELETE FROM`, `EXTRACT/TRIM/SUBSTRING(... FROM col)`, and English `"without FROM"` prose!
+        // Skip `DELETE FROM`, `EXTRACT/TRIM/SUBSTRING(... FROM col)` (including whitespace before `(` and
+        // across lines!), `IS [NOT] DISTINCT FROM col` (including across lines!), and English `"without FROM"` prose!
         if kw == "from " {
+            if at > state_cursor {
+                advance_sql_from_state(low, state_cursor, at, is_sql_file, mut p_depth, mut fn_depths, mut prev_dist, mut prev_fn)
+                state_cursor = at
+            }
             let p_end = at
             while p_end > 0u64 && low.byte(p_end - 1u64) == ' ' { p_end -= 1u64 }
             if p_end >= 6u64 && starts_with_ascii_at(low, p_end - 6u64, "delete")
@@ -761,34 +889,23 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
                 search_from = at + kw.len()
                 continue
             }
-            let stmt_start = match try low[0u64..at].rfind(";") {
-                .Ok(sc) => sc + 1u64,
-                .Err(_) => 0u64,
-            }
-            let before_low = low[stmt_start..at]
-            let in_sql_fn_from = for fn_kw in ["extract(", "trim(", "substring("] {
-                if (try before_low.rfind(fn_kw)) is .Ok(fp) {
-                    if !before_low[(fp + fn_kw.len())..before_low.len()].contains(")") {
-                        break true
-                    }
-                }
-            } else { false }
+            let in_sql_fn_from = !fn_depths.is_empty() && fn_depths[fn_depths.len() - 1u64] == p_depth
             if in_sql_fn_from {
                 search_from = at + kw.len()
                 continue
             }
-            let before_trim = before_low.trim()
-            if before_trim.ends_with("without") {
+            if prev_dist {
                 search_from = at + kw.len()
                 continue
             }
-            // Skip SQL `IS [NOT] DISTINCT FROM <expr>` comparison operator (not a table FROM clause!)
-            if before_trim.ends_with("distinct") {
-                let dlen = before_trim.len()
-                if dlen == 8u64 || !is_ident_byte(before_trim.byte(dlen - 9u64)) {
-                    search_from = at + kw.len()
-                    continue
-                }
+            let stmt_start = match try low[0u64..at].rfind(";") {
+                .Ok(sc) => sc + 1u64,
+                .Err(_) => 0u64,
+            }
+            let before_trim = low[stmt_start..at].trim()
+            if before_trim.ends_with("without") {
+                search_from = at + kw.len()
+                continue
             }
         }
         if kw == "update " {
@@ -829,10 +946,9 @@ priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
     out
 }
 
-priv struct SqlScanCtx {
-    stmt_kind: str = "",
-    host_ml_delim: str = "",
-    allow_backtick: bool = false,
+priv fn extract_sql_words_after(line: str, kw: str) -> Vec<(str, u64)> {
+    let empty_ctx = SqlScanCtx {}
+    extract_sql_words_after_with_ctx(line, kw, true, empty_ctx)
 }
 
 priv fn count_non_overlapping_token(s: str, tok: str) -> u64 {
@@ -994,13 +1110,13 @@ priv fn detect_sql_effects_with_ctx(
     if ctx.stmt_kind.is_empty() && !line_might_have_sql(raw_trim) {
         if closes_ml_on_line {
             ctx.host_ml_delim = ""
-            ctx.stmt_kind = ""
+            reset_sql_stmt_ctx(mut ctx)
         }
         return out
     }
 
-    let masked = if masked_line.contains("/*") || masked_line.contains("--") {
-        mask_sql_comments_preserve_offsets(masked_line, is_sql_file)
+    let masked = if masked_line.contains("/*") || masked_line.contains("--") || (is_sql_file && masked_line.contains("'")) {
+        mask_sql_comments_and_literals_preserve_offsets(masked_line, is_sql_file)
     } else {
         masked_line
     }
@@ -1008,7 +1124,7 @@ priv fn detect_sql_effects_with_ctx(
     if trimmed.is_empty() || (!is_sql_file && !in_ml_str && (trimmed.starts_with("#") || trimmed.starts_with("//") || trimmed.starts_with("*"))) {
         if closes_ml_on_line {
             ctx.host_ml_delim = ""
-            ctx.stmt_kind = ""
+            reset_sql_stmt_ctx(mut ctx)
         }
         return out
     }
@@ -1017,14 +1133,23 @@ priv fn detect_sql_effects_with_ctx(
     let low_trim = low.trim()
 
     if !is_sql_file && !in_ml_str {
-        if low_trim.starts_with("def ") || low_trim.starts_with("async def ")
-            || low_trim.starts_with("class ") || low_trim.starts_with("import ")
-            || low_trim.starts_with("export ") || low_trim.starts_with("fn ")
+        if low_trim.starts_with("import ")
+            || is_es_reexport_line(low_trim)
+            || (low_trim.starts_with("from ") && low_trim.contains(" import ")) {
+            reset_sql_stmt_ctx(mut ctx)
+            return out
+        }
+        let is_decl_header = low_trim.starts_with("def ") || low_trim.starts_with("async def ")
+            || low_trim.starts_with("class ") || low_trim.starts_with("fn ")
             || low_trim.starts_with("pub fn ") || low_trim.starts_with("priv fn ")
             || low_trim.starts_with("function ")
-            || (low_trim.starts_with("from ") && low_trim.contains(" import ")) {
-            ctx.stmt_kind = ""
-            return out
+        if is_decl_header {
+            reset_sql_stmt_ctx(mut ctx)
+            let has_inline_return_str = low_trim.contains("return ")
+                && (low_trim.contains("`") || low_trim.contains("\"") || low_trim.contains("'"))
+            if !has_inline_return_str {
+                return out
+            }
         }
     }
 
@@ -1069,9 +1194,11 @@ priv fn detect_sql_effects_with_ctx(
     let sel_pos = find_last_sql_select_pos(low)
     let has_select = sel_pos.is_some()
     let has_standalone_delete = !has_delete_from && (is_sql_file || in_ml_str)
-        && (low_trim == "delete" || low_trim.starts_with("delete "))
+        && (low_trim == "delete" || low_trim.starts_with("delete ")
+            || low_trim.ends_with(" delete") || low_trim.ends_with("`delete")
+            || low_trim.ends_with("\"delete") || low_trim.ends_with("'delete"))
 
-    let is_import_line = !is_sql_file && (low.contains(" import ") || low_trim.starts_with("import ") || low_trim.starts_with("export "))
+    let is_import_line = !is_sql_file && (low.contains(" import ") || low_trim.starts_with("import ") || is_es_reexport_line(low_trim))
     let line_has_from = !is_import_line && low.contains("from ")
     let line_has_join = !is_import_line && low.contains("join ")
 
@@ -1083,7 +1210,7 @@ priv fn detect_sql_effects_with_ctx(
             && (is_sql_file || in_ml_str || is_quoted_sql_clause_start(low_trim, "from "))
         if allow_from_read || allow_from_delete {
             let eff_kind = if allow_from_delete { "delete" } else { "read" }
-            for (tbl, pos) in move extract_sql_words_after(masked, "from ") {
+            for (tbl, pos) in move extract_sql_words_after_with_ctx(masked, "from ", is_sql_file, ctx) {
                 out.push((eff_kind.clone(), move tbl, line_start_byte + pos))
             }
         }
@@ -1098,6 +1225,17 @@ priv fn detect_sql_effects_with_ctx(
             }
         }
     }
+
+    advance_sql_from_state(
+        low,
+        0u64,
+        low.len(),
+        is_sql_file,
+        mut ctx.paren_depth,
+        mut ctx.sql_fn_from_depths,
+        mut ctx.prev_ended_distinct,
+        mut ctx.prev_ended_fn_from,
+    )
 
     let last_semi = find_last_sql_semicolon(low, is_sql_file)
     let verb_pos: Option<u64> = .None
@@ -1114,9 +1252,9 @@ priv fn detect_sql_effects_with_ctx(
         ctx.stmt_kind = "update"
         verb_pos = match try low.rfind("update ") { .Ok(p) => .Some(p), .Err(_) => .Some(0u64) }
     } else if saw_ddl_or_insert {
-        ctx.stmt_kind = ""
+        reset_sql_stmt_ctx(mut ctx)
     } else if !is_sql_file && !in_ml_str && strip_leading_host_sql_prefix(low_trim).is_none() {
-        ctx.stmt_kind = ""
+        reset_sql_stmt_ctx(mut ctx)
     }
 
     if last_semi is .Some(sc) {
@@ -1130,7 +1268,7 @@ priv fn detect_sql_effects_with_ctx(
     }
     if closes_ml_on_line {
         ctx.host_ml_delim = ""
-        ctx.stmt_kind = ""
+        reset_sql_stmt_ctx(mut ctx)
     }
     out
 }
@@ -1358,11 +1496,18 @@ priv fn line_might_have_sql(trimmed: str) -> bool {
         || trimmed.contains("SELECT\t") || trimmed.contains("select\t")
         || trimmed == "SELECT" || trimmed == "select"
         || trimmed.ends_with(" SELECT") || trimmed.ends_with(" select")
-        || trimmed.ends_with("\"SELECT") || trimmed.ends_with("'SELECT")
+        || trimmed.ends_with("\"SELECT") || trimmed.ends_with("\"select")
+        || trimmed.ends_with("'SELECT") || trimmed.ends_with("'select")
+        || trimmed.ends_with("`SELECT") || trimmed.ends_with("`select")
         || trimmed.contains("INSERT ") || trimmed.contains("insert ")
         || trimmed.contains("UPDATE ") || trimmed.contains("update ")
         || trimmed.contains("DELETE ") || trimmed.contains("delete ")
+        || trimmed.contains("DELETE\t") || trimmed.contains("delete\t")
         || trimmed == "DELETE" || trimmed == "delete"
+        || trimmed.ends_with(" DELETE") || trimmed.ends_with(" delete")
+        || trimmed.ends_with("\"DELETE") || trimmed.ends_with("\"delete")
+        || trimmed.ends_with("'DELETE") || trimmed.ends_with("'delete")
+        || trimmed.ends_with("`DELETE") || trimmed.ends_with("`delete")
 }
 
 priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_test: bool, seed_variants: Vec<str>) -> bool {
@@ -1389,10 +1534,14 @@ priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_
         || txt.contains("TABLE ") || txt.contains("table ")
         || txt.contains("SELECT ") || txt.contains("select ")
         || txt.contains("SELECT\n") || txt.contains("select\n")
+        || txt.contains("SELECT\r") || txt.contains("select\r")
+        || txt.contains("SELECT\t") || txt.contains("select\t")
         || txt.contains("INSERT ") || txt.contains("insert ")
         || txt.contains("UPDATE ") || txt.contains("update ")
         || txt.contains("DELETE ") || txt.contains("delete ")
         || txt.contains("DELETE\n") || txt.contains("delete\n")
+        || txt.contains("DELETE\r") || txt.contains("delete\r")
+        || txt.contains("DELETE\t") || txt.contains("delete\t")
         || txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
         || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("on_event(")
         || txt.contains(".task") {
@@ -1975,10 +2124,13 @@ priv fn build_cross_stack_graph(
             || txt.contains("SELECT ") || txt.contains("select ")
             || txt.contains("SELECT\n") || txt.contains("select\n")
             || txt.contains("SELECT\r") || txt.contains("select\r")
+            || txt.contains("SELECT\t") || txt.contains("select\t")
             || txt.contains("INSERT ") || txt.contains("insert ")
             || txt.contains("UPDATE ") || txt.contains("update ")
             || txt.contains("DELETE ") || txt.contains("delete ")
             || txt.contains("DELETE\n") || txt.contains("delete\n")
+            || txt.contains("DELETE\r") || txt.contains("delete\r")
+            || txt.contains("DELETE\t") || txt.contains("delete\t")
         let file_cte_spans = if file_has_sql {
             if !is_sql_file && !repo_cte_vars_loaded && txt_needs_repo_cte_vars(txt) {
                 load_repo_cte_vars(repo_root, view, mut repo_cte_vars)
@@ -1990,7 +2142,7 @@ priv fn build_cross_stack_graph(
                 collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, repo_cte_vars)
             }
         } else { [] }
-        let masked_txt = if file_has_sql { mask_sql_comments_preserve_offsets(txt, is_sql_file) } else { "" }
+        let masked_txt = if file_has_sql { mask_sql_comments_and_literals_preserve_offsets(txt, is_sql_file) } else { "" }
         let masked_lines = if file_has_sql { masked_txt.lines() } else { [] }
         let sql_ctx = SqlScanCtx { allow_backtick: file_is_js || rel.ends_with(".go") }
         let file_has_queue = txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
