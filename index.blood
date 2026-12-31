@@ -20,6 +20,7 @@ pub struct IndexOptions {
     pub shared_default: bool = false,
     pub full: bool = false,
     pub bypass_blob_cache: bool = false,
+    pub prune_legacy_blobs: bool = false,
     pub repo_names: Map<str, str> = Map.new(),
     pub todos_dirs: Vec<str>,
     pub decisions_paths: Vec<str>,
@@ -196,12 +197,54 @@ pub fn kind_code_to_name(code: i64) -> str {
 
 pub const SCHEMA_VERSION: str = "6"
 
+pub fn meta_indexed_repos(meta: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in meta.keys_view() {
+        let start = if key.starts_with("git_head:") {
+            9u64
+        } else if key.starts_with("repo_name:") {
+            10u64
+        } else {
+            continue
+        }
+        let r = key[start..key.len()].clone()
+        if !r.is_empty() && !out.contains(r) { out.push(r) }
+    }
+    out.sort()
+    out
+}
+
+pub fn meta_repo_extract_rev_stale(meta: Map<str, str>, repo: str) -> bool {
+    if meta.is_empty() { return false }
+    let fmt = meta.get_view("index_format") ?? ""
+    if !fmt.is_empty() && fmt != BBRAIN_VERSION { return true }
+    let repo_rev = meta.get_view("extract_rev_repo:$repo") ?? ""
+    if repo_rev != EXTRACT_REV { return true }
+    // If every indexed repo carries the current per-repo stamp yet global `extract_rev`
+    // was cleared/downgraded (e.g. manual invalidation), treat as stale so a rebuild runs.
+    let global_rev = meta.get_view("extract_rev") ?? ""
+    if global_rev != EXTRACT_REV {
+        let repos = meta_indexed_repos(meta)
+        let all_stamped = for r in repos {
+            if (meta.get_view("extract_rev_repo:$r") ?? "") != EXTRACT_REV { break false }
+        } else {
+            true
+        }
+        if all_stamped { return true }
+    }
+    false
+}
+
 pub fn meta_extract_rev_stale(meta: Map<str, str>) -> bool {
     if meta.is_empty() { return false }
+    let fmt = meta.get_view("index_format") ?? ""
+    if !fmt.is_empty() && fmt != BBRAIN_VERSION { return true }
     let rev = meta.get_view("extract_rev") ?? ""
     if rev != EXTRACT_REV { return true }
-    let fmt = meta.get_view("index_format") ?? ""
-    !fmt.is_empty() && fmt != BBRAIN_VERSION
+    for r in meta_indexed_repos(meta) {
+        if (meta.get_view("extract_rev_repo:$r") ?? "") != EXTRACT_REV { return true }
+    }
+    false
 }
 
 pub fn db_extract_rev_stale(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
@@ -210,6 +253,38 @@ pub fn db_extract_rev_stale(path: str) -> bool needs { std.sys.Clock, std.sys.Fs
     defer db.close()
     let meta = match try load_meta_map(mut db) { .Ok(m) => m, .Err(_) => return false }
     meta_extract_rev_stale(meta)
+}
+
+priv fn sync_global_extract_rev_meta(mut db: bsqlite.Database, allow_stamp_empty: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let m = load_meta_map(mut db)?
+    let repos = meta_indexed_repos(m)
+    if (try db.query("SELECT DISTINCT root FROM sources WHERE kind = 'code' OR kind = 'git'")) is .Ok(rows) {
+        for i in 0u64..rows.len() {
+            let rt = cell_text(rows, i, 0u64)
+            let r = if rt.starts_with("repo:") {
+                rt[5u64..rt.len()].clone()
+            } else if rt.starts_with("git:") {
+                rt[4u64..rt.len()].clone()
+            } else {
+                ""
+            }
+            if !r.is_empty() && !repos.contains(r) { repos.push(r) }
+        }
+    }
+    let all_fresh = if repos.is_empty() {
+        allow_stamp_empty
+    } else {
+        for r in repos {
+            if (m.get_view("extract_rev_repo:$r") ?? "") != EXTRACT_REV { break false }
+        } else {
+            true
+        }
+    }
+    if all_fresh {
+        set_meta(mut db, "extract_rev", EXTRACT_REV)?
+    } else {
+        let _ = db.exec("DELETE FROM meta WHERE k = 'extract_rev'")?
+    }
 }
 
 const BUSY_ATTEMPTS: u64 = 80
@@ -4855,7 +4930,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 let base_symbols = meta_u64(base, "count_symbols")
                 let base_decisions = meta_u64(base, "count_decisions")
                 for repo in obsolete {
-                    for key in ["git_head", "git_seq", "git_max", "repo_name", "last_indexed_sha"] {
+                    for key in ["git_head", "git_seq", "git_max", "repo_name", "last_indexed_sha", "extract_rev_repo"] {
                         let _ = d.exec_params("DELETE FROM meta WHERE k = ?", [bsqlite.OwnedVal.text("$key:$repo")])?
                     }
                 }
@@ -4915,7 +4990,7 @@ priv fn finish_index(opts: IndexOptions, need_schema_init: bool, is_cold_db: boo
                 set_meta(mut d, "count_decisions", dcs)?
                 set_meta(mut d, "schema_version", SCHEMA_VERSION)?
                 set_meta(mut d, "index_format", BBRAIN_VERSION)?
-                set_meta(mut d, "extract_rev", EXTRACT_REV)?
+                sync_global_extract_rev_meta(mut d, !opts.git_only)?
                 let src_rows = d.query("SELECT COUNT(*) FROM sources WHERE kind != 'git' AND kind != 'profile'")?
                 let total_f = if src_rows.cell(0u64, 0u64) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0u64 }
                 set_meta(mut d, "count_files", "$total_f")?
@@ -5313,6 +5388,7 @@ fn publish_index(opts: IndexOptions) -> IndexStats needs { std.sys.Clock, std.sy
             repos: opts.repos.clone(),
             full: false,
             bypass_blob_cache: opts.full || opts.bypass_blob_cache,
+            prune_legacy_blobs: opts.full || opts.bypass_blob_cache || opts.prune_legacy_blobs || rev_stale,
             repo_names: opts.repo_names.clone(),
             todos_dirs: opts.todos_dirs.clone(),
             decisions_paths: opts.decisions_paths.clone(),
@@ -5480,8 +5556,11 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
     let chunks_flushed: u64 = 0u64
     let meta_updates: Vec<(str, str)> = []
     let rev_stale = meta_extract_rev_stale(meta_map)
-    if rev_stale { meta_updates.push(("extract_rev", EXTRACT_REV)) }
-    let blob_cache = open_blob_cache_opts(if opts.shared_default { opts.db_path.clone() } else { "" }, opts.full || opts.bypass_blob_cache)
+    let blob_cache = open_blob_cache_opts(
+        if opts.shared_default { opts.db_path.clone() } else { "" },
+        opts.full || opts.bypass_blob_cache,
+        rev_stale || opts.full || opts.bypass_blob_cache || opts.prune_legacy_blobs,
+    )
     let blob_ro: Option<bsqlite.Database> = .None
     let pending_overlays: Vec<(str, str, WorktreeStatus)> = []
     for old in obsolete {
@@ -5524,6 +5603,9 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
             }
             if (meta_map.get_view("repo_name:$repo") ?? "") != repo_name {
                 meta_updates.push(("repo_name:$repo", repo_name.clone()))
+            }
+            if meta_repo_extract_rev_stale(meta_map, repo) || (meta_map.get_view("extract_rev_repo:$repo") ?? "") != EXTRACT_REV {
+                meta_updates.push(("extract_rev_repo:$repo", EXTRACT_REV))
             }
             let profile_files_snapshot: Vec<str> = []
             for fp in code_files {
@@ -6254,7 +6336,11 @@ fn apply_watch_batch(mut db: bsqlite.Database, specs: Vec<WatchFileSpec>, dirty_
             set_meta(mut d, "schema_version", SCHEMA_VERSION)?
             if base_docs == 0u64 {
                 set_meta(mut d, "index_format", BBRAIN_VERSION)?
-                set_meta(mut d, "extract_rev", EXTRACT_REV)?
+                let wm = load_meta_map(mut d)?
+                for r in meta_indexed_repos(wm) {
+                    set_meta(mut d, "extract_rev_repo:$r", EXTRACT_REV)?
+                }
+                sync_global_extract_rev_meta(mut d, true)?
             }
             if now_s > 0u64 { set_meta(mut d, "indexed_at_s", "$now_s")? }
             refresh_repo_bounds_meta(mut d)?

@@ -45,6 +45,7 @@ pub struct BlobCache {
     hits: u64,
     misses: u64,
     skip_read: bool = false,
+    prune_legacy: bool = false,
 }
 
 pub fn blob_store_path(db_path: str) -> str {
@@ -79,12 +80,12 @@ pub fn blob_content_key(rel_path: str, text: str) -> str {
     "$BBRAIN_VERSION:r$EXTRACT_REV:${text.len()}:$h1:$h2"
 }
 
-pub fn open_blob_cache_opts(db_path: str, skip_read: bool) -> BlobCache {
-    BlobCache { db_path: blob_store_path(db_path), pending: [], hits: 0u64, misses: 0u64, skip_read }
+priv fn open_blob_cache_opts(db_path: str, skip_read: bool, prune_legacy: bool = false) -> BlobCache {
+    BlobCache { db_path: blob_store_path(db_path), pending: [], hits: 0u64, misses: 0u64, skip_read, prune_legacy }
 }
 
 pub fn open_blob_cache(db_path: str) -> BlobCache {
-    open_blob_cache_opts(db_path, false)
+    open_blob_cache_opts(db_path, false, false)
 }
 
 fn init_blob_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -217,7 +218,9 @@ pub fn blob_cache_stage(
 }
 
 pub fn blob_cache_flush(mut cache: BlobCache) needs { std.sys.Clock, std.sys.Fs } {
-    if cache.db_path.is_empty() || cache.pending.is_empty() { return }
+    if cache.db_path.is_empty() { return }
+    let need_prune = cache.prune_legacy && (std.sys.Fs.exists(cache.db_path) ?? false)
+    if cache.pending.is_empty() && !need_prune { return }
     let lock = match try writer_lock(cache.db_path) {
         .Ok(l) => l,
         .Err(_) => { cache.pending.clear(); return }
@@ -237,8 +240,10 @@ pub fn blob_cache_flush(mut cache: BlobCache) needs { std.sys.Clock, std.sys.Fs 
     } else {
         "INSERT OR IGNORE INTO blobs (blob_key, payload) VALUES (?, ?)"
     }
+    let cur_prefix = "$BBRAIN_VERSION:r$EXTRACT_REV:%"
     match try {
         db.transaction_immediate(|mut d| {
+            let _ = d.exec_params("DELETE FROM blobs WHERE blob_key NOT LIKE ?", [bsqlite.OwnedVal.text(cur_prefix.clone())])?
             for (k, v) in cache.pending {
                 let _ = d.exec_params(sql, [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)])?
             }
@@ -685,13 +690,13 @@ pub fn shared_db_matches_committed_head(db_path: str, repo: str, head: str) -> b
         .Err(_) => return false,
     }
     if (meta.get_view("schema_version") ?? "") != SCHEMA_VERSION { return false }
-    if (meta.get_view("index_format") ?? "") != BBRAIN_VERSION { return false }
-    if (meta.get_view("extract_rev") ?? "") != EXTRACT_REV { return false }
+    if meta_extract_rev_stale(meta) { return false }
     if (meta.get_view("committed_head:$common_key") ?? "") == head { return true }
     for k in meta.keys_view() {
         if !k.starts_with("git_head:") { continue }
         if (meta.get_view(k) ?? "") != head { continue }
         let indexed_repo = k[9u64..k.len()].clone()
+        if meta_repo_extract_rev_stale(meta, indexed_repo) { continue }
         let (_, indexed_common) = resolve_repo_identity(indexed_repo)
         if indexed_common == common_key { return true }
     }
@@ -814,14 +819,11 @@ priv fn collect_stale_indexed_repos(db_path: str, fallback_repo: str, repo_filte
         .Ok(meta) => meta,
         .Err(_) => return (false, stale_repos, single_repo, single_name),
     }
-    let rev_stale = meta_extract_rev_stale(m)
-    let head_stale = rev_stale || indexed_stale(mut db, fallback_repo, repo_filter)
     let wanted = repo_filter.trim().lower()
     let repo_count: u64 = 0u64
-    for key in m.keys_view() {
-        let start = if key.starts_with("git_head:") { 9u64 } else if key.starts_with("repo_name:") { 10u64 } else { continue }
-        let r = key[start..key.len()].clone()
-        if start == 10u64 && m.contains("git_head:$r") { continue }
+    let check_other = !fallback_repo.is_empty() && !m.contains("git_head:$fallback_repo")
+    let head_stale = false
+    for r in meta_indexed_repos(m) {
         let name = m.get("repo_name:$r") ?? path_basename(r)
         if !wanted.is_empty() && name.lower() != wanted { continue }
         repo_count += 1u64
@@ -832,14 +834,51 @@ priv fn collect_stale_indexed_repos(db_path: str, fallback_repo: str, repo_filte
             single_repo = ""
             single_name = ""
         }
-        if head_stale {
-            let saved = m.get_view("git_head:$r") ?? ""
-            if (std.sys.Fs.exists(r) ?? false) && (rev_stale || (read_git_head_fast(r) ?? "") != saved) {
-                if !stale_repos.contains(r) { stale_repos.push(r) }
+        let r_rev_stale = meta_repo_extract_rev_stale(m, r)
+        let saved = m.get_view("git_head:$r") ?? ""
+        let r_head_stale = (read_git_head_fast(r) ?? "") != saved
+        let other_head_stale = if check_other {
+            let (_, current) = resolve_repo_identity(fallback_repo)
+            let (_, indexed) = resolve_repo_identity(r)
+            current == indexed && (read_git_head_fast(fallback_repo) ?? "") != saved
+        } else {
+            false
+        }
+        if r_rev_stale || r_head_stale || other_head_stale {
+            head_stale = true
+            if std.sys.Fs.exists(r) ?? false {
+                if !stale_repos.contains(r) { stale_repos.push(r.clone()) }
             }
         }
     }
+    if repo_count == 0u64 && wanted.is_empty() && meta_extract_rev_stale(m) {
+        head_stale = true
+    }
     (head_stale, stale_repos, single_repo, single_name)
+}
+
+priv fn resolve_refresh_targets(
+    stale_repos: Vec<str>,
+    fallback_repo: str,
+    shared_default: bool,
+    explicit_repo: bool,
+    repo_filter: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let targets: Vec<str> = []
+    let has_fallback = !fallback_repo.is_empty() && (std.sys.Fs.exists(fallback_repo) ?? false)
+    let fallback_common = if shared_default && has_fallback { resolve_repo_identity(fallback_repo).1 } else { "" }
+    for sr in stale_repos {
+        let chosen = if shared_default && has_fallback && !fallback_common.is_empty() && resolve_repo_identity(sr).1 == fallback_common {
+            fallback_repo.clone()
+        } else {
+            sr.clone()
+        }
+        if !targets.contains(chosen) { targets.push(chosen) }
+    }
+    if targets.is_empty() && (explicit_repo || shared_default) && has_fallback && repo_filter.trim().is_empty() {
+        targets.push(fallback_repo.clone())
+    }
+    targets
 }
 
 pub struct FreshDbOptions {
@@ -1085,11 +1124,7 @@ pub fn ensure_fresh_db(opts: FreshDbOptions) -> Option<AutoRefreshResult> needs 
     let fallback_repo = if !shared_default && !explicit_repo { "" } else { repo.clone() }
     let (head_stale, stale_repos, single_repo, single_name) = collect_stale_indexed_repos(db_path, fallback_repo, repo_filter)
     if head_stale {
-        let targets: Vec<str> = if explicit_repo || shared_default {
-            if !repo.is_empty() && (std.sys.Fs.exists(repo) ?? false) { [repo.clone()] } else { stale_repos }
-        } else {
-            stale_repos
-        }
+        let targets = resolve_refresh_targets(stale_repos, repo, shared_default, explicit_repo, repo_filter)
         if !targets.is_empty() {
             return try_opportunistic_refresh(IndexOptions {
                 db_path: db_path.clone(),

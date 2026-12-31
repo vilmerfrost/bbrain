@@ -2154,21 +2154,36 @@ priv fn verify_qa_recheck_5_blockers_75(
     (ok, "min=$minor_ok fm=$forms_ok ctl=$controls_ok env=$env_minor_ok nol=$zero_leaks sc=$sidecar_clean")
 }
 
-priv fn db_meta_extract_rev_75(db_path: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+priv fn db_meta_key_75(db_path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     let db = match try open_db_ro(db_path) { .Ok(d) => d, .Err(_) => return "" }
     defer db.close()
-    match try db.query("SELECT v FROM meta WHERE k = 'extract_rev'") {
+    match try db.query_params("SELECT v FROM meta WHERE k = ?", [bsqlite.OwnedVal.text(key)]) {
         .Ok(rows) => if rows.len() > 0u64 { cell_text(rows, 0u64, 0u64) } else { "" },
         .Err(_) => "",
     }
 }
 
+priv fn db_meta_extract_rev_75(db_path: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    db_meta_key_75(db_path, "extract_rev")
+}
+
+priv fn blobs_legacy_count_75(blobs_path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } {
+    if blobs_path.is_empty() || !(std.sys.Fs.exists(blobs_path) ?? false) { return -1 }
+    let db = match try open_db_ro(blobs_path) { .Ok(d) => d, .Err(_) => return -1 }
+    defer db.close()
+    let prefix = "$BBRAIN_VERSION:r$EXTRACT_REV:%"
+    match try db.query_params("SELECT COUNT(*) FROM blobs WHERE blob_key NOT LIKE ?", [bsqlite.OwnedVal.text(prefix)]) {
+        .Ok(rows) => if rows.len() > 0u64 { cell_int(rows, 0u64, 0u64) } else { -1 },
+        .Err(_) => -1,
+    }
+}
+
 priv fn poison_old_v200_artifacts_75(repo: str, db_path: str, rel_file: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
-    // 1. Mutate main SQLite DB: remove `extract_rev` and inject plaintext secret into `read_names` summary.
+    // 1. Mutate main SQLite DB: remove `extract_rev` + per-repo stamps and inject plaintext secret into `read_names` summary.
     let d_res = try {
         let db = open_db_rw(db_path)?
         defer db.close()
-        let _ = db.exec("DELETE FROM meta WHERE k = 'extract_rev';")?
+        let _ = db.exec("DELETE FROM meta WHERE k = 'extract_rev' OR k LIKE 'extract_rev_repo:%';")?
         let _ = db.exec("UPDATE items SET summary = summary || ' leakn_old_idx_secret' WHERE ref_id LIKE '%read_names%';")?
         let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
     }
@@ -2330,6 +2345,185 @@ priv fn verify_qa_recheck_6_blockers_75(
     (ok, "bl=$blobs_present a=$sc_a mcp=$sc_mcp b=$sc_b c=$sc_c d=$sc_d bidx=$sc_bidx lb24=$lookback24_ok")
 }
 
+priv fn poison_multi_repo_v200_db_75(db_path: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let d_res = try {
+        let db = open_db_rw(db_path)?
+        defer db.close()
+        let _ = db.exec("DELETE FROM meta WHERE k = 'extract_rev' OR k LIKE 'extract_rev_repo:%';")?
+        let _ = db.exec("UPDATE items SET summary = summary || ' leak_multi_a_secret' WHERE ref_id LIKE '%alpha_cfg%';")?
+        let _ = db.exec("UPDATE items SET summary = summary || ' leak_multi_b_secret' WHERE ref_id LIKE '%beta_cfg%';")?
+        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+    }
+    if d_res is .Err(e) { fail BrainError.Db(e) }
+}
+
+priv fn init_tiny_git_repo_75(dir: str, rel: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    make_fixture_dir(dir)?
+    write_fixture_file(std.path.join(dir, rel), body)?
+    let cmds: Vec<Vec<str>> = [
+        ["git", "-C", dir.clone(), "init", "-q"],
+        ["git", "-C", dir.clone(), "config", "user.email", "test@example.com"],
+        ["git", "-C", dir.clone(), "config", "user.name", "Test"],
+        ["git", "-C", dir.clone(), "add", "."],
+        ["git", "-C", dir.clone(), "commit", "-q", "-m", "init"],
+    ]
+    for argv in cmds {
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        let run_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if run_opt.is_none() {
+            fail BrainError.Usage("git init failed for $dir")
+        }
+    }
+}
+
+priv fn verify_qa_recheck_7_blockers_75(
+    fp: FixturePaths74,
+) -> (bool, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base7 = std.path.join(fp.root, "sota75_rc7")
+    let home7 = std.path.join(base7, "home")
+    let repo_a = std.path.join(base7, "aaa")
+    let repo_b = std.path.join(base7, "bbb")
+    let multi_db = std.path.join(base7, "multi.db")
+    make_fixture_dir(home7)?
+    init_tiny_git_repo_75(repo_a, "cfg_a.py", "import os\n\ndef alpha_cfg():\n    return os.environ.get(\"API_KEY2\", \"leak_live_a_secret\")\n")?
+    init_tiny_git_repo_75(repo_b, "cfg_b.py", "import os\n\ndef beta_cfg():\n    return os.environ.get(\"SSHPASS\", \"leak_live_b_secret\")\n")?
+    let can_a = std.sys.Fs.resolve(repo_a) ?? repo_a.clone()
+    let can_b = std.sys.Fs.resolve(repo_b) ?? repo_b.clone()
+    let key_a = "extract_rev_repo:$can_a"
+    let key_b = "extract_rev_repo:$can_b"
+
+    let _ = dispatch_with_home(["index", "--db", multi_db.clone(), "--repo", repo_a.clone(), "--repo", repo_b.clone()], home7)?
+
+    // Scenario 1: `index --repo A --db multi.db` heals A, keeps B flagged stale (global extract_rev unset),
+    // and subsequent `index --repo B` and unfiltered `query --db multi.db` both heal B to 0 leaks.
+    poison_multi_repo_v200_db_75(multi_db)?
+    let _ = dispatch_with_home(["index", "--db", multi_db.clone(), "--repo", repo_a.clone()], home7)?
+    let s1_qa = dispatch_with_home(["query", "--db", multi_db.clone(), "--repo-filter", "aaa", "--no-refresh", "alpha_cfg", "--json"], home7)?
+    let s1_qb_stale = dispatch_with_home(["query", "--db", multi_db.clone(), "--repo-filter", "bbb", "--no-refresh", "beta_cfg", "--json"], home7)?
+    let s1_all_stale = dispatch_with_home(["query", "--db", multi_db.clone(), "--no-refresh", "beta_cfg", "--json"], home7)?
+    let s1_part = !s1_qa.contains("leak_multi_a_secret")
+        && !s1_qa.contains("leak_live_a_secret")
+        && s1_qa.contains("\"stale\":false")
+        && db_meta_key_75(multi_db, key_a) == EXTRACT_REV
+        && db_meta_key_75(multi_db, key_b).is_empty()
+        && db_meta_extract_rev_75(multi_db).is_empty()
+        && s1_qb_stale.contains("\"stale\":true")
+        && s1_all_stale.contains("\"stale\":true")
+    let _ = dispatch_with_home(["index", "--db", multi_db.clone(), "--repo", repo_b.clone()], home7)?
+    let s1_qb_healed = dispatch_with_home(["query", "--db", multi_db.clone(), "--no-refresh", "beta_cfg", "--json"], home7)?
+    let s1_heal_idx = !s1_qb_healed.contains("leak_multi_b_secret")
+        && !s1_qb_healed.contains("leak_live_b_secret")
+        && s1_qb_healed.contains("\"stale\":false")
+        && db_meta_key_75(multi_db, key_b) == EXTRACT_REV
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+    // Also verify query heals B after partial `index --repo A`
+    poison_multi_repo_v200_db_75(multi_db)?
+    let _ = dispatch_with_home(["index", "--db", multi_db.clone(), "--repo", repo_a.clone()], home7)?
+    let s1_q_healed = dispatch_with_home(["query", "--db", multi_db.clone(), "beta_cfg", "--json"], home7)?
+    let sc1 = s1_part && s1_heal_idx
+        && !s1_q_healed.contains("leak_multi_b_secret")
+        && !s1_q_healed.contains("leak_live_b_secret")
+        && s1_q_healed.contains("beta_cfg")
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+
+    // Scenario 2: `query --repo A --db multi.db` (unfiltered) -> 0 leaks on first reply AND B heals;
+    // plus default-DB multi-repo variant (`query --repo A` without `--db`).
+    poison_multi_repo_v200_db_75(multi_db)?
+    let s2_q = dispatch_with_home(["query", "--db", multi_db.clone(), "--repo", repo_a.clone(), "beta_cfg", "--json"], home7)?
+    let s2_multi = !s2_q.contains("leak_multi_b_secret")
+        && !s2_q.contains("leak_live_b_secret")
+        && s2_q.contains("beta_cfg")
+        && db_meta_key_75(multi_db, key_b) == EXTRACT_REV
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+    let def_a = default_db_path(git_root(repo_a), home7)
+    let _ = dispatch_with_home(["index", "--db", def_a.clone(), "--repo", repo_a.clone(), "--repo", repo_b.clone()], home7)?
+    poison_multi_repo_v200_db_75(def_a)?
+    let s2_def_q = dispatch_with_home(["query", "--repo", repo_a.clone(), "beta_cfg", "--json"], home7)?
+    let sc2 = s2_multi
+        && !s2_def_q.contains("leak_multi_b_secret")
+        && !s2_def_q.contains("leak_live_b_secret")
+        && s2_def_q.contains("beta_cfg")
+        && db_meta_key_75(def_a, key_b) == EXTRACT_REV
+        && db_meta_extract_rev_75(def_a) == EXTRACT_REV
+
+    // Scenario 3: `query --db multi.db --repo-filter aaa` -> 0 leaks, B stays stale, then heals cleanly.
+    poison_multi_repo_v200_db_75(multi_db)?
+    let s3_qa = dispatch_with_home(["query", "--db", multi_db.clone(), "--repo-filter", "aaa", "alpha_cfg", "--json"], home7)?
+    let s3_mid = !s3_qa.contains("leak_multi_a_secret")
+        && !s3_qa.contains("leak_live_a_secret")
+        && s3_qa.contains("alpha_cfg")
+        && db_meta_key_75(multi_db, key_a) == EXTRACT_REV
+        && db_meta_key_75(multi_db, key_b).is_empty()
+        && db_meta_extract_rev_75(multi_db).is_empty()
+    let s3_qb = dispatch_with_home(["query", "--db", multi_db.clone(), "--repo-filter", "bbb", "beta_cfg", "--json"], home7)?
+    let sc3 = s3_mid
+        && !s3_qb.contains("leak_multi_b_secret")
+        && !s3_qb.contains("leak_live_b_secret")
+        && s3_qb.contains("beta_cfg")
+        && db_meta_key_75(multi_db, key_b) == EXTRACT_REV
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+
+    // Scenario 4: `bbrain mcp --db multi.db` query/ask without `repo` -> refreshes BOTH A & B, 0 leaks on first reply!
+    poison_multi_repo_v200_db_75(multi_db)?
+    let mcp_q1 = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":757,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"beta_cfg\"}}}",
+        multi_db, false, home7, 1_800_000_000u64,
+    ) ?? ""
+    let s4_q1 = !mcp_q1.contains("leak_multi_b_secret")
+        && !mcp_q1.contains("leak_live_b_secret")
+        && mcp_q1.contains("beta_cfg")
+        && db_meta_key_75(multi_db, key_a) == EXTRACT_REV
+        && db_meta_key_75(multi_db, key_b) == EXTRACT_REV
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+    poison_multi_repo_v200_db_75(multi_db)?
+    let mcp_ask = handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":758,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_ask\",\"arguments\":{\"question\":\"how does beta_cfg work\"}}}",
+        multi_db, false, home7, 1_800_000_000u64,
+    ) ?? ""
+    let sc4 = s4_q1
+        && !mcp_ask.contains("leak_multi_b_secret")
+        && !mcp_ask.contains("leak_live_b_secret")
+        && db_meta_extract_rev_75(multi_db) == EXTRACT_REV
+
+    // Minor 1: Legacy `.blobs.db` rows pruned on write (`index` / `--full`).
+    let _ = dispatch_with_home(["index", "--repo", repo_a.clone()], home7)?
+    let blobs_a = blob_store_path(def_a)
+    let b_poison = try {
+        let bdb = open_db_rw(blobs_a)?
+        defer bdb.close()
+        let _ = bdb.exec_params("INSERT OR REPLACE INTO blobs (blob_key, payload) VALUES (?, ?)", [
+            bsqlite.OwnedVal.text("$BBRAIN_VERSION:99:111:222"),
+            bsqlite.OwnedVal.text("{\"items\":[],\"signals\":[]}"),
+        ])?
+        let _ = bdb.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+    }
+    if b_poison is .Err(e) { fail BrainError.Db(e) }
+    let had_legacy = blobs_legacy_count_75(blobs_a) > 0
+    let _ = dispatch_with_home(["index", "--full", "--repo", repo_a.clone()], home7)?
+    let blobs_pruned = had_legacy && blobs_legacy_count_75(blobs_a) == 0
+
+    // Minor 2: 64-line lookback in `sanitize_code_line_in_context` (32 args between key and secret) + control.
+    let lines64: Vec<str> = ["val = fetch_cfg(", "    \"API_KEY2\","]
+    for i in 1u64..33u64 {
+        lines64.push("    opt$i=$i,")
+    }
+    lines64.push("    \"leak_64line_secret\",")
+    lines64.push(")")
+    let red64 = sanitize_code_line_in_context(lines64.view_of(), 34u64, 160u64)
+    let ctrl_lines64 = lines64.clone()
+    ctrl_lines64[1u64] = "    \"LOG_PATH\","
+    ctrl_lines64[34u64] = "    \"/var/log/line35.log\","
+    let ctrl64 = sanitize_code_line_in_context(ctrl_lines64.view_of(), 34u64, 160u64)
+    let lb64_ok = !red64.contains("leak_64line_secret")
+        && red64.contains("<redacted>")
+        && ctrl64.contains("/var/log/line35.log")
+
+    let ok = sc1 && sc2 && sc3 && sc4 && blobs_pruned && lb64_ok
+    (ok, "s1=$sc1 s2=$sc2 s3=$sc3 s4=$sc4 bp=$blobs_pruned lb64=$lb64_ok")
+}
+
 priv fn check_sota_qa_recheck_1_regressions(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -2348,11 +2542,12 @@ priv fn check_sota_qa_recheck_1_regressions(
     let (ok_rc4, det_rc4) = verify_qa_recheck_4_blockers_75(fp)?
     let (ok_rc5, det_rc5) = verify_qa_recheck_5_blockers_75(fp)?
     let (ok_rc6, det_rc6) = verify_qa_recheck_6_blockers_75(fp)?
+    let (ok_rc7, det_rc7) = verify_qa_recheck_7_blockers_75(fp)?
     check_case(
         mut cases,
         "sota_qa_recheck_1_all_8_regressions",
-        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3 && ok_rc4 && ok_rc5 && ok_rc6,
-        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3) rc4=($det_rc4) rc5=($det_rc5) rc6=($det_rc6)",
+        ok_1_4 && ok_5_7 && ok_rc2 && ok_rc3 && ok_rc4 && ok_rc5 && ok_rc6 && ok_rc7,
+        "p1=($det_1_4) p2=($det_5_7) rc2=($det_rc2) rc3=($det_rc3) rc4=($det_rc4) rc5=($det_rc5) rc6=($det_rc6) rc7=($det_rc7)",
     )
 }
 

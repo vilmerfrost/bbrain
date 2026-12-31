@@ -98,6 +98,7 @@ priv fn resolve_mcp_call_db(
 priv struct McpV200Ctx {
     db_path: str,
     repo_root: str,
+    explicit_db: bool = false,
     home_dir: str,
     format: str,
 }
@@ -151,7 +152,7 @@ priv fn mcp_exec_v200_tool(
             if std.sys.Fs.exists(ep) ?? false { expanded_todos.push(move ep) }
         }
         let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
-        let explicit_db = !(args_c.str_or("db", "") ?? "").trim().is_empty()
+        let explicit_db = ctx.explicit_db || !(args_c.str_or("db", "") ?? "").trim().is_empty()
         let now_s = unix_seconds()
         let rf = match try ensure_fresh_db(FreshDbOptions {
             db_path: ctx.db_path.clone(),
@@ -203,7 +204,7 @@ priv fn mcp_exec_v200_tool(
         }
     }
     if tool_name == "bbrain_map" {
-        let explicit_db = !(args_c.str_or("db", "") ?? "").trim().is_empty()
+        let explicit_db = ctx.explicit_db || !(args_c.str_or("db", "") ?? "").trim().is_empty()
         let now_s = unix_seconds()
         let rf = match try ensure_fresh_db(FreshDbOptions {
             db_path: ctx.db_path.clone(),
@@ -309,10 +310,10 @@ pub fn handle_mcp_request_with_home(
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let info = CallInfo {}
     handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
-        { _db, _repo, _todos, _shared => (false, 0.0) },
+        { _db, _repos, _todos, _shared, _already => (false, 0.0) },
         { _root, _base => WorkDiff { problem: "Git is not available in this mode" } },
         { _db, _repo, base => if base.is_empty() { "" } else { "--base '$base' requires Git process access" } },
-        { tool, _args, _db, _repo, _fmt => ("{\"error\":\"$tool requires process access\"}", true) },
+        { tool, _args, _db, _repo, _exp_db, _fmt => ("{\"error\":\"$tool requires process access\"}", true) },
     )
 }
 
@@ -327,10 +328,10 @@ pub fn handle_mcp_request_auto(
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
     handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
-        { db, repo, todos, shared => mcp_auto_index_repo(db, repo, todos, shared, now_s) },
+        { db, repos, todos, shared, already => mcp_auto_index_repos(db, repos, todos, shared, already, now_s) },
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
-        { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },
+        { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
     )
 }
 
@@ -352,20 +353,31 @@ priv fn mcp_validate_base_ref(db_path: str, auto_repo: str, base_ref: str) -> st
     }
 }
 
-priv fn mcp_auto_index_repo(db_path: str, repo_root: str, todos_dirs: Vec<str>, shared_default: bool, now_s: u64) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    if db_path.is_empty() || repo_root.is_empty() {
+priv fn mcp_auto_index_repos(
+    db_path: str,
+    repo_roots: Vec<str>,
+    todos_dirs: Vec<str>,
+    shared_default: bool,
+    already_indexed: bool,
+    now_s: u64,
+) -> (bool, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if db_path.is_empty() || repo_roots.is_empty() {
         return (false, 0.0)
     }
-    if shared_default && !is_repo_root_dir(repo_root) {
-        return (false, 0.0)
+    let valid_repos: Vec<str> = []
+    for raw in repo_roots {
+        if raw.is_empty() { continue }
+        if !(std.sys.Fs.exists(raw) ?? false) { continue }
+        if shared_default && !already_indexed && !is_repo_root_dir(raw) { continue }
+        if !valid_repos.contains(raw) { valid_repos.push(raw.clone()) }
     }
-    if !(std.sys.Fs.exists(repo_root) ?? false) {
+    if valid_repos.is_empty() {
         return (false, 0.0)
     }
     match try run_index(IndexOptions {
         db_path: db_path.clone(),
         shared_default,
-        repos: [repo_root.clone()],
+        repos: valid_repos,
         todos_dirs: todos_dirs.clone(),
         decisions_paths: [],
         now_s,
@@ -420,10 +432,10 @@ priv fn handle_tracked_ex(
     home_dir: str,
     now_s: u64,
     mut info: CallInfo,
-    try_auto_index: (str, str, Vec<str>, bool) -> (bool, f64),
+    try_auto_index: (str, Vec<str>, Vec<str>, bool, bool) -> (bool, f64),
     read_diff: (str, str) -> WorkDiff,
     validate_base: (str, str, str) -> str,
-    exec_v200: (str, std.json.Cursor, str, str, str) -> (str, bool),
+    exec_v200: (str, std.json.Cursor, str, str, bool, str) -> (str, bool),
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
     let id_opt: Option<str> = match try cur.opt_field("id") {
@@ -509,7 +521,7 @@ priv fn handle_tracked_ex(
         }
 
         if tool_name == "bbrain_ask" || tool_name == "bbrain_map" || tool_name == "bbrain_list" || tool_name == "bbrain_callers" || tool_name == "bbrain_trace" || tool_name == "bbrain_impact" || tool_name == "bbrain_can_delete" {
-            let (db_path, auto_repo, _, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
+            let (db_path, auto_repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
             if !db_err.is_empty() {
                 let msg = json_quote_str(db_err)
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
@@ -518,7 +530,7 @@ priv fn handle_tracked_ex(
             if format != "json" && format != "text" {
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
-            let (payload, is_err) = exec_v200(tool_name, args_c, db_path, auto_repo, format)
+            let (payload, is_err) = exec_v200(tool_name, args_c, db_path, auto_repo, explicit_db, format)
             if !is_err { info.code = 0 }
             return .Some(mcp_tool_text_result(id_raw, payload, is_err))
         }
@@ -566,35 +578,46 @@ priv fn handle_tracked_ex(
             if format != "json" && format != "text" {
                 return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
             }
+            let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
             let complete = index_is_complete(db_path)
+            let need_auto_targets: Vec<str> = []
+            let need_auto_shared = !explicit_db
+            let need_auto_already = complete
             if no_refresh {
                 if !complete {
                     let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
-            } else if !complete || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) || (complete && db_extract_rev_stale(db_path)) {
-                let refresh_repo = if !auto_repo.is_empty() {
-                    auto_repo.clone()
-                } else if complete {
-                    resolve_mcp_stale_repo(args_c, db_path, home_dir)
+            } else if !complete {
+                if !explicit_db && !auto_repo.is_empty() {
+                    need_auto_targets.push(auto_repo.clone())
+                    need_auto_shared = true
+                    need_auto_already = false
                 } else {
-                    ""
+                    let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
-                if (!explicit_db || complete) && !refresh_repo.is_empty() {
-                    let (ok_a, ms_a) = try_auto_index(db_path, refresh_repo, expanded_todos, !explicit_db)
-                    if ok_a {
-                        did_auto = true
-                        auto_ms = ms_a
-                    } else if !complete {
-                        let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
-                        return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
+            } else {
+                let explicit_repo = !(args_c.str_or("repo", "") ?? "").trim().is_empty()
+                let (head_stale, stale_repos, _, _) = collect_stale_indexed_repos(db_path, auto_repo, repo_filter)
+                if head_stale || (!auto_repo.is_empty() && auto_repo_stale(db_path, auto_repo)) || (repo_filter.is_empty() && db_extract_rev_stale(db_path)) {
+                    need_auto_targets = resolve_refresh_targets(stale_repos, auto_repo, !explicit_db, explicit_repo, repo_filter)
+                    if need_auto_targets.is_empty() {
+                        let single = resolve_mcp_stale_repo(args_c, db_path, home_dir)
+                        if !single.is_empty() { need_auto_targets.push(single) }
                     }
+                }
+            }
+            if !need_auto_targets.is_empty() {
+                let (ok_a, ms_a) = try_auto_index(db_path, need_auto_targets, expanded_todos, need_auto_shared, need_auto_already)
+                if ok_a {
+                    did_auto = true
+                    auto_ms = ms_a
                 } else if !complete {
                     let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
                     return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
                 }
             }
-            let repo_filter = (args_c.str_or("repo_filter", "") ?? "").trim()
             if (try require_repo_filter(tool_name, db_path, repo_filter)) is .Err(err) {
                 let message = json_quote_str(brain_error_message(err))
                 return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
@@ -899,10 +922,10 @@ fn serve_recorded(default_db: str, startup_repo: str, disabled: bool, home_dir: 
                         let start = std.sys.Clock.now()
                         let now_s = unix_seconds()
                         if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info,
-                            { db, repo, todos, shared => mcp_auto_index_repo(db, repo, todos, shared, now_s) },
+                            { db, repos, todos, shared, already => mcp_auto_index_repos(db, repos, todos, shared, already, now_s) },
                             { root, base => read_work_diff(root, base) },
                             { db, repo, base => mcp_validate_base_ref(db, repo, base) },
-                            { tool, args, db, repo, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), home_dir: home_dir.clone(), format: fmt.clone() }) },
+                            { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
                         ) is .Some(resp) {
                             let wire = encode_mcp_reply(resp, cl_mode)
                             let written = try std.sys.Stdio.write_out(wire)
