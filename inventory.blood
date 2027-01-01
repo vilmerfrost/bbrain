@@ -1962,18 +1962,46 @@ priv fn is_handler_body_auth_call(ident: str) -> bool {
     if low == "getuser" || low == "get_user" {
         return ident.contains("auth.")
     }
+    // Explicit local handler authorization patterns: `assertCan*`, `assert*Access`, `isAuthorized`, `hasPermission`, `canAccess`
+    if low.starts_with("assertcan") || low.starts_with("assert_can_")
+        || (low.starts_with("assert") && (low.ends_with("access") || low.contains("_access")))
+        || low == "isauthorized" || low == "is_authorized"
+        || low == "isauthenticated" || low == "is_authenticated"
+        || low == "haspermission" || low == "has_permission"
+        || low == "hasrole" || low == "has_role"
+        || low == "canaccess" || low == "can_access"
+        || low.starts_with("extractbearer") || low.starts_with("parsebearer")
+        || low.starts_with("extract_bearer") || low.starts_with("parse_bearer") {
+        return true
+    }
     // Require enforcement/auth prefix or explicit guard name so ordinary helpers don't match
     let has_verb = low.starts_with("assert") || low.starts_with("require")
         || low.starts_with("ensure") || low.starts_with("verify")
         || low.starts_with("check") || low.starts_with("authorize")
         || low.starts_with("authenticate") || low.starts_with("enforce")
         || low.starts_with("validate")
-    has_verb && is_auth_dependency(sh)
+    if has_verb && is_auth_dependency(sh) { return true }
+    // Recognize `require*` / `assert*` guards for org/company/workspace/secret/signature/owner checks
+    if low.starts_with("require") || low.starts_with("assert") {
+        let toks = split_identifier_tokens(sh)
+        for t in toks {
+            match t {
+                "access" | "can" | "board" | "actor" | "agent" | "owner" | "member"
+                | "membership" | "company" | "org" | "workspace" | "secret" | "signature"
+                | "bearer" | "user" | "session" | "admin" | "instance" | "login" => return true,
+                _ => (),
+            }
+        }
+    }
+    false
 }
 
 priv fn scan_handler_body_auth_guards(body_lines: [str], is_py: bool) -> (Vec<str>, bool) {
     let guards: Vec<str> = []
     let saw_auth_hint = false
+    let saw_bearer_check = false
+    let saw_owner_token_check = false
+    let saw_timing_cmp = false
     for raw in body_lines {
         let t = strip_line_comments_for_parse(raw.trim(), is_py, !is_py)
         if t.is_empty() || t.starts_with("import ") || t.starts_with("from ") { continue }
@@ -2005,9 +2033,25 @@ priv fn scan_handler_body_auth_guards(body_lines: [str], is_py: bool) -> (Vec<st
             || low.contains("req.session") || low.contains("headers.get(\"authorization\")")
             || low.contains("headers.get('authorization')") || low.contains("headers[\"authorization\"]")
             || low.contains("headers['authorization']") || low.contains("req.headers.authorization")
-            || low.contains("x-api-key") || low.contains("bearer ") {
+            || low.contains("x-api-key") || low.contains("bearer ")
+            || low.contains("x-owner-token") || low.contains("x-auth-token")
+            || low.contains("x-admin-token") || low.contains("x-access-token") {
             saw_auth_hint = true
         }
+        if low.contains("bearer ") || low.contains("bearertoken") || low.contains("bearer_token") {
+            saw_bearer_check = true
+        }
+        if low.contains("ownertoken") || low.contains("owner_token") || low.contains("x-owner-token") {
+            saw_owner_token_check = true
+        }
+        if low.contains("timingsafeequal") || low.contains("compare_digest") || low.contains("constanttimeequal") {
+            saw_timing_cmp = true
+        }
+    }
+    if guards.is_empty() {
+        if saw_owner_token_check { push_unique_str(mut guards, "owner_token") }
+        else if saw_bearer_check && saw_auth_hint { push_unique_str(mut guards, "bearer_token") }
+        else if saw_timing_cmp && saw_auth_hint { push_unique_str(mut guards, "token_check") }
     }
     (guards, saw_auth_hint)
 }
@@ -2218,13 +2262,44 @@ priv fn extract_deno_serve_routes(
     mut seen: Set<str>,
     mut routes: Vec<RouteInventoryItem>,
 ) {
+    if to_lower_ascii(rel_path).ends_with(".d.ts") { return }
     let is_deno_edge = txt.contains("Deno.serve(")
         || (txt.contains("serve(") && (rel_path.contains("functions/") || txt.contains("deno.land/std/http")))
     if !is_deno_edge { return }
+    let in_declare_block = false
+    let decl_depth: i64 = 0i64
     for idx in 0u64..lines.len() {
         let t = strip_line_comments_for_parse(lines[idx].trim(), false, true)
+        if t.is_empty() { continue }
+        // Exclude ambient TypeScript declarations (`declare const Deno: { serve(...): void }`, `declare namespace Deno { ... }`)!
+        if !in_declare_block && (t.starts_with("declare const Deno") || t.starts_with("declare var Deno")
+            || t.starts_with("declare namespace Deno") || t.starts_with("declare global")) {
+            let d: i64 = 0i64
+            for b in std.bytes.of_str(t).view_of() {
+                if b == '{' { d += 1i64 } else if b == '}' { d -= 1i64 }
+            }
+            if d > 0i64 {
+                in_declare_block = true
+                decl_depth = d
+            }
+            continue
+        }
+        if in_declare_block {
+            for b in std.bytes.of_str(t).view_of() {
+                if b == '{' { decl_depth += 1i64 } else if b == '}' { decl_depth -= 1i64 }
+            }
+            if decl_depth <= 0i64 { in_declare_block = false }
+            continue
+        }
+        if t.starts_with("declare ") || t.starts_with("function serve(") || t.starts_with("interface ") || t.starts_with("type ") {
+            continue
+        }
         if !t.contains("Deno.serve(") && !t.starts_with("serve(") && !t.contains(" serve(") { continue }
         let marker = if t.contains("Deno.serve(") { "Deno.serve(" } else { "serve(" }
+        // Skip ambient/interface method signatures (`serve(handler: ...): void`)
+        if marker == "serve(" && (t.contains("): void") || t.contains("): Promise<") || t.contains("): Deno.") || t.contains("serve(handler:")) {
+            continue
+        }
         let at = match try t.find(marker) {
             .Ok(p) => p,
             .Err(_) => continue,
@@ -2252,8 +2327,13 @@ priv fn extract_deno_serve_routes(
             }
         }
         let (body_guards, saw_auth_hint) = scan_handler_body_auth_guards(lines, false)
-        if txt.contains("SUPABASE_SERVICE_ROLE_KEY") && txt.contains("Authorization") {
+        let txt_low = to_lower_ascii(txt)
+        if txt.contains("SUPABASE_SERVICE_ROLE_KEY") && txt_low.contains("authorization") {
             push_unique_str(mut body_guards, "Authorization")
+        }
+        if body_guards.is_empty() && (txt_low.contains("bearer ") || txt_low.contains("owner_token") || txt_low.contains("ownertoken") || txt_low.contains("x-owner-token")) {
+            if txt_low.contains("owner") { push_unique_str(mut body_guards, "owner_token") }
+            else { push_unique_str(mut body_guards, "bearer_token") }
         }
         let auth_s = format_auth_guard_list(body_guards, saw_auth_hint || is_named_ext)
         let route_path = derive_deno_edge_route_path(rel_path)
@@ -2399,7 +2479,6 @@ pub fn extract_repo_routes(
 
     for f in view.files() {
         if f.is_test || (f.lang != .Python && f.lang != .TypeScript && f.lang != .JavaScript) { continue }
-        if !focus.is_empty() && !matches_path_filter(f.rel_path, focus) { continue }
         let txt = match file_text_cache.get_view_str(f.rel_path) {
             .Some(t) => t.to_owned(),
             .None => continue,
@@ -2606,6 +2685,16 @@ pub fn extract_repo_routes(
         }
     }
 
+    if !focus.is_empty() {
+        let focus_low = to_lower_ascii(focus)
+        let kept: Vec<RouteInventoryItem> = []
+        for r in move routes {
+            if matches_path_filter(r.file_path, focus) || to_lower_ascii(r.full_path).contains(focus_low) {
+                kept.push(move r)
+            }
+        }
+        routes = move kept
+    }
     routes.sort_by(|a, b| {
         let c = std.text.cmp(a.full_path, b.full_path)
         if c != .Equal { return c }
@@ -3553,11 +3642,20 @@ pub fn canonical_sql_table_name(raw: str) -> str {
     t
 }
 
-/// True when `raw` is a Postgres/Supabase role, SQL keyword, or trigger/DDL alias that must
-/// never be reported as an application table.
+/// True when `raw` is a Postgres/Supabase role, SQL keyword, split-token artifact (`"item s"`),
+/// or trigger/DDL alias that must never be reported as an application table.
 pub fn is_sql_role_or_noise_table(raw: str) -> bool {
     let canon = to_lower_ascii(canonical_sql_table_name(raw))
     if canon.is_empty() { return true }
+    // Reject split-token artifacts like `"item s"` where a space-separated token has length <= 1
+    // (preserves genuine quoted multi-word SQL table names like `"recent orders"`).
+    if canon.contains(" ") {
+        let parts = canon.split(" ")
+        if parts.len() > 3u64 { return true }
+        for p in parts {
+            if p.len() <= 1u64 { return true }
+        }
+    }
     match canon {
         "anon" | "authenticated" | "service_role" | "postgres" | "authenticator"
         | "supabase_admin" | "supabase_auth_admin" | "dashboard_user" | "pgbouncer"
@@ -3666,12 +3764,43 @@ pub fn detect_drizzle_ops_on_line(line: str, drizzle_map: Map<str, str>) -> Vec<
     out
 }
 
+priv fn collect_sql_roles_and_schemas_in_line(line: str, mut roles_or_schemas: Set<str>) {
+    let low = to_lower_ascii_tabs_as_spaces(line.trim())
+    if low.is_empty() || low.starts_with("--") { return }
+    for kw in ["create role ", "alter role ", "drop role ", "create user ", "set role ", "owner to ", "create schema ", "alter schema ", "drop schema ", "on schema "] {
+        if (try low.find(kw)) is .Ok(at) {
+            let p = at + kw.len()
+            while p < low.len() && low.byte(p) == ' ' { p += 1u64 }
+            if low[p..low.len()].starts_with("if not exists ") { p += 14u64 }
+            else if low[p..low.len()].starts_with("if exists ") { p += 10u64 }
+            while p < low.len() && (low.byte(p) == ' ' || low.byte(p) == '"') { p += 1u64 }
+            let st = p
+            while p < low.len() && is_ident_byte(low.byte(p)) { p += 1u64 }
+            if p > st { roles_or_schemas.insert(low[st..p].clone()) }
+        }
+    }
+    if low.starts_with("grant ") || low.starts_with("revoke ") {
+        let marker = if low.starts_with("grant ") { " to " } else { " from " }
+        if (try low.rfind(marker)) is .Ok(at) {
+            let tail = low[(at + marker.len())..low.len()].trim()
+            if (try tail.find(";")) is .Ok(sc) { tail = tail[0u64..sc].trim() }
+            for part in tail.split(",") {
+                let p = part.trim().replace("\"", "")
+                if (try p.find(" ")) is .Ok(sp) { p = p[0u64..sp].trim() }
+                if p.len() >= 2u64 { roles_or_schemas.insert(p) }
+            }
+        }
+    }
+}
+
 priv fn extract_repo_tables(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
     focus: str,
 ) -> (Vec<TableInventoryItem>, Vec<str>) needs { std.sys.Fs } {
     let by_key: Map<str, TableInventoryItem> = Map.new()
+    let ddl_tables: Set<str> = Set.new()
+    let sql_roles_or_schemas: Set<str> = Set.new()
     let model_to_table: Map<str, str> = Map.new()
     let drizzle_to_table: Map<str, str> = Map.new()
     let repo_cte_vars: Map<str, Vec<str>> = Map.new()
@@ -3691,6 +3820,7 @@ priv fn extract_repo_tables(
         if has_drizzle_def {
             for (dvar, dtbl, dln) in move extract_drizzle_tables_in_text(txt) {
                 let dkey = to_lower_ascii(dtbl)
+                ddl_tables.insert(dkey.clone())
                 drizzle_to_table.insert(dvar.clone(), dtbl.clone())
                 drizzle_to_table.insert(to_lower_ascii(dvar), dtbl.clone())
                 let cur = by_key.remove(dkey) ?? TableInventoryItem { table: dtbl.clone(), file_path: f.rel_path.clone(), line: dln }
@@ -3795,12 +3925,16 @@ priv fn extract_repo_tables(
                 }
             }
             let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw_line }
+            if is_sql_file {
+                collect_sql_roles_and_schemas_in_line(sql_line, mut sql_roles_or_schemas)
+            }
             for (eff, tbl_raw, ref_byte) in detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx) {
                 let tbl = canonical_sql_table_name(tbl_raw)
                 if !is_valid_real_sql_table(tbl) { continue }
                 let key = to_lower_ascii(tbl)
                 if eff == "read" && is_sql_cte_at_byte(cte_spans.view_of(), ref_byte, key) { continue }
                 if eff == "schema_migration" {
+                    ddl_tables.insert(key.clone())
                     let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
                     if is_sql_file || to_lower_ascii(f.rel_path).contains("migration") {
                         push_unique_str(mut cur.migrations, f.rel_path)
@@ -3815,9 +3949,9 @@ priv fn extract_repo_tables(
                     let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
                     let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
                     if eff == "read" {
-                        if cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                        if cur.readers.len() < 200u64 { push_unique_str(mut cur.readers, site) }
                     } else {
-                        if cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
+                        if cur.writers.len() < 200u64 { push_unique_str(mut cur.writers, site) }
                     }
                     by_key.insert(key, move cur)
                 }
@@ -3850,8 +3984,8 @@ priv fn extract_repo_tables(
                         let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
                         let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
                         if by_key.remove(tbl_key) is .Some(cur) {
-                            if is_write && cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
-                            if is_read && cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                            if is_write && cur.writers.len() < 200u64 { push_unique_str(mut cur.writers, site) }
+                            if is_read && cur.readers.len() < 200u64 { push_unique_str(mut cur.readers, site) }
                             by_key.insert(tbl_key.clone(), move cur)
                         }
                     }
@@ -3868,7 +4002,13 @@ priv fn extract_repo_tables(
                 }
                 let lines = txt.lines()
                 for idx in 0u64..lines.len() {
-                    let ops = detect_drizzle_ops_on_line(lines[idx], drizzle_to_table)
+                    let dr_line = if lines[idx].contains("(") && !lines[idx].contains(")")
+                        && (lines[idx].contains(".insert(") || lines[idx].contains(".update(") || lines[idx].contains(".delete(") || lines[idx].contains(".from(") || lines[idx].contains("Join(")) {
+                        collect_balanced_call(lines.view_of(), idx, 4u64).0
+                    } else {
+                        lines[idx].clone()
+                    }
+                    let ops = detect_drizzle_ops_on_line(dr_line, drizzle_to_table)
                     if ops.is_empty() { continue }
                     let ln = idx + 1u64
                     let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
@@ -3877,9 +4017,9 @@ priv fn extract_repo_tables(
                         let key = to_lower_ascii(tbl)
                         if by_key.remove(key) is .Some(cur) {
                             if eff == "read" {
-                                if cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                                if cur.readers.len() < 200u64 { push_unique_str(mut cur.readers, site) }
                             } else {
-                                if cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
+                                if cur.writers.len() < 200u64 { push_unique_str(mut cur.writers, site) }
                             }
                             by_key.insert(key, move cur)
                         }
@@ -3894,6 +4034,7 @@ priv fn extract_repo_tables(
     for k in by_key.keys_view() { tkeys.push(k.clone()) }
     for k in tkeys {
         if by_key.remove(k) is .Some(item) {
+            if sql_roles_or_schemas.contains(k) && !ddl_tables.contains(k) { continue }
             if !focus.is_empty() && !matches_path_filter(item.file_path, focus) {
                 let mig_hit = for m in item.migrations { if matches_path_filter(m, focus) { break true } } else { false }
                 if !mig_hit { continue }
@@ -4054,12 +4195,61 @@ priv fn is_blood_io_or_noise_call(name: str) -> bool {
         | "some" | "none" | "vec.new" | "map.new" | "set.new" | "std.text.join" => return true,
         _ => (),
     }
+    // Reject method calls on obvious local variables (`out.replace`, `s.split`, `args.get`)
+    if low.contains(".") {
+        let recv = low.split(".")[0u64]
+        match recv {
+            "out" | "buf" | "s" | "str" | "args" | "a" | "opts" | "cfg"
+            | "lines" | "items" | "res" | "rep" | "vec" | "map" | "set" | "list"
+            | "parts" | "toks" | "raw" | "txt" | "text" | "line" => return true,
+            _ => (),
+        }
+    }
     match short {
         "push" | "push_byte" | "write_out" | "write_err" | "write_stdout" | "write_stderr"
         | "println" | "eprintln" | "print" | "eprint" | "format" | "len" | "is_empty"
-        | "trim" | "clone" | "to_str" | "to_owned" | "contains" | "starts_with" | "ends_with" => true,
+        | "trim" | "clone" | "to_str" | "to_owned" | "contains" | "starts_with" | "ends_with"
+        | "replace" | "split" | "slice" | "find" | "rfind" | "join" | "strip"
+        | "lower" | "upper" | "pop" | "insert" | "remove" | "get" | "set"
+        | "has_flag" | "flag_value" | "flag_values" | "flag_number" | "take_flag_value"
+        | "next_arg" | "parse_flag" | "parse_args" | "parse_options" | "require_arg"
+        | "expect_arg" | "args" | "exit" | "usage" | "exists" | "read_text" | "write_text" => true,
         _ => false,
     }
+}
+
+priv fn is_blood_cmd_handler_compatible(cand: str, cmd_name: str) -> bool {
+    let sh = to_lower_ascii(short_symbol_name(cand))
+    if sh.is_empty() { return false }
+    let cn_norm = to_lower_ascii(cmd_name).replace("-", "_")
+    if sh.starts_with("cmd_") && sh.len() > 4u64 {
+        let tail = sh[4u64..sh.len()]
+        if tail != cn_norm && !tail.starts_with("${cn_norm}_") && !cn_norm.starts_with("${tail}_") {
+            return false
+        }
+    }
+    if is_blood_meta_subcommand(cmd_name) {
+        if !sh.contains("version") && !sh.contains("help") && !sh.contains("usage") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn score_blood_handler_candidate(cand: str, cmd_name: str) -> u64 {
+    let sh = to_lower_ascii(short_symbol_name(cand))
+    let cn_norm = to_lower_ascii(cmd_name).replace("-", "_")
+    if sh == "cmd_$cn_norm" || sh == "run_$cn_norm" || sh == "exec_$cn_norm" || sh == "handle_$cn_norm" {
+        return 100u64
+    }
+    if !cn_norm.is_empty() && sh.contains(cn_norm) { return 80u64 }
+    if sh.starts_with("cmd_") || sh.starts_with("run_") || sh.starts_with("exec_") || sh.starts_with("handle_") || sh.starts_with("do_") {
+        return 60u64
+    }
+    if sh.starts_with("take_") || sh.starts_with("parse_") || sh.starts_with("flag_") || sh.starts_with("resolve_") {
+        return 10u64
+    }
+    40u64
 }
 
 priv fn extract_blood_call_name_from_rhs(rhs: str) -> str {
@@ -4079,11 +4269,16 @@ priv fn extract_blood_call_name_from_rhs(rhs: str) -> str {
     ""
 }
 
-priv fn extract_blood_handler_in_arm(lines: [str], arm_idx: u64, rhs: str) -> str {
+priv fn extract_blood_handler_in_arm(lines: [str], arm_idx: u64, rhs: str, cmd_name: str) -> str {
+    let best = ""
+    let best_score: u64 = 0u64
     let h = extract_blood_call_name_from_rhs(rhs)
-    if !h.is_empty() { return h }
-    if !rhs.contains("{") { return "" }
-    let end = std.num.min(lines.len(), arm_idx + 10u64)
+    if !h.is_empty() && is_blood_cmd_handler_compatible(h, cmd_name) {
+        best = h.clone()
+        best_score = score_blood_handler_candidate(h, cmd_name)
+    }
+    if !rhs.contains("{") { return best }
+    let end = std.num.min(lines.len(), arm_idx + 16u64)
     let depth: i64 = 0i64
     for b in std.bytes.of_str(rhs).view_of() {
         if b == '{' { depth += 1i64 } else if b == '}' { depth -= 1i64 }
@@ -4092,28 +4287,64 @@ priv fn extract_blood_handler_in_arm(lines: [str], arm_idx: u64, rhs: str) -> st
     while j < end && depth > 0i64 {
         let lt = strip_line_comments_for_parse(lines[j].trim(), false, true)
         let cand = extract_blood_call_name_from_rhs(lt)
-        if !cand.is_empty() { return cand }
+        if !cand.is_empty() && is_blood_cmd_handler_compatible(cand, cmd_name) {
+            let sc = score_blood_handler_candidate(cand, cmd_name)
+            if sc > best_score {
+                best = cand
+                best_score = sc
+            }
+        }
         for b in std.bytes.of_str(lt).view_of() {
             if b == '{' { depth += 1i64 } else if b == '}' { depth -= 1i64 }
         }
         j += 1u64
     }
-    ""
+    best
 }
 
-priv fn is_blood_cmd_match_header(t: str) -> bool {
+priv fn is_blood_cmd_match_header(t: str, is_opts_file: bool) -> bool {
     if !t.starts_with("match ") || !t.contains("{") { return false }
     let lb = match try t.find("{") { .Ok(p) => p, .Err(_) => return false }
     let subj = t[6u64..lb].trim()
     if subj.is_empty() { return false }
     if subj == "cmd" || subj == "sub" || subj == "verb" || subj == "command"
-        || subj == "subcmd" || subj == "subcommand" || subj == "action"
-        || subj == "args[0]" || subj == "args[1]" || subj == "a[0]" || subj == "argv[0]"
-        || subj == "args[0u64]" || subj == "a[0u64]" {
+        || subj == "subcmd" || subj == "subcommand" || subj == "action" || subj == "op"
+        || subj == "sub_cmd" || subj == "first" || subj == "arg0" || subj == "raw_cmd" || subj == "raw_sub"
+        || subj == "args[0]" || subj == "args[1]" || subj == "a[0]" || subj == "a[1]"
+        || subj == "argv[0]" || subj == "argv[1]"
+        || subj == "args[0u64]" || subj == "args[1u64]" || subj == "a[0u64]" || subj == "a[1u64]"
+        || subj == "argv[0u64]" || subj == "argv[1u64]" {
+        return true
+    }
+    if is_opts_file && (subj == "arg" || subj == "token" || subj == "tok" || subj == "word") {
         return true
     }
     subj.ends_with(".cmd") || subj.ends_with(".sub") || subj.ends_with(".command")
         || subj.ends_with(".subcmd") || subj.ends_with(".verb") || subj.ends_with(".action")
+        || subj.ends_with(".op") || subj.ends_with(".sub_cmd")
+}
+
+priv fn is_blood_dispatch_var_before_eq(t: str, eq_pos: u64, is_opts_file: bool) -> bool {
+    let i = eq_pos
+    while i > 0u64 && (t.byte(i - 1u64) == ' ' || t.byte(i - 1u64) == '\t') { i -= 1u64 }
+    let st = i
+    while st > 0u64 {
+        let b = t.byte(st - 1u64)
+        if is_ident_byte(b) || b == '.' || b == '[' || b == ']' { st -= 1u64 } else { break }
+    }
+    if st >= i { return false }
+    let lhs = t[st..i]
+    if lhs == "cmd" || lhs == "sub" || lhs == "verb" || lhs == "command"
+        || lhs == "subcmd" || lhs == "subcommand" || lhs == "action" || lhs == "op"
+        || lhs == "sub_cmd" || lhs == "first" || lhs == "arg0"
+        || lhs == "args[0]" || lhs == "args[0u64]" || lhs == "args[1]" || lhs == "args[1u64]"
+        || lhs == "a[0]" || lhs == "a[0u64]" || lhs == "a[1]" || lhs == "a[1u64]" {
+        return true
+    }
+    if is_opts_file && (lhs == "arg" || lhs == "token" || lhs == "word") { return true }
+    lhs.ends_with(".cmd") || lhs.ends_with(".sub") || lhs.ends_with(".command")
+        || lhs.ends_with(".subcmd") || lhs.ends_with(".verb") || lhs.ends_with(".action")
+        || lhs.ends_with(".op") || lhs.ends_with(".sub_cmd")
 }
 
 priv fn is_blood_meta_subcommand(name: str) -> bool {
@@ -4129,7 +4360,7 @@ priv fn is_plausible_cli_subcommand_name(name: str) -> bool {
     }
     match name {
         "true" | "false" | "none" | "null" | "json" | "text" | "auto" | "both"
-        | "up" | "down" | "high" | "medium" | "low" | "ok" | "err" => false,
+        | "high" | "medium" | "low" | "ok" | "err" => false,
         _ => true,
     }
 }
@@ -4200,10 +4431,11 @@ priv fn extract_blood_cli_commands(
         }
     }
 
-    // 2. Scan `is_command(...)`, `match <cmd/sub/args.sub/...> { ... }`, and `if cmd == "sub"` in CLI dispatch files!
+    // 2. Scan `is_command(...)`, `match <cmd/sub/op/args.sub/...> { ... }`, and `if op == "sub"` / `if cmd == "sub"` in CLI dispatch files!
     let base_low = to_lower_ascii(path_basename(rel_path))
+    let is_opts_file = base_low == "options.blood" || base_low == "args.blood"
     let is_dispatch_file = base_low == "main.blood" || base_low == "cli.blood" || base_low.ends_with("_cli.blood")
-        || base_low == "dispatch.blood" || base_low == "commands.blood"
+        || base_low == "dispatch.blood" || base_low == "commands.blood" || is_opts_file
         || txt.contains("std.os.args()") || txt.contains("fn is_command(")
     if is_dispatch_file {
         let in_cmd_match = false
@@ -4245,7 +4477,7 @@ priv fn extract_blood_cli_commands(
                 continue
             }
             if !in_cmd_match {
-                if is_blood_cmd_match_header(t) {
+                if is_blood_cmd_match_header(t, is_opts_file) {
                     in_cmd_match = true
                     match_brace = 0i64
                     for b in std.bytes.of_str(t).view_of() {
@@ -4254,19 +4486,32 @@ priv fn extract_blood_cli_commands(
                     if match_brace <= 0i64 { in_cmd_match = false }
                     continue
                 }
-                if (t.contains("cmd == \"") || t.contains("sub == \"") || t.contains("verb == \"") || t.contains("command == \"")) && t.contains("==") {
-                    if (try t.find("== \"")) is .Ok(eqp) {
-                        if extract_quoted_allow_empty(t, eqp + 3u64) is .Some((cname, _)) {
-                            if is_plausible_cli_subcommand_name(cname) {
-                                if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
-                                if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname.clone(), ln) }
-                                if !handler_by_cmd.contains(cname) {
-                                    let rhs_part = if (try t.find("{")) is .Ok(lb) { t[lb..t.len()].clone() } else { "{" }
-                                    let found_h = extract_blood_handler_in_arm(lines.view_of(), idx, rhs_part)
-                                    if !found_h.is_empty() { handler_by_cmd.insert(cname.clone(), found_h) }
+                if t.contains("== \"") {
+                    let scan_pos: u64 = 0u64
+                    while scan_pos < t.len() {
+                        let rel = match try t[scan_pos..t.len()].find("== \"") {
+                            .Ok(r) => r,
+                            .Err(_) => break,
+                        }
+                        let eqp = scan_pos + rel
+                        if is_blood_dispatch_var_before_eq(t, eqp, is_opts_file) {
+                            if extract_quoted_allow_empty(t, eqp + 3u64) is .Some((cname, end_q)) {
+                                if is_plausible_cli_subcommand_name(cname) {
+                                    if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
+                                    if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname.clone(), ln) }
+                                    if !handler_by_cmd.contains(cname) {
+                                        let rhs_part = if (try t.find("{")) is .Ok(lb) { t[lb..t.len()].clone() } else { "" }
+                                        if !rhs_part.is_empty() {
+                                            let found_h = extract_blood_handler_in_arm(lines.view_of(), idx, rhs_part, cname)
+                                            if !found_h.is_empty() { handler_by_cmd.insert(cname.clone(), found_h) }
+                                        }
+                                    }
                                 }
+                                scan_pos = end_q
+                                continue
                             }
                         }
+                        scan_pos = eqp + 4u64
                     }
                 }
                 continue
@@ -4284,14 +4529,14 @@ priv fn extract_blood_cli_commands(
                 if (try t.find(" => ")) is .Ok(arr) {
                     let lhs = t[0u64..arr].clone()
                     let rhs = t[(arr + 4u64)..t.len()].trim()
-                    let hname = extract_blood_handler_in_arm(lines.view_of(), idx, rhs)
                     for part in lhs.split("|") {
                         if extract_quoted_allow_empty(part.trim(), 0u64) is .Some((cname, _)) {
                             if is_plausible_cli_subcommand_name(cname) {
                                 if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
                                 if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname.clone(), ln) }
+                                let hname = extract_blood_handler_in_arm(lines.view_of(), idx, rhs, cname)
                                 if !hname.is_empty() && !handler_by_cmd.contains(cname) {
-                                    handler_by_cmd.insert(cname.clone(), hname.clone())
+                                    handler_by_cmd.insert(cname.clone(), hname)
                                 }
                             }
                         }
@@ -4722,10 +4967,13 @@ priv fn extract_repo_cli(
         }
         let before_n = out.len()
         if f.lang == .Blood {
-            if txt.contains("COMMANDS") || txt.contains("SUBCOMMANDS") || txt.contains("flag_table")
+            let bl_base = to_lower_ascii(path_basename(f.rel_path))
+            let is_cli_file_name = bl_base == "main.blood" || bl_base == "cli.blood" || bl_base == "options.blood" || bl_base == "args.blood" || bl_base == "dispatch.blood" || bl_base == "commands.blood"
+            if is_cli_file_name || txt.contains("COMMANDS") || txt.contains("SUBCOMMANDS") || txt.contains("flag_table")
                 || txt.contains("std.os.args()") || txt.contains("fn is_command(")
-                || txt.contains("match cmd") || txt.contains("match sub") || txt.contains("match args.")
-                || txt.contains("match parsed.") || txt.contains("cmd == \"") {
+                || txt.contains("match cmd") || txt.contains("match sub") || txt.contains("match op")
+                || txt.contains("match action") || txt.contains("match args.")
+                || txt.contains("match parsed.") || txt.contains("cmd == \"") || txt.contains("op == \"") || txt.contains("sub == \"") {
                 let pkg = match file_to_pkg.get_view_str(f.rel_path) { .Some(p) => p.to_owned(), .None => "" }
                 let pkg_handlers = blood_handlers_by_pkg.get(pkg) ?? Map.new()
                 extract_blood_cli_commands(f.rel_path, txt, pkg_handlers, mut out)
@@ -6428,14 +6676,17 @@ priv fn scan_shell_env_vars_on_line(
 }
 
 priv fn extract_js_fallback_after_env(t: str, en_end: u64, next_line: str) -> (bool, str) {
-    // Handles: `?? "default"`, `|| 3100`, `?.trim() || "x"`, `as string) ?? "x"`, multiline `?? "..."`,
+    // Handles: `?? "default"`, `|| 3100`, `?.trim() || "x"`, `as string) ?? "x"`, multiline
+    // `process.env.X?.trim()\n  || "..."`, optional chaining `?.`, object field `{ KEY: process.env.KEY }`,
     // or helper argument default `parseInt(process.env.PORT, 3100)` / `envBool(process.env.FOO, false)`.
     let tail = t[en_end..t.len()].trim()
-    let scan = tail.clone()
-    if scan.is_empty() && !next_line.is_empty() {
-        scan = next_line.trim()
+    let scan = if !next_line.is_empty() && !tail.ends_with(";") {
+        if tail.is_empty() { next_line.trim() } else { "$tail ${next_line.trim()}" }
+    } else {
+        tail.clone()
     }
-    // Strip optional chaining/method calls/casts before `??` or `||`: e.g. `?.trim()`, `.trim()`, `!`, `as string)`
+    let has_opt_chain = tail.starts_with("?.")
+    let is_obj_prop_tail = tail == "," || tail == "}" || tail.starts_with(",}") || tail.starts_with("}")
     let strip_p: u64 = 0u64
     while strip_p < scan.len() {
         let rest = scan[strip_p..scan.len()].trim()
@@ -6453,19 +6704,234 @@ priv fn extract_js_fallback_after_env(t: str, en_end: u64, next_line: str) -> (b
         let b = scan.byte(strip_p)
         if b == ';' || b == '=' { break }
         if b == ',' {
-            // `helper(process.env.PORT, 3100)` -> second argument is a fallback/default
             let after_c = scan[(strip_p + 1u64)..scan.len()].trim()
             if !after_c.is_empty() && !after_c.starts_with(")") && !after_c.starts_with("}") {
-                if extract_quoted_allow_empty(after_c, 0u64) is .Some((d, _)) {
-                    return (true, d)
+                // Only treat `, arg2` as a fallback when inside a call (not an object literal property)
+                let before_comma = scan[0u64..strip_p].trim()
+                if !before_comma.contains(":") && !t[0u64..en_end].trim().contains(":") {
+                    if extract_quoted_allow_empty(after_c, 0u64) is .Some((d, _)) {
+                        return (true, d)
+                    }
+                    return (true, "")
                 }
-                return (true, "")
             }
             break
         }
         strip_p += 1u64
     }
+    if has_opt_chain || is_obj_prop_tail {
+        return (true, "")
+    }
     (false, "")
+}
+
+priv fn is_js_assigned_env_checked_optional(lines: [str], idx: u64, t: str, at: u64) -> bool {
+    let before = t[0u64..at].trim()
+    // `optional(process.env.X)`, `nonEmptyString(process.env.X)`, `asString(process.env.X)`, `readOptional*(process.env.X)`
+    let b_low = to_lower_ascii(before)
+    if b_low.ends_with("optional(") || b_low.ends_with("nonemptystring(") || b_low.ends_with("nonempty(")
+        || b_low.ends_with("asstring(") || b_low.ends_with("trimstring(") || b_low.ends_with("normalize(")
+        || b_low.ends_with("resolve(") {
+        return true
+    }
+    // Object property `foo: process.env.X` or spread ternary `...(process.env.X ? { X: process.env.X } : {})`
+    if before.ends_with(":") { return true }
+    // `const home = process.env.CODEX_HOME;` followed within 3 lines by `if (!home)` / `if (home)` / `home ??` / `home ||` / `home ?`
+    if (t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var ")) && t.contains("=") {
+        if (try t.find("=")) is .Ok(eq) {
+            if eq < at {
+                let lhs = t[0u64..eq].trim()
+                for kw in ["const ", "let ", "var "] {
+                    if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+                }
+                if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+                if !lhs.is_empty() && !lhs.contains(" ") {
+                    let end_k = std.num.min(lines.len(), idx + 4u64)
+                    for k in (idx + 1u64)..end_k {
+                        let nxt = strip_line_comments_for_parse(lines[k].trim(), false, true)
+                        if nxt.contains("if (!$lhs)") || nxt.contains("if ($lhs)") || nxt.contains("if(!$lhs)") || nxt.contains("if($lhs)")
+                            || nxt.contains("$lhs ??") || nxt.contains("$lhs ||") || nxt.contains("$lhs ?")
+                            || nxt.contains("$lhs?.") || nxt.contains("$lhs === undefined") || nxt.contains("$lhs !== undefined") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_blood_env_consts_and_wrappers(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+) -> (Map<str, str>, Map<str, u64>) needs { std.sys.Fs } {
+    let consts: Map<str, str> = Map.new()
+    let wrappers: Map<str, u64> = Map.new()
+    for (wn, wi) in [
+        ("world_env_get", 1u64), ("env_var", 0u64), ("env_get", 0u64), ("env_str", 0u64),
+        ("env_bool", 0u64), ("env_flag", 0u64), ("env_non_empty", 0u64), ("read_env", 0u64),
+        ("get_env", 0u64), ("lookup_env", 0u64), ("env_or", 0u64), ("env_u64", 0u64),
+    ] {
+        wrappers.insert(wn.clone(), wi)
+    }
+    for f in view.files() {
+        if f.is_test || f.lang != .Blood { continue }
+        let full = std.path.join(repo_root, f.rel_path)
+        let txt = match read_text_bounded(full, 1_048_576u64) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let has_const = txt.contains("const ")
+        let has_env_body = txt.contains("Env.var") || txt.contains("Env.get") || txt.contains("world_env_get") || txt.contains("env.get(")
+        if !has_const && !has_env_body { continue }
+        let lines = txt.lines()
+        let cur_fn = ""
+        let cur_params: Vec<str> = []
+        let fn_depth: i64 = 0i64
+        for raw in lines {
+            let t = strip_line_comments_for_parse(raw.trim(), false, true)
+            if t.is_empty() { continue }
+            if has_const && t.contains("const ") && t.contains("=") && t.contains("\"") {
+                if (try t.find("const ")) is .Ok(cp) {
+                    if (try t[cp..t.len()].find("=")) is .Ok(eq_rel) {
+                        let eq = cp + eq_rel
+                        let lhs = t[(cp + 6u64)..eq].trim()
+                        if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+                        let rhs = t[(eq + 1u64)..t.len()].trim()
+                        if !lhs.is_empty() && !lhs.contains(" ") {
+                            if extract_quoted_allow_empty(rhs, 0u64) is .Some((val, _)) {
+                                if is_plausible_env_name(val) {
+                                    consts.insert(lhs, val)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_env_body {
+                if cur_fn.is_empty() && (t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("priv fn ")) && t.contains("(") {
+                    let ns = if t.starts_with("fn ") { 3u64 } else if t.starts_with("pub fn ") { 7u64 } else { 8u64 }
+                    let ne = ns
+                    while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+                    if ne > ns {
+                        if (try t[ne..t.len()].find("(")) is .Ok(op_rel) {
+                            let abs_op = ne + op_rel
+                            if find_matching_paren(t, abs_op) is .Some(cp) {
+                                cur_fn = t[ns..ne].clone()
+                                cur_params = []
+                                let pslice = t[(abs_op + 1u64)..cp].clone()
+                                for pp in pslice.split(",") {
+                                    let pt = pp.trim()
+                                    if pt.starts_with("mut ") { pt = pt[4u64..pt.len()].trim() }
+                                    if pt.starts_with("move ") { pt = pt[5u64..pt.len()].trim() }
+                                    if (try pt.find(":")) is .Ok(col) { pt = pt[0u64..col].trim() }
+                                    cur_params.push(pt.clone())
+                                }
+                                fn_depth = 0i64
+                            }
+                        }
+                    }
+                }
+                if !cur_fn.is_empty() {
+                    if t.contains("Env.var(") || t.contains("Env.var_non_empty(") || t.contains("Env.get(") || t.contains("world_env_get(") || t.contains("env.get(") {
+                        for pi in 0u64..cur_params.len() {
+                            let pn = cur_params[pi]
+                            if !pn.is_empty() && (t.contains("($pn)") || t.contains("($pn,") || t.contains(", $pn)")) {
+                                if !wrappers.contains(cur_fn) {
+                                    wrappers.insert(cur_fn.clone(), pi)
+                                }
+                                break
+                            }
+                        }
+                    }
+                    for b in std.bytes.of_str(t).view_of() {
+                        if b == '{' { fn_depth += 1i64 } else if b == '}' { fn_depth -= 1i64 }
+                    }
+                    if fn_depth <= 0i64 && t.contains("}") {
+                        cur_fn = ""
+                        cur_params = []
+                    }
+                }
+            }
+        }
+    }
+    (consts, wrappers)
+}
+
+priv fn resolve_blood_env_arg(raw_arg: str, blood_consts: Map<str, str>) -> Option<str> {
+    let t = raw_arg.trim()
+    if extract_quoted_allow_empty(t, 0u64) is .Some((en, _)) {
+        return .Some(en)
+    }
+    if t.is_empty() || t.contains(" ") || t.contains("(") { return .None }
+    if blood_consts.get_view_str(t) is .Some(v) { return .Some(v.to_owned()) }
+    let sh = short_symbol_name(t)
+    if sh != t {
+        if blood_consts.get_view_str(sh) is .Some(v2) { return .Some(v2.to_owned()) }
+    }
+    .None
+}
+
+priv fn scan_blood_env_call_on_line(
+    lines: [str],
+    idx: u64,
+    t: str,
+    pat: str,
+    require_bare_boundary: bool,
+    pref_arg_idx: u64,
+    blood_consts: Map<str, str>,
+    rel_path: str,
+    mut by_name: Map<str, EnvInventoryItem>,
+) {
+    let ln = idx + 1u64
+    let pos: u64 = 0u64
+    while pos < t.len() {
+        let at = match try t[pos..t.len()].find(pat) {
+            .Ok(rel) => pos + rel,
+            .Err(_) => break,
+        }
+        let open_p = at + pat.len() - 1u64
+        let ok_boundary = if pat.starts_with(".") {
+            true
+        } else if require_bare_boundary {
+            at == 0u64 || (!is_ident_byte(t.byte(at - 1u64)) && t.byte(at - 1u64) != '.')
+        } else {
+            at == 0u64 || !is_ident_byte(t.byte(at - 1u64))
+        }
+        if ok_boundary {
+            let call_text = collect_env_call_slice(lines, idx, t, open_p)
+            let args = split_call_args(call_text, open_p)
+            if !args.is_empty() {
+                let resolved: Option<(str, u64)> = .None
+                if pref_arg_idx < args.len() {
+                    if resolve_blood_env_arg(args[pref_arg_idx], blood_consts) is .Some(en) {
+                        resolved = .Some((en, pref_arg_idx))
+                    }
+                }
+                if resolved.is_none() && pref_arg_idx != 0u64 {
+                    if resolve_blood_env_arg(args[0u64], blood_consts) is .Some(en0) {
+                        resolved = .Some((en0, 0u64))
+                    }
+                }
+                if resolved.is_none() && pref_arg_idx == 0u64 && args.len() >= 2u64 {
+                    if resolve_blood_env_arg(args[1u64], blood_consts) is .Some(en1) {
+                        resolved = .Some((en1, 1u64))
+                    }
+                }
+                if resolved is .Some((en, used_i)) {
+                    let def_v = if used_i + 1u64 < args.len() {
+                        match extract_quoted_allow_empty(args[used_i + 1u64], 0u64) {
+                            .Some((dv, _)) => dv,
+                            .None => clean_one_line(args[used_i + 1u64], 40u64),
+                        }
+                    } else { "" }
+                    record_env_site(mut by_name, en, def_v, false, rel_path, ln)
+                }
+            }
+        }
+        pos = open_p + 1u64
+    }
 }
 
 priv fn extract_repo_env(
@@ -6474,6 +6940,8 @@ priv fn extract_repo_env(
     focus: str,
 ) -> (Vec<EnvInventoryItem>, Vec<str>) needs { std.sys.Fs } {
     let by_name: Map<str, EnvInventoryItem> = Map.new()
+    let optional_js_envs: Set<str> = Set.new()
+    let (blood_str_consts, blood_env_wrappers) = collect_blood_env_consts_and_wrappers(repo_root, view)
     let frameworks: Vec<str> = [
         "Python os.environ/getenv", "Pydantic BaseSettings", "Node process.env",
         "Vite import.meta.env", "Deno.env", "Blood std.sys.Env", "Shell $${VAR}", "C getenv",
@@ -6495,7 +6963,12 @@ priv fn extract_repo_env(
         } else {
             raw_txt
         }
-        let might_env = txt.contains("os.environ") || txt.contains("os.getenv")
+        let blood_wrapper_hit = if f.lang == .Blood {
+            for wn in blood_env_wrappers.keys_view() {
+                if txt.contains("$wn(") { break true }
+            } else { false }
+        } else { false }
+        let might_env = blood_wrapper_hit || txt.contains("os.environ") || txt.contains("os.getenv")
             || txt.contains("getenv(") || txt.contains("environ[") || txt.contains("environ.get(")
             || txt.contains("process.env") || txt.contains("import.meta.env") || txt.contains("Deno.env")
             || txt.contains(".env(") || txt.contains(".env.get(")
@@ -6587,14 +7060,19 @@ priv fn extract_repo_env(
                     scan_py_aliased_env_helpers_on_line(lines.view_of(), idx, t, py_env_aliases, f.rel_path, mut by_name)
                 }
             } else if f.lang == .Blood {
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "std.sys.Env.var(", false, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "std.sys.Env.var_non_empty(", false, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "std.sys.Env.get(", false, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.var(", true, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.var_non_empty(", true, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.get(", true, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "env.get(", false, f.rel_path, mut by_name)
-                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "world_env_get(", false, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "std.sys.Env.var(", false, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "std.sys.Env.var_non_empty(", false, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "std.sys.Env.get(", false, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "Env.var(", true, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "Env.var_non_empty(", true, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "Env.get(", true, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                scan_blood_env_call_on_line(lines.view_of(), idx, t, "env.get(", false, 0u64, blood_str_consts, f.rel_path, mut by_name)
+                for wn in blood_env_wrappers.keys_view() {
+                    if t.contains("$wn(") {
+                        let widx = blood_env_wrappers.get_view_str(wn) ?? 0u64
+                        scan_blood_env_call_on_line(lines.view_of(), idx, t, "$wn(", true, widx, blood_str_consts, f.rel_path, mut by_name)
+                    }
+                }
             } else if is_c {
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "getenv(", true, f.rel_path, mut by_name)
             } else {
@@ -6623,7 +7101,12 @@ priv fn extract_repo_env(
                         let en = t[st..en_end].clone()
                         let tail = t[en_end..t.len()].trim()
                         let (has_fb, def_v) = extract_js_fallback_after_env(t, en_end, next_ln)
-                        let req = !has_fb && def_v.is_empty() && !is_js_boolean_env_context(t, at, tail) && en != "CI"
+                        let is_opt = has_fb || !def_v.is_empty()
+                            || is_js_boolean_env_context(t, at, tail)
+                            || is_js_assigned_env_checked_optional(lines.view_of(), idx, t, at)
+                            || en == "CI"
+                        if is_opt { optional_js_envs.insert(en.clone()) }
+                        let req = !is_opt
                         record_env_site(mut by_name, en, def_v, req, f.rel_path, ln)
                     }
                 } else if after < t.len() && t.byte(after) == '[' {
@@ -6674,7 +7157,12 @@ priv fn extract_repo_env(
     let ekeys: Vec<str> = []
     for k in by_name.keys_view() { ekeys.push(k.clone()) }
     for k in ekeys {
-        if by_name.remove(k) is .Some(it) { out.push(move it) }
+        if by_name.remove(k) is .Some(it) {
+            if optional_js_envs.contains(it.name) {
+                it.required = false
+            }
+            out.push(move it)
+        }
     }
     out.sort_by(|a, b| std.text.cmp(a.name, b.name))
     (out, frameworks)
@@ -6727,6 +7215,114 @@ priv fn extract_xml_tag_value(line: str, tag: str) -> Option<str> {
     .Some(line[a..b].trim())
 }
 
+priv fn parse_file_scalar_consts_for_jobs(lines: [str], is_py: bool) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw in lines {
+        let t = strip_line_comments_for_parse(raw.trim(), is_py, !is_py)
+        if !t.contains("=") { continue }
+        let eq = match try t.find("=") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        if eq + 1u64 < t.len() && (t.byte(eq + 1u64) == '=' || t.byte(eq + 1u64) == '>') { continue }
+        let lhs = t[0u64..eq].trim()
+        for kw in ["export const ", "export let ", "const ", "let ", "var "] {
+            if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+        }
+        if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+        if lhs.is_empty() || lhs.contains(" ") || lhs.contains("(") || lhs.contains("{") { continue }
+        let rhs = t[(eq + 1u64)..t.len()].trim()
+        if rhs.ends_with(";") { rhs = rhs[0u64..(rhs.len() - 1u64)].trim() }
+        if extract_quoted_allow_empty(rhs, 0u64) is .Some((sv, _)) {
+            if !sv.is_empty() { out.insert(lhs, sv) }
+        } else {
+            let num_ok = !rhs.is_empty() && (for k in 0u64..rhs.len() { if !is_ascii_digit(rhs.byte(k)) { break false } } else { true })
+            if num_ok { out.insert(lhs, rhs) }
+        }
+    }
+    out
+}
+
+priv fn resolve_plist_template_val(raw_val: str, consts: Map<str, str>) -> str {
+    let v = raw_val.trim()
+    if v.starts_with("$${") && v.ends_with("}") && v.len() > 3u64 {
+        let key = v[2u64..(v.len() - 1u64)].trim()
+        if consts.get_view_str(key) is .Some(cv) { return cv.to_owned() }
+    }
+    if v.starts_with("{") && v.ends_with("}") && v.len() > 2u64 {
+        let key = v[1u64..(v.len() - 1u64)].trim()
+        if consts.get_view_str(key) is .Some(cv) { return cv.to_owned() }
+    }
+    v
+}
+
+priv fn parse_plist_xml_job_in_lines(
+    rel: str,
+    lines: [str],
+    consts: Map<str, str>,
+    mut seen: Set<str>,
+    mut jobs: Vec<JobInventoryItem>,
+) {
+    let label = strip_extension(path_basename(rel))
+    let has_explicit_label = false
+    let label_ln: u64 = 1u64
+    let trig = "launchd"
+    let prog_args: Vec<str> = []
+    let expect_key = ""
+    let in_prog_arr = false
+    for idx in 0u64..lines.len() {
+        let t = lines[idx].trim()
+        let ln = idx + 1u64
+        if t.contains("<key>") {
+            if extract_xml_tag_value(t, "key") is .Some(k) {
+                expect_key = k.clone()
+                in_prog_arr = false
+                if k == "StartCalendarInterval" { trig = "launchd(calendar)" }
+                else if k == "RunAtLoad" && trig == "launchd" { trig = "launchd(startup)" }
+            }
+            // Do NOT `continue` before checking whether `<string>` / `<integer>` appears on the SAME line!
+        }
+        if expect_key == "Label" {
+            if extract_xml_tag_value(t, "string") is .Some(v) {
+                let resolved = resolve_plist_template_val(v, consts)
+                if !resolved.is_empty() && !resolved.contains("$${") && !resolved.contains("{") {
+                    label = resolved
+                    has_explicit_label = true
+                    label_ln = ln
+                }
+                expect_key = ""
+            }
+        } else if expect_key == "StartInterval" {
+            if extract_xml_tag_value(t, "integer") is .Some(v) {
+                let resolved = resolve_plist_template_val(v, consts)
+                let is_num = !resolved.is_empty() && (for k in 0u64..resolved.len() { if !is_ascii_digit(resolved.byte(k)) { break false } } else { true })
+                trig = if is_num { "launchd(every ${resolved}s)" } else { "launchd(interval)" }
+                expect_key = ""
+            }
+        } else if expect_key == "ProgramArguments" {
+            if t.contains("<array>") { in_prog_arr = true }
+            if in_prog_arr {
+                if extract_xml_tag_value(t, "string") is .Some(arg) {
+                    if prog_args.len() < 4u64 { prog_args.push(arg) }
+                }
+                if t.contains("</array>") { in_prog_arr = false; expect_key = "" }
+            }
+        }
+    }
+    if !has_explicit_label && trig == "launchd" && prog_args.is_empty() { return }
+    let handler = if prog_args.is_empty() { path_basename(rel) } else { clean_one_line(std.text.join(prog_args, " "), 80u64) }
+    let key = "launchd:$label:$rel"
+    if seen.insert(key) {
+        jobs.push(JobInventoryItem {
+            name: label,
+            trigger: trig,
+            handler,
+            file_path: rel.clone(),
+            line: label_ln,
+        })
+    }
+}
+
 priv fn extract_launchd_and_gh_cron_jobs(
     repo_root: str,
     focus: str,
@@ -6735,59 +7331,13 @@ priv fn extract_launchd_and_gh_cron_jobs(
 ) needs { std.sys.Fs } {
     let plists: Vec<str> = []
     walk_repo_for_suffixes(repo_root, "", 0u64, [".plist"], false, mut plists)
+    let empty_consts: Map<str, str> = Map.new()
     for rel in plists {
         if !focus.is_empty() && !matches_path_filter(rel, focus) { continue }
         let txt = match read_text_bounded(std.path.join(repo_root, rel), 262_144u64) { .Some(t) => t, .None => continue }
         if !txt.contains("<key>Label</key>") && !txt.contains("StartInterval") && !txt.contains("StartCalendarInterval") { continue }
         let lines = txt.lines()
-        let label = strip_extension(path_basename(rel))
-        let label_ln: u64 = 1u64
-        let trig = "launchd"
-        let prog_args: Vec<str> = []
-        let expect_key = ""
-        let in_prog_arr = false
-        for idx in 0u64..lines.len() {
-            let t = lines[idx].trim()
-            let ln = idx + 1u64
-            if t.contains("<key>") {
-                if extract_xml_tag_value(t, "key") is .Some(k) {
-                    expect_key = k.clone()
-                    if k == "StartCalendarInterval" { trig = "launchd(calendar)" }
-                    else if k == "RunAtLoad" && trig == "launchd" { trig = "launchd(startup)" }
-                }
-                continue
-            }
-            if expect_key == "Label" {
-                if extract_xml_tag_value(t, "string") is .Some(v) {
-                    if !v.is_empty() { label = v; label_ln = ln }
-                    expect_key = ""
-                }
-            } else if expect_key == "StartInterval" {
-                if extract_xml_tag_value(t, "integer") is .Some(v) {
-                    trig = "launchd(every ${v}s)"
-                    expect_key = ""
-                }
-            } else if expect_key == "ProgramArguments" {
-                if t.contains("<array>") { in_prog_arr = true; continue }
-                if in_prog_arr {
-                    if t.contains("</array>") { in_prog_arr = false; expect_key = ""; continue }
-                    if extract_xml_tag_value(t, "string") is .Some(arg) {
-                        if prog_args.len() < 4u64 { prog_args.push(arg) }
-                    }
-                }
-            }
-        }
-        let handler = if prog_args.is_empty() { path_basename(rel) } else { clean_one_line(std.text.join(prog_args, " "), 80u64) }
-        let key = "launchd:$label:$rel"
-        if seen.insert(key) {
-            jobs.push(JobInventoryItem {
-                name: label,
-                trigger: trig,
-                handler,
-                file_path: rel.clone(),
-                line: label_ln,
-            })
-        }
+        parse_plist_xml_job_in_lines(rel, lines.view_of(), empty_consts, mut seen, mut jobs)
     }
 
     let wf_dir = std.path.join(std.path.join(repo_root, ".github"), "workflows")
@@ -6844,6 +7394,7 @@ priv fn extract_py_plistlib_launchd_jobs(
         && !txt.contains("ProgramArguments") && !txt.contains("LaunchAgents") {
         return
     }
+    let scalar_consts = parse_file_scalar_consts_for_jobs(lines, true)
     let label = ""
     let label_ln: u64 = 0u64
     let trig = "launchd(plistlib)"
@@ -6856,9 +7407,12 @@ priv fn extract_py_plistlib_launchd_jobs(
         }
         if (t.contains("\"Label\"") || t.contains("'Label'")) && t.contains(":") {
             if (try t.find(":")) is .Ok(col) {
-                let rhs = t[(col + 1u64)..t.len()].trim()
+                let rhs = t[(col + 1u64)..t.len()].clone().replace(",", "").trim()
                 if extract_quoted_allow_empty(rhs, 0u64) is .Some((lv, _)) {
                     if !lv.is_empty() { label = lv; label_ln = ln }
+                } else if scalar_consts.get_view_str(rhs) is .Some(cv) {
+                    label = cv.to_owned()
+                    label_ln = ln
                 } else if label_ln == 0u64 {
                     label_ln = ln
                 }
@@ -6870,8 +7424,12 @@ priv fn extract_py_plistlib_launchd_jobs(
             trig = "launchd(interval)"
             if (try t.find(":")) is .Ok(col) {
                 let rhs = t[(col + 1u64)..t.len()].clone().replace(",", "").trim()
-                let is_num = !rhs.is_empty() && (for k in 0u64..rhs.len() { if !is_ascii_digit(rhs.byte(k)) { break false } } else { true })
-                if is_num { trig = "launchd(every ${rhs}s)" }
+                let resolved = match scalar_consts.get_view_str(rhs) {
+                    .Some(cv) => cv.to_owned(),
+                    .None => rhs,
+                }
+                let is_num = !resolved.is_empty() && (for k in 0u64..resolved.len() { if !is_ascii_digit(resolved.byte(k)) { break false } } else { true })
+                if is_num { trig = "launchd(every ${resolved}s)" }
             }
         } else if (t.contains("\"RunAtLoad\"") || t.contains("'RunAtLoad'")) && trig == "launchd(plistlib)" {
             trig = "launchd(startup)"
@@ -6926,12 +7484,38 @@ priv fn extract_repo_jobs(
             || txt.contains("send_task(") || txt.contains("enqueue(") || txt.contains("publish(")
             || txt.contains("consumer(") || txt.contains("subscribe(")
             || txt.contains(".queue(") || txt.contains(".queue_trigger(") || txt.contains(".timer_trigger(")
-            || txt.contains("plistlib")
+            || txt.contains("plistlib") || txt.contains("<key>Label</key>")
+            || (txt.contains("StartInterval") && txt.contains("<key>"))
         if !might_job { continue }
 
         let lines = txt.lines()
+        let py_str_consts: Map<str, str> = if f.lang == .Python && txt.contains(".timer_trigger(") {
+            let local_c = parse_py_str_constants(lines.view_of())
+            // Also resolve imported Python schedule constants (`from .schedules import DAILY_SCHEDULE`)
+            let imp_aliases = parse_py_import_aliases(lines.view_of(), f.rel_path, view)
+            let loaded_imp_files: Set<str> = Set.new()
+            for ak in imp_aliases.keys_view() {
+                if (try imp_aliases.get(ak)) is .Ok((imp_rel, orig_sym)) {
+                    if !local_c.contains(ak) && loaded_imp_files.insert("$imp_rel:$ak") {
+                        if read_text_bounded(std.path.join(repo_root, imp_rel), 262_144u64) is .Some(itxt) {
+                            let ic = parse_py_str_constants(itxt.lines().view_of())
+                            if ic.get_view_str(orig_sym) is .Some(cv) {
+                                local_c.insert(ak.clone(), cv.to_owned())
+                            }
+                        }
+                    }
+                }
+            }
+            local_c
+        } else {
+            Map.new()
+        }
         if f.lang == .Python && (focus.is_empty() || matches_path_filter(f.rel_path, focus)) {
             extract_py_plistlib_launchd_jobs(f.rel_path, txt, lines.view_of(), view, mut seen, mut jobs)
+        }
+        if txt.contains("<key>Label</key>") && (focus.is_empty() || matches_path_filter(f.rel_path, focus)) {
+            let fconsts = parse_file_scalar_consts_for_jobs(lines.view_of(), f.lang == .Python)
+            parse_plist_xml_job_in_lines(f.rel_path, lines.view_of(), fconsts, mut seen, mut jobs)
         }
         for idx in 0u64..lines.len() {
             let t = lines[idx].trim()
@@ -6984,7 +7568,8 @@ priv fn extract_repo_jobs(
                     fh
                 }
                 if is_timer {
-                    let sched = extract_kwarg_quoted(dec_call, "schedule") ?? ""
+                    let sched = extract_kwarg_route_expr(dec_call, "schedule", py_str_consts)
+                        ?? (extract_kwarg_quoted(dec_call, "schedule") ?? "")
                     let trig = if sched.is_empty() { "timer" } else { "timer($sched)" }
                     let jname = if !hname.is_empty() && !hname.starts_with("(") { hname.clone() } else { "timer_trigger" }
                     let key = "az_timer:$jname:${f.rel_path}:$ln"
@@ -7163,6 +7748,54 @@ priv fn is_all_upper_const_name(s: str) -> bool {
     has_upper
 }
 
+priv fn is_non_auth_utility_symbol(short: str, file_path: str) -> bool {
+    let low_p = to_lower_ascii(file_path)
+    if low_p.contains("/mock/") || low_p.contains("/mocks/") || low_p.contains("/__mocks__/")
+        || low_p.contains(".mock.") || low_p.contains("/fixtures/") || low_p.contains(".stories.") {
+        return true
+    }
+    let toks = split_identifier_tokens(short)
+    if toks.is_empty() { return true }
+    let has_strong_auth = for t in toks {
+        match t {
+            "auth" | "authn" | "authz" | "authenticate" | "authenticated" | "authentication"
+            | "authorize" | "authorized" | "authorization" | "oauth" | "oauth2" | "oidc"
+            | "sso" | "saml" | "login" | "signin" | "jwt" | "bearer" | "perm" | "perms"
+            | "permission" | "permissions" | "rbac" | "abac" | "acl" | "csrf" | "xsrf"
+            | "hmac" | "apikey" | "credential" | "credentials" | "creds" | "guard" | "guards"
+            | "security" | "admin" | "superuser" => break true,
+            _ => (),
+        }
+    } else { false }
+    if has_strong_auth { return false }
+
+    // Exclude non-auth cache/UI/experiment/domain utilities (`getCacheScope`, `marketIdentity`,
+    // `imageIdentity`, `qaScope`, `segmentScope`, `dailyExperimentPolicy`, `behaviorScope`, etc.)
+    for t in toks {
+        match t {
+            "cache" | "market" | "image" | "img" | "qa" | "segment" | "experiment"
+            | "behavior" | "behaviour" | "daily" | "retry" | "backoff" | "evict" | "eviction"
+            | "layout" | "style" | "theme" | "color" | "font" | "grid" | "chart"
+            | "scroll" | "focus" | "modal" | "dialog" | "toast" | "tooltip"
+            | "mock" | "fixture" | "stub" | "fake" | "dummy" => return true,
+            _ => (),
+        }
+    }
+
+    // For broad words (`scope`/`identity`/`policy`) without a strong auth token, require an
+    // explicit enforcement verb (`require`/`verify`/`check`/`assert`/`enforce`/`ensure`/`validate`)
+    // so `clearScope`, `setScope`, `getScope`, `resetScope` are never misclassified as auth guards!
+    let has_broad_word = toks.contains("scope") || toks.contains("scopes")
+        || toks.contains("identity") || toks.contains("policy") || toks.contains("policies")
+    if has_broad_word {
+        let has_enforce = toks.contains("require") || toks.contains("requires") || toks.contains("required")
+            || toks.contains("verify") || toks.contains("check") || toks.contains("assert")
+            || toks.contains("enforce") || toks.contains("ensure") || toks.contains("validate")
+        if !has_enforce { return true }
+    }
+    false
+}
+
 priv fn extract_repo_auth(
     view: bsafe.index.MergedIndexView,
     routes: Vec<RouteInventoryItem>,
@@ -7212,6 +7845,7 @@ priv fn extract_repo_auth(
         if used == 0u64 {
             if is_all_upper_const_name(short) { continue }
             if !is_auth_dependency(short) { continue }
+            if is_non_auth_utility_symbol(short, s.file_path) { continue }
             // Bare generic nouns like `scope` / `policy` / `role` / `tenant` without route usage are not standalone guards
             let low_sh = to_lower_ascii(short)
             if low_sh == "scope" || low_sh == "scopes" || low_sh == "policy" || low_sh == "policies"
@@ -7667,7 +8301,9 @@ pub fn format_inventory_rows(rep: InventoryReport) -> Vec<str> {
         for t in rep.tables {
             let mpart = if t.model.is_empty() { "" } else { " | model=${t.model}" }
             let migs = if t.migrations.is_empty() { "none" } else { std.text.join(t.migrations, ",") }
-            lines.push("  ${t.table}$mpart | migrations=$migs | readers=${t.readers.len()} writers=${t.writers.len()} | ${t.file_path}:${t.line}")
+            let rcnt = if t.readers.len() >= 200u64 { "200+" } else { "${t.readers.len()}" }
+            let wcnt = if t.writers.len() >= 200u64 { "200+" } else { "${t.writers.len()}" }
+            lines.push("  ${t.table}$mpart | migrations=$migs | readers=$rcnt writers=$wcnt | ${t.file_path}:${t.line}")
         }
     } else if rep.kind == INV_CLI {
         if rep.cli_commands.is_empty() {

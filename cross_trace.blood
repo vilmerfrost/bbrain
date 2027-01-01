@@ -243,12 +243,13 @@ priv fn infer_layer_from_path(rel_path: str, lang: bsafe.index.IndexLang, is_tes
     if lang == .Sql { return LAYER_SQL }
     if lang == .Vue { return LAYER_UI }
     let low = to_lower_ascii(rel_path)
+    let is_frontend_lang = lang == .TypeScript || lang == .JavaScript || lang == .Vue
     if low.ends_with(".tsx") || low.ends_with(".jsx")
         || low.contains("/ui/") || low.starts_with("ui/")
         || low.contains("/web/") || low.starts_with("web/")
         || low.contains("/frontend/") || low.starts_with("frontend/")
         || low.contains("/components/") || low.contains("/pages/")
-        || low.contains("client.") || low.contains("api_client") || low.contains("apiclient") {
+        || (is_frontend_lang && (low.contains("client.") || low.contains("api_client") || low.contains("apiclient"))) {
         return LAYER_UI
     }
     if low.contains("/routes/") || low.starts_with("routes/") || low.contains("router") || low.contains("endpoint") || low.contains("/api/") || low.starts_with("api/") {
@@ -536,7 +537,7 @@ priv fn route_has_unresolved_template_segment(url: str) -> bool {
     false
 }
 
-priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
+priv fn route_match_segments_impl(na: str, nb: str, client_to_server: bool) -> Option<(u64, u64)> {
     if na.is_empty() || nb.is_empty() { return .None }
     if na == nb {
         let lit_n: u64 = 0u64
@@ -561,6 +562,9 @@ priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
         let param_a = is_valid_route_param_segment(sa)
         let param_b = is_valid_route_param_segment(sb)
         if !param_a && !param_b { return .None }
+        // In directed client->server HTTP matching, a client `{param}` wildcard MUST NOT match
+        // a literal server route segment (blocks `/api/ui/${path}` from exploding into every `/ui/*` route!).
+        if client_to_server && param_a && !param_b { return .None }
         wild += 1u64
     }
     // Require at least one matching non-empty literal segment whenever wildcards participate
@@ -569,19 +573,31 @@ priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
     .Some((lit, wild))
 }
 
-priv fn route_match_specificity(a: str, b: str) -> Option<(u64, u64)> {
+priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
+    route_match_segments_impl(na, nb, false)
+}
+
+priv fn route_match_specificity_impl(a: str, b: str, client_to_server: bool) -> Option<(u64, u64)> {
     // Returns `.Some((literal_matches, wildcard_matches))` or `.None` if incompatible.
     // Supports leading `/api` proxy normalization (`Vue /api/ui/jobs` <-> `Backend /ui/jobs`).
     let na = normalize_route_url(a)
     let nb = normalize_route_url(b)
-    if route_match_segments(na, nb) is .Some(m) { return .Some(m) }
+    if route_match_segments_impl(na, nb, client_to_server) is .Some(m) { return .Some(m) }
     if na.starts_with("/api/") {
-        if route_match_segments(na[4u64..na.len()].clone(), nb) is .Some(m) { return .Some(m) }
+        if route_match_segments_impl(na[4u64..na.len()].clone(), nb, client_to_server) is .Some(m) { return .Some(m) }
     }
     if nb.starts_with("/api/") {
-        if route_match_segments(na, nb[4u64..nb.len()].clone()) is .Some(m) { return .Some(m) }
+        if route_match_segments_impl(na, nb[4u64..nb.len()].clone(), client_to_server) is .Some(m) { return .Some(m) }
     }
     .None
+}
+
+priv fn route_match_specificity(a: str, b: str) -> Option<(u64, u64)> {
+    route_match_specificity_impl(a, b, false)
+}
+
+priv fn route_match_specificity_directed(client_url: str, server_url: str) -> Option<(u64, u64)> {
+    route_match_specificity_impl(client_url, server_url, true)
 }
 
 priv fn route_paths_match(a: str, b: str) -> bool {
@@ -660,10 +676,16 @@ priv fn fold_js_template_url(raw: str, url_consts: Map<str, str>) -> str {
 }
 
 /// One-hop constant folding for JS/TS/Vue URL expressions:
-/// `'/api/ui/' + 'limit-requests'`, `BASE + 'limit-requests'`, `` `${BASE}auth/${action}` ``.
+/// `'/api/ui/' + 'limit-requests'`, `BASE + 'limit-requests'`, `` `${BASE}auth/${action}` ``, `new URL('/health', base)`.
 priv fn resolve_js_url_expr(expr: str, url_consts: Map<str, str>) -> Option<str> {
     let t = expr.trim()
     if t.is_empty() { return .None }
+    if t.starts_with("new URL(") {
+        let uargs = split_call_args(t, 7u64)
+        if !uargs.is_empty() {
+            return resolve_js_url_expr(uargs[0u64], url_consts)
+        }
+    }
     if t.starts_with("`") || t.starts_with("'") || t.starts_with("\"") {
         if extract_quoted_allow_empty(t, 0u64) is .Some((s, end_q)) {
             let folded = if t.starts_with("`") { fold_js_template_url(s, url_consts) } else { s }
@@ -699,13 +721,157 @@ priv fn resolve_js_url_expr(expr: str, url_consts: Map<str, str>) -> Option<str>
     .None
 }
 
-/// Extract local URL string constants (`const BASE = '/api/ui/'`) and HTTP wrapper helper prefixes
-/// (`function call(path) { return request('/api/ui/' + path) }`, `` const authFetch = (p) => fetch(`${BASE}/auth/${p}`) ``).
+priv fn is_path_forwarding_param_name(raw_ident: str) -> bool {
+    let low = to_lower_ascii(short_symbol_name(raw_ident.trim()))
+    match low {
+        "path" | "url" | "endpoint" | "route" | "uri" | "p" | "subpath"
+        | "rel" | "relpath" | "suffix" | "pathname" | "target" | "segment" => true,
+        _ => false,
+    }
+}
+
+/// True when an HTTP client call passes a bare dynamic wrapper URL with no resolved literal suffix
+/// (such as `` `/api/ui/${path}` ``, `'/api/ui/' + path`, `/api/{param}`, `/ui/{param}`), which must
+/// NEVER emit a wildcard `ui_to_api` edge directly (call sites pass concrete suffixes into the wrapper).
+priv fn is_bare_dynamic_client_url(raw_expr: str, norm_url: str) -> bool {
+    let trimmed = raw_expr.trim()
+    // 1. Direct concatenation with a path-forwarding param (`'/api/ui/' + path`, `BASE + path`)
+    if (try trimmed.rfind("+")) is .Ok(pp) {
+        let rhs = trimmed[(pp + 1u64)..trimmed.len()].trim()
+        if is_path_forwarding_param_name(rhs) { return true }
+    }
+    // 2. Template ending with `${path}` / `${url}` / `${endpoint}` (optionally followed by query `?`)
+    if trimmed.contains("$${") {
+        if (try trimmed.rfind("$${")) is .Ok(sp) {
+            if (try trimmed[(sp + 2u64)..trimmed.len()].find("}")) is .Ok(rel_eb) {
+                let var_inner = trimmed[(sp + 2u64)..(sp + 2u64 + rel_eb)].trim()
+                let after = trimmed[(sp + 2u64 + rel_eb + 1u64)..trimmed.len()].trim()
+                let at_end = after.is_empty() || after == "`" || after.starts_with("?") || after.starts_with("`")
+                if at_end && is_path_forwarding_param_name(var_inner) {
+                    return true
+                }
+            }
+        }
+    }
+    // 3. Normalized URL whose only segments are generic API prefixes (`/api`, `/ui`, `/v1`, `/v2`) + `{param}`
+    let stripped = if norm_url.starts_with("/api/") { norm_url[4u64..norm_url.len()].clone() } else { norm_url.clone() }
+    let segs: Vec<str> = []
+    for seg in stripped.split("/") {
+        if !seg.is_empty() { segs.push(seg.clone()) }
+    }
+    if segs.is_empty() { return true }
+    if segs[segs.len() - 1u64] == "{param}" {
+        let has_concrete_resource = for i in 0u64..(segs.len() - 1u64) {
+            let s = to_lower_ascii(segs[i])
+            if s != "api" && s != "ui" && s != "v1" && s != "v2" && s != "v3" && s != "rpc" && s != "admin" {
+                break true
+            }
+        } else { false }
+        if !has_concrete_resource { return true }
+    }
+    false
+}
+
+priv fn extract_js_fn_header_param(t: str) -> Option<(str, str)> {
+    let fn_name = ""
+    let params_str = ""
+    if t.contains("function ") && t.contains("(") {
+        if (try t.find("function ")) is .Ok(fp) {
+            let ns = fp + 9u64
+            let ne = ns
+            while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+            if ne > ns {
+                fn_name = t[ns..ne].clone()
+                if (try t[ne..t.len()].find("(")) is .Ok(op) {
+                    let abs_op = ne + op
+                    if find_matching_paren(t, abs_op) is .Some(cp) {
+                        params_str = t[(abs_op + 1u64)..cp].clone()
+                    }
+                }
+            }
+        }
+    } else if (t.starts_with("const ") || t.starts_with("export const ") || t.starts_with("let ")) && t.contains("=") {
+        if (try t.find("=")) is .Ok(eq) {
+            let lhs = t[0u64..eq].trim()
+            for kw in ["export const ", "const ", "let "] {
+                if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+            }
+            if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+            if !lhs.is_empty() && !lhs.contains(" ") {
+                let rhs = t[(eq + 1u64)..t.len()].trim()
+                if rhs.contains("=>") || rhs.starts_with("(") || rhs.starts_with("async (")
+                    || rhs.starts_with("<") || rhs.starts_with("async <") {
+                    fn_name = lhs
+                    if (try rhs.find("(")) is .Ok(op) {
+                        if find_matching_paren(rhs, op) is .Some(cp) {
+                            params_str = rhs[(op + 1u64)..cp].clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fn_name.is_empty() || params_str.is_empty() { return .None }
+    let first_p = ""
+    for ppart in params_str.split(",") {
+        let pt = ppart.trim()
+        if (try pt.find(":")) is .Ok(c) { pt = pt[0u64..c].trim() }
+        if (try pt.find("=")) is .Ok(e) { pt = pt[0u64..e].trim() }
+        if pt.ends_with("?") { pt = pt[0u64..(pt.len() - 1u64)].trim() }
+        let pl = to_lower_ascii(pt)
+        if pl == "path" || pl == "url" || pl == "endpoint" || pl == "route" || pl == "p" || pl == "uri" || pl == "subpath" {
+            first_p = pt
+            break
+        }
+        if first_p.is_empty() && !pt.is_empty() && pl != "method" && pl != "opts" && pl != "options" && pl != "init" {
+            first_p = pt
+        }
+    }
+    if first_p.is_empty() { return .None }
+    .Some((fn_name, first_p))
+}
+
+priv fn infer_helper_prefix_on_line(t: str, param: str, consts: Map<str, str>) -> str {
+    if !t.contains(param) { return "" }
+    // Case 1: template literal containing `${param}`
+    let tmpl_needle = "$${$param}"
+    if (try t.find(tmpl_needle)) is .Ok(tp) {
+        if (try t[0u64..tp].rfind("`")) is .Ok(bt) {
+            let raw_pref = t[(bt + 1u64)..tp].clone()
+            let folded_pref = fold_js_template_url(raw_pref, consts)
+            let norm_p = normalize_route_url(folded_pref)
+            if norm_p.starts_with("/") { return norm_p }
+            if folded_pref.starts_with("/") { return folded_pref }
+        }
+    }
+    // Case 2: `'/api/ui/' + path` or `BASE + path`
+    if t.contains("+") {
+        if (try t.find("+")) is .Ok(pp) {
+            let after_p = t[(pp + 1u64)..t.len()].trim()
+            if after_p.starts_with(param) {
+                let before_p = t[0u64..pp].trim()
+                let expr_s = before_p.clone()
+                if (try expr_s.rfind("(")) is .Ok(lp) { expr_s = expr_s[(lp + 1u64)..expr_s.len()].trim() }
+                if (try expr_s.rfind(",")) is .Ok(cm) { expr_s = expr_s[(cm + 1u64)..expr_s.len()].trim() }
+                if resolve_js_url_expr(expr_s, consts) is .Some(v) {
+                    let norm_v = normalize_route_url(v)
+                    if norm_v.starts_with("/") { return norm_v }
+                    if v.starts_with("/") { return v }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Extract local URL string constants (`const BASE = '/api/ui/'`, `` const url = `${base}/health` ``)
+/// and HTTP wrapper helper prefixes — including NESTED local wrappers inside factory functions
+/// (`createLimitRequestsClient` defining `const call = (path) => request(\`/api/ui/${path}\`)`)!
 priv fn parse_js_url_consts_and_helpers(lines: [str]) -> (Map<str, str>, Map<str, str>) {
     let consts: Map<str, str> = Map.new()
     let helpers: Map<str, str> = Map.new()
 
-    // Pass 1: Collect top-level/local string URL constants (with 1-hop folding)
+    // Pass 1: Collect top-level/local string URL constants (with 1-hop folding + `${base}/path` normalization)
     for raw in lines {
         let t = strip_line_comments_for_parse(raw.trim(), false, true)
         if !t.contains("=") { continue }
@@ -725,121 +891,69 @@ priv fn parse_js_url_consts_and_helpers(lines: [str]) -> (Map<str, str>, Map<str
         if resolve_js_url_expr(rhs, consts) is .Some(val) {
             if val.starts_with("/") || val.starts_with("http://") || val.starts_with("https://") {
                 consts.insert(lhs, val)
+            } else if val.starts_with("$${") {
+                let norm = normalize_route_url(val)
+                if norm.starts_with("/") && !is_bare_dynamic_client_url(rhs, norm) {
+                    consts.insert(lhs, norm)
+                }
             }
         }
     }
 
-    // Pass 2: Detect HTTP wrapper helpers taking a `path` param and prepending a URL prefix
-    let cur_fn = ""
-    let cur_param = ""
-    let fn_depth: i64 = 0i64
-    for raw in lines {
-        let t = strip_line_comments_for_parse(raw.trim(), false, true)
-        if t.is_empty() { continue }
-        if cur_fn.is_empty() {
-            let fn_name = ""
-            let params_str = ""
-            if t.contains("function ") && t.contains("(") {
-                if (try t.find("function ")) is .Ok(fp) {
-                    let ns = fp + 9u64
-                    let ne = ns
-                    while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
-                    if ne > ns {
-                        fn_name = t[ns..ne].clone()
-                        if (try t[ne..t.len()].find("(")) is .Ok(op) {
-                            let abs_op = ne + op
-                            if find_matching_paren(t, abs_op) is .Some(cp) {
-                                params_str = t[(abs_op + 1u64)..cp].clone()
-                            }
-                        }
-                    }
-                }
-            } else if (t.starts_with("const ") || t.starts_with("export const ")) && t.contains("=>") && t.contains("=") {
-                if (try t.find("=")) is .Ok(eq) {
-                    let lhs = t[0u64..eq].trim()
-                    for kw in ["export const ", "const "] {
-                        if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
-                    }
-                    if !lhs.is_empty() && !lhs.contains(" ") {
-                        fn_name = lhs
-                        let rhs = t[(eq + 1u64)..t.len()].trim()
-                        if (try rhs.find("(")) is .Ok(op) {
-                            if find_matching_paren(rhs, op) is .Some(cp) {
-                                params_str = rhs[(op + 1u64)..cp].clone()
-                            }
-                        }
-                    }
+    // Pass 2: Detect HTTP wrapper helpers (including nested helpers inside factory functions and multiline arrow headers!)
+    let fn_stack: Vec<(str, str, i64)> = []
+    let brace_depth: i64 = 0i64
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let t = strip_line_comments_for_parse(lines[idx].trim(), false, true)
+        if t.is_empty() { idx += 1u64; continue }
+        let hdr_line = t.clone()
+        let is_potential_hdr = (t.contains("function ") && t.contains("("))
+            || ((t.starts_with("const ") || t.starts_with("export const ") || t.starts_with("let ")) && t.contains("="))
+        if is_potential_hdr && !t.contains(")") && t.contains("(") {
+            let (full_hdr, _) = collect_balanced_call(lines, idx, 5u64)
+            hdr_line = full_hdr
+        }
+        let pushed_inline_arrow = false
+        if extract_js_fn_header_param(hdr_line) is .Some((fn_name, param_name)) {
+            // Check inline single-line arrow body immediately (`const call = (path) => request(\`/api/ui/${path}\`)`)
+            if !helpers.contains(fn_name) {
+                let inline_pref = infer_helper_prefix_on_line(hdr_line, param_name, consts)
+                if !inline_pref.is_empty() {
+                    helpers.insert(fn_name.clone(), inline_pref)
                 }
             }
-            if !fn_name.is_empty() && !params_str.is_empty() {
-                // First (or second, for `(method, path)`) parameter name
-                let first_p = ""
-                for ppart in params_str.split(",") {
-                    let pt = ppart.trim()
-                    if (try pt.find(":")) is .Ok(c) { pt = pt[0u64..c].trim() }
-                    if (try pt.find("=")) is .Ok(e) { pt = pt[0u64..e].trim() }
-                    if pt.ends_with("?") { pt = pt[0u64..(pt.len() - 1u64)].trim() }
-                    let pl = to_lower_ascii(pt)
-                    if pl == "path" || pl == "url" || pl == "endpoint" || pl == "route" || pl == "p" || pl == "uri" {
-                        first_p = pt
-                        break
-                    }
-                    if first_p.is_empty() && !pt.is_empty() && pl != "method" && pl != "opts" && pl != "options" {
-                        first_p = pt
-                    }
-                }
-                if !first_p.is_empty() {
-                    cur_fn = fn_name
-                    cur_param = first_p
-                    fn_depth = 0i64
-                }
+            if t.contains("=>") && !t.contains("{") {
+                pushed_inline_arrow = true
+            } else {
+                fn_stack.push((fn_name, param_name, brace_depth))
             }
         }
-        if !cur_fn.is_empty() {
-            // Check for prefix + param (`'/api/ui/' + path`, `BASE + path`, `` `/api/ui/auth/${path}` ``, `` `${BASE}${path}` ``)
-            if t.contains(cur_param) && !helpers.contains(cur_fn) {
-                let found_pref = ""
-                // Case 1: template literal containing `${param}`
-                let tmpl_needle = "$${$cur_param}"
-                if (try t.find(tmpl_needle)) is .Ok(tp) {
-                    if (try t[0u64..tp].rfind("`")) is .Ok(bt) {
-                        let raw_pref = t[(bt + 1u64)..tp].clone()
-                        let folded_pref = fold_js_template_url(raw_pref, consts)
-                        if folded_pref.starts_with("/") { found_pref = folded_pref }
-                    }
-                }
-                // Case 2: `'/api/ui/' + path` or `BASE + path`
-                if found_pref.is_empty() && t.contains("+") {
-                    if (try t.find("+")) is .Ok(pp) {
-                        let after_p = t[(pp + 1u64)..t.len()].trim()
-                        if after_p.starts_with(cur_param) {
-                            let before_p = t[0u64..pp].trim()
-                            // Take expression after last `(` or `=` or `return `
-                            let expr_s = before_p.clone()
-                            if (try expr_s.rfind("(")) is .Ok(lp) { expr_s = expr_s[(lp + 1u64)..expr_s.len()].trim() }
-                            if (try expr_s.rfind(",")) is .Ok(cm) { expr_s = expr_s[(cm + 1u64)..expr_s.len()].trim() }
-                            if resolve_js_url_expr(expr_s, consts) is .Some(v) {
-                                if v.starts_with("/") { found_pref = v }
-                            }
-                        }
-                    }
-                }
+        if !pushed_inline_arrow && !fn_stack.is_empty() {
+            let top = fn_stack[fn_stack.len() - 1u64]
+            if !helpers.contains(top.0) {
+                let found_pref = infer_helper_prefix_on_line(t, top.1, consts)
                 if !found_pref.is_empty() {
-                    helpers.insert(cur_fn.clone(), found_pref)
+                    helpers.insert(top.0.clone(), found_pref)
                 }
             }
-            for b in std.bytes.of_str(t).view_of() {
-                if b == '{' { fn_depth += 1i64 } else if b == '}' { fn_depth -= 1i64 }
-            }
-            if fn_depth <= 0i64 && (t.contains("}") || (t.contains("=>") && !t.contains("{"))) {
-                cur_fn = ""
-                cur_param = ""
+        }
+        for b in std.bytes.of_str(t).view_of() {
+            if b == '{' { brace_depth += 1i64 } else if b == '}' { brace_depth -= 1i64 }
+        }
+        while !fn_stack.is_empty() {
+            let top_d = fn_stack[fn_stack.len() - 1u64].2
+            if brace_depth <= top_d && t.contains("}") {
+                fn_stack = fn_stack.slice(0u64, fn_stack.len() - 1u64)
+            } else {
+                break
             }
         }
+        idx += 1u64
     }
 
     // If a client module defines `BASE` / `API_BASE` / `API_PREFIX` (starting with `/`) and defines
-    // `request`/`apiFetch`/`call`/`http`, bind that base prefix if not already explicitly inferred
+    // `request`/`apiFetch`/`call`/`http`/`api`/`client`, bind that base prefix if not already explicitly inferred
     let default_base = ""
     for bk in ["BASE", "API_BASE", "API_PREFIX", "UI_BASE", "BASE_URL", "BASE_PATH"] {
         if consts.get_view_str(bk) is .Some(bv) {
@@ -847,7 +961,7 @@ priv fn parse_js_url_consts_and_helpers(lines: [str]) -> (Map<str, str>, Map<str
         }
     }
     if !default_base.is_empty() {
-        for hk in ["request", "apiFetch", "api_fetch", "call", "http"] {
+        for hk in ["request", "apiFetch", "api_fetch", "call", "http", "api", "client", "apiClient"] {
             if !helpers.contains(hk) {
                 helpers.insert(hk.clone(), default_base.clone())
             }
@@ -900,6 +1014,10 @@ priv fn detect_http_client_call_with_ctx(
         ("fetchjson(", "ANY", "fetchJson"), ("fetchapi(", "ANY", "fetchApi"),
         ("request(", "ANY", "request"), ("call(", "ANY", "call"), ("http(", "ANY", "http"),
         ("fetch(", "ANY", "fetch"), ("$$fetch(", "ANY", ""), ("usefetch(", "ANY", ""),
+        ("api.get<", "GET", "api"), ("api.post<", "POST", "api"), ("api.put<", "PUT", "api"),
+        ("api.delete<", "DELETE", "api"), ("api.patch<", "PATCH", "api"),
+        ("client.get<", "GET", "client"), ("client.post<", "POST", "client"), ("client.put<", "PUT", "client"),
+        ("client.delete<", "DELETE", "client"), ("client.patch<", "PATCH", "client"),
         (".get(", "GET", ""), (".post(", "POST", ""), (".put(", "PUT", ""),
         (".delete(", "DELETE", ""), (".patch(", "PATCH", ""), (".request(", "ANY", "request"),
         (".get<", "GET", ""), (".post<", "POST", ""), (".put<", "PUT", ""),
@@ -910,7 +1028,8 @@ priv fn detect_http_client_call_with_ctx(
     // Also check custom local/imported helper names in `helper_prefixes`!
     for hname in helper_prefixes.keys_view() {
         let hl = to_lower_ascii(hname)
-        if hl == "request" || hl == "apifetch" || hl == "api_fetch" || hl == "call" || hl == "http" || hl == "fetch" {
+        if hl == "request" || hl == "apifetch" || hl == "api_fetch" || hl == "call" || hl == "http" || hl == "fetch"
+            || hl == "api" || hl == "client" || hl == "apiclient" {
             continue
         }
         markers.push(("$hl(", "ANY", hname.clone()))
@@ -955,7 +1074,9 @@ priv fn detect_http_client_call_with_ctx(
                 }
             }
             let norm = normalize_route_url(resolved_url)
-            if norm.starts_with("/") && norm.len() >= 2u64 && !route_has_unresolved_template_segment(norm) {
+            if norm.starts_with("/") && norm.len() >= 2u64
+                && !route_has_unresolved_template_segment(norm)
+                && !is_bare_dynamic_client_url(raw_expr, norm) {
                 let method = infer_http_method_from_call_line(low, base_method, args[0u64])
                 return .Some((method, norm))
             }
@@ -1222,11 +1343,28 @@ priv fn advance_sql_from_state(
     }
 }
 
+priv fn has_odd_unescaped_quote_before(line: str, pos: u64, q: u8) -> bool {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pos && i < line.len() {
+        if line.byte(i) == q && !is_escaped_by_backslash(line, i) {
+            cnt += 1u64
+        }
+        i += 1u64
+    }
+    cnt % 2u64 == 1u64
+}
+
 priv fn read_sql_ident_segment_at(line: str, pos: u64, is_sql_file: bool) -> Option<(str, u64, bool)> {
     let n = line.len()
     if pos >= n { return .None }
     let b = line.byte(pos)
     if b == '"' || b == '`' || b == '[' {
+        // In host languages (Python/JS/Blood), an odd number of preceding `"` or `` ` `` means this
+        // quote CLOSES the host string literal (never opens a SQL quoted identifier like `"item s"`!).
+        if !is_sql_file && (b == '"' || b == '`') && has_odd_unescaped_quote_before(line, pos, b) {
+            return .None
+        }
         let close_q = if b == '[' { ']' } else { b }
         let i = pos + 1u64
         let buf = std.bytes.Bytes.with_capacity(32u64)
@@ -1571,6 +1709,16 @@ priv fn detect_sql_effects_with_ctx(
     let low = to_lower_ascii_tabs_as_spaces(masked)
     let low_trim = low.trim()
 
+    // Skip SQL permission/DDL role statements (`REVOKE SELECT ON tbl FROM role`, `GRANT SELECT ON ... TO role`)
+    // so role names like `rsi_writer` NEVER leak as tables from `REVOKE SELECT ... FROM rsi_writer`!
+    if low_trim.starts_with("revoke ") || low_trim.starts_with("grant ")
+        || low_trim.starts_with("alter default privileges")
+        || low_trim.starts_with("create role ") || low_trim.starts_with("alter role ")
+        || low_trim.starts_with("drop role ") || low_trim.starts_with("set role ") {
+        reset_sql_stmt_ctx(mut ctx)
+        return out
+    }
+
     if !is_sql_file && !in_ml_str {
         if low_trim.starts_with("import ")
             || is_es_reexport_line(low_trim)
@@ -1631,7 +1779,19 @@ priv fn detect_sql_effects_with_ctx(
     }
 
     let sel_pos = find_last_sql_select_pos(low)
-    let has_select = sel_pos.is_some()
+    // In host-language strings, ignore English prose like `"select a session from amem"`
+    let is_english_select_prose = !is_sql_file && match sel_pos {
+        .Some(sp) => {
+            let after_sel = low[(sp + 6u64)..low.len()].trim()
+            after_sel.starts_with("a ") || after_sel.starts_with("an ") || after_sel.starts_with("the ")
+                || after_sel.starts_with("this ") || after_sel.starts_with("that ") || after_sel.starts_with("one ")
+                || after_sel.starts_with("your ") || after_sel.starts_with("which ") || after_sel.starts_with("whether ")
+                || after_sel.starts_with("how ") || after_sel.starts_with("to ") || after_sel.starts_with("what ")
+                || after_sel.starts_with("from ")
+        }
+        .None => false,
+    }
+    let has_select = sel_pos.is_some() && !is_english_select_prose
     let has_standalone_delete = !has_delete_from && (is_sql_file || in_ml_str)
         && (low_trim == "delete" || low_trim.starts_with("delete ")
             || low_trim.ends_with(" delete") || low_trim.ends_with("`delete")
@@ -1799,9 +1959,9 @@ priv fn detect_sql_function_def(line: str, prev_line: str) -> Option<str> {
 }
 
 /// Detect Supabase RPC & SQL function string contracts:
-/// - `rpc("fn")` / `rpc(client, "fn")` / `.rpc("fn", ...)`
+/// - `rpc("fn")` / `rpc<T>("fn")` / `callRpc("fn")` / `rpc(client, "fn")` / `.rpc("fn", ...)`
 /// - `/rest/v1/rpc/<fn>`
-/// - SQL string `execute("select public.fn(...)")` / `select [ * from ] [public.]fn(...)`
+/// - SQL `select [ * from | <cols> from ] [public.]fn(...)` and PL/pgSQL `perform [public.]fn(...)` / `call [public.]fn(...)`
 /// Returns `Vec<(canonical_fn_name, is_explicit_rpc)>`.
 priv fn detect_rpc_or_sql_fn_calls(line: str) -> Vec<(str, bool)> {
     let out: Vec<(str, bool)> = []
@@ -1809,17 +1969,35 @@ priv fn detect_rpc_or_sql_fn_calls(line: str) -> Vec<(str, bool)> {
     if t.is_empty() || t.starts_with("//") || t.starts_with("#") || t.starts_with("--") { return out }
     let low = to_lower_ascii(t)
 
-    // 1. `rpc("fn")` / `.rpc("fn")` / `rpc(client, "fn")`
-    if low.contains("rpc(") {
+    // 1. `rpc("fn")` / `rpc<T>("fn")` / `.rpc("fn")` / `callRpc("fn")` / `rpc(client, "fn")`
+    if low.contains("rpc(") || low.contains("rpc<") {
         let pos: u64 = 0u64
         while pos < low.len() {
-            let rel = match try low[pos..low.len()].find("rpc(") {
+            let rel = match try low[pos..low.len()].find("rpc") {
                 .Ok(r) => r,
                 .Err(_) => break,
             }
             let at = pos + rel
-            let prev_ok = at == 0u64 || !is_ident_byte(low.byte(at - 1u64)) || low.byte(at - 1u64) == '_'
-            let open_p = at + 3u64
+            let after_rpc = at + 3u64
+            if after_rpc >= low.len() { break }
+            let nb = low.byte(after_rpc)
+            if nb != '(' && nb != '<' {
+                pos = after_rpc
+                continue
+            }
+            let prev_ok = at == 0u64
+                || !is_ident_byte(low.byte(at - 1u64))
+                || low.byte(at - 1u64) == '_'
+                || t.byte(at) == 'R'
+            let open_p = after_rpc
+            if nb == '<' {
+                if (try t[(after_rpc + 1u64)..t.len()].find("(")) is .Ok(rel_p) {
+                    open_p = after_rpc + 1u64 + rel_p
+                } else {
+                    pos = after_rpc + 1u64
+                    continue
+                }
+            }
             if prev_ok {
                 let args = split_call_args(t, open_p)
                 let lim = std.num.min(args.len(), 2u64)
@@ -1859,7 +2037,37 @@ priv fn detect_rpc_or_sql_fn_calls(line: str) -> Vec<(str, bool)> {
         }
     }
 
-    // 3. `select [ * from ] [public.]<fn>(` inside SQL strings or `.sql` files
+    // 3. PL/pgSQL `PERFORM [public.]<fn>(` and SQL `CALL [public.]<fn>(`
+    for kw in ["perform ", "call "] {
+        if low.contains(kw) && low.contains("(") {
+            let pos: u64 = 0u64
+            while pos < low.len() {
+                let rel = match try low[pos..low.len()].find(kw) {
+                    .Ok(r) => r,
+                    .Err(_) => break,
+                }
+                let at = pos + rel
+                let prev_ok = at == 0u64 || (!is_ident_byte(low.byte(at - 1u64)) && low.byte(at - 1u64) != '.')
+                let p = at + kw.len()
+                if prev_ok {
+                    while p < t.len() && (t.byte(p) == ' ' || t.byte(p) == '\t') { p += 1u64 }
+                    let st = p
+                    while p < t.len() && (is_ident_byte(t.byte(p)) || t.byte(p) == '.') { p += 1u64 }
+                    if p > st && p < t.len() && t.byte(p) == '(' {
+                        let raw_fn = t[st..p].clone()
+                        let has_public = to_lower_ascii(raw_fn).starts_with("public.")
+                        let canon = canonical_sql_table_name(raw_fn)
+                        if canon.len() >= 2u64 && !is_sql_builtin_fn_name(to_lower_ascii(canon)) {
+                            out.push((canon, kw == "perform " || has_public))
+                        }
+                    }
+                }
+                pos = std.num.max(at + kw.len(), p)
+            }
+        }
+    }
+
+    // 4. `select [ * from | <cols> from ] [public.]<fn>(` inside SQL strings or `.sql` files
     if low.contains("select ") && low.contains("(") {
         let pos: u64 = 0u64
         while pos < low.len() {
@@ -1872,6 +2080,14 @@ priv fn detect_rpc_or_sql_fn_calls(line: str) -> Vec<(str, bool)> {
             if p < low.len() && low[p..low.len()].starts_with("* from ") {
                 p += 7u64
                 while p < t.len() && (t.byte(p) == ' ' || t.byte(p) == '\t') { p += 1u64 }
+            } else if p < low.len() {
+                if (try low[p..low.len()].find(" from ")) is .Ok(fr) {
+                    let between = low[p..(p + fr)]
+                    if !between.contains("(") && !between.contains(";") {
+                        p = p + fr + 6u64
+                        while p < t.len() && (t.byte(p) == ' ' || t.byte(p) == '\t') { p += 1u64 }
+                    }
+                }
             }
             let st = p
             while p < t.len() && (is_ident_byte(t.byte(p)) || t.byte(p) == '.') { p += 1u64 }
@@ -1997,13 +2213,24 @@ priv fn extract_blood_extern_bindings(lines: [str]) -> Vec<(str, str, str, bool,
             continue
         }
         if t.contains("fn ") {
-            let (full_sig, last_i) = collect_balanced_call(lines, i, 8u64)
+            let (full_sig, last_i) = collect_balanced_call(lines, i, 12u64)
             let sig_line = full_sig.clone()
-            // Include `= "c_sym"` if it wraps onto `last_i + 1`
-            if !sig_line.contains("=") && last_i + 1u64 < lines.len() {
-                let nxt = strip_line_comments_for_parse(lines[last_i + 1u64].trim(), false, true)
-                if nxt.starts_with("=") || nxt.starts_with("->") {
+            // Include continuation lines (`-> Ret`, `fails { ... } = "c_sym"`, `needs { ... }`, `= "c_sym"`)
+            let cont_end = std.num.min(lines.len(), last_i + 7u64)
+            for k in (last_i + 1u64)..cont_end {
+                if sig_line.contains("=") { break }
+                let nxt = strip_line_comments_for_parse(lines[k].trim(), false, true)
+                if nxt.is_empty() { continue }
+                if nxt == "}" || nxt.starts_with("fn ") || nxt.starts_with("pub fn ") || nxt.starts_with("priv fn ") || nxt.starts_with("@") {
+                    break
+                }
+                if nxt.starts_with("=") || nxt.starts_with("->")
+                    || nxt.starts_with("fails ") || nxt.starts_with("fails{")
+                    || nxt.starts_with("needs ") || nxt.starts_with("needs{")
+                    || nxt.starts_with("where ") || nxt.contains("= \"") {
                     sig_line.push(" $nxt")
+                } else {
+                    break
                 }
             }
             if (try sig_line.find("fn ")) is .Ok(fp) {
@@ -2013,9 +2240,18 @@ priv fn extract_blood_extern_bindings(lines: [str]) -> Vec<(str, str, str, bool,
                 if fne > fns {
                     let local_fn = sig_line[fns..fne].clone()
                     let csym = local_fn.clone()
-                    if (try sig_line[fne..sig_line.len()].find("=")) is .Ok(eqr) {
-                        if extract_quoted_allow_empty(sig_line, fne + eqr + 1u64) is .Some((cs, _)) {
-                            if !cs.is_empty() { csym = cs }
+                    let eq_search_from = match try sig_line[fne..sig_line.len()].find("(") {
+                        .Ok(op_rel) => match find_matching_paren(sig_line, fne + op_rel) {
+                            .Some(cp) => cp + 1u64,
+                            .None => fne,
+                        },
+                        .Err(_) => fne,
+                    }
+                    if eq_search_from < sig_line.len() {
+                        if (try sig_line[eq_search_from..sig_line.len()].find("=")) is .Ok(eqr) {
+                            if extract_quoted_allow_empty(sig_line, eq_search_from + eqr + 1u64) is .Some((cs, _)) {
+                                if !cs.is_empty() { csym = cs }
+                            }
                         }
                     }
                     out.push((cur_svc.clone(), local_fn, csym, false, ln))
@@ -2336,6 +2572,33 @@ priv fn seed_cross_stack_routes(
                     break
                 }
             }
+            if found_h.is_none() {
+                // Imported handler defined in another file in the same language family (e.g. Express `router.post(..., saveIssueVote)`)
+                let rlang = view_file_lang(view, rt.file_path)
+                let rfam = lang_family_of(rlang, rt.file_path)
+                let h_short = short_symbol_name(rt.handler)
+                let cands: Vec<CsNode> = []
+                for cid in g.sym_ids_by_short.get_view_str(h_short) ?? [] {
+                    if g.nodes.get_view_str(cid) is .Some(cn) {
+                        if cn.kind == "table" || cn.kind == "route" || cn.kind == "queue" || cn.kind == "sql_fn" || cn.layer == LAYER_TEST {
+                            continue
+                        }
+                        let clang = view_file_lang(view, cn.file_path)
+                        if lang_family_of(clang, cn.file_path) != rfam { continue }
+                        cands.push(CsNode {
+                            id: cn.id.clone(),
+                            name: cn.name.clone(),
+                            layer: LAYER_API_ROUTE,
+                            kind: cn.kind.clone(),
+                            file_path: cn.file_path.clone(),
+                            line: cn.line,
+                        })
+                    }
+                }
+                if cands.len() == 1u64 {
+                    found_h = .Some(cands[0u64].clone())
+                }
+            }
             if found_h.is_some() { found_h } else { next_symbol_after_line_in(fsyms, rt.file_path, rt.line) }
         } else {
             next_symbol_after_line_in(fsyms, rt.file_path, rt.line)
@@ -2389,17 +2652,30 @@ priv fn collect_trace_relevant_files(
     let caller_syms: Vec<str> = []
     let caller_syms_set: Set<str> = Set.new()
     let extra_caller_syms_seen: Set<str> = Set.new()
+    let has_c_seed = false
+    let has_blood_seed = false
+    let has_sql_seed = false
+    let has_js_seed = false
     for sh in seed_shorts {
         for s in view.find_symbols(sh) {
             if s.kind == .Heading { continue }
             let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
             if lang == .Markdown { continue }
+            if lang == .Sql { has_sql_seed = true }
+            if lang == .Blood { has_blood_seed = true }
+            if is_c_source_path(s.file_path) { has_c_seed = true }
+            if lang == .TypeScript || lang == .JavaScript || lang == .Vue { has_js_seed = true }
             relevant.insert(s.file_path.clone())
             if !s.is_test { frontier_files.insert(s.file_path.clone()) }
             let low_p = to_lower_ascii(s.file_path)
-            if low_p.contains("route") || low_p.contains("api") || low_p.contains("endpoint")
+            if lang == .Vue || low_p.ends_with(".tsx") || low_p.ends_with(".jsx")
+                || low_p.contains("route") || low_p.contains("api") || low_p.contains("endpoint")
                 || low_p.contains("controller") || low_p.contains("function_app")
-                || low_p.contains("server") || low_p.contains("views") {
+                || low_p.contains("server") || low_p.contains("views")
+                || low_p.contains("/ui/") || low_p.starts_with("ui/")
+                || low_p.contains("/web/") || low_p.starts_with("web/")
+                || low_p.contains("/frontend/") || low_p.starts_with("frontend/")
+                || low_p.contains("client") || low_p.contains("dialog") || low_p.contains("component") {
                 needs_routes = true
             }
         }
@@ -2427,7 +2703,30 @@ priv fn collect_trace_relevant_files(
             }
         }
     }
-    if relevant.is_empty() { return (relevant, false, false) }
+    if relevant.is_empty() || has_sql_seed {
+        let empty_set: Set<str> = Set.new()
+        return (empty_set, true, false)
+    }
+    if has_c_seed {
+        for f in view.files() {
+            if f.lang == .Blood { relevant.insert(f.rel_path.clone()) }
+        }
+    }
+    if has_blood_seed {
+        for f in view.files() {
+            if is_c_source_path(f.rel_path) { relevant.insert(f.rel_path.clone()) }
+        }
+    }
+    if has_js_seed {
+        for f in view.files() {
+            if (f.lang == .TypeScript || f.lang == .JavaScript) && !f.is_test {
+                let lp = to_lower_ascii(f.rel_path)
+                if lp.contains("schema") || lp.contains("/db/") || lp.starts_with("db/") || lp.contains("tables") {
+                    relevant.insert(f.rel_path.clone())
+                }
+            }
+        }
+    }
 
     // 2. Hop-2 upstream callers (catches test -> helper -> target & route -> service -> target)
     if direction != "down" && depth >= 2u64 {
@@ -2514,9 +2813,11 @@ priv fn collect_trace_relevant_files(
                 }
             } else if f.lang == .Vue {
                 let lp = to_lower_ascii(f.rel_path)
-                if lp.contains("view") || lp.contains("page") || lp.contains("job") || lp.contains("admin") || lp.contains("auth") || lp.contains("login") {
+                if lp.contains("view") || lp.contains("page") || lp.contains("job") || lp.contains("admin")
+                    || lp.contains("auth") || lp.contains("login") || lp.contains("dialog") || lp.contains("modal")
+                    || lp.contains("limit") || lp.contains("form") || lp.contains("panel") || lp.contains("component") {
                     if !relevant.contains(f.rel_path) {
-                        if ui_added < 50u64 {
+                        if ui_added < 80u64 {
                             relevant.insert(f.rel_path.clone())
                             ui_added += 1u64
                         } else {
@@ -2576,7 +2877,7 @@ priv fn wire_cross_stack_http_edges(
                 wildcard_route_urls.clone()
             }
             for rurl in scan_urls {
-                if route_match_specificity(norm_call, rurl) is .Some((_, wild)) {
+                if route_match_specificity_directed(norm_call, rurl) is .Some((_, wild)) {
                     if wild == 0u64 { has_exact_any_method = true }
                     for rid in g.routes_by_url.get_view_str(rurl) ?? [] {
                         let r_method = match g.route_methods.get_view_str(rid) {
@@ -2636,6 +2937,87 @@ priv fn blood_pkg_can_call(
     false
 }
 
+priv fn is_db_orm_receiver_call(recv_low: str, callee_low: str) -> bool {
+    let is_db_recv = match recv_low {
+        "db" | "tx" | "trx" | "conn" | "drizzle" | "prisma" | "knex" | "sql" | "orm" => true,
+        _ => false,
+    }
+    if !is_db_recv { return false }
+    match callee_low {
+        "insert" | "update" | "delete" | "select" | "from" | "where" | "set"
+        | "values" | "returning" | "innerjoin" | "leftjoin" | "rightjoin"
+        | "fulljoin" | "execute" | "query" => true,
+        _ => false,
+    }
+}
+
+priv fn is_pure_helper_name(callee_low: str) -> bool {
+    callee_low.starts_with("is_") || callee_low.starts_with("has_")
+        || callee_low.starts_with("can_") || callee_low.starts_with("should_")
+        || callee_low.starts_with("parse_") || callee_low.starts_with("format_")
+        || callee_low.starts_with("normalize_") || callee_low.starts_with("strip_")
+        || callee_low.starts_with("clean_") || callee_low.starts_with("split_")
+        || callee_low.starts_with("classify_") || callee_low.starts_with("extract_")
+        || callee_low.starts_with("detect_") || callee_low.starts_with("render_")
+        || callee_low.starts_with("build_") || callee_low.starts_with("to_")
+        || callee_low.starts_with("from_") || callee_low.starts_with("looks_like_")
+}
+
+priv fn callee_has_io_or_db_effect(
+    g: CsGraph,
+    tid: str,
+    tnode: CsNode,
+    callee_short: str,
+    syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>>,
+    file_texts: Map<str, Vec<str>>,
+) -> bool {
+    if tnode.layer == LAYER_SQL || tnode.kind == "route" || tnode.kind == "sql_fn" || tnode.kind == "table" {
+        return true
+    }
+    for de in g.down.get_view_str(tid) ?? [] {
+        if de.link_kind == "service_to_sql" || de.link_kind == "ui_to_api"
+            || de.link_kind == "rpc_to_sql" || de.link_kind == "service_to_queue" {
+            return true
+        }
+    }
+    let callee_low = to_lower_ascii(callee_short)
+    if is_pure_helper_name(callee_low) { return false }
+    // Inspect callee body `[start_line..end_line]` when file text is available to confirm actual IO/DB/HTTP
+    if file_texts.get_view_str(tnode.file_path) is .Some(tlines) {
+        let fsyms = syms_by_file.get_view_str(tnode.file_path) ?? []
+        let st_ln: u64 = 0u64
+        let en_ln: u64 = 0u64
+        for s in fsyms {
+            if s.qualified_name == tnode.name && s.start_line == tnode.line {
+                st_ln = s.start_line
+                en_ln = s.end_line
+                break
+            }
+        }
+        if st_ln >= 1u64 && en_ln >= st_ln {
+            let lim = std.num.min(en_ln, std.num.min(st_ln + 120u64, tlines.len()))
+            for idx in (st_ln - 1u64)..lim {
+                let ln_low = to_lower_ascii(tlines[idx])
+                if ln_low.contains("select ") || ln_low.contains("insert into ")
+                    || ln_low.contains("update ") && ln_low.contains(" set ")
+                    || ln_low.contains("delete from ")
+                    || ln_low.contains(".execute(") || ln_low.contains("cursor.")
+                    || ln_low.contains("fetch(") || ln_low.contains("axios.")
+                    || ln_low.contains("requests.") || ln_low.contains("httpx.")
+                    || ln_low.contains("supabase.") || ln_low.contains("db.insert(")
+                    || ln_low.contains("db.update(") || ln_low.contains("db.delete(")
+                    || ln_low.contains("db.select(") || ln_low.contains("sqlite")
+                    || ln_low.contains("postgres") || ln_low.contains("std.sys.fs.")
+                    || ln_low.contains("std.sys.process.") {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    tnode.layer == LAYER_API_ROUTE
+}
+
 priv fn wire_cross_stack_call_edges(
     mut g: CsGraph,
     view: bsafe.index.MergedIndexView,
@@ -2690,6 +3072,11 @@ priv fn wire_cross_stack_call_edges(
             if parts.len() >= 2u64 { parts[parts.len() - 2u64].clone() } else { "" }
         } else { "" }
         if is_stdlib_receiver_name(callee_recv) { continue }
+        let recv_low = to_lower_ascii(callee_recv)
+        let callee_low = to_lower_ascii(callee_short)
+        // Stop Drizzle/ORM DB handle calls (`db.update(issues)`, `tx.update(issues)`) from matching
+        // unrelated service methods like `issueService.update`!
+        if !recv_low.is_empty() && is_db_orm_receiver_call(recv_low, callee_low) { continue }
         let rel = ce.file_path.clone()
         let flang = file_lang_map.get_view_str(rel) ?? bsafe.index.language_of(rel)
         if flang == .Markdown { continue }
@@ -2717,12 +3104,22 @@ priv fn wire_cross_stack_call_edges(
         let is_generic = is_builtin_or_generic_method(callee_short)
         let is_private = callee_short.starts_with("_")
 
-        // Filter targets by same-language-family + Blood package boundary + receiver/same-file preference!
+        // Filter targets by same-language-family + Blood package boundary + strict receiver matching!
         let same_file_targets: Vec<str> = []
         let recv_match_targets: Vec<str> = []
         let family_targets: Vec<str> = []
-        let recv_low = to_lower_ascii(callee_recv)
         let is_self_recv = recv_low == "self" || recv_low == "this" || recv_low == "cls" || recv_low == "super"
+        let has_cap_recv = !callee_recv.is_empty() && callee_recv.byte(0u64) >= 'A' && callee_recv.byte(0u64) <= 'Z'
+        let recv_norm = recv_low.replace("-", "_")
+        let any_other_mod_matches_recv = false
+        if !callee_recv.is_empty() && !is_self_recv && !has_cap_recv {
+            for tid in raw_targets {
+                if g.nodes.get_view_str(tid) is .Some(n) {
+                    let tm = to_lower_ascii(strip_extension(path_basename(n.file_path))).replace("-", "_")
+                    if tm == recv_norm { any_other_mod_matches_recv = true; break }
+                }
+            }
+        }
         for tid in raw_targets {
             if tid == from_id { continue }
             let tnode = match g.nodes.get_view_str(tid) {
@@ -2741,36 +3138,59 @@ priv fn wire_cross_stack_call_edges(
                 let target_pkg = match blood_file_pkg.get_view_str(tnode.file_path) { .Some(p) => p.to_owned(), .None => "" }
                 if !blood_pkg_can_call(caller_pkg, target_pkg, blood_pkg_infos) { continue }
             }
+            let tmod = strip_extension(path_basename(tnode.file_path))
+            let tmod_norm = to_lower_ascii(tmod).replace("-", "_")
+            let owner_part = if (try tnode.name.rfind(".")) is .Ok(dp) {
+                short_symbol_name(tnode.name[0u64..dp].clone())
+            } else { "" }
+
+            // 1. Capitalized receiver (`Refusal.new`, `Fields.of`, `Map.lookup`) MUST match owner type
+            //    even when another type's `.new` / `.of` lives in the SAME file!
+            if has_cap_recv {
+                let cap_matches = tnode.name == ce.callee_name
+                    || tnode.name.ends_with(".${ce.callee_name}")
+                    || owner_part == callee_recv
+                    || tmod == callee_recv
+                if cap_matches {
+                    recv_match_targets.push(tid.clone())
+                }
+                continue
+            }
+
+            // 2. Explicit non-self receiver (`mod.fn`, `obj.method`): check receiver match BEFORE same-file fallback!
+            if !callee_recv.is_empty() && !is_self_recv {
+                if tnode.name == ce.callee_name || tnode.name.ends_with(".${ce.callee_name}")
+                    || tmod == callee_recv || tmod_norm == recv_norm
+                    || (!owner_part.is_empty() && to_lower_ascii(owner_part) == recv_low) {
+                    recv_match_targets.push(tid.clone())
+                    continue
+                }
+                // Reject mismatched owner types (e.g. `db.update` != `issueService.update`) even in same file!
+                if !owner_part.is_empty() && to_lower_ascii(owner_part) != recv_low {
+                    if callee_recv.contains("_") || any_other_mod_matches_recv || is_generic {
+                        continue
+                    }
+                }
+                if !tnode.name.contains(".") {
+                    // If another module matches `callee_recv`, or `callee_recv` looks like a specific snake_case module name
+                    // (e.g. `scheduled_run_notices.visible`), do NOT match a different module's top-level function!
+                    if any_other_mod_matches_recv || callee_recv.contains("_") || is_generic {
+                        continue
+                    }
+                }
+            }
+
             if tnode.file_path == rel {
                 same_file_targets.push(tid.clone())
                 continue
             }
-            if !callee_recv.is_empty() {
-                let tmod = strip_extension(path_basename(tnode.file_path))
-                if tnode.name == ce.callee_name || tnode.name.ends_with(".${ce.callee_name}") || tmod == callee_recv {
-                    recv_match_targets.push(tid.clone())
-                    continue
-                }
-                // Capitalized receiver (`Map.lookup`, `Live.start`) must match target owner type or module!
-                let r0 = callee_recv.byte(0u64)
-                if r0 >= 'A' && r0 <= 'Z' { continue }
-                // Explicit module/object receiver (`scheduled_run_notices.visible`) MUST NOT blindly match
-                // a top-level function in a DIFFERENT module (`limit_request_notices.visible`)!
-                if !is_self_recv {
-                    if !tnode.name.contains(".") { continue }
-                    let owner_part = if (try tnode.name.rfind(".")) is .Ok(dp) {
-                        short_symbol_name(tnode.name[0u64..dp].clone())
-                    } else { "" }
-                    if callee_recv.contains("_") && to_lower_ascii(owner_part) != recv_low { continue }
-                }
-            }
             family_targets.push(tid.clone())
         }
-        let chosen_targets: Vec<str> = if !same_file_targets.is_empty() {
-            same_file_targets
-        } else if !recv_match_targets.is_empty() {
+        let chosen_targets: Vec<str> = if !recv_match_targets.is_empty() {
             recv_match_targets
-        } else if is_generic || is_private || family_targets.len() > 4u64 {
+        } else if !same_file_targets.is_empty() {
+            same_file_targets
+        } else if is_generic || (is_private && !from_is_test) || family_targets.len() > 4u64 {
             []
         } else {
             family_targets
@@ -2779,15 +3199,13 @@ priv fn wire_cross_stack_call_edges(
 
         let lines = file_texts.get_view_str(rel) ?? []
         let raw_line = if ce.line >= 1u64 && ce.line <= lines.len() { lines[ce.line - 1u64].trim() } else { ce.callee_name.clone() }
-        let callee_low = to_lower_ascii(callee_short)
-        let maybe_io_helper = !is_generic && (callee_low.contains("db") || callee_low.contains("query") || callee_low.contains("fetch") || callee_low.contains("save") || callee_low.contains("insert"))
         for tid in chosen_targets {
             let tnode = match g.nodes.get_view_str(tid) {
                 .Some(n) => n,
                 .None => continue,
             }
             let lk = if from_is_test { "test_reaches" } else { "call" }
-            let want_loop_check = !is_generic && (tnode.layer == LAYER_SQL || tnode.layer == LAYER_API_ROUTE || maybe_io_helper)
+            let want_loop_check = !is_generic && callee_has_io_or_db_effect(g, tid, tnode, callee_short, syms_by_file, file_texts)
             let in_loop = if want_loop_check && !lines.is_empty() { is_inside_loop_at(lines.view_of(), ce.line, flang) } else { false }
             let loop_hint = if in_loop {
                 "potential_n_plus_1: DB/API helper '$callee_short' called inside loop"
@@ -2999,7 +3417,10 @@ priv fn precollect_js_helpers_and_drizzle(
 ) needs { std.sys.Fs } {
     for f in view.files() {
         if f.is_test || (f.lang != .TypeScript && f.lang != .JavaScript) { continue }
-        if use_scoped_files && !scoped_files.contains(f.rel_path) { continue }
+        let low_p = to_lower_ascii(f.rel_path)
+        let is_schema_or_client = low_p.contains("schema") || low_p.contains("/db/") || low_p.starts_with("db/")
+            || low_p.contains("tables") || low_p.contains("/api/") || low_p.contains("client")
+        if use_scoped_files && !scoped_files.contains(f.rel_path) && !is_schema_or_client { continue }
         let full = std.path.join(repo_root, f.rel_path)
         let txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
@@ -3154,6 +3575,102 @@ priv fn wire_deferred_cross_stack_edges(
     }
 }
 
+priv fn seed_graph_symbols_from_view(
+    view: bsafe.index.MergedIndexView,
+    use_scoped_files: bool,
+    scoped_files: Set<str>,
+    file_lang_map: Map<str, bsafe.index.IndexLang>,
+    will_seed_routes: bool,
+    mut skipped_raw_routes: Set<str>,
+    mut syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>>,
+    mut g: CsGraph,
+) {
+    for s in view.symbols() {
+        if s.kind == .Heading { continue }
+        if use_scoped_files && !scoped_files.contains(s.file_path) { continue }
+        let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
+        if lang == .Markdown { continue }
+        if s.kind == .Route && will_seed_routes {
+            skipped_raw_routes.insert("${s.file_path}:${s.qualified_name}")
+            skipped_raw_routes.insert("${s.file_path}:${s.name}")
+            continue
+        }
+        if s.kind == .Table {
+            let canon_t = canonical_sql_table_name(s.name)
+            if (lang != .Sql && s.is_test) || !is_valid_real_sql_table(canon_t) { continue }
+            let tbl_low = to_lower_ascii(canon_t)
+            let sql_id = "sql:$tbl_low"
+            if !g.nodes.contains(sql_id) {
+                cs_add_node(mut g, CsNode {
+                    id: sql_id.clone(),
+                    name: canon_t,
+                    layer: LAYER_SQL,
+                    kind: "table",
+                    file_path: s.file_path.clone(),
+                    line: s.start_line,
+                })
+                g.sql_tables.insert(tbl_low, sql_id)
+            }
+            continue
+        }
+        let flist = syms_by_file.remove(s.file_path) ?? []
+        flist.push(s.clone())
+        syms_by_file.insert(s.file_path.clone(), move flist)
+        let layer = match s.kind {
+            .Route => LAYER_API_ROUTE,
+            .Table => LAYER_SQL,
+            .Test => LAYER_TEST,
+            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+        }
+        let nid = "sym:${s.file_path}:${s.qualified_name}"
+        cs_add_node(mut g, CsNode {
+            id: nid.clone(),
+            name: s.qualified_name.clone(),
+            layer,
+            kind: index_symbol_kind_name(s.kind),
+            file_path: s.file_path.clone(),
+            line: s.start_line,
+        })
+    }
+    // Link JS/TS/Vue factory functions (`createLimitRequestsClient`) to their returned/nested methods
+    // (`createLimitRequestsClient.list`, `createLimitRequestsClient.approve`) so forward AND reverse
+    // cross-stack traces bridge cleanly through factory-returned API clients!
+    for fpath in syms_by_file.keys_view() {
+        let lang = file_lang_map.get_view_str(fpath) ?? bsafe.index.language_of(fpath)
+        if lang != .TypeScript && lang != .JavaScript && lang != .Vue { continue }
+        let fsyms = syms_by_file.get_view_str(fpath) ?? []
+        let fn_ids: Set<str> = Set.new()
+        for s in fsyms {
+            if s.kind == .Fn { fn_ids.insert(s.qualified_name.clone()) }
+        }
+        if fn_ids.is_empty() { continue }
+        for s in fsyms {
+            if !s.qualified_name.contains(".") { continue }
+            if (try s.qualified_name.rfind(".")) is .Ok(dp) {
+                let parent_q = s.qualified_name[0u64..dp].clone()
+                if fn_ids.contains(parent_q) {
+                    let pid = "sym:$fpath:$parent_q"
+                    let cid = "sym:$fpath:${s.qualified_name}"
+                    if g.nodes.contains(pid) && g.nodes.contains(cid) {
+                        cs_add_edge(mut g, CsEdge {
+                            from_id: pid,
+                            to_id: cid,
+                            link_kind: "contains",
+                            line: s.start_line,
+                            evidence: "${s.qualified_name}",
+                            in_loop: false,
+                            loop_hint: "",
+                            storage_effect: "",
+                            mocked: false,
+                            whole_output: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn build_cross_stack_graph(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -3211,53 +3728,10 @@ priv fn build_cross_stack_graph(
     // 1. Seed all non-Markdown symbols from `bsafe.index` AND pre-bucket per-file symbols once (O(S) instead of O(N*S)!)
     //    Skip raw unmounted `.Route` symbols when mounted routes from `extract_repo_routes` will be seeded!
     let syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>> = Map.new()
-    for s in view.symbols() {
-        if s.kind == .Heading { continue }
-        if use_scoped_files && !scoped_files.contains(s.file_path) { continue }
-        let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
-        if lang == .Markdown { continue }
-        if s.kind == .Route && will_seed_routes {
-            skipped_raw_routes.insert("${s.file_path}:${s.qualified_name}")
-            skipped_raw_routes.insert("${s.file_path}:${s.name}")
-            continue
-        }
-        if s.kind == .Table {
-            let canon_t = canonical_sql_table_name(s.name)
-            if (lang != .Sql && s.is_test) || !is_valid_real_sql_table(canon_t) { continue }
-            let tbl_low = to_lower_ascii(canon_t)
-            let sql_id = "sql:$tbl_low"
-            if !g.nodes.contains(sql_id) {
-                cs_add_node(mut g, CsNode {
-                    id: sql_id.clone(),
-                    name: canon_t,
-                    layer: LAYER_SQL,
-                    kind: "table",
-                    file_path: s.file_path.clone(),
-                    line: s.start_line,
-                })
-                g.sql_tables.insert(tbl_low, sql_id)
-            }
-            continue
-        }
-        let flist = syms_by_file.remove(s.file_path) ?? []
-        flist.push(s.clone())
-        syms_by_file.insert(s.file_path.clone(), move flist)
-        let layer = match s.kind {
-            .Route => LAYER_API_ROUTE,
-            .Table => LAYER_SQL,
-            .Test => LAYER_TEST,
-            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
-        }
-        let nid = "sym:${s.file_path}:${s.qualified_name}"
-        cs_add_node(mut g, CsNode {
-            id: nid.clone(),
-            name: s.qualified_name.clone(),
-            layer,
-            kind: index_symbol_kind_name(s.kind),
-            file_path: s.file_path.clone(),
-            line: s.start_line,
-        })
-    }
+    seed_graph_symbols_from_view(
+        view, use_scoped_files, scoped_files, file_lang_map, will_seed_routes,
+        mut skipped_raw_routes, mut syms_by_file, mut g,
+    )
     // 1b. Seed any extra nodes (e.g. deleted symbols from `--base`) so surviving call edges resolve to them!
     for en in extra_nodes {
         cs_add_node(mut g, en)
@@ -3335,8 +3809,11 @@ priv fn build_cross_stack_graph(
         let file_has_drizzle = file_is_js && !drizzle_map.is_empty()
             && (txt.contains(".insert(") || txt.contains(".update(") || txt.contains(".delete(")
                 || txt.contains(".from(") || txt.contains("Join("))
-        let file_has_rpc = txt.contains("rpc(") || txt.contains("RPC(") || txt.contains("/rest/v1/rpc/")
+        let file_has_rpc = txt.contains("rpc(") || txt.contains("RPC(") || txt.contains("Rpc(")
+            || txt.contains("rpc<") || txt.contains("/rest/v1/rpc/")
             || txt.contains("select ") || txt.contains("SELECT ")
+            || txt.contains("perform ") || txt.contains("PERFORM ")
+            || (f.lang == .Sql && (txt.contains("call ") || txt.contains("CALL ")))
         let file_has_edge_call = txt.contains("/functions/v1/") || txt.contains("functions.invoke(")
         let file_has_http = !helper_prefixes.is_empty() || txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
             || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
@@ -3375,11 +3852,17 @@ priv fn build_cross_stack_graph(
             || txt.contains(".task(") || txt.contains("on_event(") || txt.contains("queue.send(")
             || txt.contains("broker.send(") || txt.contains(".on("))
 
+        let in_corpus_const = false
         for idx in 0u64..lines.len() {
             let ln = idx + 1u64
             let raw = lines[idx]
             let trimmed = raw.trim()
             if trimmed.is_empty() { continue }
+            if trimmed.contains("PG_CORPUS") || trimmed.contains("SQL_CORPUS") { in_corpus_const = true; continue }
+            if in_corpus_const {
+                if trimmed == "]" || trimmed == "];" || trimmed == "}" { in_corpus_const = false }
+                continue
+            }
             let line_start_byte = if idx < line_starts.len() { line_starts[idx] } else { 0u64 }
             if file_is_js && (trimmed.starts_with("import ") || trimmed.contains("require(")) {
                 if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
@@ -3425,7 +3908,13 @@ priv fn build_cross_stack_graph(
                 }
             }
             if file_has_drizzle {
-                for (eff, dtbl) in move detect_drizzle_ops_on_line(raw, drizzle_map) {
+                let dr_scan = if trimmed.contains("(") && !trimmed.contains(")")
+                    && (trimmed.contains(".insert(") || trimmed.contains(".update(") || trimmed.contains(".delete(") || trimmed.contains(".from(") || trimmed.contains("Join(")) {
+                    collect_balanced_call(lines.view_of(), idx, 4u64).0
+                } else {
+                    raw.clone()
+                }
+                for (eff, dtbl) in move detect_drizzle_ops_on_line(dr_scan, drizzle_map) {
                     let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
                     let _ = record_sql_table_effect(
                         mut g, rel_syms, rel, ln, f.lang, f.is_test,
@@ -3434,7 +3923,12 @@ priv fn build_cross_stack_graph(
                 }
             }
             if file_has_rpc {
-                for (rfn, is_exp) in move detect_rpc_or_sql_fn_calls(trimmed) {
+                let rpc_scan = if (trimmed.contains("rpc(") || trimmed.contains("Rpc(") || trimmed.contains("rpc<")) && !trimmed.contains(")") {
+                    collect_balanced_call(lines.view_of(), idx, 6u64).0
+                } else {
+                    trimmed.clone()
+                }
+                for (rfn, is_exp) in move detect_rpc_or_sql_fn_calls(rpc_scan) {
                     let (_, caller_id) = if is_sql_file && !active_sql_fn_id.is_empty() {
                         ("", active_sql_fn_id.clone())
                     } else {
@@ -3452,9 +3946,14 @@ priv fn build_cross_stack_graph(
                 }
             }
 
-            // HTTP client calls (prefix-folded constants & helpers; strictly excludes server route definitions!)
+            // HTTP client calls (prefix-folded constants & helpers + multiline calls; strictly excludes server route definitions!)
             if file_has_http && trimmed.contains("(") {
-                if detect_http_client_call_with_ctx(trimmed, url_consts, helper_prefixes) is .Some((call_method, url)) {
+                let http_hit = detect_http_client_call_with_ctx(trimmed, url_consts, helper_prefixes)
+                if http_hit.is_none() && !trimmed.contains(")") && !is_route_definition_line(trimmed) {
+                    let (ml_call, _) = collect_balanced_call(lines.view_of(), idx, 6u64)
+                    http_hit = detect_http_client_call_with_ctx(ml_call, url_consts, helper_prefixes)
+                }
+                if http_hit is .Some((call_method, url)) {
                     let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
                     let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
                     pending_http_calls.push((caller_id, call_method, url, ln, trimmed.clone(), in_loop))
@@ -3609,18 +4108,34 @@ priv fn find_cross_trace_seeds(
     let is_qualified = target.contains(".") && !target.contains(" ") && !target.starts_with("/")
         && !to_lower_ascii(target).starts_with("public.")
 
-    // 0. Strict qualified symbol matching (`interface_api.uiapi.job_routes.start_job`, `btest.graph.CacheDb.lookup`)
+    // 0. Strict qualified symbol matching (`interface_api.uiapi.job_routes.start_job`, `sessions_ingest.upsert`, `btest.graph.CacheDb.lookup`)
     if is_qualified {
         let short = short_symbol_name(target)
+        let matched_any_view_sym = false
         for s in view.find_symbols(short) {
             if symbol_matches_qualified(s, target) {
+                matched_any_view_sym = true
                 let nid = "sym:${s.file_path}:${s.qualified_name}"
                 if g.nodes.contains(nid) && seen.insert(nid.clone()) {
                     seeds.push(nid)
                 }
             }
         }
-        if !seeds.is_empty() { return seeds }
+        if !seeds.is_empty() || matched_any_view_sym { return seeds }
+        // Check schema-qualified SQL tables / functions (`auth.users`, `custom.fn_name`) before refusing unrelated modules!
+        let low_q = to_lower_ascii(target)
+        if g.sql_functions.get_view_str(low_q) is .Some(fid) {
+            let fid_s = fid.to_owned()
+            if seen.insert(fid_s.clone()) { seeds.push(fid_s) }
+            return seeds
+        }
+        if g.sql_tables.get_view_str(low_q) is .Some(sid) {
+            let sid_s = sid.to_owned()
+            if seen.insert(sid_s.clone()) { seeds.push(sid_s) }
+            return seeds
+        }
+        // If `short` exists in other modules, do NOT silently analyze an unrelated module (e.g. `lessons.upsert` for `sessions_ingest.upsert`)!
+        if !view.find_symbols(short).is_empty() { return seeds }
     }
 
     let variants = field_variants(canon_target)
@@ -3708,6 +4223,25 @@ priv fn find_cross_trace_seeds(
         }
         if g.sql_columns.get_view_str(lv) is .Some(tids) {
             for tid in tids { if seen.insert(tid.clone()) { seeds.push(tid.clone()) } }
+        }
+    }
+
+    // 1c. Vue/TSX/JSX component filename stem match (`LimitRequestDialog` -> `LimitRequestDialog.vue`)
+    if !matched_exact_callable_or_route && !matched_exact_sql_entity && !is_qualified && !canon_target.starts_with("/") {
+        for f in view.files() {
+            if f.is_test { continue }
+            if f.lang != .Vue && !f.rel_path.ends_with(".tsx") && !f.rel_path.ends_with(".jsx") { continue }
+            let stem = strip_extension(path_basename(f.rel_path))
+            if stem == exact_short {
+                matched_exact_callable_or_route = true
+                let fid = "file:${f.rel_path}"
+                if g.nodes.contains(fid) && seen.insert(fid.clone()) { seeds.push(fid) }
+                for s in view.file_symbols(f.rel_path) {
+                    if s.kind == .Heading { continue }
+                    let nid = "sym:${f.rel_path}:${s.qualified_name}"
+                    if g.nodes.contains(nid) && seen.insert(nid.clone()) { seeds.push(nid) }
+                }
+            }
         }
     }
 
@@ -3853,6 +4387,147 @@ priv fn walk_cs_direction(
     (hops, total_found, was_truncated || hit_node_cap)
 }
 
+priv fn cs_has_edge_at_line(g: CsGraph, from_id: str, to_id: str, line: u64) -> bool {
+    for e in g.down.get_view_str(from_id) ?? [] {
+        if e.to_id == to_id && e.line == line { return true }
+    }
+    false
+}
+
+/// Supplement upstream edges for code seeds using `collect_level_callers` so `trace --direction up`
+/// NEVER returns 0 hops when `bbrain callers` finds direct, aliased, module-qualified, callback,
+/// subprocess, Vitest `it(...)`, or Blood `test "..."` callers!
+priv fn supplement_seed_upstream_callers(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    seed_ids: Vec<str>,
+    target: str,
+    mut g: CsGraph,
+) needs { std.sys.Fs } {
+    let line_cache: Map<str, Vec<str>> = Map.new()
+    let scanned: u64 = 0u64
+    let is_qualified = target.contains(".") && !target.contains(" ") && !target.starts_with("/")
+    for sid in seed_ids {
+        if scanned >= 8u64 { break }
+        let snode = match g.nodes.get_view_str(sid) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        if snode.kind == "route" || snode.kind == "table" || snode.kind == "queue" || snode.kind == "sql_fn" {
+            continue
+        }
+        let query_sym = if is_qualified {
+            target
+        } else if snode.name.contains(".") {
+            snode.name
+        } else {
+            let mod_stem = strip_extension(path_basename(snode.file_path))
+            if !mod_stem.is_empty() { "$mod_stem.${snode.name}" } else { snode.name }
+        }
+        let edges: Vec<CallerEdgeInfo> = []
+        let seen_e: Set<str> = Set.new()
+        let slang = view_file_lang(view, snode.file_path)
+        let sfam = lang_family_of(slang, snode.file_path)
+        collect_level_callers(repo_root, view, query_sym, 1u64, "", "", "", false, mut line_cache, mut seen_e, mut edges)
+        if edges.is_empty() && query_sym != snode.name {
+            collect_level_callers(repo_root, view, snode.name, 1u64, "", "", "", false, mut line_cache, mut seen_e, mut edges)
+        }
+        scanned += 1u64
+        if edges.is_empty() { continue }
+        let has_non_import = for ce in edges {
+            if ce.edge_evidence != "import" && ce.edge_evidence != "reexport" { break true }
+        } else { false }
+        for ce in edges {
+            let is_imp = ce.edge_evidence == "import" || ce.edge_evidence == "reexport"
+            if has_non_import && is_imp { continue }
+            let clang = view_file_lang(view, ce.file_path)
+            if clang == .Markdown { continue }
+            let cfam = lang_family_of(clang, ce.file_path)
+            if cfam != sfam && ce.edge_evidence != "subprocess" { continue }
+            let caller_disp = if ce.caller_symbol == "(top-level)" || ce.caller_symbol.is_empty() {
+                ce.file_path.clone()
+            } else {
+                ce.caller_symbol.clone()
+            }
+            let from_id = if caller_disp == ce.file_path { "file:${ce.file_path}" } else { "sym:${ce.file_path}:$caller_disp" }
+            if from_id == sid { continue }
+            if cs_has_edge_at_line(g, from_id, sid, ce.line) { continue }
+            let from_is_test = ce.is_test || bsafe.index.is_test_path(ce.file_path)
+            if !g.nodes.contains(from_id) {
+                cs_add_node(mut g, CsNode {
+                    id: from_id.clone(),
+                    name: caller_disp,
+                    layer: infer_layer_from_path(ce.file_path, clang, from_is_test),
+                    kind: if from_is_test { "test" } else { "fn" },
+                    file_path: ce.file_path.clone(),
+                    line: ce.line,
+                })
+            }
+            let lk = if from_is_test {
+                "test_reaches"
+            } else if ce.edge_evidence == "subprocess" {
+                "subprocess"
+            } else if is_imp {
+                "import"
+            } else {
+                "call"
+            }
+            cs_add_edge(mut g, CsEdge {
+                from_id,
+                to_id: sid.clone(),
+                link_kind: lk,
+                line: ce.line,
+                evidence: ce.snippet.clone(),
+                in_loop: false,
+                loop_hint: "",
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
+    }
+}
+
+/// Preserve capitalized struct/class qualifiers (`Fence.from_env`, `bedit.Fence.from_env` -> `Fence.from_env`)
+/// in `trace` follow-up hints so `bbrain callers Fence.from_env` never degrades to bare `from_env`!
+priv fn trace_followup_primary_symbol(rep: CrossTraceReport) -> str {
+    let raw = if !rep.seeds.is_empty() {
+        rep.seeds[0u64].name.clone()
+    } else {
+        rep.target.clone()
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") || trimmed.contains(" ") { return "" }
+    if trimmed.contains(".") {
+        let parts = trimmed.split(".")
+        if parts.len() >= 2u64 {
+            let owner = parts[parts.len() - 2u64]
+            let leaf = parts[parts.len() - 1u64]
+            if !owner.is_empty() && !leaf.is_empty() && owner.byte(0u64) >= 'A' && owner.byte(0u64) <= 'Z' {
+                return "$owner.$leaf"
+            }
+        }
+    }
+    short_symbol_name(trimmed)
+}
+
+priv fn build_trace_follow_ups_local(rep: CrossTraceReport, fctx: FollowUpCtx) -> Vec<str> {
+    let raw_fus = build_trace_follow_ups_ctx(rep, fctx)
+    let qual = trace_followup_primary_symbol(rep)
+    if qual.is_empty() || !qual.contains(".") { return raw_fus }
+    let short = short_symbol_name(qual)
+    let old_callers = word_cmd("bbrain callers", short, " --depth 2")
+    let new_callers = word_cmd("bbrain callers", qual, " --depth 2")
+    let old_tests = "bbrain list tests --target ${shell_word(short)}"
+    let new_tests = "bbrain list tests --target ${shell_word(qual)}"
+    let out: Vec<str> = []
+    for fu in raw_fus {
+        let fixed = fu.replace(old_callers, new_callers).replace(old_tests, new_tests)
+        out.push(move fixed)
+    }
+    out
+}
+
 /// F46: Bidirectional cross-stack tracer over an already-loaded `.bidx` view (avoids redundant disk/git loads).
 pub fn run_cross_trace_with_view(
     opts: CrossTraceOptions,
@@ -3908,6 +4583,9 @@ pub fn run_cross_trace_with_view(
     let seed_vars = field_variants(target)
     let g = build_cross_stack_graph(loaded.repo_root, loaded.view, [], seed_vars, mut file_texts, mut storage_all, mut mocks_by_test, mut whole_asserts, opts.fast_mode, dir, opts.depth)
     let seed_ids = find_cross_trace_seeds(g, loaded.view, file_texts, target)
+    if dir == "up" || dir == "both" {
+        supplement_seed_upstream_callers(loaded.repo_root, loaded.view, seed_ids, target, mut g)
+    }
 
     let seeds: Vec<TraceSeed> = []
     let touched_node_ids: Set<str> = Set.new()
@@ -3937,27 +4615,49 @@ pub fn run_cross_trace_with_view(
 
     let all_combined: Vec<TraceHop> = []
     let loop_hazards: Vec<LoopHazard> = []
-    let touched_files: Set<str> = Set.new()
-    for s in seeds { touched_files.insert(s.file_path.clone()) }
+    let touched_sym_keys: Set<str> = Set.new()
+    let touched_sql_tables: Set<str> = Set.new()
+    for s in seeds {
+        touched_sym_keys.insert("${s.file_path}:${s.name}")
+        if s.layer == LAYER_SQL || s.kind == "table" {
+            touched_sql_tables.insert(to_lower_ascii(canonical_sql_table_name(s.name)))
+        }
+    }
     for h in up_all {
         layers_set.insert(h.from_layer.clone())
         layers_set.insert(h.to_layer.clone())
-        touched_files.insert(h.from_path.clone())
-        touched_files.insert(h.to_path.clone())
+        touched_sym_keys.insert("${h.from_path}:${h.from_symbol}")
+        touched_sym_keys.insert("${h.to_path}:${h.to_symbol}")
+        if h.from_layer == LAYER_SQL { touched_sql_tables.insert(to_lower_ascii(canonical_sql_table_name(h.from_symbol))) }
+        if h.to_layer == LAYER_SQL { touched_sql_tables.insert(to_lower_ascii(canonical_sql_table_name(h.to_symbol))) }
         if h.in_loop && loop_hazards.len() < 20u64 {
             loop_hazards.push(LoopHazard { symbol: h.from_symbol.clone(), file_path: h.from_path.clone(), line: h.from_line, operation: h.to_symbol.clone(), hint: h.loop_cardinality_hint.clone(), evidence: h.evidence.clone() })
         }
-        all_combined.push(h.clone())
     }
     for h in down_all {
         layers_set.insert(h.from_layer.clone())
         layers_set.insert(h.to_layer.clone())
-        touched_files.insert(h.from_path.clone())
-        touched_files.insert(h.to_path.clone())
+        touched_sym_keys.insert("${h.from_path}:${h.from_symbol}")
+        touched_sym_keys.insert("${h.to_path}:${h.to_symbol}")
+        if h.from_layer == LAYER_SQL { touched_sql_tables.insert(to_lower_ascii(canonical_sql_table_name(h.from_symbol))) }
+        if h.to_layer == LAYER_SQL { touched_sql_tables.insert(to_lower_ascii(canonical_sql_table_name(h.to_symbol))) }
         if h.in_loop && loop_hazards.len() < 20u64 {
             loop_hazards.push(LoopHazard { symbol: h.from_symbol.clone(), file_path: h.from_path.clone(), line: h.from_line, operation: h.to_symbol.clone(), hint: h.loop_cardinality_hint.clone(), evidence: h.evidence.clone() })
         }
-        all_combined.push(h.clone())
+    }
+    // When tracing `--direction both` with both upstream and downstream hops, interleave them so
+    // page 1 ALWAYS shows BOTH directions even when upstream has 60+ hops, while keeping cursor
+    // pagination 100% lossless!
+    if dir == "both" && !up_all.is_empty() && !down_all.is_empty() {
+        let ui: u64 = 0u64
+        let di: u64 = 0u64
+        while ui < up_all.len() || di < down_all.len() {
+            if ui < up_all.len() { all_combined.push(up_all[ui].clone()); ui += 1u64 }
+            if di < down_all.len() { all_combined.push(down_all[di].clone()); di += 1u64 }
+        }
+    } else {
+        for h in up_all { all_combined.push(h.clone()) }
+        for h in down_all { all_combined.push(h.clone()) }
     }
 
     let start_h = std.num.min(offset, all_combined.len())
@@ -3977,10 +4677,17 @@ pub fn run_cross_trace_with_view(
         .None
     }
 
-    // Filter storage effects, mocks, reaching tests, and whole-output assertions to the traced graph
+    // Scope storage effects strictly to the matched/touched function bodies `[start_line..end_line]`
+    // and touched SQL tables (so tracing a table shows all its reads/writes/migrations while tracing
+    // a function NEVER sweeps unrelated SQL statements from elsewhere in the same file!).
     let storage_out: Vec<StorageEffectInfo> = []
     for se in storage_all {
-        if touched_files.contains(se.file_path) && storage_out.len() < 40u64 {
+        if storage_out.len() >= 40u64 { break }
+        let tbl_low = to_lower_ascii(canonical_sql_table_name(se.table_or_target))
+        let in_touched_sym = touched_sym_keys.contains("${se.file_path}:${se.symbol}")
+            || (se.symbol == "(top-level)" && touched_sym_keys.contains("${se.file_path}:${se.file_path}"))
+        let is_touched_table = !tbl_low.is_empty() && touched_sql_tables.contains(tbl_low)
+        if in_touched_sym || is_touched_table {
             let clean_se = se.clone()
             clean_se.evidence = sanitize_code_snippet(clean_se.evidence, 140u64)
             storage_out.push(move clean_se)
@@ -4096,7 +4803,7 @@ pub fn run_cross_trace_with_view(
         follow_ups: [],
         latency_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
-    report.follow_ups = build_trace_follow_ups_ctx(report, opts.fctx)
+    report.follow_ups = build_trace_follow_ups_local(report, opts.fctx)
     if opts.max_text_bytes > 0u64 {
         fit_trace_report_to_text_budget(
             mut report,
@@ -4373,6 +5080,7 @@ pub fn run_changed_impact_with_view(
         let sid = "sym:${cs.file_path}:${cs.symbol}"
         if g.nodes.contains(sid) && !seed_ids.contains(sid) { seed_ids.push(sid) }
     }
+    supplement_seed_upstream_callers(loaded.repo_root, loaded.view, seed_ids, "", mut g)
     // Only seed routes/tables/file-level nodes from changed files when no finer symbol changed (or for SQL/route files),
     // NEVER seeding untouched utility functions just because a `VERSION` constant in the same file changed!
     let files_with_changed_syms: Set<str> = Set.new()
@@ -4675,7 +5383,7 @@ priv fn apply_trace_page_slice(
     } else {
         .None
     }
-    rep.follow_ups = build_trace_follow_ups_ctx(rep, fctx)
+    rep.follow_ups = build_trace_follow_ups_local(rep, fctx)
 }
 
 priv fn trace_text_len(rep: CrossTraceReport) -> u64 {

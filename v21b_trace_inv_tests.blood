@@ -1,0 +1,859 @@
+namespace bbrain
+
+// Lane D (`bbrain 2.1b` Surgical Wiring Pass) unit tests:
+// Covers every Round 2 fix in `cross_trace.blood` and `inventory.blood`.
+
+priv fn v21b_mk_dir(tag: str) -> str needs { std.sys.Fs } fails { BrainError } {
+    let dir = "/tmp/bbrain_v21b_ld_${tag}_${std.perf.now_ns()}"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail BrainError.Io(e)
+    }
+    dir
+}
+
+priv fn v21b_write(full: str, content: str) needs { std.sys.Fs } fails { BrainError } {
+    if (try std.path.parent(full)) is .Ok(par) {
+        if (try std.sys.Fs.make_dir_all(par)) is .Err(e) {
+            fail BrainError.Io(e)
+        }
+    }
+    write_fixture_file(full, content)?
+}
+
+priv fn v21b_rm(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "v21b cross_trace: Blood static receivers (Refusal.new/Fields.of), continuation-line FFI, no false N+1, and scoped storage effects" {
+    provide { std.sys.Host } {
+        let root = v21b_mk_dir("blood_ffi_n1_scope")?
+        defer v21b_rm(root)
+
+        v21b_write(std.path.join(root, "package.blood"), """
+Package {
+    name: "demo_pkg",
+}
+""")?
+
+        // 1. Same-file Blood static methods: Refusal.new vs PathTree.new, Fields.of vs Lines.of
+        v21b_write(std.path.join(root, "exec.blood"), """
+namespace demo_pkg
+
+pub struct PathTree { raw: str }
+impl PathTree {
+    pub fn new(raw: str) -> PathTree { PathTree { raw } }
+}
+
+pub struct Refusal { msg: str }
+impl Refusal {
+    pub fn new(msg: str) -> Refusal { Refusal { msg } }
+}
+
+pub struct Lines { n: u64 }
+impl Lines {
+    pub fn of(n: u64) -> Lines { Lines { n } }
+}
+
+pub struct Fields { n: u64 }
+impl Fields {
+    pub fn of(n: u64) -> Fields { Fields { n } }
+}
+
+pub fn execute(flag: bool) -> Refusal {
+    let _f = Fields.of(3u64)
+    if flag { return Refusal.new("bad") }
+    Refusal.new("ok")
+}
+""")?
+
+        // 2. Continuation-line Blood <-> C FFI (`fails { ... } = "bp_pthread_sigmask"`)
+        v21b_write(std.path.join(root, "posix_ffi.blood"), """
+namespace demo_pkg
+
+extern service PosixSig {
+    fn sigmask(how: i32, set: u64) -> i32
+        fails { PosixErr }
+        = "bp_pthread_sigmask"
+}
+
+pub fn block_signals() -> i32 {
+    PosixSig.sigmask(1i32, 0u64)
+}
+""")?
+
+        v21b_write(std.path.join(root, "shim.c"), """
+int bp_pthread_sigmask(int how, unsigned long set) {
+    return how + (int)set;
+}
+""")?
+
+        // 3. Pure in-memory helper `is_command_query` inside a loop must NOT trigger `potential_n_plus_1`
+        v21b_write(std.path.join(root, "classifier.blood"), """
+namespace demo_pkg
+
+pub fn is_command_query(q: str) -> bool {
+    q.starts_with("cli ") || q.contains("--flag")
+}
+
+pub fn classify_all(items: Vec<str>) -> u64 {
+    let hits: u64 = 0u64
+    for item in items {
+        if is_command_query(item) { hits += 1u64 }
+    }
+    hits
+}
+""")?
+
+        // 4. `publish_batch` in same file as unrelated `PG_CORPUS` & sibling SQL function
+        v21b_write(std.path.join(root, "pg_command.blood"), """
+namespace demo_pkg
+
+const PG_CORPUS: Vec<str> = [
+    "CREATE TABLE corpus_alpha (id INT)",
+    "SELECT * FROM corpus_beta",
+    "INSERT INTO corpus_gamma VALUES (1)",
+]
+
+pub fn unrelated_sql_runner() -> str {
+    "DELETE FROM unrelated_shadow_tbl WHERE id = 1"
+}
+
+pub fn publish_batch(n: u64) -> u64 {
+    n + 1u64
+}
+""")?
+
+        // Assert 1: `execute` calls `Refusal.new` & `Fields.of`, NEVER `PathTree.new` or `Lines.of`!
+        let ex_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "execute",
+            direction: "down",
+            depth: 3u64,
+        })?
+        let hit_refusal_new = false
+        let hit_pathtree_new = false
+        let hit_fields_of = false
+        let hit_lines_of = false
+        for h in ex_rep.downstream_hops {
+            if h.to_symbol.contains("Refusal.new") { hit_refusal_new = true }
+            if h.to_symbol.contains("PathTree.new") { hit_pathtree_new = true }
+            if h.to_symbol.contains("Fields.of") { hit_fields_of = true }
+            if h.to_symbol.contains("Lines.of") { hit_lines_of = true }
+        }
+        assert hit_refusal_new && !hit_pathtree_new
+        assert hit_fields_of && !hit_lines_of
+
+        // Assert 2: Continuation-line Blood <-> C FFI resolves upstream from `bp_pthread_sigmask`!
+        let ffi_up = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "bp_pthread_sigmask",
+            direction: "up",
+            depth: 3u64,
+        })?
+        let saw_sigmask_up = for h in ffi_up.upstream_hops {
+            if h.link_kind == "ffi_to_c" && h.from_path == "posix_ffi.blood" { break true }
+        } else { false }
+        assert saw_sigmask_up
+
+        // Assert 3: `is_command_query` in loop emits 0 `potential_n_plus_1` hazards!
+        let cls_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "classify_all",
+            direction: "down",
+            depth: 2u64,
+        })?
+        assert cls_rep.loop_hazards.is_empty()
+
+        // Assert 4: `publish_batch` storage_effects NEVER leaks `PG_CORPUS` or `unrelated_shadow_tbl`!
+        let pub_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "publish_batch",
+            direction: "both",
+            depth: 2u64,
+        })?
+        assert pub_rep.storage_effects.is_empty()
+    }
+}
+
+test "v21b cross_trace: ui_to_api wrapper folding (no wildcard explosion), Drizzle + no db.update collision, SQL PERFORM + decide_poll callers" {
+    provide { std.sys.Host } {
+        let root = v21b_mk_dir("ui_drizzle_rpc")?
+        defer v21b_rm(root)
+
+        // Multiple TS clients each defining a local wrapper `request(\`/api/ui/${path}\`)`
+        v21b_write(std.path.join(root, "web/api/auth.ts"), """
+export function createAuthClient(request: any) {
+  const call = (path: string) => request(`/api/ui/$${path}`)
+  return {
+    me: () => call('auth/me'),
+  }
+}
+""")?
+
+        v21b_write(std.path.join(root, "web/api/comments.ts"), """
+export function createCommentsClient(request: any) {
+  const call = (path: string) => request(`/api/ui/$${path}`)
+  return {
+    list: () => call('comments'),
+  }
+}
+""")?
+
+        v21b_write(std.path.join(root, "web/api/limitRequests.ts"), """
+export function createLimitRequestsClient(request: any) {
+  const call = (path: string, init?: any) => request(`/api/ui/$${path}`, init)
+  return {
+    list: () => call('limit-requests'),
+    approve: (id: string) => call(`admin/limit-requests/$${id}/approve`, { method: 'POST' }),
+  }
+}
+""")?
+
+        v21b_write(std.path.join(root, "web/components/LimitRequestDialog.vue"), """
+<template><button @click="onApprove">Approve</button></template>
+<script setup lang="ts">
+import { createLimitRequestsClient } from '../api/limitRequests'
+export function onApprove(req: any, id: string) {
+  const client = createLimitRequestsClient(req)
+  return client.approve(id)
+}
+</script>
+""")?
+
+        v21b_write(std.path.join(root, "backend/ui_routes.py"), """
+@ui_route("ui/limit-requests", methods=["GET"])
+def list_limit_requests():
+    return []
+
+@ui_route("ui/admin/limit-requests/{request_id}/approve", methods=["POST"])
+def approve_limit_request(request_id: str):
+    return {"ok": True}
+""")?
+
+        // Multiline TS API client (`upsertFeedbackVote`) + `healthRequest` using local template const
+        v21b_write(std.path.join(root, "server/db/schema.ts"), """
+export const activityLog = pgTable("activity_log", { id: text("id") })
+export const feedbackVotes = pgTable("feedback_votes", { id: text("id") })
+export const issues = pgTable("issues", { id: text("id") })
+""")?
+
+        v21b_write(std.path.join(root, "server/routes/feedback.ts"), """
+import express from 'express'
+import { saveIssueVote } from '../services/feedback'
+const router = express.Router()
+router.post('/api/issues/:id/feedback-votes', saveIssueVote)
+router.get('/api/health', healthHandler)
+function healthHandler(_req: any, res: any) { return res.json({ ok: true }) }
+""")?
+
+        v21b_write(std.path.join(root, "web/api/feedback.ts"), """
+export async function upsertFeedbackVote(api: any, issueId: string, vote: number) {
+  return api.post<any>(
+    `/api/issues/$${issueId}/feedback-votes`,
+    { vote },
+  )
+}
+
+export async function healthRequest(baseUrl: string) {
+  const url = `$${baseUrl}/api/health`
+  return fetch(url)
+}
+""")?
+
+        v21b_write(std.path.join(root, "server/services/feedback.ts"), """
+import { activityLog, feedbackVotes, issues } from '../db/schema'
+
+export const issueService = {
+  update(id: string) { return id },
+}
+
+export async function logActivity(db: any, row: any) {
+  return db.insert(activityLog).values(row)
+}
+
+export async function saveIssueVote(db: any, tx: any, row: any) {
+  await tx.update(issues).set({ voted: true })
+  return db.insert(feedbackVotes).values(row)
+}
+""")?
+
+        // Bidirectional SQL RPCs + PL/pgSQL `PERFORM` + `decide_poll` called via alias/callback
+        v21b_write(std.path.join(root, "migrations/002_rsi.sql"), """
+CREATE TABLE public.rsi_decisions (
+    id INT PRIMARY KEY,
+    verdict TEXT NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION public.rsi_insert_decision(p_id INT)
+RETURNS VOID AS $$
+BEGIN
+    INSERT INTO rsi_decisions (id, verdict) VALUES (p_id, 'ok');
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION public.amem_rsi_web_decide(p_id INT)
+RETURNS VOID AS $$
+BEGIN
+    PERFORM rsi_insert_decision(p_id);
+END;
+$$ LANGUAGE plpgsql;
+""")?
+
+        v21b_write(std.path.join(root, "web/web.ts"), """
+export async function submitDecision(supabase: any, id: number) {
+  return supabase.rpc(
+    "amem_rsi_web_decide",
+    { p_id: id },
+  )
+}
+""")?
+
+        v21b_write(std.path.join(root, "tests/test_web_decide.py"), """
+def test_web_decide(client):
+    return call_rpc(client, "amem_rsi_web_decide")
+""")?
+
+        v21b_write(std.path.join(root, "scripts/poller.py"), """
+def decide_poll(cur):
+    return cur.execute("SELECT id, verdict FROM rsi_decisions")
+""")?
+
+        v21b_write(std.path.join(root, "scripts/runner.py"), """
+import poller as p
+
+HANDLERS = {"poll": p.decide_poll}
+
+def run_cli(cur):
+    return p.decide_poll(cur)
+""")?
+
+        // 1. Reverse trace `/ui/limit-requests`: ONLY `limitRequests.ts`, NEVER `auth.ts` or `comments.ts`!
+        let lr_up = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "/ui/limit-requests",
+            direction: "up",
+            depth: 3u64,
+        })?
+        let hit_lr_client = false
+        let leaked_auth_or_comments = false
+        for h in lr_up.upstream_hops {
+            if h.link_kind == "ui_to_api" && h.from_path == "web/api/limitRequests.ts" { hit_lr_client = true }
+            if h.link_kind == "ui_to_api" && (h.from_path == "web/api/auth.ts" || h.from_path == "web/api/comments.ts") {
+                leaked_auth_or_comments = true
+            }
+        }
+        assert hit_lr_client && !leaked_auth_or_comments
+
+        // 2. Forward trace from `createLimitRequestsClient`: reaches `approve_limit_request`!
+        let lr_down = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "createLimitRequestsClient",
+            direction: "down",
+            depth: 4u64,
+        })?
+        let reached_approve = for h in lr_down.downstream_hops {
+            if h.to_symbol.contains("approve_limit_request") { break true }
+        } else { false }
+        assert reached_approve
+
+        // 2b. Forward trace from Vue SFC component `LimitRequestDialog`: reaches `approve_limit_request`!
+        let dlg_down = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "LimitRequestDialog",
+            direction: "down",
+            depth: 5u64,
+        })?
+        let dlg_reached_approve = for h in dlg_down.downstream_hops {
+            if h.to_symbol.contains("approve_limit_request") { break true }
+        } else { false }
+        assert dlg_reached_approve
+
+        // 3. `upsertFeedbackVote` & `healthRequest` connect across HTTP routes to backend handlers!
+        let fv_down = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "upsertFeedbackVote",
+            direction: "down",
+            depth: 4u64,
+        })?
+        let reached_save_vote = for h in fv_down.downstream_hops {
+            if h.to_symbol.contains("saveIssueVote") { break true }
+        } else { false }
+        assert reached_save_vote
+
+        let hr_down = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "healthRequest",
+            direction: "down",
+            depth: 4u64,
+        })?
+        let reached_health = for h in hr_down.downstream_hops {
+            if h.to_symbol.contains("healthHandler") { break true }
+        } else { false }
+        assert reached_health
+
+        // 4. Drizzle `saveIssueVote` links to `feedback_votes` & `issues`, NEVER `issueService.update`!
+        let sv_down = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "saveIssueVote",
+            direction: "down",
+            depth: 2u64,
+        })?
+        let saw_fb_votes = false
+        let leaked_issue_svc = false
+        for h in sv_down.downstream_hops {
+            if h.link_kind == "service_to_sql" && h.to_symbol == "feedback_votes" { saw_fb_votes = true }
+            if h.to_symbol.contains("issueService") || h.to_symbol == "update" { leaked_issue_svc = true }
+        }
+        assert saw_fb_votes && !leaked_issue_svc
+
+        // 5. Bidirectional SQL RPC: `amem_rsi_web_decide` up finds `web/web.ts` & `tests/test_web_decide.py`,
+        //    and down follows `PERFORM rsi_insert_decision` -> `rsi_decisions`!
+        let rpc_both = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "amem_rsi_web_decide",
+            direction: "both",
+            depth: 4u64,
+        })?
+        let saw_web_ts = for h in rpc_both.upstream_hops {
+            if h.from_path == "web/web.ts" { break true }
+        } else { false }
+        let saw_test_py = for h in rpc_both.upstream_hops {
+            if h.from_path == "tests/test_web_decide.py" { break true }
+        } else { false }
+        let saw_perform_tbl = for h in rpc_both.downstream_hops {
+            if h.to_symbol == "rsi_decisions" { break true }
+        } else { false }
+        assert saw_web_ts && saw_test_py && saw_perform_tbl
+
+        // 6. `trace decide_poll --direction up` finds aliased caller in `scripts/runner.py` (never 0 hops!)
+        let dp_up = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "decide_poll",
+            direction: "up",
+            depth: 2u64,
+        })?
+        let saw_runner = for h in dp_up.upstream_hops {
+            if h.from_path == "scripts/runner.py" { break true }
+        } else { false }
+        assert saw_runner
+    }
+}
+
+test "v21b cross_trace: qualified target strictness, client.blood service layer, Fence.from_env follow-ups, balanced both-dir page 1" {
+    provide { std.sys.Host } {
+        let root = v21b_mk_dir("polish_both_dir")?
+        defer v21b_rm(root)
+
+        v21b_write(std.path.join(root, "src/agent_memory/sessions_ingest.py"), """
+def upsert(row):
+    return row
+""")?
+
+        v21b_write(std.path.join(root, "src/agent_memory/lessons.py"), """
+def upsert(row):
+    return row
+""")?
+
+        v21b_write(std.path.join(root, "client.blood"), """
+namespace bssh_demo
+pub struct Fence { root: str }
+impl Fence {
+    pub fn from_env() -> Fence { Fence { root: "/" } }
+}
+pub fn dial_remote() -> Fence {
+    Fence.from_env()
+}
+""")?
+
+        v21b_write(std.path.join(root, "plan.blood"), """
+namespace bssh_demo
+pub fn leaf_a() -> u64 { 1u64 }
+pub fn leaf_b() -> u64 { 2u64 }
+pub fn leaf_c() -> u64 { 3u64 }
+pub fn plan_edit() -> u64 { leaf_a() + leaf_b() + leaf_c() }
+pub fn c1() -> u64 { plan_edit() }
+pub fn c2() -> u64 { plan_edit() }
+pub fn c3() -> u64 { plan_edit() }
+pub fn c4() -> u64 { plan_edit() }
+pub fn c5() -> u64 { plan_edit() }
+pub fn c6() -> u64 { plan_edit() }
+pub fn c7() -> u64 { plan_edit() }
+pub fn c8() -> u64 { plan_edit() }
+""")?
+
+        // 1. Qualified target `sessions_ingest.upsert` matches ONLY `sessions_ingest.py` (never `lessons.py`!)
+        let q_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "sessions_ingest.upsert",
+            direction: "both",
+            depth: 2u64,
+        })?
+        assert q_rep.seeds.len() == 1u64
+        assert q_rep.seeds[0u64].file_path == "src/agent_memory/sessions_ingest.py"
+
+        // 2. Backend `client.blood` is `service`, NOT `ui`, AND `Fence.from_env` stays qualified in follow_ups!
+        let f_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "Fence.from_env",
+            direction: "up",
+            depth: 2u64,
+        })?
+        assert !f_rep.seeds.is_empty()
+        assert f_rep.seeds[0u64].layer == LAYER_SERVICE
+        let has_qual_fu = for fu in f_rep.follow_ups {
+            if fu.contains("bbrain callers Fence.from_env") { break true }
+        } else { false }
+        assert has_qual_fu
+
+        // 3. `plan_edit --direction both --max-hops 6`: page 1 contains BOTH upstream AND downstream hops,
+        //    and pagination across cursor collects all hops with zero loss!
+        let p1 = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "plan_edit",
+            direction: "both",
+            depth: 1u64,
+            max_hops: 6u64,
+        })?
+        assert !p1.upstream_hops.is_empty() && !p1.downstream_hops.is_empty()
+        assert p1.next_cursor.is_some()
+        let p2 = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "plan_edit",
+            direction: "both",
+            depth: 1u64,
+            max_hops: 6u64,
+            cursor: p1.next_cursor ?? "",
+        })?
+        assert p1.returned_hops + p2.returned_hops == p1.total_hops
+    }
+}
+
+test "v21b inventory: list cli (op == mcp, bssh up/down, multi-pkg options.blood, clean handlers) & list routes (no declare Deno, local auth, --focus URL)" {
+    provide { std.sys.Host } {
+        let root = v21b_mk_dir("inv_cli_routes")?
+        defer v21b_rm(root)
+
+        // Multi-package Blood CLI workspace: `cli/main.blood`, `bprep/src/options.blood`, `sitegen/main.blood`
+        v21b_write(std.path.join(root, "cli/package.blood"), "Package { name: \"cli\" }\n")?
+        v21b_write(std.path.join(root, "cli/main.blood"), """
+namespace cli
+pub fn cmd_run() -> u64 { 0u64 }
+pub fn cmd_guide() -> u64 { 0u64 }
+pub fn cmd_boat() -> u64 { 0u64 }
+pub fn run_mcp_server() -> u64 { 0u64 }
+pub fn main() {
+    let op = "mcp"
+    if op == "mcp" {
+        run_mcp_server()
+    }
+    let cmd = "version"
+    if cmd == "version"
+    {
+        std.io.println("2.0")
+        return
+    }
+    cmd_boat()
+    match cmd {
+        "run" => {
+            let out = "abc"
+            let _ = out.replace("a", "b")
+            cmd_run()
+        }
+        "guide" => {
+            let _topic = take_flag_value("--topic")
+            cmd_guide()
+        }
+        "up" => cmd_up()
+        "down" => cmd_down()
+        _ => ()
+    }
+}
+""")?
+
+        v21b_write(std.path.join(root, "bprep/package.blood"), "Package { name: \"bprep\" }\n")?
+        v21b_write(std.path.join(root, "bprep/src/options.blood"), """
+namespace bprep
+pub fn parse_opts(sub: str) {
+    match sub {
+        "pack" => run_pack()
+        "doctor" => run_doctor()
+        _ => ()
+    }
+}
+""")?
+
+        v21b_write(std.path.join(root, "sitegen/package.blood"), "Package { name: \"sitegen\" }\n")?
+        v21b_write(std.path.join(root, "sitegen/main.blood"), """
+namespace sitegen
+pub fn main() {
+    let cmd = "build"
+    match cmd {
+        "build" => cmd_build()
+        _ => ()
+    }
+}
+""")?
+
+        // Routes: ambient `declare const Deno` must NOT count, local `assertCan*`/`assert*Access`/`require*`/owner token recognized, `--focus` matches URL!
+        v21b_write(std.path.join(root, "edge/types.ts"), """
+declare const Deno: {
+  serve(handler: (req: Request) => Response): void
+}
+""")?
+
+        v21b_write(std.path.join(root, "supabase/functions/health/index.ts"), """
+Deno.serve(async (req: Request) => {
+  const ownerToken = req.headers.get("x-owner-token")
+  if (!ownerToken) return new Response("denied", { status: 401 })
+  return new Response("ok")
+})
+""")?
+
+        v21b_write(std.path.join(root, "supabase/functions/sync/index.ts"), """
+Deno.serve(async (req: Request) => {
+  const auth = req.headers.get("authorization")
+  if (!auth || !auth.startsWith("Bearer ")) return new Response("denied", { status: 401 })
+  return new Response("ok")
+})
+""")?
+
+        v21b_write(std.path.join(root, "server/routes/orgs.ts"), """
+import express from 'express'
+const router = express.Router()
+router.post('/api/orgs/:id', async (req, res) => {
+  assertCanManageOrg(req, req.params.id)
+  res.json({ ok: true })
+})
+router.get('/api/companies/:id', async (req, res) => {
+  assertCompanyAccess(req, req.params.id)
+  res.json({ ok: true })
+})
+router.delete('/api/boards/:id', async (req, res) => {
+  requireBoard(req)
+  res.json({ ok: true })
+})
+""")?
+
+        v21b_write(std.path.join(root, "backend/routes.py"), """
+@ui_route("ui/limit-requests", methods=["GET"])
+def list_limit_requests():
+    return []
+""")?
+
+        // 1. `list cli` assertions
+        let cli_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "cli" }, FollowUpCtx {})?
+        let has_mcp = false
+        let has_up = false
+        let has_down = false
+        let has_bprep_pack = false
+        let has_sitegen_build = false
+        let run_handler = ""
+        let guide_handler = ""
+        let version_handler = ""
+        for c in cli_rep.cli_commands {
+            if c.command == "mcp" { has_mcp = true }
+            if c.command == "up" { has_up = true }
+            if c.command == "down" { has_down = true }
+            if c.command == "pack" && c.file_path == "bprep/src/options.blood" { has_bprep_pack = true }
+            if c.command == "build" && c.file_path == "sitegen/main.blood" { has_sitegen_build = true }
+            if c.command == "run" { run_handler = c.handler.clone() }
+            if c.command == "guide" { guide_handler = c.handler.clone() }
+            if c.command == "version" { version_handler = c.handler.clone() }
+        }
+        assert has_mcp && has_up && has_down && has_bprep_pack && has_sitegen_build
+        assert run_handler == "cmd_run"
+        assert guide_handler == "cmd_guide"
+        assert version_handler != "cmd_boat"
+
+        // 2. `list routes` assertions
+        let rt_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "routes" }, FollowUpCtx {})?
+        let deno_cnt: u64 = 0u64
+        let any_guarded_is_none = false
+        for r in rt_rep.routes {
+            if r.framework == "Supabase/Deno Edge" {
+                deno_cnt += 1u64
+                if r.auth_guard == "none" { any_guarded_is_none = true }
+            }
+            if r.file_path == "server/routes/orgs.ts" && r.auth_guard == "none" {
+                any_guarded_is_none = true
+            }
+        }
+        assert deno_cnt == 2u64
+        assert !any_guarded_is_none
+
+        // 3. `list routes --focus limit-requests` matches URL `/ui/limit-requests`!
+        let foc_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "routes", focus: "limit-requests" }, FollowUpCtx {})?
+        assert foc_rep.routes.len() == 1u64
+        assert foc_rep.routes[0u64].full_path.contains("limit-requests")
+    }
+}
+
+test "v21b inventory: list auth noise filter, list env Blood const/wrappers + JS optionals, list tables role/schema/split-token + >8 readers, list jobs launchd + Azure const timer" {
+    provide { std.sys.Host } {
+        let root = v21b_mk_dir("inv_auth_env_tbl_jobs")?
+        defer v21b_rm(root)
+
+        // 1. Auth noise vs real guard
+        v21b_write(std.path.join(root, "web/src/cache.ts"), """
+export function clearScope() {}
+export function getCacheScope() { return "" }
+export function setCacheScope(_s: string) {}
+export function userCacheScope() { return "" }
+export function marketIdentity() { return "" }
+export function imageIdentity() { return "" }
+export function qaScope() { return "" }
+export function segmentScope() { return "" }
+export function dailyExperimentPolicy() { return "" }
+export function behaviorScope() { return "" }
+""")?
+
+        v21b_write(std.path.join(root, "web/src/mock/authMock.ts"), """
+export function requireMockAuth() { return true }
+""")?
+
+        v21b_write(std.path.join(root, "server/auth.ts"), """
+export function requireScope(_scope: string) { return true }
+""")?
+
+        // 2. Env: Blood const-keyed + wrapper + 2-arg `world_env_get` + JS optional fallbacks
+        v21b_write(std.path.join(root, "cli.blood"), """
+namespace demo_env
+pub const DEPTH_VAR: str = "BLOODTOOLS_DEPTH"
+priv fn bssh_env(key: str) -> str {
+    std.sys.Env.var(key) ?? ""
+}
+pub fn load_cfg(world: u64) -> str {
+    let _d = std.sys.Env.var(DEPTH_VAR) ?? ""
+    let _p = bssh_env("BSSH_POLICY")
+    let _s = env_bool("BSSH_STRICT_HOST_KEY")
+    let _a = read_env("BSSH_ACCEPT_NEW_HOST_KEY")
+    let _h = world_env_get(world, "PYTHONHOME")
+    _d
+}
+""")?
+
+        v21b_write(std.path.join(root, "server/codex.ts"), """
+export function resolveCodexHome() {
+  const fromEnv = process.env.CODEX_HOME?.trim()
+    || "/tmp/default-codex"
+  const extra = {
+    EXTRA_OPT: process.env.EXTRA_OPT,
+  }
+  const guarded = process.env.GUARDED_OPT
+  if (!guarded) { return fromEnv }
+  return extra.EXTRA_OPT ?? guarded
+}
+""")?
+
+        // 3. Tables: Postgres role `rsi_writer`, schema `amem`, split-token `"item s"`, and 12 readers (> 8!)
+        v21b_write(std.path.join(root, "migrations/001.sql"), """
+CREATE SCHEMA IF NOT EXISTS amem;
+CREATE ROLE rsi_writer;
+CREATE TABLE public.orders (id INT PRIMARY KEY);
+REVOKE SELECT ON public.orders FROM rsi_writer;
+GRANT SELECT ON public.orders TO rsi_writer;
+""")?
+
+        v21b_write(std.path.join(root, "queries/readers.py"), """
+def prose_helper():
+    msg = "select a session from amem"
+    broken = "SELECT * FROM " item s " WHERE 1=1"
+    return msg
+
+def r1(c): return c.execute("SELECT id FROM orders")
+def r2(c): return c.execute("SELECT id FROM orders")
+def r3(c): return c.execute("SELECT id FROM orders")
+def r4(c): return c.execute("SELECT id FROM orders")
+def r5(c): return c.execute("SELECT id FROM orders")
+def r6(c): return c.execute("SELECT id FROM orders")
+def r7(c): return c.execute("SELECT id FROM orders")
+def r8(c): return c.execute("SELECT id FROM orders")
+def r9(c): return c.execute("SELECT id FROM orders")
+def r10(c): return c.execute("SELECT id FROM orders")
+def r11(c): return c.execute("SELECT id FROM orders")
+def r12(c): return c.execute("SELECT id FROM orders")
+""")?
+
+        // 4. Jobs: launchd single-line `.plist` + embedded TS plist + Azure constant-defined timer schedule
+        v21b_write(std.path.join(root, "launchd/com.nightdesk.agent.plist"), """
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.nightdesk.agent</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/env</string><string>night-desk</string></array>
+  <key>StartInterval</key><integer>30</integer>
+</dict></plist>
+""")?
+
+        v21b_write(std.path.join(root, "backend/schedules.py"), """
+DAILY_SCHEDULE = "0 0 6 * * *"
+""")?
+
+        v21b_write(std.path.join(root, "backend/timers.py"), """
+from .schedules import DAILY_SCHEDULE
+
+@app.timer_trigger(arg_name="timer", schedule=DAILY_SCHEDULE)
+def daily_rollup(timer):
+    return None
+""")?
+
+        // Assert 1: `list auth` excludes all non-auth utilities & mocks, keeps `requireScope`!
+        let auth_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "auth" }, FollowUpCtx {})?
+        let has_req_scope = false
+        let has_noise_auth = false
+        for g in auth_rep.auth_guards {
+            if g.name == "requireScope" { has_req_scope = true }
+            if g.name == "clearScope" || g.name == "getCacheScope" || g.name == "setCacheScope"
+                || g.name == "userCacheScope" || g.name == "marketIdentity" || g.name == "imageIdentity"
+                || g.name == "qaScope" || g.name == "segmentScope" || g.name == "dailyExperimentPolicy"
+                || g.name == "behaviorScope" || g.name == "requireMockAuth" {
+                has_noise_auth = true
+            }
+        }
+        assert has_req_scope && !has_noise_auth
+
+        // Assert 2: `list env` captures Blood const/wrapper/world_env_get AND keeps JS optionals non-required!
+        let env_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "env" }, FollowUpCtx {})?
+        let has_depth = false
+        let has_policy = false
+        let has_strict = false
+        let has_accept = false
+        let has_pyhome = false
+        let codex_req = true
+        let extra_req = true
+        let guarded_req = true
+        for e in env_rep.env_vars {
+            if e.name == "BLOODTOOLS_DEPTH" { has_depth = true }
+            if e.name == "BSSH_POLICY" { has_policy = true }
+            if e.name == "BSSH_STRICT_HOST_KEY" { has_strict = true }
+            if e.name == "BSSH_ACCEPT_NEW_HOST_KEY" { has_accept = true }
+            if e.name == "PYTHONHOME" { has_pyhome = true }
+            if e.name == "CODEX_HOME" { codex_req = e.required }
+            if e.name == "EXTRA_OPT" { extra_req = e.required }
+            if e.name == "GUARDED_OPT" { guarded_req = e.required }
+        }
+        assert has_depth && has_policy && has_strict && has_accept && has_pyhome
+        assert !codex_req && !extra_req && !guarded_req
+
+        // Assert 3: `list tables` excludes `rsi_writer`, `amem`, `"item s"`, and reports 12 readers for `orders`!
+        let tbl_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "tables" }, FollowUpCtx {})?
+        let orders_readers: u64 = 0u64
+        let has_bad_tbl = false
+        for t in tbl_rep.tables {
+            if t.table == "orders" { orders_readers = t.readers.len() }
+            if t.table == "rsi_writer" || t.table == "amem" || t.table == "item s" {
+                has_bad_tbl = true
+            }
+        }
+        assert orders_readers == 12u64
+        assert !has_bad_tbl
+
+        // Assert 4: `list jobs` extracts launchd `Label` + `StartInterval` and Azure constant-defined schedule!
+        let job_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "jobs" }, FollowUpCtx {})?
+        let has_launchd = false
+        let has_az_timer = false
+        for j in job_rep.jobs {
+            if j.name == "com.nightdesk.agent" && j.trigger == "launchd(every 30s)" { has_launchd = true }
+            if j.name == "daily_rollup" && j.trigger == "timer(0 0 6 * * *)" { has_az_timer = true }
+        }
+        assert has_launchd && has_az_timer
+    }
+}
