@@ -1,11 +1,12 @@
 # bbrain Status
 
 - **Version** `2.0.0`
-- **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
+- **Toolchain:** Blood `0.0.30` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
 - **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`140/140` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`88/88` torture checks).
 
 ## Unreleased
 
+- **Toolchain:** bbrain now builds with Blood `0.0.30`, and `package.blood` pins it. `bsafe`, `btelemetry`, `pkg/bsqlite` and `pkg/watch` move to their `0.0.30` versions. The page server and the watcher now declare `std.os.Libc`, because Blood asks for it where they take over a raw socket or attach a folder. Behavior is the same.
 - **`VERIFIED_PRESENT` now means that it ran.** It needs a passing `btest` run that executed this exact version, or a verification by a person. A call path that is only proven from the source is the new verdict `STATICALLY_REACHED`. `query`, `dupes`, `investigate` and `verify` share the ladder and report `proof_tier`, `runtime_verified`, `runtime_witness` and `runtime_witness_stale`. If a script waits for `VERIFIED_PRESENT`, decide whether `STATICALLY_REACHED` is enough for it.
 - **New static analyzer (`static_reach.blood`)** for Python, TypeScript/JavaScript, Blood, Go and Rust. It reads tokens instead of text and fails closed: dead code, skipped tests, mocks, shadowed names, uncalled closures and plain mentions prove nothing. It has limits: a real call through a receiver of unknown class stays `PARTIAL_OR_UNPROVEN` until `btest` runs it.
 - **A run proves one exact definition (`def_site.blood`).** Full name, line and checkout must agree. Before, a run of a nested or replaced function of the same name, or a run in another folder with equal bytes, could verify the wrong one. Linked worktrees no longer share runs, so run `btest` once in each.

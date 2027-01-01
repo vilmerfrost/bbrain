@@ -225,7 +225,7 @@ Run `blood check`, `blood lint` and `blood test` (140 tests). Build the release 
 ## Build
 
 ```sh
-blood check && blood lint && blood test   # needs Blood 0.0.28
+blood check && blood lint && blood test   # needs Blood 0.0.30
 blood build --release -o bbrain           # makes one native binary
 ```
 
