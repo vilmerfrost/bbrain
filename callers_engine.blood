@@ -19,6 +19,8 @@ pub const EDGE_ALIASED_CALL: str = "aliased_call"
 pub const EDGE_TEMPLATE_BINDING: str = "template_binding"
 /// A Blood `extern service` method that binds a C function: `fn free(p: u64) = "c_free"`.
 pub const EDGE_FFI_BINDING: str = "ffi_binding"
+/// Application code that runs a SQL function: `rpc("claim")`, `/rest/v1/rpc/claim` and `execute("select public.claim()")`.
+pub const EDGE_SQL_RPC: str = "sql_rpc"
 
 pub const DELETE_SAFE: str = "SAFE_TO_DELETE"
 pub const DELETE_HAS_CALLERS: str = "HAS_CALLERS"
@@ -101,6 +103,16 @@ pub struct SymbolDefInfo {
     pub is_test: bool,
 }
 
+/// What one language holds of a name that several languages define.
+@derive(std.Json, std.Show)
+pub struct LanguageCallerCount {
+    pub lang: str,
+    pub definitions: u64,
+    pub production: u64,
+    pub test_only: u64,
+    pub dynamic_dispatch: u64,
+}
+
 @derive(std.Json, std.Show)
 pub struct CanDeleteReport {
     pub symbol: str,
@@ -116,6 +128,10 @@ pub struct CanDeleteReport {
     pub production_count: u64 = 0u64,
     pub test_only_count: u64 = 0u64,
     pub dynamic_dispatch_count: u64 = 0u64,
+    /// Set when a plain name has several definitions, so that the callers above do not all belong to one of them.
+    @std.Json(omit_empty) pub ambiguity_warning: str = "",
+    /// The counts for each language, when more than one defines the name.
+    @std.Json(omit_empty) pub by_language: Vec<LanguageCallerCount> = [],
     pub index_source: str = "",
     pub fresh: bool = true,
     pub stale: bool = false,
@@ -989,6 +1005,8 @@ priv struct DefScope {
     is_test: bool,
     is_static: bool,
     is_fixture: bool,
+    /// `reader.parse()` can mean it. A Blood function such as `Refusal.new` takes no value, so only its type calls it.
+    on_value: bool,
 }
 
 priv struct TargetScope {
@@ -1012,6 +1030,12 @@ priv struct TargetScope {
     modules: Set<str>,
     module_tails: Set<str>,
     has_fixture: bool,
+    /// Whether a Blood value can have the wanted method.
+    blood_on_value: bool,
+    /// One of the definitions is a SQL function.
+    sql_fn: bool,
+    /// A string with SQL or a remote call can mean the name: it is a SQL function, or nothing here defines it.
+    rpc: bool,
 }
 
 /// `src/core` for `src/core.py`, `src/core/__init__.py` and `src/core/index.ts`.
@@ -1039,7 +1063,7 @@ priv fn def_scope_of(view: bsafe.index.MergedIndexView, package_dirs: Vec<str>, 
         package: if lang == .Blood { blood_package_of(s.file_path, package_dirs) } else { "" },
         module: module_path_of(s.file_path), owner_kind: .Module, owner: "", owner_path: "", owner_start: 0u64, owner_end: 0u64,
         is_pub: s.is_pub, is_priv: s.signature.starts_with("priv "), is_test: s.is_test || s.kind == .Test,
-        is_static: s.signature.starts_with("static "), is_fixture: false,
+        is_static: s.signature.starts_with("static "), is_fixture: false, on_value: true,
     }
     if s.qualified_name.contains(" ") || !s.qualified_name.contains(".") {
         if lang == .Blood { out.module = "" }
@@ -1053,7 +1077,7 @@ priv fn def_scope_of(view: bsafe.index.MergedIndexView, package_dirs: Vec<str>, 
         let first = last
         while first > 0u64 && is_type_name(parts[first - 1u64]) { first -= 1u64 }
         out.module = join_parts(parts, 0u64, first)
-        if first < last { out.owner_kind = .Type; out.owner = join_parts(parts, first, last) }
+        if first < last { out.owner_kind = .Type; out.owner = join_parts(parts, first, last); out.on_value = blood_takes_value(s.signature, parts[last - 1u64]) }
         return out
     }
     for o in view.file_symbols(s.file_path) {
@@ -1091,6 +1115,7 @@ priv fn index_scopes(mut out: TargetScope) {
         push_index(mut out.locals, d.file, i)
         if d.owner_kind == .Module { push_index(mut out.free, d.family, i); continue }
         out.typed_families.insert(d.family.clone())
+        if d.family == "blood" && d.on_value { out.blood_on_value = true }
         for part in d.owner.split(".") { push_index(mut out.typed, "${d.family}:$part", i) }
     }
     for p in out.other_files.items_view() { modules.push(module_path_of(p)) }
@@ -1108,6 +1133,7 @@ priv fn resolve_target_scope(view: bsafe.index.MergedIndexView, raw_sym: str) ->
         short: short.clone(), is_qualified, asked_owner: if is_qualified && asked.len() >= 2u64 { asked[asked.len() - 2u64].clone() } else { "" },
         is_generic: is_builtin_or_generic_method(short), callable: false, families: Set.new(), defs: [], scopes: [], other_files: Set.new(),
         locals: Map.new(), free: Map.new(), typed: Map.new(), typed_families: Set.new(), modules: Set.new(), module_tails: Set.new(), has_fixture: false,
+        blood_on_value: false, sql_fn: false, rpc: false,
     }
     if short.is_empty() { return out }
     let paths: Vec<str> = []
@@ -1147,6 +1173,8 @@ priv fn resolve_target_scope(view: bsafe.index.MergedIndexView, raw_sym: str) ->
         })
     }
     index_scopes(mut out)
+    for d in out.scopes { if d.family == "sql" && (d.kind == "fn" || d.kind == "method") { out.sql_fn = true } }
+    out.rpc = out.sql_fn || (out.scopes.is_empty() && (!is_qualified || out.asked_owner == "public"))
     out
 }
 
@@ -1483,6 +1511,21 @@ priv fn result_type(signature: str) -> str {
 /// Marks the name of a function whose result type is not written down, as `()issueService`.
 const CALL_MARK: str = "()"
 
+/// Whether the Python expression at `from` joins a path outside its brackets: `self.base / 'home'`. Only paths divide by a string.
+priv fn joins_path(code: str, raw: str, from: u64) -> bool {
+    let depth: u64 = 0u64
+    for i in from..std.num.min(code.len(), raw.len()) {
+        let b = code.byte(i)
+        if b == '(' || b == '[' || b == '{' { depth += 1u64 }
+        if b == ')' || b == ']' || b == '}' { if depth == 0u64 { return false }; depth -= 1u64 }
+        if b != '/' || depth > 0u64 { continue }
+        let rest = raw[raw.floor_char_boundary(i + 1u64)..raw.len()].trim()
+        if rest.starts_with("f") || rest.starts_with("r") { rest = rest[1u64..rest.len()].clone() }
+        if rest.starts_with("\"") || rest.starts_with("'") { return true }
+    }
+    false
+}
+
 /// The type of an expression such as `Reader(x)`, `new Reader(x)`, `Reader.open(x)?`, `open_reader(x)` or `[]`.
 priv fn value_type(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, from: u64) -> str {
     let code = f.code[idx]
@@ -1493,6 +1536,7 @@ priv fn value_type(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, fro
         if r.starts_with("\"") || r.starts_with("'") || r.starts_with("`") || r.starts_with("f\"") || r.starts_with("r\"") || r.starts_with("b\"") { return "str" }
     }
     if i >= code.len() { return "" }
+    if f.family == "python" && joins_path(code, f.raw[idx], i) { return "Path" }
     for lead in ["await ", "new ", "move ", "mut ", "try ", "yield "] { if code[i..code.len()].starts_with(lead) { return value_type(view, f, idx, i + lead.len()) } }
     let b = code.byte(i)
     if b == '[' { return "list" }
@@ -2080,9 +2124,42 @@ priv fn fit_blood_owner(view: bsafe.index.MergedIndexView, facts: RepoFacts, sco
     .Yes
 }
 
+/// The methods of `pathlib.Path`. Behind a receiver that says nothing else, they mean a path.
+priv fn is_path_method(name: str) -> bool {
+    match name {
+        "mkdir" | "rmdir" | "unlink" | "touch" | "exists" | "is_file" | "is_dir" | "is_symlink" | "iterdir" | "glob" | "rglob" | "rename" | "chmod"
+        | "stat" | "lstat" | "resolve" | "absolute" | "expanduser" | "read_text" | "write_text" | "read_bytes" | "write_bytes" | "symlink_to"
+        | "hardlink_to" | "readlink" | "samefile" | "joinpath" | "with_suffix" | "with_name" | "relative_to" => true,
+        _ => false,
+    }
+}
+
+/// Whether a variable is named after a type that owns the wanted method: `installer` and `broker_installer` for `Installer`.
+priv fn is_named_after_owner(scope: TargetScope, family: str, name: str) -> bool {
+    let low = to_lower_ascii(name).replace("_", "")
+    if low.len() < 3u64 { return false }
+    let head = "$family:"
+    for k in scope.typed.keys_view() {
+        if !k.starts_with(head) { continue }
+        let owner = to_lower_ascii(k[head.len()..k.len()].clone()).replace("_", "")
+        if low.ends_with(owner) || owner.ends_with(low) { return true }
+    }
+    false
+}
+
 /// A receiver whose type the source does not say, as in `names[k].local()`. A rare name needs its owner somewhere in the file,
-/// and a common one like `get` needs it in the same function.
-priv fn fit_untyped(view: bsafe.index.MergedIndexView, scope: TargetScope, f: FileScan, idx: u64) -> Fit {
+/// and a common one like `get` needs it in the same function. `p.mkdir()` is a call of `Path`, whatever the function around it builds,
+/// so a name that paths have needs a receiver with the name of its owner.
+priv fn fit_untyped(view: bsafe.index.MergedIndexView, scope: TargetScope, f: FileScan, o: Occurrence) -> Fit {
+    let idx = o.idx
+    if f.family == "python" && is_path_method(scope.short) {
+        if o.form == .Name { return if is_named_after_owner(scope, f.family, o.last) { .Yes } else if o.last == "parent" { .No } else { .Maybe } }
+        // `(self.root / name).mkdir()`
+        if o.pos >= 2u64 && f.code[idx].byte(o.pos - 1u64) == '.' && f.code[idx].byte(o.pos - 2u64) == ')' {
+            if open_bracket_before(f.code[idx], o.pos - 2u64) is .Some(open) { if f.code[idx][open..o.pos].contains(" / ") { return .No } }
+        }
+        return .Maybe
+    }
     if !scope.is_generic {
         for i in indexes_of(scope.locals, f.rel) { if scope.scopes[i].owner_kind != .Module { return .Yes } }
         return if lines_name_owner(scope, f, 0u64, f.code.len()) { .Yes } else { .Maybe }
@@ -2094,13 +2171,18 @@ priv fn fit_untyped(view: bsafe.index.MergedIndexView, scope: TargetScope, f: Fi
 /// `receiver.name` against the methods of types, and of the objects that functions return.
 priv fn fit_member(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, o: Occurrence, mut memo: Memo) -> Fit {
     let family = f.family
+    if family == "blood" {
+        if o.form == .Name && o.chain == "Self" { return if is_owner(scope, family, short_symbol_name(o.self_type)) { .Yes } else { .No } }
+        // `Refusal.new` takes no value: `names.new()`, `std.buf.new()` and `make().new()` are all something else.
+        if !scope.blood_on_value && (o.form != .Name || !is_type_name(o.last)) { return .No }
+    }
     if o.form == .Call {
         // `Reader(x).parse()`, `issueService(db).checkout()` and `Reader.open(x)?.parse()`.
         let fit = if o.type_name.is_empty() { Fit.Maybe } else { fit_type(view, scope, family, o.type_name, mut memo) }
         // Another factory of TypeScript has methods of its own. Elsewhere a result without a type is just unknown.
-        return if fit == .Maybe && family != "js" { fit_untyped(view, scope, f, o.idx) } else { fit }
+        return if fit == .Maybe && family != "js" { fit_untyped(view, scope, f, o) } else { fit }
     }
-    if o.form != .Name { return fit_untyped(view, scope, f, o.idx) }
+    if o.form != .Name { return fit_untyped(view, scope, f, o) }
     let local = for i in indexes_of(scope.locals, f.rel) { if scope.scopes[i].owner_kind != .Module { break true } } else { false }
     if o.chain == "self" || o.chain == "this" || o.chain == "cls" {
         if family == "blood" { return if is_owner(scope, family, short_symbol_name(o.self_type)) { .Yes } else { .No } }
@@ -2129,7 +2211,7 @@ priv fn fit_member(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: T
     if is_stdlib_receiver_name(o.last) { return .No }
     let low = to_lower_ascii(o.last)
     if scope.is_generic && (low.ends_with("map") || low == "kv" || low == "timings" || low == "identifiers" || low == "used_syms" || low == "by_mod") { return .No }
-    fit_untyped(view, scope, f, o.idx)
+    fit_untyped(view, scope, f, o)
 }
 
 /// `receiver.name` against the functions, types and constants at the top level of modules.
@@ -2270,15 +2352,29 @@ priv fn evidence_at(f: FileScan, idx: u64, pos: u64, len: u64, caller: str, call
     let name = line[pos..(pos + len)].clone()
     if line_mentions_cleanup(trimmed, caller, is_in_finally_block(f.code, idx + 1u64, f.lang)) { return EDGE_CLEANUP }
     if line_mentions_exception(trimmed, name) { return EDGE_EXCEPTION }
-    if line_mentions_subprocess(to_lower_ascii(f.raw[idx].trim()), f.lang) { return EDGE_SUBPROCESS }
+    // The code alone: `prove(["sh -c", "x"])` calls `prove`, and its text starts nothing.
+    if line_mentions_subprocess(to_lower_ascii(trimmed), f.lang) { return EDGE_SUBPROCESS }
     if line_is_writer(line, pos, len, trimmed) { return EDGE_WRITER }
     let after = pos + len
     while after < line.len() && line.byte(after) == ' ' { after += 1u64 }
     let next = if after < line.len() { line.byte(after) } else { 0u8 }
     if next == '(' || (next == '<' && line[after..line.len()].contains(">(")) {
-        return if pos > 0u64 && (line.byte(pos - 1u64) == '.' || line.byte(pos - 1u64) == ':' || line.byte(pos - 1u64) == '>') { EDGE_METHOD } else { EDGE_DIRECT }
+        // `public.claim()` in SQL names a schema, and no object.
+        return if f.family != "sql" && pos > 0u64 && (line.byte(pos - 1u64) == '.' || line.byte(pos - 1u64) == ':' || line.byte(pos - 1u64) == '>') { EDGE_METHOD } else { EDGE_DIRECT }
     }
     if callable || trimmed.starts_with("@") { EDGE_WRAPPER_AS_VALUE } else { EDGE_READER }
+}
+
+/// Whether the literal around `pos` is the value of an option, as `"hold"` in `["--steps", "hold"]`. A command never follows an option.
+priv fn is_option_value(text: str, pos: u64) -> bool {
+    let head = text[0u64..pos].trim()
+    if head.is_empty() { return false }
+    // Without the quote that opens the literal: `"--steps"  `.
+    let before = head[0u64..head.floor_char_boundary(head.len() - 1u64)].trim()
+    if before.is_empty() { return false }
+    let q = before.byte(before.len() - 1u64)
+    if q != '"' && q != '\'' && q != '`' { return false }
+    literal_around(before, before.len() - 1u64).starts_with("-")
 }
 
 /// Whether a literal goes into a call, a list or a table. `kind = "receipt"` and `return "receipt"` only hold a text.
@@ -2298,7 +2394,7 @@ priv fn string_evidence(f: FileScan, idx: u64, short: str, hint: Option<bsafe.in
         at = pos + short.len()
         let lit = literal_around(text, pos)
         if lit.is_empty() { continue }
-        if runs && f.lang != .Shell && literal_runs_symbol(lit, short) { return .Some(EDGE_SUBPROCESS) }
+        if runs && f.lang != .Shell && literal_runs_symbol(lit, short) && !is_option_value(text, pos) { return .Some(EDGE_SUBPROCESS) }
         if !literal_names_symbol(lit, short) { continue }
         let called = text.len() > at + 1u64 && f.code[idx].len() > at + 1u64 && byte_after(f.code[idx], at + 1u64).0 == ']' && f.code[idx][at..f.code[idx].len()].contains("](")
         if hint is .Some(.StringDispatch) || hint is .Some(.Queue) || called
@@ -2323,6 +2419,211 @@ priv fn shell_reaches_symbol(f: FileScan, idx: u64, short: str) -> bool {
     false
 }
 
+/// The bracket that opens the call around `pos`: its line index and its column. Goes up to 12 lines back.
+priv fn open_call_at(f: FileScan, idx: u64, pos: u64) -> Option<(u64, u64)> {
+    let depth: u64 = 0u64
+    for back in 0u64..std.num.min(13u64, idx + 1u64) {
+        let l = f.code[idx - back]
+        let i = if back == 0u64 { std.num.min(pos, l.len()) } else { l.len() }
+        while i > 0u64 {
+            i -= 1u64
+            if l.byte(i) == ')' { depth += 1u64 }
+            if l.byte(i) == '(' { if depth == 0u64 { return .Some((idx - back, i)) }; depth -= 1u64 }
+        }
+    }
+    .None
+}
+
+/// The name of the call whose bracket opens at `open`, without type arguments: `db.rpc` in `db.rpc<Row>(`.
+priv fn callee_before(line: str, open: u64) -> str {
+    let end = open
+    while end > 0u64 && line.byte(end - 1u64) == ' ' { end -= 1u64 }
+    if end > 0u64 && line.byte(end - 1u64) == '>' {
+        let depth: u64 = 0u64
+        while end > 0u64 {
+            end -= 1u64
+            if line.byte(end) == '>' { depth += 1u64 }
+            if line.byte(end) == '<' { depth -= 1u64; if depth == 0u64 { break } }
+        }
+    }
+    chain_before(line, end)
+}
+
+/// The object that the literal at `pos` is looked up on: `gate` in `getattr(gate, "hold")` and in `patch.object(gate, "hold")`.
+priv fn dispatch_object(f: FileScan, idx: u64, pos: u64) -> Option<str> {
+    let (j, open) = open_call_at(f, idx, pos) ?? return .None
+    let l = f.code[j]
+    let callee = callee_before(l, open)
+    match short_symbol_name(callee) {
+        "getattr" | "hasattr" | "setattr" | "delattr" => (),
+        "object" => if !callee.ends_with("patch.object") { return .None },
+        _ => return .None,
+    }
+    let from = open + 1u64
+    while from < l.len() && l.byte(from) == ' ' { from += 1u64 }
+    let end = from
+    while end < l.len() && (is_ident_byte(l.byte(end)) || l.byte(end) == '.') { end += 1u64 }
+    .Some(if byte_after(l, end).0 == ',' { l[from..end].clone() } else { "" })
+}
+
+/// A name in a string against the definitions. `patch.object(heavy_gate, "hold")` and `"heavy_gate.hold"` never mean `cpu_slots.hold`.
+/// An object that says nothing may be any, which leaves a question when one definition was asked for.
+priv fn fit_dispatch(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, idx: u64, def_lines: Set<u64>, mut memo: Memo) -> Fit {
+    let text = f.text[idx]
+    let looks_up = f.code[idx].contains("getattr(") || f.code[idx].contains("hasattr(") || f.code[idx].contains("setattr(")
+    let best = Fit.No
+    let at: u64 = 0u64
+    while find_ident_pos(text, scope.short, at) is .Some(pos) {
+        at = pos + scope.short.len()
+        let lit = literal_around(text, pos)
+        if !literal_names_symbol(lit, scope.short) { continue }
+        let object = match dispatch_object(f, idx, pos) {
+            .Some(chain) => chain,
+            .None => {
+                // `any(getattr(x, n) for n in ("hold",))` looks the name up on something else than the list around it.
+                if lit.len() == scope.short.len() { if looks_up && scope.is_qualified { best = .Maybe; continue }; return .Yes }
+                lit[0u64..(lit.len() - scope.short.len() - 1u64)].clone().replace(":", ".").replace("/", ".")
+            }
+        }
+        if object.is_empty() { return .Yes }
+        let last = short_symbol_name(object)
+        let type_name = receiver_type(view, f, idx, object, mut memo)
+        let o = Occurrence { idx, pos, form: .Name, chain: object, last: last.clone(), call: false, type_name, self_type: "" }
+        if fit_occurrence(view, facts, scope, f, o, def_lines, mut memo) == .Yes { return .Yes }
+        let other = (is_type_name(last) && !is_constant_name(last)) || for p in scope.other_files.items_view() { if path_basename(module_path_of(p)) == last { break true } } else { false }
+        if other { continue }
+        if !scope.is_qualified { return .Yes }
+        best = .Maybe
+    }
+    best
+}
+
+// ---- SQL
+
+/// The text of a SQL statement up to `pos`, in lower case. It begins behind the last `;`, `$$`, `begin`, `then`, `loop` or `else`.
+priv fn sql_statement_before(code: Vec<str>, idx: u64, pos: u64) -> str {
+    let out = ""
+    for back in 0u64..std.num.min(60u64, idx + 1u64) {
+        let l = to_lower_ascii(if back == 0u64 { code[idx][0u64..pos].clone() } else { code[idx - back].clone() })
+        let from: u64 = 0u64
+        for i in 0u64..l.len() { if l.byte(i) == ';' || l.byte(i) == '$' { from = i + 1u64 } }
+        for w in ["begin", "then", "loop", "else"] { let at = from; while find_ident_pos(l, w, at) is .Some(p) { from = p + w.len(); at = from } }
+        out = "${l[from..l.len()]} $out"
+        if from > 0u64 { break }
+    }
+    out.trim()
+}
+
+/// The name of a schema in front of a function belongs to it: `select public.` is `select`.
+priv fn without_schema(text: str) -> str {
+    let t = text.trim()
+    if !t.ends_with(".") { return t }
+    let end = t.len() - 1u64
+    while end > 0u64 && (is_ident_byte(t.byte(end - 1u64)) || t.byte(end - 1u64) == '"') { end -= 1u64 }
+    t[0u64..end].trim()
+}
+
+priv fn first_word(text: str) -> str {
+    let end: u64 = 0u64
+    while end < text.len() && is_ident_byte(text.byte(end)) { end += 1u64 }
+    text[0u64..end].clone()
+}
+
+/// Whether a statement that reads `head` in front of a function only declares it or says who may run it: `grant execute on function`,
+/// `comment on function`, `drop function if exists`, `create or replace function`. `execute function f()` of a trigger runs it.
+priv fn is_sql_header(head: str, function: bool) -> bool {
+    match first_word(head) { "grant" | "revoke" | "comment" => return true, "drop" => return function, _ => () }
+    if !function { return false }
+    let word = word_before(head, head.len())
+    if word == "function" || word == "procedure" || word == "routine" {
+        let rest = head[0u64..(head.len() - word.len())].trim()
+        return word_before(rest, rest.len()) != "execute"
+    }
+    head.starts_with("alter function ") || head.starts_with("alter procedure ")
+}
+
+priv fn has_sql_verb(text: str) -> bool {
+    for w in ["select", "perform", "call", "with", "values", "insert", "update", "delete"] { if find_ident_pos(text, w, 0u64).is_some() { return true } }
+    false
+}
+
+/// Whether the name at `pos` in SQL code is no use of it: a permission, a comment or a definition, also as the text that
+/// `execute format('revoke all on function f() ..')` builds.
+priv fn is_sql_declaration(code: Vec<str>, idx: u64, pos: u64, function: bool) -> bool {
+    let l = code[idx]
+    // `"claim"` is a quoted name, and only `'..'` is a text.
+    let quotes: u64 = 0u64
+    let from: u64 = 0u64
+    for i in 0u64..pos { if l.byte(i) == '\'' { quotes += 1u64; from = i + 1u64 } }
+    if function && quotes % 2u64 == 1u64 {
+        let lit = to_lower_ascii(l[from..(l.find_from("'", pos) ?? l.len())].clone()).trim()
+        if !has_sql_verb(lit) || is_sql_header(lit, true) { return true }
+    }
+    is_sql_header(without_schema(sql_statement_before(code, idx, pos)), function)
+}
+
+/// Whether line `idx` lies in a Python docstring: a block string that stands alone behind a `:`, or at the top of the file.
+priv fn is_in_docstring(f: FileScan, idx: u64) -> bool {
+    if f.family != "python" { return false }
+    let j = idx
+    while f.code[j].trim().is_empty() {
+        let t = f.raw[j].trim()
+        if t.starts_with("\"\"\"") || t.starts_with("'''") || t.starts_with("r\"\"\"") {
+            let k = j
+            while k > 0u64 { k -= 1u64; let above = f.code[k].trim(); if !above.is_empty() { return above.ends_with(":") } }
+            return true
+        }
+        if j == 0u64 || idx - j > 200u64 { return false }
+        j -= 1u64
+    }
+    false
+}
+
+/// Whether the SQL text in front of `pos` uses the function that follows. The text may begin some lines above, in the same string or in
+/// one that is joined to it.
+priv fn is_sql_text_before(f: FileScan, idx: u64, pos: u64) -> bool {
+    let out = f.text[idx][0u64..pos].clone()
+    let j = idx
+    while j > 0u64 && idx - j < 40u64 && f.code[j][0u64..if j == idx { std.num.min(pos, f.code[j].len()) } else { f.code[j].len() }].trim().is_empty() {
+        j -= 1u64
+        if f.text[j].trim().is_empty() { if f.raw[j].trim().is_empty() { continue }; break }
+        out = "${f.text[j]} $out"
+    }
+    let low = to_lower_ascii(out).replace("\"", " ").replace("'", " ").replace("`", " ").trim()
+    if (try low.rfind(";")) is .Ok(p) { low = low[(p + 1u64)..low.len()].trim() }
+    has_sql_verb(low) && !is_sql_header(without_schema(low), true)
+}
+
+/// Whether this line of an application runs the SQL function: `rpc("claim")` with any client in front, `/rest/v1/rpc/claim`, or a SQL
+/// text such as `execute("select public.claim(%s)")`.
+priv fn runs_sql_function(f: FileScan, idx: u64, short: str) -> bool {
+    let shell = f.family == "shell"
+    if !shell && f.family != "python" && f.family != "js" { return false }
+    let text = if shell { f.raw[idx] } else { f.text[idx] }
+    let at: u64 = 0u64
+    while find_ident_pos(text, short, at) is .Some(pos) {
+        at = pos + short.len()
+        if shell && is_comment_before(text, pos, .Shell) { return false }
+        if text[0u64..pos].ends_with("/rpc/") { return true }
+        if byte_after(text, at).0 == '(' {
+            if shell {
+                let head = to_lower_ascii(text[0u64..pos].clone()).replace("\"", ";").replace("'", ";")
+                let from = head.rfind(";") ?? continue
+                let sql = head[(from + 1u64)..head.len()].trim()
+                if has_sql_verb(sql) && !is_sql_header(without_schema(sql), true) { return true }
+                continue
+            }
+            if is_sql_text_before(f, idx, pos) && !is_in_docstring(f, idx) { return true }
+            continue
+        }
+        if shell { continue }
+        let lit = literal_around(text, pos)
+        if lit != short && lit != "public.$short" { continue }
+        if open_call_at(f, idx, pos) is .Some((j, open)) { if to_lower_ascii(callee_before(f.code[j], open)).ends_with("rpc") { return true } }
+    }
+    false
+}
+
 // ---- Collecting
 
 /// What one level of a search asks for.
@@ -2340,6 +2641,58 @@ priv struct LevelWant {
 
 priv struct LineHit { line: u64, evidence: str, via: str, key_tail: str }
 
+/// A command, a flag or a file of source code: `sh`, `-c`, `test.cjs`, `$$PWD/run.sh`, `HEAD~1`. Nothing of this shape is a secret.
+priv fn is_plain_argument(word: str, in_list: bool) -> bool {
+    let w = word.replace("\\", "").replace("\"", "").replace("$$$$PWD/", "").replace("$$PWD/", "")
+    if w == "HEAD" { return true }
+    if w.starts_with("HEAD~") || w.starts_with("HEAD^") { for b in std.bytes.of_str(w[4u64..w.len()]).view_of() { if b != '~' && b != '^' && !is_ascii_digit(b) { return false } }; return true }
+    // A word such as `node` may be a bad password, but not as a part of a command line.
+    if in_list { match w { "sh" | "bash" | "zsh" | "env" | "python" | "python3" | "node" | "bun" | "git" | "cd" | "true" | "false" | "&&" | "--" | "-c" | "-e" | "-m" | "-S" => return true, _ => () } }
+    for b in std.bytes.of_str(w).view_of() { if !is_ident_byte(b) && b != '.' && b != '/' && b != '-' { return false } }
+    for ext in [".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".sh", ".blood", ".c", ".h", ".sql"] { if w.len() > ext.len() && w.ends_with(ext) { return true } }
+    false
+}
+
+/// Gives plain arguments of a call back to a snippet whose every string was hidden because a variable has a name like `carried_pwd`.
+/// A string stays hidden when its own key or the argument in front of it is sensitive, and when it is no plain argument.
+/// `c_name` is the C function that was asked for, on the line that binds it, and "" on every other line.
+priv fn restore_plain_arguments(raw: str, shown: str, c_name: str) -> str {
+    let (was, now) = (string_literals(raw), string_literals(shown))
+    let out = ""
+    let done = 0u64
+    for k in 0u64..std.num.min(was.len(), now.len()) {
+        let (s, e) = now[k]
+        let (rs, re) = was[k]
+        let text = raw[rs..re].clone()
+        if shown[s..e] != "<redacted>" { if shown[s..e] != text { break }; continue }
+        let head = raw[0u64..(rs - 1u64)].trim()
+        let before = byte_before(head, head.len())
+        let open = for i in 0u64..head.len() { let b = head.byte(head.len() - 1u64 - i); if b == '[' { break true }; if b == ']' || b == '(' || b == '{' { break false } } else { false }
+        let key = if before == ':' || before == '=' { word_before(head, head.len() - 1u64) } else { "" }
+        let last = if k > 0u64 { raw[was[k - 1u64].0..was[k - 1u64].1].clone() } else { "" }
+        // `password = "run.sh"` is a value of its own, and no argument.
+        let inside = head.contains("(") && (before == '(' || before == '[' || before == ',' || !key.is_empty())
+        if c_name.is_empty() || text != c_name {
+            if !inside || is_sensitive_env_name(key) || (before == ',' && is_sensitive_env_name(last)) { continue }
+            let plain = for w in text.split(" ") { if !is_plain_argument(w, open) { break false } } else { true }
+            if text.is_empty() || !plain { continue }
+        }
+        out.push(shown[done..s])
+        out.push(text)
+        done = e
+    }
+    out.push(shown[done..shown.len()])
+    out
+}
+
+priv fn caller_snippet(f: FileScan, idx: u64, c_name: str) -> str {
+    let shown = sanitize_code_line_in_context(f.raw.view_of(), idx, 160u64)
+    if !shown.contains("<redacted>") || line_has_env_or_config_lookup(f.raw[idx]) { return shown }
+    // The cut comes last, so that both lines hold the same strings.
+    let whole = sanitize_code_line_in_context(f.raw.view_of(), idx, 4096u64)
+    clean_one_line(restore_plain_arguments(clean_one_line(f.raw[idx].trim(), 4096u64), whole, c_name), 160u64)
+}
+
 priv fn push_edge(view: bsafe.index.MergedIndexView, want: LevelWant, f: FileScan, hit: LineHit, short: str, mut seen: Set<str>, mut out: Vec<CallerEdgeInfo>) {
     let (caller, sym_is_test) = enclosing_bidx_symbol_info(view, f.rel, hit.line)
     if !seen.insert("${f.rel}:${hit.line}:$caller:$short${hit.key_tail}") { return }
@@ -2353,7 +2706,7 @@ priv fn push_edge(view: bsafe.index.MergedIndexView, want: LevelWant, f: FileSca
         via: hit.via.clone(),
         edge_evidence: hit.evidence.clone(),
         is_test: f.is_test || sym_is_test || to_lower_ascii(caller).starts_with("test_"),
-        snippet: sanitize_code_line_in_context(f.raw.view_of(), hit.line - 1u64, 160u64),
+        snippet: caller_snippet(f, hit.line - 1u64, if hit.evidence == EDGE_FFI_BINDING { short } else { "" }),
     })
 }
 
@@ -2468,6 +2821,7 @@ priv fn scan_line(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: Ta
     let at: u64 = 0u64
     while find_ident_pos(f.code[idx], short, at) is .Some(pos) {
         at = pos + short.len()
+        if f.family == "sql" && is_sql_declaration(f.code, idx, pos, scope.sql_fn) { continue }
         if is_declaration_at(f, idx, pos, short.len(), def_lines) || (f.lang == .Shell && is_shell_flag_or_variable(f.code[idx], pos, at)) { continue }
         let o = occurrence_at(view, f, idx, pos, short.len(), caller, mut memo)
         let fit = fit_occurrence(view, facts, scope, f, o, def_lines, mut memo)
@@ -2477,7 +2831,14 @@ priv fn scan_line(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: Ta
         if maybe.is_none() { maybe = .Some(ev) }
     }
     if f.lang == .Vue && vue_template_use(f, idx, short) && vue_knows(facts, scope, f) { return .Some((EDGE_TEMPLATE_BINDING, true)) }
-    if string_evidence(f, idx, short, hint, want.loose_strings) is .Some(ev) { return .Some((ev, true)) }
+    if string_evidence(f, idx, short, hint, want.loose_strings) is .Some(ev) {
+        // A command line starts a program, and never a method: `["/bin/mkdir", p]` is not `Installer.mkdir`.
+        let only_methods = !scope.scopes.is_empty() && for d in scope.scopes { if d.owner_kind != .Type { break false } } else { true }
+        let fit = if ev == EDGE_STRING_DISPATCH && !scope.scopes.is_empty() { fit_dispatch(view, facts, scope, f, idx, def_lines, mut memo) }
+            else if ev == EDGE_SUBPROCESS && only_methods { Fit.Maybe } else { Fit.Yes }
+        if fit == .Yes { return .Some((ev, true)) }
+        if fit == .Maybe && maybe.is_none() { maybe = .Some(ev) }
+    }
     match maybe { .Some(ev) => .Some((ev, false)), .None => .None }
 }
 
@@ -2505,13 +2866,27 @@ priv fn scan_file(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: Ta
     let own = scope.families.is_empty() || scope.families.contains(f.family)
     let def_lines = definition_lines(view, f, scope.short)
     forget_file(mut memo)
+    // The C names that this Blood file binds, when a C function can be meant: one of this repository, or one that nothing here defines.
+    let bound: Set<u64> = Set.new()
+    if f.family == "blood" && (scope.families.contains("c") || (scope.families.is_empty() && !scope.is_qualified)) {
+        for b in ffi_bindings_of(f.code, f.raw) { if b.c_name == scope.short { bound.insert(b.line) } }
+    }
     for idx in 0u64..f.raw.len() {
         let line = idx + 1u64
-        if !f.raw[idx].contains(scope.short) || (!want.scan_all && !hints.contains(line)) { continue }
+        if !f.raw[idx].contains(scope.short) { continue }
+        let outside = if bound.contains(line) { EDGE_FFI_BINDING } else if scope.rpc && runs_sql_function(f, idx, scope.short) { EDGE_SQL_RPC } else { "" }
+        if !outside.is_empty() {
+            push_edge(view, want, f, LineHit { line, evidence: outside, via: want.via.clone(), key_tail: "" }, scope.short, mut seen, mut out)
+            continue
+        }
+        if !want.scan_all && !hints.contains(line) { continue }
         if !own {
-            // Other languages reach a symbol only through a C binding or a command line.
-            let ev = if f.family == "blood" && scope.families.contains("c") && (ffi_symbol_on_line(f.raw[idx]) ?? "") == scope.short && !f.code[idx].trim().is_empty() { EDGE_FFI_BINDING }
-                else if f.family == "shell" && shell_reaches_symbol(f, idx, scope.short) { EDGE_SUBPROCESS } else { "" }
+            // Other languages reach a symbol only through a C binding, a SQL text or a command line. A deletion also wants to know
+            // where the name of a SQL function is handed on: a constant, or the fake server of a test.
+            let ev = if f.family == "shell" && shell_reaches_symbol(f, idx, scope.short) { EDGE_SUBPROCESS }
+                else if scope.sql_fn && want.loose_strings && scope.short.contains("_") && string_evidence(f, idx, scope.short, hints.lookup(line), true).is_some() {
+                    if f.is_test { EDGE_READER } else { EDGE_STRING_DISPATCH }
+                } else { "" }
             if !ev.is_empty() { push_edge(view, want, f, LineHit { line, evidence: ev, via: want.via.clone(), key_tail: "" }, scope.short, mut seen, mut out) }
             continue
         }
@@ -2547,9 +2922,11 @@ priv fn collect_callers_of(repo_root: str, view: bsafe.index.MergedIndexView, fa
     for entry in view.files() {
         let rel = entry.rel_path
         if entry.lang == .Markdown || (entry.lang == .Other && !is_c_source_path(rel)) { continue }
-        if !want.scan_all && !hinted.contains(rel) { continue }
         let family = lang_family_of(entry.lang, rel)
-        if !scope.families.is_empty() && !scope.families.contains(family) && family != "shell" && !(family == "blood" && scope.families.contains("c")) { continue }
+        // The index knows no edge from a SQL text to its function, so these files are read on every level.
+        let may_run_sql = scope.sql_fn && (family == "python" || family == "js" || family == "shell")
+        if !want.scan_all && !hinted.contains(rel) && !may_run_sql { continue }
+        if !scope.families.is_empty() && !scope.families.contains(family) && family != "shell" && !may_run_sql && !(family == "blood" && scope.families.contains("c")) { continue }
         if !want.lang_filter.is_empty() && file_lang_name(entry.lang, rel) != want.lang_filter { continue }
         if !matches_path_filter(rel, want.path_filter) { continue }
         let f = match scans.remove(rel) {
@@ -2890,6 +3267,53 @@ priv fn deletion_guards(loaded: LoadedBidx, scope: TargetScope) -> DeletionGuard
     out
 }
 
+/// Every definition that a plain name has, once each. A SQL function that later migrations replace is still one, and so is a C function
+/// with its prototypes.
+priv fn distinct_definitions(scope: TargetScope) -> Vec<(str, SymbolDefInfo)> {
+    let out: Vec<(str, SymbolDefInfo)> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..scope.defs.len() {
+        let d = scope.defs[i]
+        let family = scope.scopes[i].family.clone()
+        let place = if family == "sql" || family == "c" { "" } else { d.file_path.clone() }
+        if seen.insert("$family|$place|${to_lower_ascii(d.qualified_name)}") { out.push((family, d.clone())) }
+    }
+    out
+}
+
+/// Says that the callers of `probe` belong to several functions of that name, and names them. Empty for one definition.
+priv fn ambiguity_of(sym: str, defs: Vec<(str, SymbolDefInfo)>, by_language: Vec<LanguageCallerCount>) -> str {
+    if defs.len() < 2u64 { return "" }
+    let names: Vec<str> = []
+    for (_, d) in defs { if names.len() < 6u64 { names.push("${d.qualified_name} (${d.lang}, ${d.file_path}:${d.start_line})") } }
+    if defs.len() > names.len() { names.push("${defs.len() - names.len()} more") }
+    let apart: Vec<str> = []
+    for l in by_language { apart.push("${l.lang} ${l.production}") }
+    let langs = if apart.is_empty() { "" } else { " in ${apart.len()} languages (production callers: ${std.text.join(apart, ", ")})" }
+    "'$sym' names ${defs.len()} definitions$langs, and the counts here are for all of them: ${std.text.join(names, "; ")}. Ask again with a qualified name."
+}
+
+priv fn family_of_lang_name(lang: str) -> str { match lang { "typescript" | "javascript" | "vue" => "js", _ => lang.clone() } }
+
+/// The callers of each language that defines the name. Empty when one language holds all definitions.
+priv fn count_by_language(defs: Vec<(str, SymbolDefInfo)>, prod: Vec<CallerEdgeInfo>, test_only: Vec<CallerEdgeInfo>, dynamic: Vec<CallerEdgeInfo>) -> Vec<LanguageCallerCount> {
+    let families: Vec<str> = []
+    let out: Vec<LanguageCallerCount> = []
+    for (family, d) in defs {
+        let at = for i in 0u64..families.len() { if families[i] == family { break i } } else { families.len() }
+        if at < families.len() { out[at].definitions += 1u64; continue }
+        families.push(family.clone())
+        out.push(LanguageCallerCount { lang: d.lang.clone(), definitions: 1u64, production: 0u64, test_only: 0u64, dynamic_dispatch: 0u64 })
+    }
+    if out.len() < 2u64 { return [] }
+    for i in 0u64..families.len() {
+        for e in prod { if family_of_lang_name(e.lang) == families[i] { out[i].production += 1u64 } }
+        for e in test_only { if family_of_lang_name(e.lang) == families[i] { out[i].test_only += 1u64 } }
+        for e in dynamic { if family_of_lang_name(e.lang) == families[i] { out[i].dynamic_dispatch += 1u64 } }
+    }
+    out
+}
+
 /// F43: Safe deletion analysis over an already-loaded `.bidx` view.
 /// NEVER returns `SAFE_TO_DELETE` from a stale or truncated snapshot!
 pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) -> CanDeleteReport needs { std.sys.Fs } fails { BrainError } {
@@ -2981,7 +3405,11 @@ pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) ->
         (DELETE_SAFE, "0 callers, 0 dynamic dispatch hits, and 0 test references found for '$sym'")
     }
 
+    let distinct = distinct_definitions(scope)
+    let by_language = count_by_language(distinct, prod, test_only, dynamic_hits)
     let report = CanDeleteReport {
+        ambiguity_warning: ambiguity_of(sym, distinct, by_language),
+        by_language,
         symbol: sym,
         verdict: verdict.clone(),
         safe_to_delete: !loaded.truncated && verdict == DELETE_SAFE,
@@ -3076,6 +3504,8 @@ pub fn format_can_delete_text(rep: CanDeleteReport) -> str {
         "CAN-DELETE ${rep.symbol}: ${rep.verdict} — ${rep.reason} [$fresh_tag, ${rep.latency_ms} ms]",
         "  production=${rep.production_count}  test_only=${rep.test_only_count}  dynamic_dispatch=${rep.dynamic_dispatch_count}  exported=${rep.is_exported}",
     ]
+    if !rep.ambiguity_warning.is_empty() { lines.push("  warning: ${rep.ambiguity_warning}") }
+    for l in rep.by_language { lines.push("  ${l.lang}: definitions=${l.definitions}  production=${l.production}  test_only=${l.test_only}  dynamic_dispatch=${l.dynamic_dispatch}") }
     if !rep.export_note.is_empty() { lines.push("  note: ${rep.export_note}") }
     for c in rep.production_callers {
         lines.push("  [prod/${c.edge_evidence}] ${c.caller_symbol} ${c.file_path}:${c.line} — ${c.snippet}")

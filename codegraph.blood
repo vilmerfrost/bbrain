@@ -312,6 +312,8 @@ fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang:
     if lang is .Blood { for t in move blood_test_blocks(text.lines(), src) { out.push(move t) } }
     out.sort_by(|a, b| if a.line < b.line { std.Ordering.Less } else if a.line > b.line { std.Ordering.Greater } else { std.Ordering.Equal })
     for i in 0u64..out.len() { out[i].end = body_end(masked, out[i].line, lang) }
+    // A C binding has no body. It ends with the name of the C function, and not with the service around it.
+    if lang is .Blood { for b in ffi_bindings_of(masked, text.lines()) { for i in 0u64..out.len() { if out[i].line == b.decl && out[i].short == b.name { out[i].end = b.line } } } }
     if lang is .Script && is_factory_script_path(src.rel_path) {
         // `checkout: (id) => load(id),` has no brace that would end it.
         for m in extract_ts_factory_methods(text) {
@@ -463,6 +465,21 @@ fn has_lower_letter(name: str) -> bool {
     false
 }
 
+/// Whether a Blood method can be called on a value: `fn Reader.parse(self)` and `fn Reader.parse(r: Reader)`. `fn Reader.new()` takes
+/// no value, so only `Reader.new()` means it, and `names.new()` or `std.buf.new()` never do. A cut signature says nothing.
+fn blood_takes_value(sig: str, owner: str) -> bool {
+    let open = sig.find("(") ?? return true
+    let first = sig[(open + 1)..sig.len()].trim()
+    if first.is_empty() { return true }
+    if first.starts_with(")") { return false }
+    for lead in ["mut ", "move ", "view "] { if first.starts_with(lead) { first = first[lead.len()..first.len()].trim() } }
+    let i = 0u64
+    while i < first.len() && is_ident_byte(first.byte(i)) { i += 1 }
+    if first[0..i] == "self" { return true }
+    let colon = first.find(":") ?? return true
+    type_head(first[(colon + 1)..first.len()].clone()) == owner
+}
+
 /// Folder of the nearest `package.blood` above `rel`, from folders that are sorted with the deepest first. Empty at the root.
 pub fn blood_package_of(rel: str, package_dirs: Vec<str>) -> str {
     for d in package_dirs { if !d.is_empty() && rel.starts_with("$d/") { return d.clone() } }
@@ -509,6 +526,7 @@ fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>, cros
         let stem = strip_extension(path_basename(s.path))
         if u.dotted && (u.owner == stem || u.owner == s.repo) && !s.name.contains(".") { return [c] }
         if typed && owner_of_symbol(s.name) != holder { continue }
+        if blood && u.dotted && !typed && s.name.contains(".") && !blood_takes_value(s.sig, owner_of_symbol(s.name)) { continue }
         // Another repository is reached by a qualified name, as above, or by a rare imported one.
         if s.repo != repo && (blood || u.dotted || !u.name.contains("_")) { continue }
         if u.dotted && is_common_method(u.name) { continue }
@@ -534,20 +552,23 @@ fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str,
     let raw = text.lines()
     let masked = mask_code(text, lang).lines()
     let first = g.syms.len()
-    let binds_c = lang is .Blood && text.contains("extern service")
     for s in move symbols_of(src, text, masked, lang, shebang) {
         s.pkg = pkg.clone()
         let body = std.text.join(raw.slice(s.line - 1, std.num.min(s.end, raw.len())), "\n")
         g.prints.push(std.hash.fnv1a(std.bytes.of_str(body).view_of()))
         g.syms.push(move s)
     }
+    if lang is .Blood {
+        // The `fn` names the method, and the C name may stand lines below it.
+        for b in ffi_bindings_of(masked, raw) {
+            let own = enclosing(g.syms, first, b.decl)
+            if own != first { uses.push(RawUse { from: own, name: b.c_name.clone(), owner: "", dotted: false, line: b.line, call: true, file: g.files, ffi: true }) }
+        }
+    }
     for i in 0u64..masked.len() {
         if masked[i].trim().is_empty() || masked[i].len() > 4096 { continue }
         let line = i + 1
         let own = enclosing(g.syms, first, line)
-        if binds_c && own != first && ffi_symbol_on_line(raw[i]) is .Some(c_name) {
-            uses.push(RawUse { from: own, name: c_name, owner: "", dotted: false, line, call: true, file: g.files, ffi: true })
-        }
         if own != first && g.syms[own].line == line && !g.syms[own].is_test && g.syms[own].end != line { continue }
         uses_in_line(masked[i], line, own, g.files, lang, mut uses)
         let kind = failure_kind(masked[i], lang)
