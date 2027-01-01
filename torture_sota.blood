@@ -6197,3 +6197,178 @@ test "cold stress 6 git checkout refresh map max 26 and ask map metadata" {
         assert verify_sota79_stress6_p1_p2_p3(tmp.path(), home)?
     }
 }
+
+priv struct S7VerdictTarget {
+    repo: str,
+    db: str,
+    home: str,
+    expected: str,
+}
+
+priv fn assert_s7_verdict_cli_and_mcp(
+    t: S7VerdictTarget,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError, std.Malformed, std.json.Bad } {
+    let repo = t.repo
+    let db = t.db
+    let home = t.home
+    let expected = t.expected
+    let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+    let q_cli = std.json.decode<QueryReport>(
+        dispatch_with_home(["query", "reverse_transfer", "--repo", repo.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?,
+    )?
+    let d_cli = std.json.decode<DupeReport>(
+        dispatch_with_home(["dupes", "reverse_transfer", "--repo", repo.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?,
+    )?
+    assert q_cli.verdict == expected
+    assert d_cli.verdict == expected
+
+    let reqs = std.text.join([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"reverse_transfer\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"reverse_transfer\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+        "",
+    ], "\n")
+    let mcp_out = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(reqs)
+        serve_mcp_stdio_with_flag(db, false, repo)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let lines = mcp_out.trim().lines()
+    assert lines.len() == 3u64
+    assert lines[0u64].contains("\"result\":{}")
+    let q_mcp = std.json.decode<QueryReport>(mcp_extract_text_76(lines[1u64]))?
+    let d_mcp = std.json.decode<DupeReport>(mcp_extract_text_76(lines[2u64]))?
+    assert q_mcp.verdict == expected
+    assert d_mcp.verdict == expected
+}
+
+test "stress 7 uncalled helper post match capture and constant false branch verdicts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s7-verdict-")?
+        defer tmp.close()?
+        let home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+
+        // Negative cases across all 3 verdict defects (must stay PARTIAL_OR_UNPROVEN in CLI + MCP)
+        let neg_cases: Vec<(str, str)> = [
+            ("callable_ref", "def helper():\n    return NM()\n\ndef test_x():\n    assert callable(helper)\n"),
+            ("helper_local_shadow", "def helper():\n    return NM()\n\ndef test_x():\n    helper = lambda: 1\n    assert helper() == 1\n"),
+            ("helper_unrelated_method", "def helper():\n    return NM()\n\nclass Fake:\n    def helper(self):\n        return 1\n\ndef test_x():\n    assert Fake().helper() == 1\n"),
+            ("helper_comp_shadow", "def helper():\n    return NM()\n\ndef test_x():\n    assert [helper() for helper in [lambda: 1]] == [1]\n"),
+            ("helper_other_cls", "class Helper:\n    def run(self):\n        return NM()\n\nclass Other:\n    def run(self):\n        return 1\n\ndef test_x():\n    assert Other().run() == 1\n"),
+            ("post_match_bare", "def test_x():\n    match lambda: 1:\n        case NM:\n            pass\n    assert NM() == 1\n"),
+            ("post_match_seq", "def test_x():\n    match [lambda: 1]:\n        case [NM]:\n            pass\n    assert NM() == 1\n"),
+            ("post_match_inline", "def test_x():\n    match lambda: 1:\n        case NM: pass\n    assert NM() == 1\n"),
+            ("if_false", "def test_x():\n    if False:\n        assert NM() == -1\n"),
+            ("if_zero", "def test_x():\n    if 0:\n        assert NM() == -1\n"),
+            ("elif_false", "def test_x(cond=True):\n    if cond:\n        pass\n    elif False:\n        assert NM() == -1\n"),
+            ("if_false_inline", "def test_x():\n    if False: assert NM() == -1\n"),
+            ("if_true_else", "def test_x():\n    if True:\n        pass\n    else:\n        assert NM() == -1\n"),
+            ("if_false_helper", "def helper():\n    return NM()\n\ndef test_x():\n    if False:\n        helper()\n"),
+        ]
+        for mode in ["alias", "bare"] {
+            let imp = if mode == "alias" { "from gateway import reverse_transfer as undo\n\n" } else { "from gateway import reverse_transfer\n\n" }
+            let nm = if mode == "alias" { "undo" } else { "reverse_transfer" }
+            for (tag, tmpl) in neg_cases {
+                let r = std.path.join(tmp.path(), "neg_${mode}_$tag")
+                let db = std.path.join(tmp.path(), "neg_${mode}_$tag.db")
+                make_fixture_dir(r)?
+                write_fixture_file(std.path.join(r, "gateway.py"), "def reverse_transfer():\n    return -1\n")?
+                write_fixture_file(std.path.join(r, "test_gateway.py"), "$imp${tmpl.replace("NM", nm)}")?
+                assert_s7_verdict_cli_and_mcp(S7VerdictTarget {
+                    repo: r, db, home: home.clone(), expected: VERDICT_PARTIAL_OR_UNPROVEN,
+                })?
+            }
+        }
+
+        // Positive controls: invoked helper, decorator, runner, same-class helper, sibling case,
+        // separate test after match, match subject call, else after if False, dead shadow inside if False
+        let pos_cases: Vec<(str, str)> = [
+            ("helper_direct", "def helper():\n    return undo()\n\ndef test_x():\n    assert helper() == -1\n"),
+            ("helper_decorator", "def deco(fn):\n    undo()\n    return fn\n\n@deco\ndef test_x():\n    pass\n"),
+            ("helper_runner_thread", "import threading\n\ndef helper():\n    return undo()\n\ndef test_x():\n    t = threading.Thread(target=helper)\n    assert t is not None\n"),
+            ("helper_runner_submit", "def helper():\n    return undo()\n\ndef test_x(executor):\n    executor.submit(helper)\n"),
+            ("helper_same_class", "class TestFlow:\n    def _helper(self):\n        return undo()\n    def test_ok(self):\n        assert self._helper() == -1\n"),
+            ("match_sibling_case", "def test_x():\n    match [lambda: 1]:\n        case [undo]:\n            assert undo() == 1\n        case _:\n            assert undo() == -1\n"),
+            ("match_other_fn", "def test_a():\n    match lambda: 1:\n        case undo:\n            pass\n    assert undo() == 1\n\ndef test_b():\n    assert undo() == -1\n"),
+            ("match_subject", "def test_x():\n    match undo():\n        case val:\n            assert val == -1\n"),
+            ("if_false_else", "def test_x():\n    if False:\n        pass\n    else:\n        assert undo() == -1\n"),
+            ("if_false_dead_shadow", "def test_x():\n    if False:\n        undo = lambda: 1\n    assert undo() == -1\n"),
+            ("if_true_body", "def test_x():\n    if True:\n        assert undo() == -1\n"),
+        ]
+        for (tag, body) in pos_cases {
+            let r = std.path.join(tmp.path(), "pos_$tag")
+            let db = std.path.join(tmp.path(), "pos_$tag.db")
+            make_fixture_dir(r)?
+            write_fixture_file(std.path.join(r, "gateway.py"), "def reverse_transfer():\n    return -1\n")?
+            write_fixture_file(std.path.join(r, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\n$body")?
+            assert_s7_verdict_cli_and_mcp(S7VerdictTarget {
+                repo: r, db, home: home.clone(), expected: VERDICT_VERIFIED_PRESENT,
+            })?
+        }
+    }
+}
+
+test "stress 7 strict mcp jsonrpc 2.0 validation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s7-mcp-")?
+        defer tmp.close()?
+        let repo = std.path.join(tmp.path(), "repo")
+        let db = std.path.join(tmp.path(), "repo.db")
+        make_fixture_dir(repo)?
+        write_fixture_file(std.path.join(repo, "app.py"), "def reverse_transfer():\n    return -1\n")?
+        write_fixture_file(std.path.join(repo, "test_app.py"), "from app import reverse_transfer\n\ndef test_ok():\n    assert reverse_transfer() == -1\n")?
+        let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+
+        let wire = std.text.join([
+            "{\"id\":1,\"method\":\"ping\"}",
+            "{\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}",
+            "{\"jsonrpc\":2.0,\"id\":3,\"method\":\"ping\"}",
+            "{\"jsonrpc\":null,\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"reverse_transfer\"}}}",
+            "{\"jsonrpc\":\"2.1\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"reverse_transfer\"}}}",
+            "[]",
+            "{bad",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"reverse_transfer\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"reverse_transfer\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+            "",
+        ], "\n")
+
+        let out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(wire)
+            serve_mcp_stdio_with_flag(db, false, repo)?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let lines = out.trim().lines()
+        // 11 responses (the valid 2.0 notification emits 0 responses)
+        assert lines.len() == 11u64
+
+        // 0..6: Invalid Request (-32600)
+        for idx in 0u64..7u64 {
+            let c = std.json.Cursor.new(lines[idx])
+            assert c.field("error")?.field("code")?.as_i64()? == -32600
+        }
+        assert std.json.Cursor.new(lines[0u64]).field("id")?.as_u64()? == 1u64
+        assert lines[1u64].contains("\"id\":null")
+        assert std.json.Cursor.new(lines[2u64]).field("id")?.as_u64()? == 2u64
+        assert std.json.Cursor.new(lines[3u64]).field("id")?.as_u64()? == 3u64
+        assert std.json.Cursor.new(lines[4u64]).field("id")?.as_u64()? == 4u64
+        assert std.json.Cursor.new(lines[5u64]).field("id")?.as_u64()? == 5u64
+
+        // 7: Malformed JSON -> Parse Error (-32700)
+        assert std.json.Cursor.new(lines[7u64]).field("error")?.field("code")?.as_i64()? == -32700
+
+        // 8: Valid 2.0 ping
+        let c_ping = std.json.Cursor.new(lines[8u64])
+        assert c_ping.field("id")?.as_u64()? == 10u64
+        assert lines[8u64].contains("\"result\":{}")
+
+        // 9..10: Valid 2.0 bbrain_query and bbrain_dupes
+        let q_rep = std.json.decode<QueryReport>(mcp_extract_text_76(lines[9u64]))?
+        let d_rep = std.json.decode<DupeReport>(mcp_extract_text_76(lines[10u64]))?
+        assert q_rep.verdict == VERDICT_VERIFIED_PRESENT
+        assert d_rep.verdict == VERDICT_VERIFIED_PRESENT
+    }
+}

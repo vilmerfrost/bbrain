@@ -515,6 +515,11 @@ priv fn handle_tracked_ex(
     check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     let cur = std.json.Cursor.new(req_json)
+    match try cur.kind() {
+        .Ok(.Object) => (),
+        .Ok(_) => return .Some(mcp_error_json("null", -32600, "invalid request: expected JSON object")),
+        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+    }
     let id_opt: Option<str> = match try cur.opt_field("id") {
         .Ok(.Some(id_c)) => match try id_c.raw() {
             .Ok(raw_bytes) => match try std.text.from_utf8_slice(raw_bytes) {
@@ -527,12 +532,46 @@ priv fn handle_tracked_ex(
         .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
     }
 
-    let method = match try cur.str_or("method", "") {
-        .Ok(m) => m,
-        .Err(_) => {
+    let jrpc_ok = match try cur.opt_field("jsonrpc") {
+        .Ok(.Some(jc)) => match try jc.kind() {
+            .Ok(.Str) => match try jc.decode<str>() {
+                .Ok(v) => v == "2.0",
+                .Err(_) => false,
+            },
+            .Ok(_) => false,
+            .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+        },
+        .Ok(.None) => false,
+        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+    }
+    if !jrpc_ok {
+        let id_s = id_opt ?? "null"
+        return .Some(mcp_error_json(id_s, -32600, "invalid request: jsonrpc must be \"2.0\""))
+    }
+
+    let method = match try cur.opt_field("method") {
+        .Ok(.Some(mc)) => match try mc.kind() {
+            .Ok(.Str) => match try mc.decode<str>() {
+                .Ok(m) => if m.is_empty() {
+                    let id_s = id_opt ?? "null"
+                    return .Some(mcp_error_json(id_s, -32600, "invalid request: missing method"))
+                } else { m },
+                .Err(_) => {
+                    let id_s = id_opt ?? "null"
+                    return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
+                },
+            },
+            .Ok(_) => {
+                let id_s = id_opt ?? "null"
+                return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
+            },
+            .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+        },
+        .Ok(.None) => {
             let id_s = id_opt ?? "null"
-            return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
-        }
+            return .Some(mcp_error_json(id_s, -32600, "invalid request: missing method"))
+        },
+        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
     }
 
     // Notifications (no `id` field) receive no JSON-RPC response
