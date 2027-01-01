@@ -23,6 +23,8 @@ pub struct RuntimeWitness {
     pub source: str,
     pub target_path: str,
     pub target_symbol: str,
+    /// First line of the function that ran, 0 in rows of an older `btest`.
+    pub target_line: i64 = 0i64,
     pub test_path: str = "",
     pub test_id: str = "",
     pub engine: str = "",
@@ -85,32 +87,28 @@ pub fn plain_symbol(qualified: str) -> str {
     if starts_with_upper_ascii(near) { "$near.$short" } else { short }
 }
 
-/// How `btest` may have recorded a symbol: a class runs through its constructor.
-pub fn witness_names(ref_id: str) -> Vec<str> {
-    let (owner, short) = split_qualified_symbol(ref_id)
-    let out: Vec<str> = [ref_id.replace("::", ".")]
-    let other = if owner.is_empty() { "$short.__init__" } else { "${short_symbol_name_any(owner)}.$short" }
-    if !out.contains(other) { out.push(other) }
-    out
-}
+/// A witness row with what decides whether it counts: folder of the recorded repository, both hashes, and the line match.
+priv struct WitnessRow { base: str, w: RuntimeWitness, target_sha: str, test_sha: str, same_def: bool }
 
 pub fn reach_target(path: str, ref_id: str) -> ReachTarget {
     let (owner, short) = split_qualified_symbol(ref_id)
     ReachTarget { path: path.clone(), name: short, owner: if owner.is_empty() { "" } else { short_symbol_name_any(owner) } }
 }
 
-/// Every witness of `names` in `sym_path` whose target and test are unchanged on disk, newest first, and whether only
+/// Every witness of the definition at `spot` whose target and test are unchanged on disk, newest first, and whether only
 /// outdated ones exist. Opens the database read-only, never makes it, and never waits for a writer.
-pub fn live_witnesses(root: str, db_path: str, sym_path: str, names: Vec<str>) -> (Vec<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
+pub fn live_witnesses(root: str, db_path: str, sym_path: str, spot: SymbolSpot) -> (Vec<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
     let canon = std.sys.Fs.resolve(root) ?? root.clone()
     let out: Vec<RuntimeWitness> = []
     let stale = false
+    if spot.keys.is_empty() { return (out, stale) }
     let hashes: Map<str, str> = Map.new()
     for file in witness_db_paths(root, db_path) {
         if !(std.sys.Fs.exists(file) ?? false) { continue }
         // A missing table, a damaged file or a held lock means: no witness, and the static proof still counts.
-        let rows = match try wait_for_witness_rows(file, canon, sym_path, names) { .Ok(r) => r, .Err(_) => continue }
-        for (base, w, target_sha, test_sha) in rows {
+        let rows = match try wait_for_witness_rows(file, canon, sym_path, spot.keys) { .Ok(r) => r, .Err(_) => continue }
+        for r in rows {
+            let (base, w, target_sha, test_sha) = (r.base.clone(), r.w.clone(), r.target_sha.clone(), r.test_sha.clone())
             if !is_plain_rel(w.target_path) || !is_plain_rel(w.test_path) { continue }
             let dir = if base.is_empty() { "$canon" } else { std.path.join(canon, base) }
             let ok = for (rel, want) in [(w.target_path.clone(), target_sha.clone()), (w.test_path.clone(), test_sha.clone())] {
@@ -119,10 +117,11 @@ pub fn live_witnesses(root: str, db_path: str, sym_path: str, names: Vec<str>) -
                 let have = hashes.get(full) ?? ""
                 if have.is_empty() || have != want { break false }
             } else { true }
+            if ok && !r.same_def { continue }
             if ok {
                 let show = if base.is_empty() { "" } else { "$base/" }
                 out.push(RuntimeWitness {
-                    source: "btest", target_path: "$show${w.target_path}", target_symbol: w.target_symbol.clone(),
+                    source: "btest", target_path: "$show${w.target_path}", target_symbol: w.target_symbol.clone(), target_line: w.target_line,
                     test_path: "$show${w.test_path}", test_id: "$show${w.test_id}", engine: w.engine.clone(), passed_at_s: w.passed_at_s,
                 })
             } else { stale = true }
@@ -134,11 +133,11 @@ pub fn live_witnesses(root: str, db_path: str, sym_path: str, names: Vec<str>) -
 
 /// Reads again while `btest` commits, for `WITNESS_WAIT_NS` at most. Opening the file fails at once when it is busy,
 /// so a busy timeout alone would lose a proof at random.
-priv fn wait_for_witness_rows(file: str, canon: str, sym_path: str, names: Vec<str>) -> Vec<(str, RuntimeWitness, str, str)> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn wait_for_witness_rows(file: str, canon: str, sym_path: str, keys: Vec<WitnessKey>) -> Vec<WitnessRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let t0 = std.perf.now_ns()
     let attempt = 1u64
     while true {
-        return read_witness_rows(file, canon, sym_path, names) catch {
+        return read_witness_rows(file, canon, sym_path, keys) catch {
             bsqlite.Error.Busy | bsqlite.Error.Io => {
                 if std.perf.now_ns() - t0 >= WITNESS_WAIT_NS { fail bsqlite.Error.Busy }
                 sleep_while_busy(attempt)
@@ -151,41 +150,41 @@ priv fn wait_for_witness_rows(file: str, canon: str, sym_path: str, names: Vec<s
     fail bsqlite.Error.Busy
 }
 
-/// Rows as (folder of the recorded repo inside `canon`, witness, target hash, test hash), newest first.
-priv fn read_witness_rows(file: str, canon: str, sym_path: str, names: Vec<str>) -> Vec<(str, RuntimeWitness, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Rows for the definitions in `keys`, those of the right line first, then the newest. The name must be the same as a
+/// whole: `factory.<locals>.target` is not `target`. The repository must be the same too. A fixture folder or a linked
+/// worktree can hold equal bytes and still run them in another way.
+priv fn read_witness_rows(file: str, canon: str, sym_path: str, keys: Vec<WitnessKey>) -> Vec<WitnessRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(file)?
     defer db.close()
     db.set_busy_timeout(std.time.Duration { ns: 0 })
+    // An older `btest` made the table without `target_line`.
+    let cols = db.query("PRAGMA table_info(runtime_witness_v1)")?
+    let has_line = for i in 0u64..cols.len() { if cell_text(cols, i, 1u64) == "target_line" { break true } } else { false }
+    let line_col = if has_line { "target_line" } else { "0" }
     // `btest --repo sub` records paths below `sub`, so the same file has one key per parent folder.
-    let keys: Vec<(str, str, str)> = [(canon.clone(), "", sym_path.clone())]
+    let homes: Vec<(str, str, str)> = [(canon.clone(), "", sym_path.clone())]
     for i in 0u64..sym_path.len() {
-        if sym_path.byte(i) == '/' { keys.push(("$canon/${sym_path[0u64..i]}", sym_path[0u64..i].clone(), sym_path[(i + 1u64)..sym_path.len()].clone())) }
+        if sym_path.byte(i) == '/' { homes.push(("$canon/${sym_path[0u64..i]}", sym_path[0u64..i].clone(), sym_path[(i + 1u64)..sym_path.len()].clone())) }
     }
-    let cols = "SELECT target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s FROM runtime_witness_v1"
-    let out: Vec<(str, RuntimeWitness, str, str)> = []
-    for name in names {
-        for (repo_id, base, rel) in keys {
-            let rows = db.query_params("$cols WHERE repo_id = ? AND target_path = ? AND target_symbol = ? ORDER BY passed_at_s DESC LIMIT $WITNESS_ROWS",
-                [bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(name)])?
-            push_witness_rows(mut out, rows, base, rel)
-        }
-        // Linked worktrees share this file. The content hashes decide whether their runs count here too.
-        if out.is_empty() {
-            let rows = db.query_params("$cols WHERE target_path = ? AND target_symbol = ? ORDER BY passed_at_s DESC LIMIT $WITNESS_ROWS",
-                [bsqlite.OwnedVal.text(sym_path), bsqlite.OwnedVal.text(name)])?
-            push_witness_rows(mut out, rows, "", sym_path)
+    let out: Vec<WitnessRow> = []
+    for key in keys {
+        for (repo_id, base, rel) in homes {
+            let rows = db.query_params("SELECT target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s, $line_col FROM runtime_witness_v1 WHERE repo_id = ? AND target_path = ? AND target_symbol = ? ORDER BY ($line_col BETWEEN ? AND ?) DESC, passed_at_s DESC LIMIT $WITNESS_ROWS",
+                [bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(key.symbol), bsqlite.OwnedVal.Int(key.first.to_i64()), bsqlite.OwnedVal.Int(key.last.to_i64())])?
+            for i in 0u64..rows.len() {
+                let line = cell_int(rows, i, 7u64)
+                out.push(WitnessRow {
+                    base: base.clone(), target_sha: cell_text(rows, i, 1u64), test_sha: cell_text(rows, i, 4u64),
+                    same_def: if line > 0 { line >= key.first.to_i64() && line <= key.last.to_i64() } else { key.single },
+                    w: RuntimeWitness {
+                        source: "btest", target_path: rel.clone(), target_symbol: cell_text(rows, i, 0u64), target_line: line, test_path: cell_text(rows, i, 2u64),
+                        test_id: cell_text(rows, i, 3u64), engine: cell_text(rows, i, 5u64), passed_at_s: cell_int(rows, i, 6u64),
+                    },
+                })
+            }
         }
     }
     out
-}
-
-priv fn push_witness_rows(mut out: Vec<(str, RuntimeWitness, str, str)>, rows: bsqlite.RowSet, base: str, rel: str) {
-    for i in 0u64..rows.len() {
-        out.push((base.clone(), RuntimeWitness {
-            source: "btest", target_path: rel.clone(), target_symbol: cell_text(rows, i, 0u64), test_path: cell_text(rows, i, 2u64),
-            test_id: cell_text(rows, i, 3u64), engine: cell_text(rows, i, 5u64), passed_at_s: cell_int(rows, i, 6u64),
-        }, cell_text(rows, i, 1u64), cell_text(rows, i, 4u64)))
-    }
 }
 
 /// What a proof is asked for: `question` is the text of the user.
@@ -307,14 +306,17 @@ priv fn candidate_tests(mut db: bsqlite.Database, view: Option<bsafe.index.Merge
 pub fn prove_symbols(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofScope, symbols: Vec<(str, str, str, i64)>) -> SymbolProof needs { std.sys.Clock, std.sys.Fs } {
     let filter_low = to_lower_ascii(at.repo_filter.trim())
     let best = SymbolProof {}
-    let asked: Vec<(str, str, str, i64, str)> = []
+    let asked: Vec<(str, str, str, str, SymbolSpot)> = []
     for (ref_id, repo, path, line) in symbols {
         if asked.len() >= 6u64 || !repo_matches_filter(repo, filter_low) { continue }
         let root = find_repo_root_for_name(meta, repo, at.fallback_repo)
-        if !root.is_empty() && !path.is_empty() { asked.push((ref_id.clone(), repo.clone(), path.clone(), line, root)) }
+        if root.is_empty() || path.is_empty() { continue }
+        let spot = locate_symbol(root, path, ref_id, if line > 0 { line.to_u64() } else { 0u64 }, false)
+        asked.push((ref_id.clone(), repo.clone(), path.clone(), root, spot))
     }
-    for (ref_id, _, path, line, root) in asked {
-        let (all, old) = live_witnesses(root, at.db_path, path, witness_names(ref_id))
+    for (ref_id, _, path, root, spot) in asked {
+        let line = spot.line.to_i64()
+        let (all, old) = live_witnesses(root, at.db_path, path, spot)
         let ran: Option<RuntimeWitness> = if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
         let (seen_by, old_note) = if ran.is_some() { (Option<RuntimeWitness>.None, false) } else { find_human_witness(root, at, path, ref_id) }
         let w = if ran.is_some() { ran } else { seen_by }
@@ -323,7 +325,10 @@ pub fn prove_symbols(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofSco
     }
     let views: Map<str, Option<bsafe.index.MergedIndexView>> = Map.new()
     let budget = REACH_TOTAL_BYTES
-    for (ref_id, repo, path, line, root) in asked {
+    for (ref_id, repo, path, root, spot) in asked {
+        // A test that calls `target` calls neither a nested nor a replaced function of this name.
+        if !spot.reachable { continue }
+        let line = spot.line.to_i64()
         if !views.contains(root) { views.insert(root.clone(), load_bidx_view_cached(root, at.db_path)) }
         let view = views.remove(root) ?? .None
         let target = reach_target(path, ref_id)

@@ -2,12 +2,15 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.28` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`131/131` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`83/83` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`140/140` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`88/88` torture checks).
 
 ## Unreleased
 
 - **`VERIFIED_PRESENT` now means that it ran.** It needs a passing `btest` run that executed this exact version, or a verification by a person. A call path that is only proven from the source is the new verdict `STATICALLY_REACHED`. `query`, `dupes`, `investigate` and `verify` share the ladder and report `proof_tier`, `runtime_verified`, `runtime_witness` and `runtime_witness_stale`. If a script waits for `VERIFIED_PRESENT`, decide whether `STATICALLY_REACHED` is enough for it.
 - **New static analyzer (`static_reach.blood`)** for Python, TypeScript/JavaScript, Blood, Go and Rust. It reads tokens instead of text and fails closed: dead code, skipped tests, mocks, shadowed names, uncalled closures and plain mentions prove nothing. It has limits: a real call through a receiver of unknown class stays `PARTIAL_OR_UNPROVEN` until `btest` runs it.
+- **A run proves one exact definition (`def_site.blood`).** Full name, line and checkout must agree. Before, a run of a nested or replaced function of the same name, or a run in another folder with equal bytes, could verify the wrong one. Linked worktrees no longer share runs, so run `btest` once in each.
+- **Constants in dead code (`const_fold.blood`).** Arithmetic, comparisons, `match`, local names, `globals()` stores, `__test__ = False` and Rust `#[cfg(any())]` no longer let a call that never runs count as `STATICALLY_REACHED`.
+- **Packs and wording.** A definition slice in `impact` and `investigate` ends with the function. A test slice names the definition that it proves. An answer with `runtime_verified: true` no longer says "behavior not verified".
 - **New command `brief-edit` and MCP tool `bbrain_brief_edit`** (12 tools in total), **`--pack` / `--budget-tokens`** on `ask`, `impact` and `investigate`, and `bedit` commands among the next steps.
 - **Property tests (`prop_tests.blood`)** check four laws on generated programs in every `blood test`.
 - **Fixed:** Python code inside a triple-quoted string no longer counts as a symbol. Indexes refresh themselves for this. Words such as `retrieval(` or a comment about `eval()` no longer raise the dynamic dispatch caveat. Records about one part of a question no longer contradict another part.
@@ -15,11 +18,11 @@
 - **New MCP tool `bbrain_status`:** index health without a refresh. `bbrain status` also prints the head and the dirty file count.
 - **Centrality:** hubs are counted per language and qualified name. Before, all methods with the same short name shared one count.
 - **Dependencies:** the vector math for semantic search is now plain Blood with the same results, so `pkg/blas` is gone.
-- **Torture checks `#80–#83` (`torture_mcp_contract.blood`)** cover these points.
+- **Torture checks `#80–#83` (`torture_mcp_contract.blood`) and `#84–#88` (`torture_witness.blood`)** cover these points.
 
 ## 2.0.0
 
-- **V06 shared Pure-Blood `.bidx` index sync (`bidx_sync.blood`):** `bbrain index` and `refresh` atomically write `<git-common-dir>/blood-index/v1/snapshot.bidx` (committed `HEAD`) + per-worktree `wt-<hash>.overlay.bidx` (or beside `--db` outside Git) using `bsafe.index 0.4.0`. `callers`, `can-delete`, `trace`, and `impact` load the merged view (typically `< 50 ms` warm on lightly loaded hosts, depending on workload; `0` locks, strict worktree isolation preserved).
+- **V06 shared Pure-Blood `.bidx` index sync (`bidx_sync.blood`):** `bbrain index`, `bbrain watch --once` and every automatic incremental refresh atomically write `<git-common-dir>/blood-index/v1/snapshot.bidx` (committed `HEAD`) + per-worktree `wt-<hash>.overlay.bidx` (or beside `--db` outside Git) using `bsafe.index 0.4.0`. `callers`, `can-delete`, `trace`, and `impact` load the merged view (typically `< 50 ms` warm on lightly loaded hosts, depending on workload; `0` locks, strict worktree isolation preserved).
 - **F43 paginated `callers` & `can-delete` (`callers_engine.blood`):** Complete paginated callers with V14 opaque read-revalidated `bsafe.handle` cursors (`StaleTree` & `ScopeMismatch` rejection, zero dropped edges), rich edge-evidence labels (`direct`, `method`, `wrapper_as_value`, `string_dispatch`, `fixture`, `exception`, `cleanup`, `writer`, `reader`, `subprocess`, `import`, `reexport`, `aliased_call`, `template_binding`), Python f-string & Vue template binding support, `--lang`/`--path`/`--depth 1..5` (cycle-safe), and structured `can-delete` verdicts (`SAFE_TO_DELETE`, `HAS_CALLERS`, `DYNAMIC_DISPATCH_RISK`, `TEST_ONLY_REFS`, `NOT_FOUND`, `STALE_INDEX`).
 - **F46 bidirectional cross-stack `trace` & V10 changed-symbol `impact` (`cross_trace.blood`, `mcp.blood`):** Bidirectional tracer across Vue/TS UI ↔ API routes ↔ Python/TS/Blood services ↔ SQL/migrations ↔ queues ↔ mocks/tests with loop cardinality hints (`potential_n_plus_1`), storage effects (`read`, `write`, `delete`, `schema_migration`), reaching tests, mocked boundaries, and whole-output assertion flags; `--base <ref>` changed-symbol impact with V14 cursors; and 7 new MCP tools (`bbrain_ask`, `bbrain_map`, `bbrain_list`, `bbrain_callers`, `bbrain_trace`, `bbrain_impact`, `bbrain_can_delete`). `bbrain mcp` speaks JSON-RPC 2.0 on stdio and rejects `--json` with exit `2`.
 - **Torture checks `#61–#79` (`torture_v200.blood`, `torture_sota.blood`):** Adversarial verification covering shared `.bidx` worktree isolation + per-DB non-Git `.bidx` isolation + warm latency, V14 cursor revalidation + edge evidence + `can-delete`, 6-layer cross-stack `trace` (with lossless `>180`-file / `>600`-hop pagination, honest `truncated: true` at the 50,000-hop ceiling or any scope limit, `--max-hops 1..5000`, mounted FastAPI route dedup, and `<= 24 KiB` text pagination) + `impact`, B1–B6 regressions, Python f-string / Vue template binding callers, SOTA `ask` (`--max`, `--depth 1..8`, `--budget-lines`, `--todos-dir`, `--no-refresh`, `--no-auto-index`), `map`/`onboard` (`--focus`, `--depth 1..6`, `--max` up to 200 with `total_entrypoints`/`index_truncated`, `--budget-lines`, `--no-refresh`, `--no-auto-index`), and `list` (`--missing-auth`, `--target`, `--focus`, `--max 1..500`, `--cursor`, `--no-refresh`) synthesis, CLI & MCP auto-freshness parity (including 425-file non-Git same-size edits, 1,500-file non-Git new-file discovery, and skipped non-UTF-8/Latin-1 tracking without redundant refreshes), truncation guards, byte-offset quoted SQL CTE + `SELECT DISTINCT` precision, Alembic DDL tracing, zero-JOIN indexed `query`/`verdict` speed with class/receiver-bound static call paths, multi-segment `mod.Class.method` `dupes` lookup, Python/TS import alias resolution, `bbrain help <cmd|alias>` non-executing routing, duplicate boolean flag rejection, and strict CLI `--repo` & MCP cursor/type/repo-directory validation.
@@ -79,7 +82,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-The offline suite covers 83 cases.
+The offline suite covers 88 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -119,6 +122,10 @@ The offline suite covers 83 cases.
    - #49 sends 23 requests to the page: every endpoint, foreign hosts and origins, bad input and read-only mode. The CLI suite also starts and stops the real program.
    - #50 checks notes, and that a verification expires when the code changes.
    - #51 checks that an export holds committed code only, and no private paths, addresses, secrets or cards. It checks HTTP 403 for credential directories, private and mixed commits in the export, and spaced INI assignments in both diffs and exports.
+7. **Proof**
+   - #84 and #85 check that a run counts only for the definition and the checkout that ran.
+   - #86 checks 19 dead calls and 7 live ones in `query`, `dupes`, `investigate` and `verify`.
+   - #87 and #88 check the wording of a verified answer and the bounds of `--pack` definitions.
 
 ## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)

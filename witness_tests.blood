@@ -1,40 +1,16 @@
 namespace bbrain
 
 // The proof ladder end to end: what a witness in `witnesses.sqlite` or a human note may raise, and what takes it away.
+// The fixtures stand in `torture_witness.blood`, because a release build leaves out the `_tests.blood` files.
 
 priv const REAL_PY: str = "class Store:\n    def save(self, x):\n        return x\n\ndef real_fn(x=1):\n    return x + 1\n"
 priv const REAL_TEST: str = "from src.real import real_fn\n\ndef test_real():\n    assert real_fn(1) == 2\n"
 
-/// The same table, journal mode and connection per write that `btest` uses.
-fn put_witness(file: str, repo_id: str, target: (str, str), test_path: str, test_name: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    let db = open_db_rw(file)?
-    defer db.close()
-    let _ = db.query("PRAGMA journal_mode=WAL")?
-    let _ = db.query("PRAGMA synchronous=NORMAL")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS runtime_witness_v1 (repo_id TEXT NOT NULL, target_path TEXT NOT NULL, target_symbol TEXT NOT NULL, target_sha256 TEXT NOT NULL, test_path TEXT NOT NULL, test_id TEXT NOT NULL, test_sha256 TEXT NOT NULL, engine TEXT NOT NULL, passed_at_s INTEGER NOT NULL, PRIMARY KEY (repo_id, target_path, target_symbol, test_id))")?
-    let _ = db.exec_params("INSERT OR REPLACE INTO runtime_witness_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(target.0), bsqlite.OwnedVal.text(target.1), bsqlite.OwnedVal.text(content_hash_32("$repo_id/${target.0}") ?? "none"),
-        bsqlite.OwnedVal.text(test_path), bsqlite.OwnedVal.text("$test_path::$test_name"), bsqlite.OwnedVal.text(content_hash_32("$repo_id/$test_path") ?? "none"),
-        bsqlite.OwnedVal.text("bpython"), bsqlite.OwnedVal.Int(1_700_000_000i64),
-    ])?
-}
+fn ask_brief(repo: str, db: str, action: str, q: str) -> Brief needs { std.sys.Clock, std.sys.Fs } fails { BrainError } { brief_on((repo.clone(), db.clone()), action, q)? }
 
-fn put_file(root: str, rel: str, text: str) needs { std.sys.Fs } fails { BrainError } {
-    let full = std.path.join(root, rel)
-    make_fixture_dir(std.path.parent(full) ?? root)?
-    write_fixture_file(full, text)?
-}
-
-fn ask_query(repo: str, db: str, q: str) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
-    run_query(QueryOptions { db_path: db.clone(), query: q.clone(), have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
-}
-
-fn ask_brief(repo: str, db: str, action: str, q: str) -> Brief needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
-    finish_brief(draft_brief(BriefOptions { db_path: db.clone(), action: action.clone(), target: q.clone(), fallback_repo: repo.clone(), no_refresh: true })?, .None)
-}
-
-fn index_fixture(repo: str, db: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
-    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+/// Witnesses of the definition that callers of `symbol` get.
+fn runs_of(root: str, db: str, path: str, symbol: str) -> (Vec<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
+    live_witnesses(root, db, path, locate_symbol(root, path, symbol, 0u64, false))
 }
 
 test "probes 14 15 16: a runtime witness proves the exact bytes and nothing else" {
@@ -91,8 +67,8 @@ test "probes 14 15 16: a runtime witness proves the exact bytes and nothing else
 
         // A class counts when its constructor ran, and a method under its owner.
         put_witness(wit, repo, ("src/real.py", "Store.save"), "tests/test_real.py", "test_real")?
-        assert live_witnesses(repo, db, "src/real.py", witness_names("Store::save")).0.len() == 1u64
-        assert live_witnesses(repo, db, "src/real.py", witness_names("Other.save")).0.is_empty()
+        assert runs_of(repo, db, "src/real.py", "Store::save").0.len() == 1u64
+        assert runs_of(repo, db, "src/real.py", "Other.save").0.is_empty()
     }
 }
 
@@ -133,7 +109,7 @@ test "probe 24: a locked, damaged or foreign witness file never blocks or fails 
         // A path that leaves the repository is no witness, whatever its hashes say.
         write_fixture_file("$base/outside.py", REAL_PY)?
         put_witness(wit, repo, ("src/real.py", "real_fn"), "../outside.py", "test_real")?
-        for w in live_witnesses(repo, db, "src/real.py", ["real_fn"]).0 { assert w.test_path == "tests/test_real.py" }
+        for w in runs_of(repo, db, "src/real.py", "real_fn").0 { assert w.test_path == "tests/test_real.py" }
         for bad in ["", "not a database ${"z".repeat(4096u64)}"] {
             for side in ["", "-wal", "-shm"] { match try std.sys.Fs.remove("$wit$side") { .Ok(_) | .Err(_) => () } }
             write_fixture_file(wit, bad)?
@@ -188,11 +164,13 @@ test "probe 24: 12 readers and 6 writers at once lose no proof and meet no lock 
         for w in std.tasks.par_map(jobs, { j => storm_job(repo, db, wit, j) }) { if !w.is_empty() { wrong.push(w.clone()) } }
         assert std.text.join(wrong, "\n") == ""
         // Every row that a writer stored is whole.
-        assert live_witnesses(repo, db, "src/real.py", ["real_fn", "other_14", "other_15", "other_16"]).0.len() == 4u64
+        let keys: Vec<WitnessKey> = []
+        for s in ["real_fn", "other_14", "other_15", "other_16"] { keys.push(WitnessKey { symbol: s.clone(), first: 0u64, last: 0u64, single: true }) }
+        assert live_witnesses(repo, db, "src/real.py", SymbolSpot { line: 0u64, keys }).0.len() == 4u64
     }
 }
 
-test "runtime witnesses in Git: shared by worktrees, keyed by folder, checked against each checkout" {
+test "runtime witnesses in Git: keyed by checkout and by folder, never lent to another worktree" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-git-")?
         defer tmp.close()?
@@ -208,18 +186,22 @@ test "runtime witnesses in Git: shared by worktrees, keyed by folder, checked ag
         let wit = "$repo/.git/blood-index/v1/witnesses.sqlite"
         // `btest --repo svc` keys its rows by that folder.
         put_witness(wit, "$repo/svc", ("src/real.py", "real_fn"), "tests/test_real.py", "test_real")?
-        let found = live_witnesses(repo, "", "svc/src/real.py", ["real_fn"]).0
+        let found = runs_of(repo, "", "svc/src/real.py", "real_fn").0
         assert found.len() == 1u64 && found[0u64].test_id == "svc/tests/test_real.py::test_real"
 
         put_witness(wit, repo, ("svc/src/real.py", "real_fn"), "svc/tests/test_real.py", "test_real")?
         let side = "$base/side"
         run_git_cmd(repo, ["worktree", "add", "-q", side.clone()])?
-        assert !live_witnesses(side, "", "svc/src/real.py", ["real_fn"]).0.is_empty()
+        // Equal bytes in the same Git directory, yet nothing ran in this checkout.
+        let (lent, lent_old) = runs_of(side, "", "svc/src/real.py", "real_fn")
+        assert lent.is_empty() && !lent_old
+        put_witness(wit, side, ("svc/src/real.py", "real_fn"), "svc/tests/test_real.py", "test_real")?
+        assert runs_of(side, "", "svc/src/real.py", "real_fn").0.len() == 1u64
         // An edit in one worktree demotes only that worktree.
         put_file(side, "svc/src/real.py", "$REAL_PY\n")?
-        let (gone, old) = live_witnesses(side, "", "svc/src/real.py", ["real_fn"])
+        let (gone, old) = runs_of(side, "", "svc/src/real.py", "real_fn")
         assert gone.is_empty() && old
-        assert !live_witnesses(repo, "", "svc/src/real.py", ["real_fn"]).0.is_empty()
+        assert !runs_of(repo, "", "svc/src/real.py", "real_fn").0.is_empty()
     }
 }
 

@@ -409,7 +409,10 @@ fn judge_tier(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>) -> (s
         let why = match state {
             "IN_FLIGHT" => "the ticket is still open",
             "GAP" | "PARTIAL" => "only part of the request matches",
-            _ => "matching code exists; no done card, merged commit or document confirms the behavior",
+            _ => match b.runtime_witness {
+                .Some(w) => "${ran_text(w)} (${truncate_utf8(w.test_id, 100)}); no done card, merged commit or document says what it must do",
+                .None => "matching code exists; no done card, merged commit or document confirms the behavior",
+            },
         }
         return (TIER_FOUND, why, "Read the symbols and compare them with the request. Do not report this as shipped.")
     }
@@ -444,7 +447,25 @@ fn missing_hints(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>, up
     if out.len() > 8 { out.slice(0, 8) } else { out }
 }
 
-fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: BriefOptions, mut b: Brief) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// The definition that callers get comes first, when several in the file of the first one share its name.
+fn live_first(g: CodeGraph, move defs: Vec<u64>, root: str) -> Vec<u64> needs { std.sys.Fs } {
+    if defs.len() < 2 || root.is_empty() { return defs }
+    let s = g.syms[defs[0]]
+    let spot = locate_symbol(root, s.path, s.name, s.line, false)
+    if spot.first == 0 { return defs }
+    let top = for d in defs { let x = g.syms[d]; if x.path == s.path && x.repo == s.repo && x.line >= spot.first && x.line <= spot.line { break d } } else { defs[0] }
+    let out: Vec<u64> = [top]
+    for d in defs { if d != top { out.push(d) } }
+    out
+}
+
+/// The checkout of the question when it belongs to `repo`, else the indexed one.
+fn brief_root(opts: BriefOptions, roots: Vec<(str, str)>, repo: str) -> str needs { std.sys.Fs } {
+    let idx_root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
+    if !opts.fallback_repo.is_empty() && !idx_root.is_empty() && resolve_repo_identity(opts.fallback_repo).1 == resolve_repo_identity(idx_root).1 { opts.fallback_repo.clone() } else { idx_root }
+}
+
+fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: BriefOptions, roots: Vec<(str, str)>, mut b: Brief) -> Vec<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
     let named = opts.action == "impact" || opts.action == "trace"
     let defs = find_definitions(g, opts.target)
     // `verify parse_header` asks about the function, not about texts that share a word with it.
@@ -456,6 +477,8 @@ fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: 
             b.missing.push("no function or type is named '${opts.target.trim()}'.${did_you_mean(short_symbol_name(opts.target.trim()), near)}")
             return []
         }
+        let home = brief_root(opts, roots, g.syms[defs[0]].repo)
+        defs = live_first(g, move defs, home)
         if defs.len() > 1 {
             let where_else: Vec<str> = []
             for d in defs.slice(1, std.num.min(defs.len(), 5)) { where_else.push("${g.syms[d].path}:${g.syms[d].line}") }
@@ -541,7 +564,7 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         let roots = repo_roots(mut db, opts.repo_filter)?
         let hit_repo = for list in [rep.already_built.clone(), rep.related.clone()] { if !list.is_empty() { break list[0].repo.clone() } } else { "" }
         let g = load_graph(mut db, roots, hit_repo, opts.cross_language, opts.fallback_repo)?
-        let anchors = pick_targets(mut db, g, rep, opts, mut b)?
+        let anchors = pick_targets(mut db, g, rep, opts, roots, mut b)?
         let repo = if anchors.is_empty() { hit_repo } else { g.syms[anchors[0]].repo.clone() }
         let paths: Vec<str> = []
         for a in anchors { if !paths.contains(g.syms[a].path) { paths.push(g.syms[a].path.clone()) } }
@@ -554,14 +577,10 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         if !settled && !concrete.is_empty() {
             let meta = load_meta_map(mut db)?
             apply_verdict(mut b, prove_concrete(mut db, meta, ProofScope { fallback_repo: opts.fallback_repo.clone(), db_path: opts.db_path.clone(), repo_filter: opts.repo_filter.clone(), question: opts.target.clone() }, concrete))
+            // The summary must not deny a run that the verdict reports.
+            if !rep.clauses.is_empty() { b.query_summary = summarize_clauses(rep.clauses, b.runtime_witness).1 }
         }
-        let idx_root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
-        let root = if !opts.fallback_repo.is_empty() && !idx_root.is_empty()
-            && resolve_repo_identity(opts.fallback_repo).1 == resolve_repo_identity(idx_root).1 {
-            opts.fallback_repo.clone()
-        } else {
-            idx_root
-        }
+        let root = brief_root(opts, roots, repo)
         (g, anchors, repo, root)
     }
     let (g, anchors, repo, root) = match move made { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }

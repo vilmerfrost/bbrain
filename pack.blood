@@ -13,12 +13,14 @@ const PACK_EDGE_LINES: u64 = 20
 const PACK_HEAD_TOKENS: u64 = 40
 const PACK_FILE_BYTES: u64 = 1_048_576
 
-/// A place that an answer points at. `end` 0: the index knows it.
+/// A place that an answer points at. `end` 0: read it from the file or the index.
 pub struct PackRef {
     pub symbol: str,
     pub path: str,
     pub line: u64,
     pub end: u64 = 0u64,
+    /// For a test: `file:line` of the definition that its badge speaks about.
+    pub proves: str = "",
 }
 
 pub struct PackPlan {
@@ -36,8 +38,11 @@ pub struct PackSlice {
     pub file: str,
     pub start_line: u64,
     pub end_line: u64,
-    /// For tests: RUNTIME_PASS, STATIC_ONLY or NOT_PROVEN.
+    /// For tests: RUNTIME_PASS, STATIC_ONLY or NOT_PROVEN. A definition has RUNTIME_PASS when a passing test ran exactly
+    /// this one, and no badge otherwise.
     @std.Json(omit_empty) pub badge: str = "",
+    /// For tests with a proof: `file:line` of the definition that it ran or calls.
+    @std.Json(omit_empty) pub proves: str = "",
     /// Only a part of the symbol is shown.
     pub partial: bool = false,
     pub text: str,
@@ -63,7 +68,8 @@ pub fn check_pack_budget(sub: str, n: u64) fails { BrainError } {
 priv fn slice_header(s: PackSlice) -> str {
     let tag = if s.badge.is_empty() { "" } else { " [${s.badge}]" }
     let part = if s.partial { " (part)" } else { "" }
-    "=== ${s.file}:${s.start_line}-${s.end_line} ${s.role} ${s.symbol}$part$tag"
+    let of = if s.proves.is_empty() { "" } else { " of ${s.proves}" }
+    "=== ${s.file}:${s.start_line}-${s.end_line} ${s.role} ${s.symbol}$part$tag$of"
 }
 
 /// Live files, redacted as a whole: a secret that spans lines must not survive because a slice starts inside it.
@@ -94,7 +100,7 @@ priv fn push_slice(mut st: PackState, r: PackRef, role: str, a: u64, b: u64, who
     if a == 0u64 || a > last { return false }
     for s in st.pack.slices { if s.file == r.path && s.start_line <= a && s.end_line >= last { return true } }
     let text = std.text.join(lines.slice(a - 1u64, last), "\n")
-    let s = PackSlice { role: role.clone(), symbol: plain_symbol(r.symbol), file: r.path.clone(), start_line: a, end_line: last, badge: badge.clone(), partial: !whole, text }
+    let s = PackSlice { role: role.clone(), symbol: plain_symbol(r.symbol), file: r.path.clone(), start_line: a, end_line: last, badge: badge.clone(), proves: r.proves.clone(), partial: !whole, text }
     let cost = tokens_of(slice_header(s)) + tokens_of(s.text) + 1u64
     if cost > std.num.min(limit, st.left) { return false }
     st.left -= cost
@@ -109,13 +115,14 @@ priv fn is_failure_line(line: str) -> bool {
 }
 
 /// Short symbols whole; long ones as their first and last lines with the places where they fail.
-priv fn push_definition(mut st: PackState, r: PackRef, end: u64, limit: u64) -> bool {
+priv fn push_definition(mut st: PackState, r: PackRef, limit: u64, badge: str) -> bool {
     let a = r.line
-    if end < a + PACK_FULL_LINES && push_slice(mut st, r, "definition", a, end, true, "", limit) { return true }
+    let end = r.end
+    if end < a + PACK_FULL_LINES && push_slice(mut st, r, "definition", a, end, true, badge, limit) { return true }
     let before = st.left
     let head = std.num.min(end, a + PACK_EDGE_LINES - 1u64)
-    if !push_slice(mut st, r, "definition", a, head, head == end, "", limit) {
-        return push_slice(mut st, r, "definition", a, std.num.min(end, a + 4u64), false, "", limit)
+    if !push_slice(mut st, r, "definition", a, head, head == end, badge, limit) {
+        return push_slice(mut st, r, "definition", a, std.num.min(end, a + 4u64), false, badge, limit)
     }
     if head == end { return true }
     let tail = std.num.max(head + 1u64, end - std.num.min(end, PACK_EDGE_LINES - 1u64))
@@ -129,19 +136,46 @@ priv fn push_definition(mut st: PackState, r: PackRef, end: u64, limit: u64) -> 
         }
     }
     let spent = before - st.left
-    let _ = push_slice(mut st, r, "definition", tail, end, false, "", if limit > spent { limit - spent } else { 0u64 })
+    let _ = push_slice(mut st, r, "definition", tail, end, false, badge, if limit > spent { limit - spent } else { 0u64 })
     true
 }
 
-/// The indexed range of the symbol at `r`, or a short window without one.
-priv fn end_of(view: Option<bsafe.index.MergedIndexView>, r: PackRef, fallback: u64) -> u64 {
-    if r.end >= r.line && r.end != 0u64 { return r.end }
+/// A definition with its exact range, and what ran it.
+priv struct PackDef { r: PackRef, spot: SymbolSpot, ran: Vec<RuntimeWitness> }
+
+/// The range of the symbol at `r`: from the live file for Python, else from the index, else from the brackets. Never more
+/// than the symbol, because a slice under its name must not show its neighbor.
+priv fn with_range(root: str, view: Option<bsafe.index.MergedIndexView>, r: PackRef, spot: SymbolSpot) -> PackRef needs { std.sys.Fs } {
+    let out = r.clone()
+    if spot.first != 0u64 { out.line = spot.first; out.end = spot.last; return out }
+    if r.end >= r.line && r.end != 0u64 { return out }
     if view is .Some(v) {
-        let best = 0u64
-        for s in v.file_symbols(r.path) { if s.start_line == r.line && s.end_line > best { best = s.end_line } }
-        if best != 0u64 { return best }
+        let short = short_symbol_name_any(plain_symbol(r.symbol))
+        let at = 0u64
+        for s in v.file_symbols(r.path) {
+            if s.start_line <= r.line && r.line <= s.end_line && s.start_line >= at && short_symbol_name_any(s.name) == short { at = s.start_line; out.line = at; out.end = s.end_line }
+        }
+        if at != 0u64 { return out }
     }
-    r.line + fallback
+    let full = std.path.join(root, r.path)
+    out.end = if is_secret_fenced_path(full) { r.line } else { match read_text_bounded(full, PACK_FILE_BYTES) { .Some(text) => live_end_line(text, r.path, r.line), .None => r.line } }
+    out
+}
+
+/// The definitions of the plan. When a later one of the same file replaces a definition, that later one comes first.
+priv fn exact_defs(root: str, db_path: str, view: Option<bsafe.index.MergedIndexView>, defs: Vec<PackRef>) -> Vec<PackDef> needs { std.sys.Clock, std.sys.Fs } {
+    let out: Vec<PackDef> = []
+    let seen: Set<str> = Set.new()
+    for d in defs {
+        let own = locate_symbol(root, d.path, d.symbol, d.line, true)
+        let live = locate_symbol(root, d.path, d.symbol, d.line, false)
+        for spot in [live, own] {
+            let r = with_range(root, view, PackRef { symbol: d.symbol.clone(), path: d.path.clone(), line: if spot.first != 0u64 { spot.line } else { d.line }, end: if spot.first != 0u64 { 0u64 } else { d.end } }, spot)
+            if !seen.insert("${r.path}:${r.line}") { continue }
+            out.push(PackDef { r, spot: spot.clone(), ran: live_witnesses(root, db_path, d.path, spot).0 })
+        }
+    }
+    out
 }
 
 /// The innermost function around a line, with its name. Line 0 when the index knows none.
@@ -162,25 +196,30 @@ priv fn witness_place(view: Option<bsafe.index.MergedIndexView>, w: RuntimeWitne
     PackRef { symbol: name, path: w.test_path.clone(), line }
 }
 
-priv fn push_tests(mut st: PackState, view: Option<bsafe.index.MergedIndexView>, db_path: str, plan: PackPlan) needs { std.sys.Clock, std.sys.Fs } {
+priv fn push_tests(mut st: PackState, view: Option<bsafe.index.MergedIndexView>, defs: Vec<PackDef>, tests: Vec<PackRef>) needs { std.sys.Fs } {
     let ranked: Vec<(u64, PackRef, str)> = []
     let ran: Set<str> = Set.new()
-    for d in plan.defs.slice(0u64, std.num.min(plan.defs.len(), 3u64)) {
-        for w in live_witnesses(st.files.root, db_path, d.path, witness_names(plain_symbol(d.symbol))).0 {
-            if ran.insert("${w.test_path}") { ranked.push((0u64, witness_place(view, w), "RUNTIME_PASS")) }
+    for d in defs.slice(0u64, std.num.min(defs.len(), 3u64)) {
+        for w in d.ran {
+            if !ran.insert("${w.test_path}") { continue }
+            let t = witness_place(view, w)
+            t.proves = "${d.r.path}:${d.spot.line}"
+            ranked.push((0u64, t, "RUNTIME_PASS"))
         }
     }
-    for t in plan.tests {
+    for t in tests {
         if ran.contains(t.path) { continue }
         let badge = "NOT_PROVEN"
         let line = t.line
+        let proves = ""
         if read_text_bounded(std.path.join(st.files.root, t.path), PACK_FILE_BYTES) is .Some(text) {
-            for d in plan.defs {
-                let hit = static_reach(text, t.path, reach_target(d.path, plain_symbol(d.symbol)))
-                if hit.line != 0u64 { badge = "STATIC_ONLY"; line = hit.line; break }
+            for d in defs {
+                if !d.spot.reachable { continue }
+                let hit = static_reach(text, t.path, reach_target(d.r.path, plain_symbol(d.r.symbol)))
+                if hit.line != 0u64 { badge = "STATIC_ONLY"; line = hit.line; proves = "${d.r.path}:${if d.spot.line != 0u64 { d.spot.line } else { d.r.line }}"; break }
             }
         }
-        ranked.push((if badge == "STATIC_ONLY" { 1u64 } else { 2u64 }, PackRef { symbol: t.symbol.clone(), path: t.path.clone(), line }, badge))
+        ranked.push((if badge == "STATIC_ONLY" { 1u64 } else { 2u64 }, PackRef { symbol: t.symbol.clone(), path: t.path.clone(), line, proves }, badge))
     }
     ranked.sort_by(|a, b| a.0.cmp(b.0))
     let shown = 0u64
@@ -189,7 +228,7 @@ priv fn push_tests(mut st: PackState, view: Option<bsafe.index.MergedIndexView>,
         if shown >= 2u64 || (rank == 2u64 && shown != 0u64) { st.pack.omitted += 1u64; continue }
         load_pack_file(mut st.files, t.path)
         let (a, b, name) = span_around(view, t.path, t.line)
-        let t = if name.is_empty() { t } else { PackRef { symbol: name, path: t.path.clone(), line: t.line } }
+        let t = if name.is_empty() { t } else { PackRef { symbol: name, path: t.path.clone(), line: t.line, proves: t.proves.clone() } }
         let ok = a != 0u64 && b < a + 30u64 && push_slice(mut st, t, "test", a, b, true, badge, st.left)
         if ok || push_slice(mut st, t, "test", if t.line > 2u64 { t.line - 2u64 } else { 1u64 }, t.line + 6u64, false, badge, st.left) { shown += 1u64 } else { st.pack.omitted += 1u64 }
     }
@@ -200,15 +239,16 @@ pub fn build_pack(root: str, db_path: str, plan: PackPlan, budget_tokens: u64) -
     let (canon, _) = canonical_bidx_repo_root(root)
     let view = load_bidx_view_cached(canon, db_path)
     let st = PackState { pack: ContextPack { budget_tokens }, files: PackFiles { root: canon, lines: Map.new() }, left: if budget_tokens > PACK_HEAD_TOKENS { budget_tokens - PACK_HEAD_TOKENS } else { 0u64 } }
-    for i in 0u64..plan.defs.len() {
-        let d = plan.defs[i]
+    let defs = exact_defs(st.files.root, db_path, view, plan.defs)
+    for i in 0u64..defs.len() {
+        let d = defs[i]
         // Later definitions leave room for callers and tests.
         let limit = if i == 0u64 { st.left } else { st.left * 6u64 / 10u64 }
-        load_pack_file(mut st.files, d.path)
-        if i >= 4u64 || !push_definition(mut st, d, end_of(view, d, 20u64), limit) { st.pack.omitted += 1u64 }
+        load_pack_file(mut st.files, d.r.path)
+        if i >= 4u64 || !push_definition(mut st, d.r, limit, if d.ran.is_empty() { "" } else { "RUNTIME_PASS" }) { st.pack.omitted += 1u64 }
     }
     let rules = plan.invariants.clone()
-    if rules.is_empty() && !plan.defs.is_empty() { rules = extract_file_invariants(st.files.root, plan.defs[0u64].path, plan.defs[0u64].line, 3u64) }
+    if rules.is_empty() && !defs.is_empty() { rules = extract_file_invariants(st.files.root, defs[0u64].r.path, defs[0u64].r.line, 3u64) }
     for r in rules.slice(0u64, std.num.min(rules.len(), 4u64)) {
         let line = clean_one_line(safe_redact(r), 200u64)
         let cost = tokens_of("- $line") + if st.pack.invariants.is_empty() { 4u64 } else { 0u64 }
@@ -226,7 +266,7 @@ pub fn build_pack(root: str, db_path: str, plan: PackPlan, budget_tokens: u64) -
         for s in st.pack.slices { if s.file == c.path && s.start_line <= a && a <= s.end_line && s.end_line < c.line { a = s.end_line + 1u64 } }
         if push_slice(mut st, c, "caller", a, c.line + 2u64, false, "", st.left) { shown += 1u64 } else { st.pack.omitted += 1u64 }
     }
-    push_tests(mut st, view, db_path, plan)
+    push_tests(mut st, view, defs, plan.tests)
     st.pack.used_tokens = tokens_of(format_pack(st.pack))
     st.pack
 }

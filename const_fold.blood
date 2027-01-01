@@ -1,0 +1,418 @@
+namespace bbrain
+
+// Constant values for `static_reach.blood`: literals, integer arithmetic, comparisons, names that are bound to one
+// constant, `match` patterns and Rust `cfg` predicates. Everything here answers "unknown" when a run could differ.
+//
+// Python names are flow-sensitive. `Az.env` holds what the straight line above has bound in the function that is being
+// walked (`Az.env_fn`). A second binding replaces the value, and a branch, a loop or a `try` forgets every name that it
+// stores. `Az.fin` holds the values at the end of the module, which is what a test sees when it runs.
+// In the other languages a binding carries its value (`Bind.cv`) when nothing in the file writes to the name again.
+
+@derive(Copy, Eq)
+priv enum ConstKind { Int, Bool, Null, Text, Truth }
+
+/// A value that is known without a run. Of `.Truth` only the truth value is known.
+@derive(Eq)
+priv struct Const { k: ConstKind, n: i64 = 0, s: str = "" }
+
+priv fn const_bool(v: bool) -> Const { Const { k: .Bool, n: if v { 1 } else { 0 } } }
+
+priv fn truth_of(c: Const) -> i64 {
+    match c.k {
+        .Null => 0,
+        .Text => if c.s.is_empty() { 0 } else { 1 },
+        _ => if c.n == 0 { 0 } else { 1 },
+    }
+}
+
+priv fn is_num(c: Const) -> bool { c.k == .Int || c.k == .Bool }
+
+/// A literal: a plain string, an integer with or without `-`, a boolean or null.
+priv fn literal_const(z: Az, a: u64, b: u64) -> Option<Const> {
+    if b == a + 2u64 && ch(z, a) == '-' { return match int_value(z, a + 1u64) { .Some(n) => .Some(Const { k: .Int, n: 0 - n }), .None => .None } }
+    if b != a + 1u64 { return .None }
+    if is_text(z, a) {
+        // Formatted, byte and escaped strings may hold something else than their source text.
+        let q = z.src[z.toks[a].start]
+        let s = txt(z, a)
+        if (q != '"' && q != '\'') || s.contains("\\") || (z.lang == .Blood && s.contains("$$")) { return .None }
+        return .Some(Const { k: .Text, s })
+    }
+    if int_value(z, a) is .Some(n) { return .Some(Const { k: .Int, n }) }
+    if !is_word(z, a) { return .None }
+    match txt(z, a) {
+        "True" | "true" => .Some(const_bool(true)),
+        "False" | "false" => .Some(const_bool(false)),
+        "None" | "null" => .Some(Const { k: .Null }),
+        _ => .None,
+    }
+}
+
+priv fn is_group(z: Az, a: u64, b: u64) -> bool { b > a + 2u64 && ch(z, a) == '(' && z.toks[a].mate == b - 1u64 && find_ch(z, a + 1u64, b - 1u64, ',') == b - 1u64 }
+
+/// Whether the top level of `a..b` joins conditions, so that the value is one of several operands.
+priv fn has_logic(z: Az, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if op2(z, i, '&', '&') || op2(z, i, '|', '|') || ch(z, i) == '?' || ch(z, i) == ',' || ch(z, i) == ':' { return true }
+        if is_word(z, i) { match txt(z, i) { "and" | "or" | "if" | "else" | "lambda" | "for" => { return true }, _ => () } }
+        i = hop(z, i, b)
+    }
+    false
+}
+
+/// The value of an expression, or nothing when a run could decide it.
+priv fn const_value(z: Az, a0: u64, b0: u64, d: u64) -> Option<Const> {
+    let a = a0
+    let b = b0
+    while is_group(z, a, b) { a += 1u64; b -= 1u64 }
+    if a >= b || d > 12u64 { return .None }
+    if literal_const(z, a, b) is .Some(c) { return .Some(c) }
+    if b == a + 1u64 { return if is_word(z, a) { name_const(z, txt(z, a)) } else { .None } }
+    if const_arith(z, a, b, d) is .Some(c) { return .Some(c) }
+    let c = ch(z, a)
+    if c == '[' || c == '{' || c == '(' && z.toks[a].mate == b - 1u64 { return .None }
+    let logic = has_logic(z, a, b)
+    let t = const_eval(z, a, b, d + 1u64)
+    if t < 0 { return .None }
+    let truth = !logic && (const_compare(z, a, b, d + 1u64).is_some() || wis(z, a, "not") || c == '!' || (wis(z, a, "bool") && ch(z, a + 1u64) == '('))
+    .Some(Const { k: if truth { .Bool } else { .Truth }, n: t })
+}
+
+/// Whether the token before `i` ends an operand, so that `-` or `*` at `i` takes two of them.
+priv fn is_binary_at(z: Az, i: u64, a: u64) -> bool {
+    if i <= a { return false }
+    let p = i - 1u64
+    let c = ch(z, p)
+    if c != 0u8 { return c == ')' || c == ']' || c == '}' }
+    !is_word(z, p) || !is_operator_word(txt(z, p))
+}
+
+/// `+ - * / // %` on whole numbers, and a sign in front. Anything else at the top level means unknown.
+priv fn const_arith(z: Az, a: u64, b: u64, d: u64) -> Option<Const> {
+    if d > 12u64 || b < a + 2u64 { return .None }
+    let add = b
+    let mul = b
+    let i = a
+    while i < b {
+        let two = binary_len(z, i)
+        match ch(z, i) {
+            '+' | '-' => {
+                if op2(z, i, '+', '+') || op2(z, i, '-', '-') && !is_py(z) { return .None }
+                if is_binary_at(z, i, a) { add = i; mul = b }
+            }
+            '*' | '/' | '%' => {
+                if op2(z, i, '*', '*') || !is_binary_at(z, i, a) { return .None }
+                mul = i
+            }
+            '<' | '>' | '=' | '!' | '&' | '|' | '^' | '~' | '?' | ':' | ',' | ';' | '@' | '.' | '#' => { return .None }
+            _ => (),
+        }
+        i = if two == 2u64 { i + 2u64 } else { hop(z, i, b) }
+    }
+    let at = if add < b { add } else { mul }
+    if at == b {
+        let c = ch(z, a)
+        if c != '-' && c != '+' { return .None }
+        let .Some(v) = const_value(z, a + 1u64, b, d + 1u64) else { return .None }
+        return if is_num(v) { .Some(Const { k: .Int, n: if c == '-' { 0 - v.n } else { v.n } }) } else { .None }
+    }
+    let .Some(l) = const_value(z, a, at, d + 1u64) else { return .None }
+    let .Some(r) = const_value(z, at + binary_len(z, at), b, d + 1u64) else { return .None }
+    if !is_num(l) || !is_num(r) { return .None }
+    let big = 1_000_000_000i64
+    if l.n > big || l.n < 0 - big || r.n > big || r.n < 0 - big { return .None }
+    let c = ch(z, at)
+    let n = match c {
+        '+' => l.n + r.n,
+        '-' => l.n - r.n,
+        '*' => l.n * r.n,
+        _ => {
+            if r.n == 0 { return .None }
+            let q = l.n / r.n
+            let rest = l.n - q * r.n
+            // Python rounds down, the others toward zero.
+            let down = is_py(z) && rest != 0 && ((rest < 0) != (r.n < 0))
+            if c == '%' { if down { rest + r.n } else { rest } }
+            else if binary_len(z, at) == 2u64 { if down { q - 1 } else { q } }
+            else if rest != 0 && !is_seq(z) { return .None }
+            else { q }
+        }
+    }
+    .Some(Const { k: .Int, n })
+}
+
+priv fn binary_len(z: Az, i: u64) -> u64 { if op2(z, i, '/', '/') { 2u64 } else { 1u64 } }
+
+/// 1 equal, 0 different, -1 unknown. `strict`: `===`, `is` and the patterns `True`, `False` and `None`.
+priv fn const_same(z: Az, l: Const, r: Const, strict: bool) -> i64 {
+    if l.k == .Truth || r.k == .Truth { return -1 }
+    if l.k == r.k || (!strict && is_num(l) && is_num(r)) { return if l.n == r.n && l.s == r.s { 1 } else { 0 } }
+    // Loose comparison in JavaScript converts first.
+    if is_js(z) && !strict { -1 } else { 0 }
+}
+
+/// The comparison at `i`, with its token count, or "".
+priv fn compare_op(z: Az, i: u64) -> (str, u64) {
+    if op2(z, i, '=', '>') || op2(z, i, '-', '>') { return ("?", 2u64) }
+    if op2(z, i, '<', '<') || op2(z, i, '>', '>') { return ("", 2u64) }
+    if op2(z, i, '=', '=') { return if op2(z, i + 1u64, '=', '=') { ("===", 3u64) } else { ("==", 2u64) } }
+    if op2(z, i, '!', '=') { return if op2(z, i + 1u64, '=', '=') { ("!==", 3u64) } else { ("!=", 2u64) } }
+    if op2(z, i, '<', '=') { return ("<=", 2u64) }
+    if op2(z, i, '>', '=') { return (">=", 2u64) }
+    if ch(z, i) == '<' { return ("<", 1u64) }
+    if ch(z, i) == '>' { return (">", 1u64) }
+    if is_py(z) {
+        if wis(z, i, "is") { return if wis(z, i + 1u64, "not") { ("!==", 2u64) } else { ("===", 1u64) } }
+        if wis(z, i, "not") && wis(z, i + 1u64, "in") { return ("not in", 2u64) }
+        if wis(z, i, "in") { return ("in", 1u64) }
+    }
+    ("", 0u64)
+}
+
+/// A comparison, or a chain such as `1 < x < 3` in Python. Nothing when `a..b` compares nothing.
+priv fn const_compare(z: Az, a: u64, b: u64, d: u64) -> Option<i64> {
+    let ops: Vec<(str, u64, u64)> = []
+    let i = a
+    while i < b {
+        let (op, len) = compare_op(z, i)
+        if op.is_empty() { i = if len == 0u64 { hop(z, i, b) } else { i + len }; continue }
+        ops.push((op, i, i + len))
+        i += len
+    }
+    if ops.is_empty() { return .None }
+    if ops.len() > 1u64 && !is_py(z) { return .Some(-1) }
+    let all = 1i64
+    let l0 = a
+    for k in 0u64..ops.len() {
+        let end = if k + 1u64 < ops.len() { ops[k + 1u64].1 } else { b }
+        let v = compare_pair(z, ops[k].0, (l0, ops[k].1), (ops[k].2, end), d + 1u64)
+        if v == 0 { return .Some(0) }
+        if v < 0 { all = -1 }
+        l0 = ops[k].2
+    }
+    .Some(all)
+}
+
+priv fn compare_pair(z: Az, op: str, l: (u64, u64), r: (u64, u64), d: u64) -> i64 {
+    if op == "==" && (wis(z, l.0, "__name__") || wis(z, r.0, "__name__")) { return 0 }
+    if op == "in" || op == "not in" {
+        let v = const_member(z, l, r, d)
+        return if op == "in" { v } else { flip(v) }
+    }
+    let .Some(x) = const_value(z, l.0, l.1, d) else { return -1 }
+    let .Some(y) = const_value(z, r.0, r.1, d) else { return -1 }
+    match op {
+        "==" => const_same(z, x, y, false),
+        "===" => const_same(z, x, y, true),
+        "!=" => flip(const_same(z, x, y, false)),
+        "!==" => flip(const_same(z, x, y, true)),
+        _ => {
+            if !is_num(x) || !is_num(y) { return -1 }
+            let yes = match op { "<" => x.n < y.n, "<=" => x.n <= y.n, ">" => x.n > y.n, ">=" => x.n >= y.n, _ => return -1 }
+            if yes { 1 } else { 0 }
+        }
+    }
+}
+
+/// `1 in (2, 3)`: both sides must be known.
+priv fn const_member(z: Az, l: (u64, u64), r: (u64, u64), d: u64) -> i64 {
+    let (a, b) = r
+    if is_empty_iter(z, a, b, d) { return 0 }
+    let c = ch(z, a)
+    if (c != '[' && c != '(' && c != '{') || z.toks[a].mate != b - 1u64 { return -1 }
+    let .Some(x) = const_value(z, l.0, l.1, d) else { return -1 }
+    let out = 0i64
+    for (p, q) in parts(z, a + 1u64, b - 1u64) {
+        let same = match const_value(z, p, q, d) { .Some(y) => const_same(z, x, y, false), .None => -1 }
+        if same == 1 { return 1 }
+        if same < 0 { out = -1 }
+    }
+    out
+}
+
+/// The constant that the name `w` holds at the place that is being walked.
+priv fn name_const(z: Az, w: str) -> Option<Const> {
+    let s = z.cur
+    if !is_py(z) {
+        while true {
+            let k = z.scopes[s].binds.len()
+            while k > 0u64 {
+                k -= 1u64
+                let bd = z.scopes[s].binds[k]
+                if bd.name == w && !bd.dead { return bd.cv.clone() }
+            }
+            if s == 0u64 { return .None }
+            s = z.scopes[s].up
+        }
+    }
+    let here = s
+    while z.scopes[s].kind == .Comp {
+        if binds_name(z, s, w) { return .None }
+        s = z.scopes[s].up
+    }
+    if s == z.env_fn && z.env.lookup(w) is .Some(c) { return .Some(c.clone()) }
+    while s != 0u64 {
+        // A class body is no scope for the functions inside it.
+        if (z.scopes[s].kind != .Class || z.scopes[here].fnsc == s) && binds_name(z, s, w) { return .None }
+        s = z.scopes[s].up
+    }
+    if z.env_fn == 0u64 { return .None }
+    match z.fin.lookup(w) { .Some(c) => .Some(c.clone()), .None => .None }
+}
+
+priv fn binds_name(z: Az, s: u64, w: str) -> bool {
+    for bd in z.scopes[s].binds { if bd.name == w { return true } }
+    false
+}
+
+/// Whether nothing in the file writes to `name` except the declaration at token `at`.
+priv fn is_written_once(z: Az, name: str, at: u64) -> bool {
+    let n = z.toks.len()
+    for i in 0u64..n {
+        if i == at || !wis(z, i, name) { continue }
+        let p = if i > 0u64 { ch(z, i - 1u64) } else { 0u8 }
+        if p == '.' && !(i > 1u64 && ch(z, i - 2u64) == '.') { continue }
+        if is_plain_eq(z, i + 1u64) || wis(z, i + 1u64, "of") || wis(z, i + 1u64, "in") || (z.lang == .Go && ch(z, i + 1u64) == ',') { return false }
+        // `x += 1`, `x <<= 1`, `x ||= y`, `x++`, `--x`, `&x`, `&mut x` and `f(mut x)`.
+        for k in (i + 1u64)..(i + 4u64) {
+            let c = ch(z, k)
+            if c == '=' { if k > i + 1u64 && !op2(z, k, '=', '=') && !op2(z, k - 1u64, '=', '=') && !op2(z, k - 1u64, '!', '=') && !(k == i + 2u64 && (op2(z, k - 1u64, '<', '=') || op2(z, k - 1u64, '>', '='))) { return false }; break }
+            match c { '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '?' | ':' => (), _ => break }
+        }
+        if op2(z, i + 1u64, '+', '+') || op2(z, i + 1u64, '-', '-') { return false }
+        if i > 1u64 && (op2(z, i - 2u64, '+', '+') || op2(z, i - 2u64, '-', '-')) { return false }
+        if p == '&' && !(i > 1u64 && op2(z, i - 2u64, '&', '&')) { return false }
+        if i > 0u64 && wis(z, i - 1u64, "mut") { return false }
+        // `[x, y] = ..` and `({ x } = ..)`.
+        let up = z.toks[i].up
+        if up < n && is_plain_eq(z, z.toks[up].mate + 1u64) { return false }
+    }
+    true
+}
+
+/// The value for `Bind.cv` of a declaration at token `at` with the initial value `a..b`.
+priv fn decl_const(z: Az, name: str, at: u64, a: u64, b: u64, fixed: bool) -> Option<Const> {
+    if is_py(z) { return .None }
+    let v = const_value(z, a, b, 0u64)
+    // `const RUN = []` at the top of a file is a switch too, but only its truth value is known.
+    if v is .None && z.cur == 0u64 && starts_with_upper_ascii(name) {
+        let t = const_eval(z, a, b, 1u64)
+        if t >= 0 { v = .Some(Const { k: .Truth, n: t }) }
+    }
+    if v.is_some() && (fixed || is_written_once(z, name, at)) { v } else { .None }
+}
+
+// ------------------------------------------------------------------------------------- Python names that hold constants
+
+/// Names that another function may write at any time.
+priv fn py_shared_names(z: Az) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0u64..z.toks.len() {
+        if !wis(z, i, "global") && !wis(z, i, "nonlocal") { continue }
+        let k = i + 1u64
+        while k < z.toks.len() && !z.toks[k].first && (is_word(z, k) || ch(z, k) == ',') { if is_word(z, k) { out.insert(txt(z, k)) }; k += 1u64 }
+    }
+    out
+}
+
+/// The constant that `name = a..b` stores.
+priv fn py_stored_const(z: Az, name: str, a: u64, b: u64, sc: u64) -> Option<Const> {
+    if z.shared.contains(name) || z.scopes[sc].fnsc != z.env_fn { return .None }
+    let v = const_value(z, a, b, 0u64)
+    if v is .None && sc == 0u64 && starts_with_upper_ascii(name) {
+        let t = const_eval(z, a, b, 1u64)
+        if t >= 0 { v = .Some(Const { k: .Truth, n: t }) }
+    }
+    v
+}
+
+/// What holds on both of two paths. `a` is none when no path came before.
+priv fn meet_env(a: Option<Map<str, Const>>, b: Map<str, Const>) -> Map<str, Const> {
+    let .Some(was) = a else { return b.clone() }
+    let out: Map<str, Const> = Map.new()
+    for k in was.keys_view() { if was.get_view(k) is .Some(v) && b.get_view(k) is .Some(w) && v.k == w.k && v.n == w.n && v.s == w.s { out.insert(k.clone(), Const { k: v.k, n: v.n, s: v.s.clone() }) } }
+    out
+}
+
+/// Takes every name out of `env` that the lines `lo..hi` may store.
+priv fn forget_stores(mut z: Az, ln: [PyLine], lo: u64, hi: u64) {
+    if z.env.is_empty() { return }
+    for j in lo..hi {
+        let (a0, b) = (ln[j].a, ln[j].b)
+        let a = if wis(z, a0, "async") { a0 + 1u64 } else { a0 }
+        let stop = a
+        match if is_word(z, a) { txt(z, a) } else { "" } {
+            "for" => { stop = find_kw(z, a, b, "in") }
+            "with" | "except" | "case" => { stop = header_colon(z, a + 1u64, b) }
+            "import" | "from" | "def" | "class" | "del" | "global" | "nonlocal" => { stop = b }
+            _ => (),
+        }
+        let i = a
+        while i < b {
+            if is_plain_eq(z, i) || (ch(z, i) == '=' && i > a && is_store_op(z, i)) { stop = std.num.max(stop, i) }
+            i = hop(z, i, b)
+        }
+        for k in a..b {
+            if is_word(z, k) && (k < stop || op2(z, k + 1u64, ':', '=')) { let w = txt(z, k); let _ = z.env.remove(w) }
+        }
+    }
+}
+
+/// The `=` of `+=`, `//=` and the like: no comparison.
+priv fn is_store_op(z: Az, i: u64) -> bool {
+    if op2(z, i, '=', '=') || z.toks[i - 1u64].end != z.toks[i].start { return false }
+    match ch(z, i - 1u64) { '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '@' => true, '<' | '>' => op2(z, i - 2u64, '<', '<') || op2(z, i - 2u64, '>', '>'), _ => false }
+}
+
+// --------------------------------------------------------------------------------------------------- patterns and `cfg`
+
+/// Whether the pattern `a0..b0` takes the value `subj`: 1 always, 0 never, -1 unknown. Guards are not part of it.
+priv fn pattern_hit(z: Az, a0: u64, b0: u64, subj: Option<Const>, d: u64) -> i64 {
+    let a = a0
+    let b = if is_py(z) { find_kw(z, a0, b0, "as") } else { b0 }
+    while is_group(z, a, b) { a += 1u64; b -= 1u64 }
+    if a >= b || d > 12u64 { return -1 }
+    let bar = find_ch(z, a, b, '|')
+    if bar < b {
+        let x = pattern_hit(z, a, bar, subj, d + 1u64)
+        let y = pattern_hit(z, bar + 1u64, b, subj, d + 1u64)
+        return if x == 1 || y == 1 { 1 } else if x == 0 && y == 0 { 0 } else { -1 }
+    }
+    let lit = literal_const(z, a, b)
+    if lit is .None && b == a + 1u64 && is_word(z, a) {
+        // A bare name takes everything. Elsewhere a capital letter names a constant or a variant.
+        return if is_py(z) || txt(z, a) == "_" || !starts_with_upper_ascii(txt(z, a)) { 1 } else { -1 }
+    }
+    let .Some(v) = subj else { return -1 }
+    if v.k == .Truth { return -1 }
+    let .Some(p) = lit else {
+        // A number, a string or `None` is no sequence and no mapping.
+        let c = ch(z, a)
+        return if is_py(z) && ((z.toks[a].mate == b - 1u64 && (c == '[' || c == '{' || c == '(')) || find_ch(z, a, b, ',') < b) { 0 } else { -1 }
+    }
+    const_same(z, v, p, !is_py(z) || p.k == .Bool || p.k == .Null)
+}
+
+/// A Rust `cfg` predicate: 1 always on in a test build, 0 always off, -1 unknown.
+priv fn cfg_value(z: Az, a: u64, b: u64, d: u64) -> i64 {
+    if a >= b || d > 12u64 { return -1 }
+    if b == a + 1u64 { return if wis(z, a, "test") || wis(z, a, "true") { 1 } else if wis(z, a, "false") { 0 } else { -1 } }
+    if ch(z, a + 1u64) != '(' || z.toks[a + 1u64].mate != b - 1u64 { return -1 }
+    let list = parts(z, a + 2u64, b - 1u64)
+    match txt(z, a) {
+        "not" => if list.len() == 1u64 { flip(cfg_value(z, list[0u64].0, list[0u64].1, d + 1u64)) } else { -1 },
+        "any" | "all" => {
+            // `any()` of nothing is false, and `all()` of nothing is true.
+            let stop = if wis(z, a, "any") { 1i64 } else { 0i64 }
+            let out = flip(stop)
+            for (x, y) in list {
+                let v = cfg_value(z, x, y, d + 1u64)
+                if v == stop { return stop }
+                if v < 0 { out = -1 }
+            }
+            out
+        }
+        _ => -1,
+    }
+}

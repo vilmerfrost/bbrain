@@ -1,0 +1,275 @@
+namespace bbrain
+
+// Adversarial torture checks #84–#88: what a proof may say about functions that share a name, a file or a witness store.
+//   #84: a run counts for the exact definition that ran, by full name and by line, in every command and in packs
+//   #85: two folders outside Git that share `witnesses.sqlite` never lend each other a run, even with equal bytes
+//   #86: constants, `match`, local names, namespace stores, `__test__` and Rust `cfg` leave a dead call unproven everywhere
+//   #87: no answer with a runtime proof also says that the behavior is not verified
+//   #88: a definition slice of `impact`, `investigate` and `ask` ends with the function, with and without a `.bidx` index
+
+const CHARGE_TEST: str = "from pkg import target\n\ndef test_target():\n    assert target() == 3\n"
+
+pub fn run_witness_torture_checks(root: str, mut cases: Vec<TortureCaseResult>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    check_namesakes(root, mut cases)?
+    check_shared_store(root, mut cases)?
+    check_dead_calls(root, mut cases)?
+    check_verified_wording(root, mut cases)?
+    check_pack_bounds(root, mut cases)?
+}
+
+/// The same table, journal mode and connection per write that `btest` uses. `line` is where the function that ran starts;
+/// below 0 the table has no such column, as an older `btest` made it.
+fn put_witness(file: str, repo_id: str, target: (str, str), test_path: str, test_name: str, line: i64 = -1i64) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db_rw(file)?
+    defer db.close()
+    let _ = db.query("PRAGMA busy_timeout=10000")?
+    let _ = db.query("PRAGMA journal_mode=WAL")?
+    let _ = db.query("PRAGMA synchronous=NORMAL")?
+    let extra = if line < 0 { "" } else { "target_line INTEGER NOT NULL DEFAULT 0, " }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS runtime_witness_v1 (repo_id TEXT NOT NULL, target_path TEXT NOT NULL, target_symbol TEXT NOT NULL, target_sha256 TEXT NOT NULL, test_path TEXT NOT NULL, test_id TEXT NOT NULL, test_sha256 TEXT NOT NULL, engine TEXT NOT NULL, passed_at_s INTEGER NOT NULL, ${extra}PRIMARY KEY (repo_id, target_path, target_symbol, test_id))")?
+    let (col, val) = if line < 0 { ("", "") } else { (", target_line", ", $line") }
+    let _ = db.exec_params("INSERT OR REPLACE INTO runtime_witness_v1 (repo_id, target_path, target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s$col) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?$val)", [
+        bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(target.0), bsqlite.OwnedVal.text(target.1), bsqlite.OwnedVal.text(content_hash_32("$repo_id/${target.0}") ?? "none"),
+        bsqlite.OwnedVal.text(test_path), bsqlite.OwnedVal.text("$test_path::$test_name"), bsqlite.OwnedVal.text(content_hash_32("$repo_id/$test_path") ?? "none"),
+        bsqlite.OwnedVal.text("bpython"), bsqlite.OwnedVal.Int(1_700_000_000i64),
+    ])?
+}
+
+fn put_file(root: str, rel: str, text: str) needs { std.sys.Fs } fails { BrainError } {
+    let full = std.path.join(root, rel)
+    make_fixture_dir(std.path.parent(full) ?? root)?
+    write_fixture_file(full, text)?
+}
+
+fn ask_query(repo: str, db: str, q: str) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    run_query(QueryOptions { db_path: db.clone(), query: q.clone(), have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+}
+
+/// `at`: repository and index.
+fn brief_on(at: (str, str), action: str, symbol: str) -> Brief needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    finish_brief(draft_brief(BriefOptions { db_path: at.1.clone(), action: action.clone(), target: symbol.clone(), fallback_repo: at.0.clone(), no_refresh: true })?, .None)
+}
+
+fn index_fixture(repo: str, db: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+}
+
+/// `verdict/runtime` of query, dupes, investigate and verify, in one line.
+fn four_verdicts(repo: str, db: str, symbol: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let q = ask_query(repo, db, symbol)?
+    let d = run_dupes(DupeOptions { db_path: db.clone(), title: symbol.clone(), excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+    let out: Vec<str> = ["${q.verdict}/${q.runtime_verified}", "${d.verdict}/${d.runtime_verified}"]
+    for action in ["investigate", "verify"] { let b = brief_on((repo.clone(), db.clone()), action, symbol)?; out.push("${b.verdict}/${b.runtime_verified}") }
+    let first = out[0u64].clone()
+    for v in out { if v != first { return std.text.join(out, " ") } }
+    first
+}
+
+/// The definition and test slices of a pack, as `file:a-b [badge]`.
+fn pack_shape(repo: str, db: str, symbol: str, line: u64 = 0u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let out: Vec<str> = []
+    let plan = brief_pack_plan(brief_on((repo.clone(), db.clone()), "investigate", symbol)?)
+    // An index may point at any one of several definitions.
+    if line != 0u64 { plan.defs = [PackRef { symbol: symbol.clone(), path: "pkg.py", line }] }
+    for s in build_pack(repo, db, plan, 2400u64).slices {
+        if s.role == "definition" || s.role == "test" { out.push("${s.role} ${s.file}:${s.start_line}-${s.end_line} [${s.badge}]${if s.proves.is_empty() { "" } else { " of ${s.proves}" }}") }
+    }
+    std.text.join(out, ", ")
+}
+
+fn expect_same(mut wrong: Vec<str>, label: str, got: str, want: str) { if got != want { wrong.push("$label: $got, not $want") } }
+
+// Torture #84
+priv fn check_namesakes(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let wrong: Vec<str> = []
+    let static_only = "STATICALLY_REACHED/false"
+    let proven = "VERIFIED_PRESENT/true"
+
+    // A nested function of the same name ran. The outer one did not.
+    let base = "$root/nested"
+    let repo = "$base/repo"
+    let db = "$base/idx.db"
+    let wit = "$base/witnesses.sqlite"
+    put_file(repo, "pkg.py", "def target():\n    return 3\n\ndef factory():\n    def target():\n        return 4\n    return target\n")?
+    put_file(repo, "tests/test_pkg.py", "from pkg import factory\n\ndef test_inner():\n    assert factory()() == 4\n")?
+    index_fixture(repo, db)?
+    put_row(wit, repo, ("pkg.py", "factory.<locals>.target"), ("tests/test_pkg.py", "test_inner"), 5i64)?
+    expect_same(mut wrong, "nested run", four_verdicts(repo, db, "target")?, "PARTIAL_OR_UNPROVEN/false")
+    expect_same(mut wrong, "nested run, pack", pack_shape(repo, db, "target")?.split(",")[0u64].clone(), "definition pkg.py:1-2 []")
+    // A writer that stores the plain name gives itself away by its line.
+    put_row(wit, repo, ("pkg.py", "target"), ("tests/test_pkg.py", "test_inner"), 5i64)?
+    expect_same(mut wrong, "nested run under a plain name", four_verdicts(repo, db, "target")?, "PARTIAL_OR_UNPROVEN/false")
+    put_row(wit, repo, ("pkg.py", "target"), ("tests/test_pkg.py", "test_inner"), 1i64)?
+    expect_same(mut wrong, "outer run", four_verdicts(repo, db, "target")?, proven)
+
+    // Two top-level definitions. Python keeps the second one.
+    let twice = "$root/twice/repo"
+    let tdb = "$root/twice/idx.db"
+    let twit = "$root/twice/witnesses.sqlite"
+    put_file(twice, "pkg.py", "def target():\n    return 2\n\n@keep\ndef target():\n    return 3\n")?
+    put_file(twice, "tests/test_pkg.py", CHARGE_TEST)?
+    index_fixture(twice, tdb)?
+    expect_same(mut wrong, "no run", four_verdicts(twice, tdb, "target")?, static_only)
+    put_row(twit, twice, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), 0i64)?
+    expect_same(mut wrong, "a run without a line", four_verdicts(twice, tdb, "target")?, static_only)
+    put_row(twit, twice, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), 1i64)?
+    expect_same(mut wrong, "a run of the first", four_verdicts(twice, tdb, "target")?, static_only)
+    expect_same(mut wrong, "a run of the first, brief", pack_shape(twice, tdb, "target")?, "definition pkg.py:4-6 [], test tests/test_pkg.py:3-4 [STATIC_ONLY] of pkg.py:5")
+    expect_same(mut wrong, "a run of the first, pack", pack_shape(twice, tdb, "target", 1u64)?, "definition pkg.py:4-6 [], definition pkg.py:1-2 [RUNTIME_PASS], test tests/test_pkg.py:3-4 [RUNTIME_PASS] of pkg.py:1")
+    // `co_firstlineno` of a decorated function is its first decorator; the line of its name counts too.
+    for line in [4i64, 5] {
+        put_row(twit, twice, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), line)?
+        expect_same(mut wrong, "a run of the second, line $line", four_verdicts(twice, tdb, "target")?, proven)
+        expect_same(mut wrong, "a run of the second, pack", pack_shape(twice, tdb, "target", 1u64)?, "definition pkg.py:4-6 [RUNTIME_PASS], definition pkg.py:1-2 [], test tests/test_pkg.py:3-4 [RUNTIME_PASS] of pkg.py:5")
+    }
+    // An edit brief speaks about the same definition.
+    let edit = run_edit_brief(EditBriefOptions { repo: twice.clone(), db_path: tdb.clone(), symbol: "target" })?
+    expect_same(mut wrong, "brief-edit", "${edit.start_line}-${edit.end_line} ${edit.runtime_verified}", "4-6 true")
+
+    // A store from before `target_line`: one definition of this name can only be that one.
+    let old = "$root/old-store/repo"
+    let odb = "$root/old-store/idx.db"
+    put_file(old, "pkg.py", "def target():\n    return 3\n")?
+    put_file(old, "tests/test_pkg.py", CHARGE_TEST)?
+    index_fixture(old, odb)?
+    put_row("$root/old-store/witnesses.sqlite", old, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), -1i64)?
+    expect_same(mut wrong, "old store", four_verdicts(old, odb, "target")?, proven)
+    check_case(mut cases, "a_run_counts_for_the_exact_definition_that_ran", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+fn put_row(file: str, repo: str, target: (str, str), by: (str, str), line: i64) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    match try put_witness(file, repo, target, by.0, by.1, line) { .Ok(_) => (), .Err(e) => fail BrainError.Db(e) }
+}
+
+// Torture #85
+priv fn check_shared_store(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let wrong: Vec<str> = []
+    let base = "$root/shared-store"
+    let (a, b) = ("$base/a", "$base/b")
+    for repo in [a.clone(), b.clone()] {
+        put_file(repo, "pkg.py", "def target():\n    return 3\n")?
+        put_file(repo, "tests/test_pkg.py", CHARGE_TEST)?
+        index_fixture(repo, "$base/${path_basename(repo)}.db")?
+    }
+    // Both indexes look into `$base/witnesses.sqlite`, and every byte of both folders is the same.
+    for line in [-1i64, 1] {
+        for side in ["", "-wal", "-shm"] { match try std.sys.Fs.remove("$base/witnesses.sqlite$side") { .Ok(_) | .Err(_) => () } }
+        put_row("$base/witnesses.sqlite", a, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), line)?
+        let (in_a, in_b) = (four_verdicts(a, "$base/a.db", "target")?, four_verdicts(b, "$base/b.db", "target")?)
+        if in_a != "VERIFIED_PRESENT/true" { wrong.push("a, line $line: $in_a") }
+        if in_b != "STATICALLY_REACHED/false" { wrong.push("b inherits, line $line: $in_b") }
+        let pack = pack_shape(b, "$base/b.db", "target")?
+        if pack.contains("RUNTIME_PASS") { wrong.push("pack of b: $pack") }
+        let edit = run_edit_brief(EditBriefOptions { repo: b.clone(), db_path: "$base/b.db", symbol: "target" })?
+        if edit.runtime_verified { wrong.push("brief-edit of b") }
+    }
+    check_case(mut cases, "folders_that_share_a_witness_store_lend_no_proof", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #86
+priv fn check_dead_calls(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = "$root/dead-calls/repo"
+    let db = "$root/dead-calls/idx.db"
+    let names: Vec<(str, bool)> = []
+    // NAME stands for the function under test. Each dead body has a live one next to it.
+    for (name, live, body) in [
+        ("fold_add", false, "def test_a():\n    if 1 + 1 == 3:\n        NAME()\n"), ("live_add", true, "def test_a():\n    if 1 + 1 == 2:\n        NAME()\n"),
+        ("fold_sub", false, "def test_a():\n    if 2 - 2:\n        NAME()\n"), ("fold_mod", false, "def test_a():\n    if 7 % 2 == 0:\n        NAME()\n"),
+        ("fold_neg", false, "def test_a():\n    if -1 > 0:\n        NAME()\n"), ("fold_floor", false, "def test_a():\n    if 7 // 2 == 4:\n        NAME()\n"),
+        ("case_text", false, "def test_a():\n    match 'a':\n        case 'b' | 'c':\n            NAME()\n"), ("live_case", true, "def test_a():\n    match 'a':\n        case 'b' | 'a':\n            NAME()\n"),
+        ("case_bool", false, "def test_a():\n    match True:\n        case False:\n            NAME()\n"), ("case_rest", false, "def test_a():\n    match None:\n        case None:\n            pass\n        case _:\n            NAME()\n"),
+        ("local_false", false, "def test_a():\n    x = False\n    if x:\n        NAME()\n"), ("live_local", true, "def test_a():\n    x = False\n    x = len('a')\n    if x:\n        NAME()\n"),
+        ("local_number", false, "def test_a():\n    a = 1\n    if a == 2:\n        NAME()\n"), ("live_loop", true, "def test_a():\n    x = False\n    for i in range(2):\n        if x:\n            NAME()\n        x = True\n"),
+        ("store_item", false, "globals()['NAME'] = fake\ndef test_a():\n    NAME()\n"), ("store_update", false, "globals().update(NAME=fake)\ndef test_a():\n    NAME()\n"),
+        ("store_attr", false, "import sys\nsetattr(sys.modules[__name__], 'NAME', fake)\ndef test_a():\n    NAME()\n"), ("live_store", true, "globals()['other'] = 1\ndef test_a():\n    NAME()\n"),
+        ("flag_module", false, "__test__ = False\ndef test_a():\n    NAME()\n"), ("live_flag", true, "if False:\n    __test__ = False\ndef test_a():\n    NAME()\n"),
+        ("flag_function", false, "def test_a():\n    NAME()\ntest_a.__test__ = False\n"), ("flag_class", false, "class TestA:\n    def test_a(self):\n        NAME()\nTestA.__test__ = False\n"),
+    ] {
+        put_file(repo, "src/$name.py", "def $name():\n    return 1\n")?
+        put_file(repo, "tests/test_$name.py", "from src.$name import $name\n\n${body.replace("NAME", name)}")?
+        names.push((name.clone(), live))
+    }
+    for (name, live, gate, mod_gate) in [("rust_any", false, "#[cfg(any())]\n", ""), ("rust_false", false, "#[cfg(false)]\n", ""), ("rust_mod", false, "", "#[cfg(any())]\n"), ("rust_live", true, "", "#[cfg(test)]\n")] {
+        put_file(repo, "src/$name.rs", "pub fn $name() -> u8 {\n    1\n}\n\n${mod_gate}mod tests {\n    use super::*;\n\n    $gate    #[test]\n    fn a() {\n        assert_eq!($name(), 1);\n    }\n}\n")?
+        names.push((name.clone(), live))
+    }
+    index_fixture(repo, db)?
+    let wrong: Vec<str> = []
+    for (name, live) in names {
+        let got = four_verdicts(repo, db, name)?
+        if got != (if live { "STATICALLY_REACHED/false" } else { "PARTIAL_OR_UNPROVEN/false" }) { wrong.push("$name: $got") }
+        if name.starts_with("store_") && ask_query(repo, db, name)?.mocked_target_caveat.is_empty() { wrong.push("$name: no caveat") }
+    }
+    check_case(mut cases, "constants_and_flags_leave_a_dead_call_unproven", wrong.is_empty() && names.len() == 26u64, "names=${names.len()} wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #87
+priv fn check_verified_wording(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base = "$root/wording"
+    let repo = "$base/repo"
+    let db = "$base/idx.db"
+    put_file(repo, "pkg.py", "def charge_card():\n    return 3\n\ndef refund_card():\n    return 4\n")?
+    put_file(repo, "tests/test_pkg.py", "from pkg import charge_card\n\ndef test_charge():\n    assert charge_card() == 3\n")?
+    index_fixture(repo, db)?
+    let wrong: Vec<str> = []
+    let before = ask_query(repo, db, "charge_card")?
+    if !before.summary.contains("behavior not verified") { wrong.push("before the run: ${before.summary}") }
+    put_row("$base/witnesses.sqlite", repo, ("pkg.py", "charge_card"), ("tests/test_pkg.py", "test_charge"), 1i64)?
+    for action in ["query", "investigate", "verify", "impact", "dupes"] {
+        for form in ["--json", "--no-refresh"] {
+            let said = dispatch_with_home([action.clone(), "charge_card", "--repo", repo.clone(), "--db", db.clone(), form.clone()], base)?
+            if said.contains("not verified") || !said.contains("VERIFIED_PRESENT") { wrong.push("$action $form: ${truncate_utf8(said, 200u64)}") }
+            if (action == "query" || action == "investigate") && form == "--json" && !said.contains("runtime verified by passing btest witness") { wrong.push("$action names no witness") }
+        }
+    }
+    // Of two clauses only one ran, and the answer keeps them apart.
+    let two = run_query(QueryOptions { db_path: db.clone(), query: "", have_clauses: [], want_clauses: ["charge_card", "refund_card"], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+    if two.runtime_verified && (two.summary.contains("not verified") || !two.summary.contains("btest witness: \"charge_card\"") || !two.summary.contains("no recorded test ran them: \"refund_card\"")) { wrong.push("two clauses: ${two.summary}") }
+    if ask_query(repo, db, "refund_card")?.runtime_verified { wrong.push("a neighbor is verified") }
+    check_case(mut cases, "a_verified_answer_never_denies_its_own_proof", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #88
+priv fn check_pack_bounds(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base = "$root/bounds"
+    let repo = "$base/repo"
+    let db = "$base/idx.db"
+    let filler = "\n\ndef neighbor_NUM():\n    return 'LEAK'\n"
+    let after = ""
+    for i in 0u64..12u64 { after.push(filler.replace("NUM", "$i")) }
+    put_file(repo, "plain.py", "def plain_target():\n    return 1$after")?
+    put_file(repo, "deco.py", "import functools\n\n@functools.cache\n@functools.wraps(print)\ndef deco_target(\n    a,\n):\n    return a$after")?
+    put_file(repo, "box.py", "class Box:\n    @property\n    def size_target(self):\n        return 1\n\n    def other(self):\n        return 'LEAK'$after")?
+    put_file(repo, "calc.ts", "export function ts_target(a: number) {\n  return { a };\n}\n\nexport function neighbor() {\n  return 'LEAK';\n}\n")?
+    put_file(repo, "calc.rs", "pub fn rs_target(a: u8) -> u8 {\n    a\n}\n\npub fn neighbor() -> &'static str {\n    \"LEAK\"\n}\n")?
+    index_fixture(repo, db)?
+    let wrong: Vec<str> = []
+    for with_bidx in [false, true] {
+        if with_bidx { sync_bidx_for_repo(repo, db, 1_700_000_000u64) }
+        for (symbol, want) in [("plain_target", "plain.py:1-2"), ("deco_target", "deco.py:3-8"), ("size_target", "box.py:2-4"), ("ts_target", "calc.ts:1-3"), ("rs_target", "calc.rs:1-3")] {
+            for action in ["impact", "investigate", "ask"] {
+                let question = if action == "ask" { "how does $symbol work?" } else { symbol.clone() }
+                let said = dispatch_with_home([action.clone(), question, "--pack", "--no-refresh", "--repo", repo.clone(), "--db", db.clone()], base)?
+                let at = said.find("=== ") ?? 0u64
+                // `ask` may add other functions as slices of their own.
+                let pack = said[at..(said.find_from("\n=== ", at) ?? said.len())].clone()
+                if !pack.starts_with("=== $want definition ") || pack.contains("LEAK") { wrong.push("$action $symbol bidx=$with_bidx: ${truncate_utf8(pack, 90u64)}") }
+            }
+        }
+    }
+    check_case(mut cases, "a_definition_slice_ends_with_its_function", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+test "witness torture checks pass" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-torture-")?
+        defer tmp.close()?
+        let cases: Vec<TortureCaseResult> = []
+        run_witness_torture_checks(std.sys.Fs.resolve(tmp.path())?, mut cases)?
+        assert cases.len() == 5u64
+        for c in cases { if !c.passed { std.sys.Stdio.eprintln("${c.name}: ${c.detail}") } }
+        for c in cases { assert c.passed }
+    }
+}

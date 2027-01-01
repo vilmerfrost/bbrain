@@ -1,0 +1,189 @@
+namespace bbrain
+
+// Which function a name in an index stands for, read from the live file. Two functions of one file may share a name:
+// `target` and `factory.<locals>.target`, or two `def target` of which the second replaces the first. A witness names
+// its function as CPython does (`co_qualname`, `co_firstlineno`), so a proof needs the same pair here.
+
+/// One `def` or `class` of a Python file. `first` is the line of its first decorator, and `line` the one with its name.
+pub struct DefSite {
+    pub name: str,
+    /// `target`, `Store.save` or `factory.<locals>.target`.
+    pub qualname: str,
+    pub first: u64,
+    pub line: u64,
+    pub last: u64,
+    /// Inside a function: no import reaches it under its name.
+    pub local: bool,
+    pub is_class: bool,
+    /// No later definition of the same name replaces it.
+    pub live: bool = true,
+    parent: Option<u64> = .None,
+    /// Behind an `if`, `try` or loop, or built on the definition before it, such as `@value.setter`.
+    joins: bool = false,
+}
+
+/// The lines and names under which a run of one symbol may be recorded.
+pub struct WitnessKey {
+    pub symbol: str,
+    pub first: u64,
+    pub last: u64,
+    /// Only one definition has this name, so a row without a line can mean no other.
+    pub single: bool,
+}
+
+/// A symbol of an index, looked up in the live file.
+pub struct SymbolSpot {
+    /// Line of the name, 0 when unknown.
+    pub line: u64,
+    /// Exact range with decorators, 0 when unknown.
+    pub first: u64 = 0u64,
+    pub last: u64 = 0u64,
+    pub keys: Vec<WitnessKey> = [],
+    /// A caller can reach it under its plain name. False for nested and for replaced functions.
+    pub reachable: bool = true,
+}
+
+const SPOT_FILE_BYTES: u64 = 8_388_608
+
+priv fn is_block_word(w: str) -> bool {
+    match w { "if" | "elif" | "else" | "while" | "for" | "with" | "try" | "except" | "finally" | "match" | "case" => true, _ => false }
+}
+
+/// Ends the open blocks that a line at column `col` leaves. `last` is the last line before it.
+priv fn close_blocks(mut open: Vec<(u64, Option<u64>)>, mut out: Vec<DefSite>, col: u64, last: u64) {
+    while !open.is_empty() && open[open.len() - 1u64].0 >= col {
+        if (open.pop() ?? (0u64, .None)).1 is .Some(d) { out[d].last = last }
+    }
+}
+
+/// Every `def` and `class` of a Python text in order, also the nested ones.
+pub fn python_def_sites(text: str) -> Vec<DefSite> {
+    let bytes = std.bytes.of_str(text)
+    let src = bytes.view_of()
+    let toks = bsafe.index.lex_tokens(src, .Python)
+    let n = toks.len()
+    let out: Vec<DefSite> = []
+    // Open blocks: their column, and the definition when it is one.
+    let open: Vec<(u64, Option<u64>)> = []
+    let deco: Option<u64> = .None
+    let deco_at = 0u64
+    for i in 0u64..n {
+        if i != 0u64 && !(toks[i].first && toks[i].up == n) { continue }
+        let c = mark_at(toks, i)
+        if i != 0u64 && (c == ')' || c == ']' || c == '}') { continue }
+        if i != 0u64 { close_blocks(mut open, mut out, toks[i].col, toks[i - 1u64].last_line) }
+        if c == '@' { if deco is .None { deco = .Some(toks[i].line); deco_at = i }; continue }
+        let k = if token_is(src, toks, i, "async") { i + 1u64 } else { i }
+        let is_class = token_is(src, toks, k, "class")
+        if (is_class || token_is(src, toks, k, "def")) && k + 1u64 < n && toks[k + 1u64].kind == .Word {
+            let name = token_text(src, toks, k + 1u64)
+            let parent: Option<u64> = .None
+            let joins = false
+            let j = open.len()
+            while j > 0u64 { j -= 1u64; if open[j].1 is .Some(d) { parent = .Some(d); break }; joins = true }
+            if deco.is_some() { for t in deco_at..i { if token_is(src, toks, t, name) && mark_at(toks, t - 1u64) == '@' && mark_at(toks, t + 1u64) == '.' { joins = true } } }
+            let (qualname, local) = match parent {
+                .Some(p) => if out[p].is_class { ("${out[p].qualname}.$name", out[p].local) } else { ("${out[p].qualname}.<locals>.$name", true) },
+                .None => (name.clone(), false),
+            }
+            open.push((toks[i].col, .Some(out.len())))
+            out.push(DefSite { name, qualname, first: deco ?? toks[k + 1u64].line, line: toks[k + 1u64].line, last: toks[n - 1u64].last_line, local, is_class, parent, joins })
+        } else if toks[k].kind == .Word && is_block_word(token_text(src, toks, k)) { open.push((toks[i].col, .None)) }
+        deco = .None
+    }
+    for i in 0u64..out.len() {
+        for j in (i + 1u64)..out.len() { if out[j].name == out[i].name && out[j].parent == out[i].parent && !out[j].joins { out[i].live = false; break } }
+    }
+    out
+}
+
+priv fn token_text(src: [u8], toks: Vec<bsafe.index.LexToken>, i: u64) -> str { std.text.from_utf8_lossy(src[toks[i].inner_start..toks[i].inner_end]) }
+
+priv fn token_is(src: [u8], toks: Vec<bsafe.index.LexToken>, i: u64, w: str) -> bool {
+    i < toks.len() && toks[i].kind == .Word && std.bytes.eq(src[toks[i].inner_start..toks[i].inner_end], w)
+}
+
+/// The definition at `line` that is called `short`. Any line from its first decorator to its name will do.
+priv fn site_at(sites: Vec<DefSite>, line: u64, short: str) -> Option<u64> {
+    for i in 0u64..sites.len() { if sites[i].name == short && sites[i].first <= line && line <= sites[i].line { return .Some(i) } }
+    .None
+}
+
+/// The definition that a caller gets for `want`, which is `name` or `Owner.name`.
+priv fn live_site(sites: Vec<DefSite>, want: str) -> Option<u64> {
+    let k = sites.len()
+    while k > 0u64 { k -= 1u64; if sites[k].live && !sites[k].local && sites[k].qualname == want { return .Some(k) } }
+    .None
+}
+
+priv fn witness_key(sites: Vec<DefSite>, i: u64) -> WitnessKey {
+    let same = 0u64
+    for s in sites { if s.qualname == sites[i].qualname { same += 1u64 } }
+    WitnessKey { symbol: sites[i].qualname.clone(), first: sites[i].first, last: sites[i].line, single: same == 1u64 }
+}
+
+priv fn spot_of(sites: Vec<DefSite>, i: u64) -> SymbolSpot {
+    let s = sites[i]
+    let keys: Vec<WitnessKey> = [witness_key(sites, i)]
+    // A class runs through its constructor.
+    if s.is_class { for j in 0u64..sites.len() { if sites[j].name == "__init__" && sites[j].parent == .Some(i) { keys.push(witness_key(sites, j)) } } }
+    SymbolSpot { line: s.line, first: s.first, last: s.last, keys, reachable: s.live && !s.local }
+}
+
+/// Finds `ref_id` of an index in the live text. `exact`: the definition at `line` and no other. Otherwise a nested or
+/// replaced function gives way to the one that a caller of this name gets.
+pub fn spot_in_text(text: str, path: str, ref_id: str, line: u64, exact: bool) -> SymbolSpot {
+    let want = plain_symbol(ref_id)
+    let short = short_symbol_name_any(want)
+    if !(reach_lang_of(path) == .Some(.Python)) {
+        // `btest` records Python. Another tool may write the plain name, and then the line must be the same too.
+        return SymbolSpot { line, keys: [WitnessKey { symbol: want, first: line, last: line, single: true }] }
+    }
+    let sites = python_def_sites(text)
+    let at = if line == 0u64 { live_site(sites, want) } else { site_at(sites, line, short) }
+    if at is .Some(i) && (exact || (sites[i].live && !sites[i].local)) { return spot_of(sites, i) }
+    let known = false
+    for s in sites { if s.name == short { known = true } }
+    if !exact {
+        let name = if at is .Some(i) && !sites[i].local { sites[i].qualname.clone() } else { want }
+        if live_site(sites, name) is .Some(i) { return spot_of(sites, i) }
+    }
+    // No `def` and no `class`, such as `target = partial(f)`: a call can reach it, and no run is recorded for it.
+    SymbolSpot { line, reachable: !known }
+}
+
+pub fn locate_symbol(root: str, path: str, ref_id: str, line: u64, exact: bool) -> SymbolSpot needs { std.sys.Fs } {
+    let full = std.path.join(root, path)
+    if reach_lang_of(path) != .Some(.Python) { return spot_in_text("", path, ref_id, line, exact) }
+    let none = SymbolSpot { line, reachable: false }
+    if is_secret_fenced_path(full) { return none }
+    match read_text_bounded(full, SPOT_FILE_BYTES) { .Some(text) => spot_in_text(text, path, ref_id, line, exact), .None => none }
+}
+
+/// Last line of the declaration at `line`: a dedent, the closing brace, or the end of the statement.
+pub fn live_end_line(text: str, path: str, line: u64) -> u64 {
+    let lang = reach_lang_of(path) ?? .Shell
+    let bytes = std.bytes.of_str(text)
+    let toks = bsafe.index.lex_tokens(bytes.view_of(), lang)
+    let n = toks.len()
+    let a = 0u64
+    while a < n && toks[a].line < line { a += 1u64 }
+    if a == n || line == 0u64 || toks[a].line != line { return line }
+    let src = bytes.view_of()
+    if lang == .Python {
+        for w in ["def", "class", "async"] { if token_is(src, toks, a, w) { return std.num.max(line, toks[symbol_token_end(toks, lang, a, std.u64.MAX) - 1u64].last_line) } }
+    }
+    for i in a..n {
+        if i > a && toks[i].first && toks[i].up == toks[a].up && toks[i].col <= toks[a].col && toks[i].kind == .Word {
+            let w = token_text(src, toks, i)
+            if w != "where" && w != "needs" && w != "fails" { return std.num.max(line, toks[i - 1u64].last_line) }
+        }
+        let c = mark_at(toks, i)
+        if c == ';' && toks[i].up == toks[a].up { return toks[i].line }
+        if c == '{' && lang != .Python && toks[i].mate < n {
+            let m = toks[i].mate
+            if m + 1u64 >= n || toks[m + 1u64].first { return toks[m].line }
+        }
+    }
+    if n == 0u64 { line } else { std.num.max(line, toks[n - 1u64].last_line) }
+}
