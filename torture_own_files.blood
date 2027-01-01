@@ -1,0 +1,133 @@
+namespace bbrain
+
+// Adversarial torture checks #92–#93: a `--db` inside the repository.
+//   #92: the files that bbrain writes there end no cursor, make no index stale and are no source, outside Git and inside
+//   #93: in the same folders an edit, a new file and a deleted file still end the cursor, and an edit makes the index stale
+
+const THREE_ROUTES: str = "@app.get(\"/one\")\ndef one(): pass\n@app.get(\"/two\")\ndef two(): pass\n@app.get(\"/three\")\ndef three(): pass\n"
+
+pub fn run_own_files_torture_checks(root: str, mut cases: Vec<TortureCaseResult>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let base = "$root/own-files"
+    make_fixture_dir(base)?
+    // `/link` and `/real` name one folder, as `/var` and `/private/var` do on macOS.
+    make_fixture_dir("$base/real")?
+    match try std.sys.Fs.symlink("$base/real", "$base/link") { .Ok(_) => (), .Err(e) => fail BrainError.Io(e) }
+    let up = ""
+    for part in (std.sys.Fs.resolve(".") ?? "/").split("/") { if !part.is_empty() { up = "${up}../" } }
+    let own: Vec<str> = []
+    let real: Vec<str> = []
+    // (name, repository, `--db`, Git)
+    for (name, repo, db, git) in [
+        ("plain", "$base/plain", "$base/plain/brain.db", false), ("hidden", "$base/hidden", "$base/hidden/.brain.db", false),
+        ("relative", "$base/relative", "$up${base[1u64..base.len()]}/relative/brain.db", false), ("linked", "$base/real", "$base/link/brain.db", false),
+        ("folder, no ending", "$base/folder", "$base/folder/data/brain", false), ("git", "$base/git", "$base/git/brain.db", true),
+    ] {
+        put_file(repo, "app.py", THREE_ROUTES)?
+        // Near the name of the database, but source.
+        put_file(repo, "brain.py", "def near(): pass\n")?
+        put_file(repo, "data/more.py", "def more(): pass\n")?
+        if git {
+            run_git_cmd(repo, ["init", "-q"])?
+            run_git_cmd(repo, ["add", "."])?
+            run_git_cmd(repo, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one"])?
+        }
+        check_own_writes(name, (repo.clone(), db.clone()), base, mut own)
+        check_real_changes(name, (repo.clone(), db.clone()), base, mut real)?
+    }
+    check_case(mut cases, "files_that_bbrain_writes_end_no_cursor", own.is_empty(), "wrong=[${std.text.join(own, " | ")}]")
+    check_case(mut cases, "real_changes_beside_the_database_end_the_cursor", real.is_empty(), "wrong=[${std.text.join(real, " | ")}]")
+}
+
+/// The answer of a command line, or its error. `at`: repository and index.
+fn say(at: (str, str), home: str, words: Vec<str>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let argv = words.clone()
+    for w in ["--json", "--repo", at.0.clone(), "--db", at.1.clone()] { argv.push(w.clone()) }
+    match try dispatch_with_home(argv, home) { .Ok(text) => text, .Err(e) => "ERROR ${brain_error_message(e)}" }
+}
+
+/// One page of one route.
+fn route_page(at: (str, str), home: str, cursor: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let words: Vec<str> = ["list", "routes", "--max", "1"]
+    if !cursor.is_empty() { words.push("--cursor"); words.push(cursor.clone()) }
+    say(at, home, words)
+}
+
+fn cursor_of(page: str) -> str {
+    let parts = page.split("\"next_cursor\":\"")
+    if parts.len() < 2u64 { return "" }
+    parts[1u64].split("\"")[0u64].clone()
+}
+
+// Torture #92
+priv fn check_own_writes(name: str, at: (str, str), home: str, mut wrong: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let page = route_page(at, home, "")
+    let first = cursor_of(page)
+    // `list` sorts the routes by path.
+    for (path, last) in [("/one", false), ("/three", false), ("/two", true)] {
+        if !page.contains("\"full_path\":\"$path\"") || cursor_of(page).is_empty() != last { wrong.push("$name, page of $path: ${truncate_utf8(page, 160u64)}") }
+        if !last { page = route_page(at, home, cursor_of(page)) }
+    }
+    // These commands make the database, its lock and its sidecars.
+    for command in ["index", "query one", "map"] {
+        let said = say(at, home, command.split(" "))
+        if said.starts_with("ERROR") || said.contains("blood-index") { wrong.push("$name, $command: ${truncate_utf8(said, 160u64)}") }
+        let again = route_page(at, home, first)
+        if !again.contains("\"full_path\":\"/three\"") { wrong.push("$name, page 2 after $command: ${truncate_utf8(again, 160u64)}") }
+    }
+    if !say(at, home, ["can-delete", "near", "--no-refresh"]).contains("\"verdict\":\"SAFE_TO_DELETE\"") { wrong.push("$name: can-delete --no-refresh is stale by its own files") }
+    match try load_bidx_view(at.0, at.1) {
+        .Ok(v) => {
+            let files: Vec<str> = []
+            for f in v.view.files() { files.push(f.rel_path.clone()) }
+            files.sort()
+            expect_same(mut wrong, "$name, files", std.text.join(files, " "), "app.py brain.py data/more.py")
+            if v.files_updated != 0u64 { wrong.push("$name: a warm load indexes ${v.files_updated} files again") }
+        }
+        .Err(e) => wrong.push("$name, view: ${brain_error_message(e)}"),
+    }
+}
+
+// Torture #93
+priv fn check_real_changes(name: str, at: (str, str), home: str, mut wrong: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // The edit keeps the length. `notes.txt` stands next to the database, and `brain.db.py` begins with its name.
+    for (rel, text) in [("app.py", THREE_ROUTES.replace("three", "seven")), ("brain.py", "def nead(): pass\n"), ("notes.txt", "new\n"), ("brain.db.py", "x = 1\n"), ("data/new.py", "x = 1\n")] {
+        let cursor = cursor_of(route_page(at, home, ""))
+        put_file(at.0, rel, text)?
+        if rel == "app.py" && !say(at, home, ["can-delete", "near", "--no-refresh"]).contains("\"verdict\":\"STALE_INDEX\"") { wrong.push("$name: can-delete --no-refresh misses an edit") }
+        let said = route_page(at, home, cursor)
+        if cursor.is_empty() || !said.starts_with("ERROR") || !said.contains("StaleTree") { wrong.push("$name, $rel: ${truncate_utf8(said, 160u64)}") }
+    }
+    let cursor = cursor_of(route_page(at, home, ""))
+    match try std.sys.Fs.remove("${at.0}/data/new.py") { .Ok(_) => (), .Err(e) => fail BrainError.Io(e) }
+    let said = route_page(at, home, cursor)
+    if cursor.is_empty() || !said.contains("StaleTree") { wrong.push("$name, deleted file: ${truncate_utf8(said, 160u64)}") }
+}
+
+test "own files torture checks pass" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-own-files-torture-")?
+        defer tmp.close()?
+        let cases: Vec<TortureCaseResult> = []
+        run_own_files_torture_checks(std.sys.Fs.resolve(tmp.path())?, mut cases)?
+        assert cases.len() == 2u64
+        for c in cases { if !c.passed { std.sys.Stdio.eprintln("${c.name}: ${c.detail}") } }
+        for c in cases { assert c.passed }
+    }
+}
+
+test "only the files of the active database are internal" {
+    provide { std.sys.Host } {
+        // A bare name lies in the current folder, and a folder that is not there yet is no error.
+        assert db_place_in(".", "brain.db").at[0u64] == ("", "brain.db")
+        assert db_place_in("/no-such-repo", "/no-such-repo/sub/brain.db").at[0u64] == ("sub", "brain.db")
+        assert db_place_in("/no-such-repo", "/no-such-repo-2/brain.db").at.is_empty()
+        assert db_place_in(".", ":memory:").at.is_empty() && db_place_in(".", "").at.is_empty()
+    }
+    let db = DbPlace { at: [("data", "brain")] }
+    for rel in ["data/brain", "data/brain-wal", "data/brain-shm", "data/brain-journal", "data/.brain.lock", "data/brain.notes.db", "data/brain.notes.db-wal", "data/brain.tmp.123", "data/brain.tmp.123-wal", "data/witnesses.sqlite-shm", "x/blood-index/v1/db-0123456789abcdef/.repo_id"] {
+        assert bidx_is_internal_artifact(rel, db)
+    }
+    for rel in ["brain", "data/brain.py", "data/brain-wal.py", "data/brains", "data/brain.tmp.py", "data/brain.tmp.", "data/sub/brain", "witnesses.sqlite", "blood-index/main.py", "blood-index/v1/main.py", "blood-index/v1/db-helpers/main.py"] {
+        assert !bidx_is_internal_artifact(rel, db)
+    }
+}

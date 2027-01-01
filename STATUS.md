@@ -2,7 +2,7 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.30` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`145/145` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`91/91` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`147/147` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`93/93` torture checks).
 
 ## Unreleased
 
@@ -23,7 +23,8 @@
 - **New MCP tool `bbrain_status`:** index health without a refresh. `bbrain status` also prints the head and the dirty file count.
 - **Centrality:** hubs are counted per language and qualified name. Before, all methods with the same short name shared one count.
 - **Dependencies:** the vector math for semantic search is now plain Blood with the same results, so `pkg/blas` is gone.
-- **Torture checks `#80–#83` (`torture_mcp_contract.blood`) and `#84–#91` (`torture_witness.blood`)** cover these points.
+- **A `--db` inside the repository no longer ends its own cursors.** Outside Git, bbrain indexed its own snapshot in `blood-index/v1/` and the database as source. Page 2 of `list`, `callers` or `trace` then failed with `StaleTree`, `can-delete --no-refresh` always said `STALE_INDEX`, and `map` showed `blood-index` as a subsystem. In Git, a database made between two pages had the same effect on cursors. Files that bbrain writes itself no longer count, also with a relative or linked `--db` path. Real changes still return `StaleTree`.
+- **Torture checks `#80–#83` (`torture_mcp_contract.blood`), `#84–#91` (`torture_witness.blood`) and `#92–#93` (`torture_own_files.blood`)** cover these points.
 
 ## 2.0.0
 
@@ -134,6 +135,8 @@ The offline suite covers 91 cases.
    - #89 checks that a definition in dead code never hides the one that ran, and that all four commands cite one line.
    - #90 checks that `dupes` finds a method by its plain name and keeps two owners apart.
    - #91 checks the scope in `coverage` with one repository, with two, and with `--repo-filter`.
+   - #92 checks that files which bbrain writes beside a `--db` inside the repository end no cursor and make no index stale.
+   - #93 checks that an edit, a new file and a deleted file in the same folders still do.
 
 ## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)

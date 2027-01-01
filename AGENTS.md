@@ -14,7 +14,7 @@ Read the installed `blood-engineering` skill for the full Blood `0.0.30` enginee
 ## Blood `0.0.30` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` to prevent excessive memory use in release builds.
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
-- Run `blood check && blood lint && blood test` (`145/145` unit tests, `0` lint findings) after edits (auto-syncs disk).
+- Run `blood check && blood lint && blood test` (`147/147` unit tests, `0` lint findings) after edits (auto-syncs disk).
 
 ## Use the local Blood tools on `PATH`
 - `bbrain index` then `bbrain query "<symbol or concept>"` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)
@@ -24,7 +24,7 @@ Read the installed `blood-engineering` skill for the full Blood `0.0.30` enginee
 - Use the suite's `doctor` command to verify toolchain and installed suite health.
 
 ## Repo-Specific Notes (`bbrain`)
-- Run `./bbrain torture-check --all --json` (`91/91` torture checks) after indexing, WAL, semantic, inventory, or MCP edits.
+- Run `./bbrain torture-check --all --json` (`93/93` torture checks) after indexing, WAL, semantic, inventory, or MCP edits.
 - Preserve offline `< 5 ms` warm SQLite query latency (`<= 15 ms` on 2,500+ file repos; cold auto-refresh and large-graph trace depend on workload), auto-index on first `query`/`dupes` (`--no-auto-index` opt-out), `Done != Live` status tracking (reverts/re-lands/retirements/exclusions/kill-switches/flags), leading `~/` expansion via `$HOME` + automatic parent-dir creation, DB/usage exit code `2` (including rejecting missing or regular-file `--repo` paths), `bbrain mcp --db PATH` (speaks JSON-RPC on stdio and rejects `--json` with exit `2`), `BBRAIN_OFF=1` (MCP only), and zero lock errors under concurrent WAL readers.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
@@ -67,6 +67,7 @@ Version `2.0.0` adds checks #61–#69 in `torture_v200.blood`:
 - **Constants (`const_fold.blood`):** arithmetic, bits and shifts, comparisons, `:=`, `match` subjects, local Python names and Rust `cfg`. An unknown value is never dead. `arith_level` holds the binding order: JavaScript compares before `&`, and Go and Blood bits stay unknown because their order differs. A `:=` gives its value to later names of the same statement only when it always runs (`runs_first`), and its name is local even in dead code (`hoist_walrus`). A name keeps its value only until something may store to it, and behind an `if` only when every way there agrees. Put a live and a dead row for each rule into `const_fold_tests.blood`.
 - **Scope (`searched_scope` in `verdict.blood`):** `coverage` names what was searched. Only `--repo-filter` narrows a search; `--repo` names the checkout for evidence. Never derive the scope from `fallback_repo`.
 - **Torture #84–#91 (`torture_witness.blood`):** functions that share a name, folders that share a witness store, dead calls in all four commands, the wording of a verified answer, the bounds of a definition slice with and without `.bidx`, definitions in dead code, methods asked for by their plain name, and the scope in `coverage`.
+- **Torture #92–#93 (`torture_own_files.blood`):** a `--db` inside the repository (plain, hidden, relative, through a link, in a folder, and in Git). `bidx_is_internal_artifact` in `bidx_sync.blood` is the one test for files that bbrain writes itself: the database, its sidecars, lock, notes and builds, `witnesses.sqlite` beside it, and `blood-index/v1/db-<hash>/`. Every walk and fingerprint must ask it, and it compares whole names so that no source file is skipped.
 - **Property tests (`prop_tests.blood`, `bsafe.prop`):** law 1 runs generated Python and TypeScript tests in a small interpreter and refuses a static claim that no run backs. Law 2 compares commit plus overlay with a full index, law 3 walks the cursors of `callers`, `list` and `trace`, and law 4 covers the words of dynamic dispatch and redaction. A failure prints its seed. Raise the run counts locally for a deep run, and keep them small in the commit.
 - **`brief-edit` and `--pack` (`edit_brief.blood`, `pack.blood`):** every command that `brief-edit` prints must run as printed, so check its syntax against the real tool first. A test slice carries the badge `RUNTIME_PASS`, `STATIC_ONLY` or `NOT_PROVEN` from the same ladder and the definition that it `proves`. A definition carries only `RUNTIME_PASS`, and only when that exact one ran. Its range comes from `with_range` and never passes the symbol. `--budget-tokens` is 200 to 50000, default 2400, at 4 bytes per token. Secret files are never read, and slices are redacted.
 - **Python text in strings (`index.blood`):** lines inside a triple-quoted string declare no symbol. `EXTRACT_REV` is 4, so older indexes are parsed again on the next refresh.

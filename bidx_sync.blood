@@ -233,11 +233,73 @@ pub fn view_file_lang(view: bsafe.index.MergedIndexView, rel_path: str) -> bsafe
     bsafe.index.language_of(rel_path)
 }
 
-priv fn bidx_is_internal_artifact(rel: str, repo: str, db_path: str) -> bool {
-    if rel.contains(".overlay.db") || rel.contains(".blobs.db") || rel.ends_with(".bidx") { return true }
-    if !db_path.is_empty() {
-        let full = std.path.join(repo, rel)
-        if full == db_path || full == "$db_path-wal" || full == "$db_path-shm" || full == "$db_path-journal" { return true }
+/// Where the active `--db` lies inside the repository: its folder relative to the root, and its file name. Empty when it is outside.
+pub struct DbPlace { at: Vec<(str, str)> = [] }
+
+/// Resolves both sides, so a relative `--db`, a link to the database and `/var` for `/private/var` all find it.
+pub fn db_place_in(repo_root: str, db_path: str) -> DbPlace needs { std.sys.Fs } {
+    let out = DbPlace {}
+    if db_path.is_empty() || db_path == ":memory:" { return out }
+    let root = std.sys.Fs.resolve(repo_root) ?? repo_root.clone()
+    let parent = std.path.parent(db_path) ?? "."
+    if parent.is_empty() { parent = "." }
+    let folder = std.sys.Fs.resolve(parent) ?? parent.clone()
+    let named = std.path.join(folder, path_basename(db_path))
+    for full in [named.clone(), std.sys.Fs.resolve(named) ?? named.clone()] {
+        if full.starts_with("$root/") { out.at.push(split_rel(full[(root.len() + 1u64)..full.len()].clone())) }
+    }
+    out
+}
+
+/// `a/b/c` is `("a/b", "c")`, and `c` is `("", "c")`.
+priv fn split_rel(rel: str) -> (str, str) {
+    let name = path_basename(rel)
+    if name.len() >= rel.len() { return ("", name) }
+    (rel[0u64..(rel.len() - name.len() - 1u64)].clone(), name)
+}
+
+priv fn only_digits(text: str, hex: bool) -> bool {
+    for b in std.bytes.of_str(text).view_of() {
+        if (b < '0' || b > '9') && !(hex && b >= 'a' && b <= 'f') { return false }
+    }
+    !text.is_empty()
+}
+
+/// The database `base` and what bbrain and `btest` write beside it: SQLite sidecars, locks, notes, witnesses and builds in progress.
+/// Compares whole names, so `brain.py` beside `--db brain` stays a source file.
+priv fn is_db_file_name(name: str, base: str) -> bool {
+    if name == base { return true }
+    let own = name.clone()
+    if own.len() > 6u64 && own.starts_with(".") && own.ends_with(".lock") { own = own[1u64..(own.len() - 5u64)].clone() }
+    for side in ["-wal", "-shm", "-journal"] {
+        if own.ends_with(side) {
+            own = own[0u64..(own.len() - side.len())].clone()
+            break
+        }
+    }
+    if own == base || own == notes_path(base) || own == "witnesses.sqlite" { return true }
+    let build = "$base.tmp."
+    own.starts_with(build) && only_digits(own[build.len()..own.len()].clone(), false)
+}
+
+/// Inside `blood-index/v1/db-<16 hex>`, where `bidx_dir_for` puts the snapshot of a folder outside Git.
+priv fn is_in_index_folder(rel: str) -> bool {
+    let parts = rel.split("/")
+    for i in 0u64..parts.len() {
+        if i < 2u64 || parts[i - 2u64] != "blood-index" || parts[i - 1u64] != "v1" { continue }
+        if parts[i].len() == 19u64 && parts[i].starts_with("db-") && only_digits(parts[i][3u64..19u64].clone(), true) { return true }
+    }
+    false
+}
+
+/// The one test for files that bbrain writes itself. They are no source: an index or a fingerprint that counts them goes stale
+/// by its own writes (`StaleTree`, `STALE_INDEX`).
+pub fn bidx_is_internal_artifact(rel: str, db: DbPlace) -> bool {
+    if rel.contains(".overlay.db") || rel.contains(".blobs.db") || rel.ends_with(".bidx") || is_in_index_folder(rel) { return true }
+    if db.at.is_empty() { return false }
+    let (folder, name) = split_rel(rel)
+    for (at, base) in db.at {
+        if at == folder && is_db_file_name(name, base) { return true }
     }
     false
 }
@@ -268,6 +330,7 @@ pub fn canonical_bidx_repo_root(repo: str) -> (str, str) needs { std.sys.Fs } {
 
 priv fn bidx_walk_nogit_with_limits(
     root: str,
+    db: DbPlace,
     rel_dir: str,
     depth: u64,
     t0_ns: u64,
@@ -303,6 +366,7 @@ priv fn bidx_walk_nogit_with_limits(
         let name = e.name.clone()
         if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
         let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        if bidx_is_internal_artifact(rel, db) { continue }
         let full = std.path.join(full_dir, name)
         let st = match try std.sys.Fs.lstat(full) {
             .Ok(s) => s,
@@ -310,7 +374,7 @@ priv fn bidx_walk_nogit_with_limits(
         }
         if st.kind is .Symlink { continue }
         if st.kind is .Dir {
-            bidx_walk_nogit_with_limits(root, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut facts, mut truncated, mut trunc_reason)
+            bidx_walk_nogit_with_limits(root, db, rel, depth + 1u64, t0_ns, max_files, budget_ms, mut facts, mut truncated, mut trunc_reason)
             continue
         }
         if !(st.kind is .File) || !bbrain_is_indexable_path(rel) { continue }
@@ -330,6 +394,7 @@ priv fn bidx_walk_nogit_with_limits(
 
 priv fn build_nogit_snapshot_with_limits(
     repo: str,
+    db_path: str,
     repo_id: str,
     now_ms: u64,
     max_files: u64,
@@ -339,7 +404,7 @@ priv fn build_nogit_snapshot_with_limits(
     let facts: Vec<bsafe.index.FileFacts> = []
     let truncated = false
     let trunc_reason = ""
-    bidx_walk_nogit_with_limits(repo, "", 0u64, t0, max_files, budget_ms, mut facts, mut truncated, mut trunc_reason)
+    bidx_walk_nogit_with_limits(repo, db_place_in(repo, db_path), "", 0u64, t0, max_files, budget_ms, mut facts, mut truncated, mut trunc_reason)
     let count = facts.len()
     let h = std.crypto.Sha256.new()
     h.update("bbrain.nogit.tree\0$repo_id")
@@ -543,6 +608,7 @@ priv fn worktree_expected_overlay_sets(
     snap: bsafe.index.CodeSnapshot,
     wt: WorktreeStatus,
 ) -> (Set<str>, Set<str>) needs { std.sys.Fs } {
+    let db = db_place_in(repo, db_path)
     let snap_paths: Set<str> = Set.new()
     for f in snap.files { snap_paths.insert(f.rel_path.clone()) }
     let expected_present: Set<str> = Set.new()
@@ -550,7 +616,7 @@ priv fn worktree_expected_overlay_sets(
     let seen: Set<str> = Set.new()
 
     for rel in wt.dirty_paths {
-        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, db) { continue }
         if !seen.insert(rel.clone()) { continue }
         let full = std.path.join(repo, rel)
         let ok_file = match try std.sys.Fs.lstat(full) {
@@ -603,7 +669,7 @@ priv fn overlay_matches_worktree(
     true
 }
 
-priv fn bidx_walk_nogit_meta(root: str, rel_dir: str, depth: u64, mut out: Vec<(str, u64, i64)>) needs { std.sys.Fs } {
+priv fn bidx_walk_nogit_meta(root: str, db: DbPlace, rel_dir: str, depth: u64, mut out: Vec<(str, u64, i64)>) needs { std.sys.Fs } {
     if depth > 24u64 || out.len() > BIDX_MAX_FILES { return }
     let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
     let entries = match try std.sys.Fs.list(full_dir) {
@@ -615,6 +681,7 @@ priv fn bidx_walk_nogit_meta(root: str, rel_dir: str, depth: u64, mut out: Vec<(
         let name = e.name.clone()
         if name.is_empty() || name.starts_with(".") || is_skipped_dir(name) { continue }
         let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        if bidx_is_internal_artifact(rel, db) { continue }
         let full = std.path.join(full_dir, name)
         let st = match try std.sys.Fs.lstat(full) {
             .Ok(s) => s,
@@ -622,7 +689,7 @@ priv fn bidx_walk_nogit_meta(root: str, rel_dir: str, depth: u64, mut out: Vec<(
         }
         if st.kind is .Symlink { continue }
         if st.kind is .Dir {
-            bidx_walk_nogit_meta(root, rel, depth + 1u64, mut out)
+            bidx_walk_nogit_meta(root, db, rel, depth + 1u64, mut out)
             continue
         }
         if !(st.kind is .File) || st.len > bsafe.index.MAX_SCAN_BYTES || !bbrain_is_indexable_path(rel) { continue }
@@ -631,9 +698,9 @@ priv fn bidx_walk_nogit_meta(root: str, rel_dir: str, depth: u64, mut out: Vec<(
     }
 }
 
-priv fn nogit_matches_snapshot(repo: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
+priv fn nogit_matches_snapshot(repo: str, db_path: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
     let live: Vec<(str, u64, i64)> = []
-    bidx_walk_nogit_meta(repo, "", 0u64, mut live)
+    bidx_walk_nogit_meta(repo, db_place_in(repo, db_path), "", 0u64, mut live)
     if live.len() != snap.files.len() { return false }
     let by_path: Map<str, u64> = Map.with_capacity(snap.files.len())
     for i in 0u64..snap.files.len() {
@@ -660,6 +727,7 @@ priv fn build_committed_bidx_snapshot_with_limits(
     budget_ms: u64,
 ) -> (bsafe.index.CodeSnapshot, u64, bool, str) needs { std.sys.Fs, std.sys.Process } {
     let t0 = std.perf.now_ns()
+    let db = db_place_in(ctx.repo, ctx.db_path)
     let dirty_set: Set<str> = Set.new()
     for p in wt.dirty_paths { dirty_set.insert(p.clone()) }
     for p in wt.deleted_paths { dirty_set.insert(p.clone()) }
@@ -669,7 +737,7 @@ priv fn build_committed_bidx_snapshot_with_limits(
     let truncated = false
     let trunc_reason = ""
     for rel in listed.split("\x00") {
-        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, ctx.repo, ctx.db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, db) { continue }
         if facts.len() >= max_files {
             truncated = true
             trunc_reason = "file cap reached ($max_files files indexed; more tracked indexable files remain)"
@@ -717,6 +785,7 @@ priv fn build_bidx_overlay_with_limits(
         return (bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha), 0u64, false, "")
     }
     let t0 = std.perf.now_ns()
+    let db = db_place_in(repo, db_path)
     let snap_paths: Set<str> = Set.new()
     for f in snap.files { snap_paths.insert(f.rel_path.clone()) }
 
@@ -728,7 +797,7 @@ priv fn build_bidx_overlay_with_limits(
     let trunc_reason = ""
 
     for rel in wt.dirty_paths {
-        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, repo, db_path) { continue }
+        if rel.is_empty() || !bbrain_is_indexable_path(rel) || bidx_is_internal_artifact(rel, db) { continue }
         if !seen.insert(rel.clone()) { continue }
         if elapsed_ms_since(t0) >= budget_ms {
             truncated = true
@@ -796,10 +865,10 @@ pub fn sync_bidx_for_repo(repo: str, db_path: str, now_s: u64) needs { std.sys.C
     let expected_nogit = nogit_commit_marker(repo_id)
     if bidx_extract_rev_current(dir) && bidx_repo_id_matches(dir, repo_id) {
         if (try bsafe.index.read_snapshot(dir)) is .Ok(existing_nogit) {
-            if existing_nogit.commit_sha == expected_nogit && nogit_matches_snapshot(resolved, existing_nogit) { return }
+            if existing_nogit.commit_sha == expected_nogit && nogit_matches_snapshot(resolved, db_path, existing_nogit) { return }
         }
     }
-    let (snap, _, trunc, _) = build_nogit_snapshot_with_limits(resolved, repo_id, ts_ms, BIDX_MAX_FILES, BIDX_TOTAL_BUDGET_MS)
+    let (snap, _, trunc, _) = build_nogit_snapshot_with_limits(resolved, db_path, repo_id, ts_ms, BIDX_MAX_FILES, BIDX_TOTAL_BUDGET_MS)
     if trunc { return }
     let ov = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
     let _ = write_snapshot_quiet(dir, snap, repo_id)
@@ -999,7 +1068,7 @@ pub fn load_bidx_view_with_limits(
         if (try bsafe.index.read_snapshot(dir)) is .Ok(snap) {
             if snap.commit_sha == expected_nogit {
                 let rev_ok = bidx_extract_rev_current(dir)
-                let fresh_ok = rev_ok && nogit_matches_snapshot(resolved, snap)
+                let fresh_ok = rev_ok && nogit_matches_snapshot(resolved, db_path, snap)
                 if fresh_ok {
                     let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
                     return merge_bidx_or_fail(move snap, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot" })?
@@ -1021,13 +1090,13 @@ pub fn load_bidx_view_with_limits(
     defer release_bidx_lock(move lock_opt)
     if bidx_extract_rev_current(dir) && bidx_repo_id_matches(dir, repo_id) {
         if (try bsafe.index.read_snapshot(dir)) is .Ok(snap2) {
-            if snap2.commit_sha == expected_nogit && nogit_matches_snapshot(resolved, snap2) {
+            if snap2.commit_sha == expected_nogit && nogit_matches_snapshot(resolved, db_path, snap2) {
                 let empty = bsafe.index.WorktreeOverlay.empty(wt_hash, snap2.commit_sha)
                 return merge_bidx_or_fail(move snap2, move empty, MergeBidxMeta { resolved, scope_prefix, dir, source: "bidx_snapshot" })?
             }
         }
     }
-    let (snap, snap_files, snap_trunc, snap_trunc_reason) = build_nogit_snapshot_with_limits(resolved, repo_id, ts_ms, max_files, budget_ms)
+    let (snap, snap_files, snap_trunc, snap_trunc_reason) = build_nogit_snapshot_with_limits(resolved, db_path, repo_id, ts_ms, max_files, budget_ms)
     let ov = bsafe.index.WorktreeOverlay.empty(wt_hash, snap.commit_sha)
     if !snap_trunc {
         let _ = write_snapshot_quiet(dir, snap, repo_id)
@@ -1048,8 +1117,9 @@ pub fn load_bidx_view(repo: str, db_path: str) -> LoadedBidx needs { std.sys.Clo
 
 /// Fast, zero-subprocess live tree fingerprint for V14 cursor revalidation (`StaleTree`).
 /// Detects commits, file edits (including same-length/same-ms edits on coarse filesystems),
-/// file deletions, and newly added files inside indexed directories.
-pub fn compute_live_tree_fingerprint(repo_root: str, view: bsafe.index.MergedIndexView) -> str needs { std.sys.Fs } {
+/// file deletions, and newly added files inside indexed directories. What bbrain writes itself, such as a `--db` inside
+/// the repository, does not count.
+pub fn compute_live_tree_fingerprint(repo_root: str, db_path: str, view: bsafe.index.MergedIndexView) -> str needs { std.sys.Fs } {
     let parts: Vec<str> = [
         view.commit_sha().to_owned(),
         view.tree_hash().to_owned(),
@@ -1058,6 +1128,7 @@ pub fn compute_live_tree_fingerprint(repo_root: str, view: bsafe.index.MergedInd
     let head_line = read_git_head_fast(repo_root) ?? (read_git_meta_line(std.path.join(repo_root, ".git/HEAD")) ?? "")
     if !head_line.is_empty() { parts.push("HEAD:$head_line") }
 
+    let db = db_place_in(repo_root, db_path)
     let files = view.files()
     let hash_contents = files.len() <= 400u64
     let bytes_hashed: u64 = 0u64
@@ -1091,7 +1162,9 @@ pub fn compute_live_tree_fingerprint(repo_root: str, view: bsafe.index.MergedInd
         if (try std.sys.Fs.list(dpath)) is .Ok(entries) {
             let names: Vec<str> = []
             for e in entries {
-                if !e.name.starts_with(".") && !is_skipped_dir(e.name) { names.push(e.name.clone()) }
+                if e.name.starts_with(".") || is_skipped_dir(e.name) { continue }
+                if bidx_is_internal_artifact(if d.is_empty() { e.name.clone() } else { "$d/${e.name}" }, db) { continue }
+                names.push(e.name.clone())
             }
             names.sort()
             parts.push("dir:$d=${names.len()}:${std.hash.xxh64(std.bytes.of_str(std.text.join(names, "\n")).view_of(), 0u64)}")
