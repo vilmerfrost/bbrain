@@ -173,6 +173,58 @@ priv fn only_candidate(cands: Vec<CallCandidate>, file_path: str, fits: (CallCan
     .None
 }
 
+/// Common stdlib/container/FS/assertion method names that must never be credited to an unrelated
+/// single class method (like `Installer.mkdir`, `Desk.clock`, `CacheDb.lookup`) on an unknown receiver.
+priv fn is_common_method_name(raw: str) -> bool {
+    let low = to_lower_ascii(short_symbol_name(raw))
+    match low {
+        "mkdir" | "clock" | "lookup" | "some" | "every" | "reduce" | "includes" | "slice"
+        | "splice" | "shift" | "unshift" | "concat" | "flat" | "flatmap" | "foreach"
+        | "findindex" | "indexof" | "startswith" | "endswith" | "substring" | "substr"
+        | "charat" | "resolve" | "reject" | "then" | "catch" | "finally" | "stat"
+        | "unlink" | "rename" | "rmdir" | "readdir" | "glob" | "rglob" | "walk" | "sleep"
+        | "now" | "elapsed" | "recv" | "bind" | "listen" | "accept" | "connect" | "flush"
+        | "seek" | "tell" | "truncate" | "lock" | "unlock" | "acquire" | "release" | "wait"
+        | "notify" | "on" | "off" | "once" | "subscribe" | "publish" | "unsubscribe"
+        | "dispatch" | "commit" | "rollback" | "cursor" | "fetchone" | "fetchall"
+        | "prepare" | "step" | "tostring" | "valueof" | "tojson" | "asstring"
+        | "as_string" | "to_string" | "to_str" | "as_str" | "expect" | "same" | "want"
+        | "must" | "both" => true,
+        _ => false,
+    }
+}
+
+/// True when `rel_path` belongs to a test, torture, stress, benchmark, fixture, or spec suite.
+pub fn is_map_test_or_torture_path(rel_path: str) -> bool {
+    if is_test_path(rel_path) || bsafe.index.is_test_path(rel_path) { return true }
+    let low = to_lower_ascii(rel_path.replace("\\", "/"))
+    let base = to_lower_ascii(path_basename(low))
+    low.starts_with("__tests__/") || low.contains("/__tests__/")
+        || low.starts_with("spec/") || low.contains("/spec/")
+        || low.starts_with("specs/") || low.contains("/specs/")
+        || low.starts_with("e2e/") || low.contains("/e2e/")
+        || low.starts_with("torture/") || low.contains("/torture/")
+        || base.starts_with("test_") || base.starts_with("torture") || base.starts_with("stress")
+        || base.starts_with("selftest") || base.starts_with("bench") || base.starts_with("fixture")
+        || base.starts_with("mock") || base.starts_with("verify_")
+        || base.contains("_torture") || base.contains("_stress")
+        || base.ends_with("_test.blood") || base.ends_with("_tests.blood")
+        || base.ends_with("_test.go") || base.ends_with("_test.rs")
+        || base.ends_with("_test.py") || base.ends_with("_tests.py")
+        || base.ends_with(".test.ts") || base.ends_with(".test.tsx")
+        || base.ends_with(".test.js") || base.ends_with(".test.jsx")
+        || base.ends_with(".spec.ts") || base.ends_with(".spec.tsx")
+        || base.ends_with(".spec.js") || base.ends_with(".spec.jsx")
+}
+
+priv fn is_map_test_or_torture_symbol(s: bsafe.index.SymbolEntry, rel_path: str) -> bool {
+    if s.is_test || s.kind == .Test || is_map_test_or_torture_path(rel_path) { return true }
+    let low = to_lower_ascii(short_symbol_name(s.name))
+    low.starts_with("test_") || low.starts_with("torture_")
+        || low.starts_with("verify_cold_stress") || low.starts_with("check_sota_")
+        || low.starts_with("check_torture_")
+}
+
 /// The definition that a call means, or `.None` when several fit: a guess would move the callers of one class to
 /// another.
 priv fn resolve_call_target(cands: Vec<CallCandidate>, site: CallSite) -> Option<str> {
@@ -190,6 +242,7 @@ priv fn resolve_call_target(cands: Vec<CallCandidate>, site: CallSite) -> Option
         // `Other.save()` and `json.dumps()` name something that this repository does not define.
         let first = receiver.byte(0u64)
         if (first >= 'A' && first <= 'Z') || is_stdlib_receiver_name(receiver) { return .None }
+        if is_common_method_name(site.callee) { return .None }
     }
     if (on_self || receiver.is_empty()) && !caller_owner.is_empty() {
         if only_candidate(cands, at, { c => c.owner == caller_owner }) is .Some(q) { return .Some(q) }
@@ -210,17 +263,25 @@ pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCent
     let test_files: Set<str> = Set.new()
     for f in view.files() {
         families.insert(f.rel_path.clone(), lang_family_of(f.lang, f.rel_path))
-        if f.is_test { test_files.insert(f.rel_path.clone()) }
+        if f.is_test || is_map_test_or_torture_path(f.rel_path) { test_files.insert(f.rel_path.clone()) }
     }
     let defined: Set<str> = Set.new()
     for s in view.symbols() { defined.insert("${s.file_path}:${s.qualified_name}") }
     let candidates: Map<str, Vec<CallCandidate>> = Map.new()
+    let same_qual_files: Map<str, Set<str>> = Map.new()
     for s in view.symbols() {
         if s.kind == .Heading || s.kind == .Route { continue }
         let family = families.get_view_str(s.file_path) ?? ""
         if family.is_empty() || family == "markdown" { continue }
         let short = short_symbol_name(s.qualified_name)
         let key = symbol_key(family.to_owned(), short)
+        let s_is_test = s.is_test || test_files.contains(s.file_path)
+        if !s_is_test {
+            let qkey = symbol_key(family.to_owned(), s.qualified_name)
+            let qf = same_qual_files.remove(qkey) ?? Set.new()
+            qf.insert(s.file_path.clone())
+            same_qual_files.insert(qkey, move qf)
+        }
         // `orders` in `orders.load` is a module. `Order` in `orders.Order.save` is a class, here or in another file.
         let qualifier = owner_segment(s.qualified_name)
         let is_member = !qualifier.is_empty() && ((qualifier.byte(0u64) >= 'A' && qualifier.byte(0u64) <= 'Z')
@@ -231,7 +292,7 @@ pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCent
             file_path: s.file_path.clone(),
             owner: if is_member { qualifier.clone() } else { "" },
             module: if is_member { "" } else { qualifier },
-            is_test: s.is_test || test_files.contains(s.file_path),
+            is_test: s_is_test,
         })
         candidates.insert(key, move found)
     }
@@ -252,6 +313,9 @@ pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCent
             let site = CallSite { callee: ce.callee_name.clone(), caller: ce.caller_sym.clone(), file_path: ce.file_path.clone() }
             if resolve_call_target(cands, site) is .Some(qualified) {
                 let callee = symbol_key(family, qualified)
+                // Do not sum file-local calls to a bare name copy-pasted across many separate files (e.g. 22 `asString` defs).
+                let dup_cnt = match same_qual_files.get_view_str(callee) { .Some(fs) => fs.len(), .None => 0u64 }
+                if dup_cnt >= 2u64 && owner_segment(qualified).is_empty() { continue }
                 in_deg.insert(callee.clone(), (in_deg.get_view_str(callee) ?? 0u64) + 1u64)
                 let fset = caller_files.remove(callee) ?? Set.new()
                 fset.insert(ce.file_path.clone())
@@ -282,7 +346,81 @@ pub fn resolve_live_as_of_sha(repo_root: str, db_sha: str) -> str needs { std.sy
     "no-git"
 }
 
-/// Fast (< 3 ms) per-file Git churn lookup directly from SQLite commit records (zero subprocesses).
+/// Normalize a repo-relative commit path: unquote, convert backslashes, strip leading `./` or `/`,
+/// and strip `sub_prefix/` when `repo_root` is a subdirectory of a parent Git repository.
+pub fn normalize_churn_path(raw: str, sub_prefix: str) -> str {
+    let p = raw.trim().replace("\\", "/")
+    if p.len() >= 2u64 && p.starts_with("\"") && p.ends_with("\"") {
+        p = p[1u64..(p.len() - 1u64)].clone()
+    }
+    while p.starts_with("./") { p = p[2u64..p.len()].clone() }
+    while p.starts_with("/") { p = p[1u64..p.len()].clone() }
+    if !sub_prefix.is_empty() {
+        let pref = "$sub_prefix/"
+        if p.starts_with(pref) { p = p[pref.len()..p.len()].clone() }
+    }
+    p
+}
+
+/// Relative subdirectory prefix when `repo_root` sits inside a parent Git checkout, or `""` at repo root.
+pub fn repo_git_subprefix(repo_root: str) -> str needs { std.sys.Fs } {
+    if repo_root.is_empty() { return "" }
+    let groot = git_root(repo_root)
+    let cr = strip_trailing_slash(std.sys.Fs.resolve(repo_root) ?? repo_root.clone())
+    let cg = strip_trailing_slash(std.sys.Fs.resolve(groot) ?? groot.clone())
+    if !cg.is_empty() && cr.starts_with("$cg/") {
+        return cr[(cg.len() + 1u64)..cr.len()].clone()
+    }
+    ""
+}
+
+priv fn record_churn_commit(
+    mut out: Map<str, FileChurnStat>,
+    files: Vec<str>,
+    sub_prefix: str,
+    dt: str,
+    title: str,
+) {
+    let seen_in_commit: Set<str> = Set.new()
+    for raw_fp in files {
+        let fp = normalize_churn_path(raw_fp, sub_prefix)
+        if fp.is_empty() || !seen_in_commit.insert(fp.clone()) { continue }
+        let cur = out.remove(fp) ?? FileChurnStat {}
+        if cur.commits == 0u64 {
+            cur.last_date = dt.clone()
+            cur.last_subject = title.clone()
+        }
+        cur.commits = cur.commits + 1u64
+        out.insert(fp.clone(), move cur)
+    }
+}
+
+priv fn scan_churn_stmt(
+    mut db: bsqlite.Database,
+    move st: bsqlite.Statement,
+    sub_prefix: str,
+    mut out: Map<str, FileChurnStat>,
+) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    match try {
+        while st.step(mut db)? is .Row {
+            count += 1u64
+            let extra = st.column(1u32)?.as_str() ?? ""
+            let title = clean_one_line(st.column(2u32)?.as_str() ?? "", 90u64)
+            let item_path = st.column(3u32)?.as_str() ?? ""
+            let summary = st.column(4u32)?.as_str() ?? ""
+            let dt = extract_date_from_extra(extra)
+            let files = extract_commit_files_list(item_path, summary)
+            record_churn_commit(mut out, files, sub_prefix, dt, title)
+        }
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+    close_stmt(move st, mut db)
+    count
+}
+
+/// Fast per-file Git churn lookup directly from ALL indexed SQLite commit records (zero subprocesses).
 pub fn collect_file_churn_map(db_path: str, repo_root: str) -> (str, Map<str, FileChurnStat>) needs { std.sys.Clock, std.sys.Fs } {
     let out: Map<str, FileChurnStat> = Map.new()
     let as_of_sha = resolve_live_as_of_sha(repo_root, "no-git")
@@ -299,30 +437,103 @@ pub fn collect_file_churn_map(db_path: str, repo_root: str) -> (str, Map<str, Fi
         as_of_sha = resolve_live_as_of_sha(repo_root, meta_sha)
     }
     let repo_name = resolve_repo_identity(repo_root).0
-    let rows = match try db.query_params(
-        "SELECT ref_id, extra, title, path, summary FROM items WHERE repo = ? AND kind_code = 5 ORDER BY id DESC LIMIT 400",
-        [bsqlite.OwnedVal.text(repo_name)],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return (as_of_sha, out),
+    let base_name = path_basename(repo_root)
+    let canon_root = std.sys.Fs.resolve(repo_root) ?? repo_root.clone()
+    let sub_prefix = repo_git_subprefix(repo_root)
+    let matched = 0u64
+    if (try db.prepare(
+        "SELECT ref_id, extra, title, path, summary FROM items WHERE kind_code = 5 AND (repo = ? OR repo = ? OR lower(repo) = lower(?) OR lower(repo) = lower(?) OR source_path = ? OR source_path = ?) ORDER BY id DESC"
+    )) is .Ok(st) {
+        let bind_ok = (try {
+            st.bind(1u32, bsqlite.OwnedVal.text(repo_name))?
+            st.bind(2u32, bsqlite.OwnedVal.text(base_name))?
+            st.bind(3u32, bsqlite.OwnedVal.text(repo_name))?
+            st.bind(4u32, bsqlite.OwnedVal.text(base_name))?
+            st.bind(5u32, bsqlite.OwnedVal.text("git:$repo_root"))?
+            st.bind(6u32, bsqlite.OwnedVal.text("git:$canon_root"))?
+        }).is_ok()
+        if bind_ok {
+            matched = scan_churn_stmt(mut db, move st, sub_prefix, mut out)
+        } else {
+            close_stmt(move st, mut db)
+        }
     }
-    for i in 0u64..rows.len() {
-        let extra = cell_text(rows, i, 1u64)
-        let title = clean_one_line(cell_text(rows, i, 2u64), 90u64)
-        let dt = extract_date_from_extra(extra)
-        let files = extract_commit_files_list(cell_text(rows, i, 3u64), cell_text(rows, i, 4u64))
-        for fp in files {
-            if fp.is_empty() { continue }
-            let cur = out.remove(fp) ?? FileChurnStat {}
-            if cur.commits == 0u64 {
-                cur.last_date = dt.clone()
-                cur.last_subject = title.clone()
+    // Single-repo DB fallback when repo was indexed under an explicit `--repo-name` alias.
+    if matched == 0u64 {
+        if (try db.query("SELECT DISTINCT repo FROM items WHERE kind_code = 5 LIMIT 2")) is .Ok(repos) {
+            if repos.len() == 1u64 {
+                let only_repo = cell_text(repos, 0u64, 0u64)
+                if !only_repo.is_empty() {
+                    if (try db.prepare("SELECT ref_id, extra, title, path, summary FROM items WHERE kind_code = 5 AND repo = ? ORDER BY id DESC")) is .Ok(st2) {
+                        if (try st2.bind(1u32, bsqlite.OwnedVal.text(only_repo))).is_ok() {
+                            let _ = scan_churn_stmt(mut db, move st2, sub_prefix, mut out)
+                        } else {
+                            close_stmt(move st2, mut db)
+                        }
+                    }
+                }
             }
-            cur.commits = cur.commits + 1u64
-            out.insert(fp.clone(), move cur)
         }
     }
     (as_of_sha, out)
+}
+
+/// Accurate per-file Git churn directly from commit history up to `as_of_sha` (recovers commits whose
+/// SQLite `summary` truncated `| files: ...` or touched >24 files).
+priv fn collect_git_churn_map(repo_root: str, as_of_sha: str) -> Map<str, FileChurnStat> needs { std.sys.Fs, std.sys.Process } {
+    let out: Map<str, FileChurnStat> = Map.new()
+    if repo_root.is_empty() || git_common_dir_of(repo_root).is_none() { return out }
+    let sub_prefix = repo_git_subprefix(repo_root)
+    let raw_opt: Option<str> = .None
+    if !as_of_sha.is_empty() && as_of_sha != "no-git" {
+        raw_opt = git_text(["git", "-C", repo_root.clone(), "log", as_of_sha.clone(), "-n", "5000", "--no-renames", "--name-only", "--format=>>>%cs\t%s", "--"])
+    }
+    if raw_opt is .None {
+        raw_opt = git_text(["git", "-C", repo_root.clone(), "log", "-n", "5000", "--no-renames", "--name-only", "--format=>>>%cs\t%s", "--"])
+    }
+    let .Some(raw) = raw_opt else { return out }
+    let cur_dt = ""
+    let cur_subj = ""
+    let seen_in_commit: Set<str> = Set.new()
+    for ln in raw.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        if t.starts_with(">>>") {
+            let rest = t[3u64..t.len()].clone()
+            let parts = rest.split("\t")
+            cur_dt = if !parts.is_empty() { parts[0u64].trim() } else { "" }
+            cur_subj = if parts.len() >= 2u64 { clean_one_line(parts[1u64], 90u64) } else { "" }
+            seen_in_commit = Set.new()
+            continue
+        }
+        let fp = normalize_churn_path(t, sub_prefix)
+        if fp.is_empty() || !seen_in_commit.insert(fp.clone()) { continue }
+        let cur = out.remove(fp) ?? FileChurnStat {}
+        if cur.commits == 0u64 {
+            cur.last_date = cur_dt.clone()
+            cur.last_subject = cur_subj.clone()
+        }
+        cur.commits = cur.commits + 1u64
+        out.insert(fp.clone(), move cur)
+    }
+    out
+}
+
+priv fn merge_churn_maps(move base: Map<str, FileChurnStat>, extra: Map<str, FileChurnStat>) -> Map<str, FileChurnStat> {
+    let out = move base
+    for k in extra.keys_view() {
+        let k_s = k.clone()
+        if extra.get_view_str(k_s) is .Some(ec) {
+            let cur = out.remove(k_s) ?? FileChurnStat {}
+            if ec.commits > cur.commits {
+                cur.commits = ec.commits
+                if !ec.last_date.is_empty() { cur.last_date = ec.last_date.clone() }
+                if !ec.last_subject.is_empty() { cur.last_subject = ec.last_subject.clone() }
+            }
+            out.insert(k_s, move cur)
+        }
+    }
+    out
 }
 
 priv fn line_looks_like_invariant(trimmed: str) -> bool {
@@ -342,35 +553,132 @@ priv fn strip_comment_prefix(raw: str) -> str {
     if t.starts_with("///") { return t[3u64..t.len()].trim() }
     if t.starts_with("//") { return t[2u64..t.len()].trim() }
     if t.starts_with("# ") { return t[2u64..t.len()].trim() }
-    if t.starts_with("* ") { return t[2u64..t.len()].trim() }
+    if t.starts_with("#") && !t.starts_with("#[") { return t[1u64..t.len()].trim() }
+    if t.starts_with("/**") { return t[3u64..t.len()].clone().replace("*/", "").trim() }
+    if t.starts_with("/*") { return t[2u64..t.len()].clone().replace("*/", "").trim() }
+    if t.starts_with("* ") { return t[2u64..t.len()].clone().replace("*/", "").trim() }
     if t.starts_with("- ") { return t[2u64..t.len()].trim() }
     if t.starts_with("\"\"\"") { return t.replace("\"\"\"", "").trim() }
+    if t.starts_with("'''") { return t.replace("'''", "").trim() }
     t
 }
 
-/// Extract verified architectural invariants from doc comments around `around_line` (or doc files).
-pub fn extract_file_invariants(repo_root: str, rel_path: str, around_line: u64, cap: u64) -> Vec<str> needs { std.sys.Fs } {
+priv fn is_code_comment_line(trimmed: str) -> bool {
+    trimmed.starts_with("//")
+        || (trimmed.starts_with("#") && !trimmed.starts_with("#["))
+        || trimmed.starts_with("*")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("*/")
+        || trimmed.starts_with("\"\"\"")
+        || trimmed.starts_with("'''")
+}
+
+priv fn is_attached_attr_line(trimmed: str) -> bool {
+    trimmed.starts_with("@") || trimmed.starts_with("#[")
+}
+
+/// Extract verified architectural invariants strictly from doc comments directly preceding `start_line`
+/// (stopping at any blank line or previous declaration) plus comments strictly inside `[start_line..end_line]`.
+pub fn extract_symbol_invariants(
+    repo_root: str,
+    rel_path: str,
+    start_line: u64,
+    end_line: u64,
+    cap: u64,
+) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
+    if cap == 0u64 || is_secret_fenced_path(rel_path) { return out }
     let full = std.path.join(repo_root, rel_path)
+    if is_secret_fenced_path(full) { return out }
     let txt = match read_text_bounded(full, 262_144u64) {
         .Some(t) => t,
         .None => return out,
     }
     let is_md = to_lower_ascii(rel_path).ends_with(".md")
     let lines = txt.lines()
-    let start_idx: u64 = if !is_md && around_line > 8u64 { around_line - 8u64 } else { 0u64 }
-    let end_idx: u64 = if !is_md && around_line > 0u64 {
-        std.num.min(lines.len(), around_line + 12u64)
-    } else {
-        std.num.min(lines.len(), 120u64)
+    if is_md || start_line == 0u64 {
+        let lim = std.num.min(lines.len(), 120u64)
+        for i in 0u64..lim {
+            if out.len() >= cap { break }
+            let raw = lines[i].trim()
+            if raw.is_empty() { continue }
+            if !is_md && !is_code_comment_line(raw) { continue }
+            let clean = strip_comment_prefix(raw)
+            if line_looks_like_invariant(clean) {
+                let entry = "${sanitize_code_snippet(clean, 140u64)} (${rel_path}:${i + 1u64})"
+                if !out.contains(entry) { out.push(move entry) }
+            }
+        }
+        return out
     }
-    for i in start_idx..end_idx {
+    let def_idx = start_line - 1u64
+    if def_idx >= lines.len() { return out }
+
+    // 1. Doc comments directly preceding `start_line`: stop immediately at any blank line or prior declaration.
+    let pre_indices: Vec<u64> = []
+    let in_block = false
+    let cur = def_idx
+    while cur > 0u64 {
+        cur -= 1u64
+        let raw = lines[cur].trim()
+        if raw.is_empty() {
+            if in_block { continue }
+            break
+        }
+        if !in_block && is_attached_attr_line(raw) {
+            continue
+        }
+        if raw.ends_with("*/") && !raw.starts_with("/*") {
+            in_block = true
+            pre_indices.push(cur)
+            continue
+        }
+        if in_block {
+            pre_indices.push(cur)
+            if raw.starts_with("/*") { in_block = false }
+            continue
+        }
+        if is_code_comment_line(raw) {
+            pre_indices.push(cur)
+            continue
+        }
+        break
+    }
+    let k = pre_indices.len()
+    while k > 0u64 {
+        k -= 1u64
+        if out.len() >= cap { break }
+        let idx = pre_indices[k]
+        let clean = strip_comment_prefix(lines[idx])
+        if line_looks_like_invariant(clean) {
+            let entry = "${sanitize_code_snippet(clean, 140u64)} (${rel_path}:${idx + 1u64})"
+            if !out.contains(entry) { out.push(move entry) }
+        }
+    }
+
+    // 2. Comments strictly inside the target symbol's own `[start_line..end_line]` range.
+    let eff_end = if end_line >= start_line {
+        std.num.min(end_line, lines.len())
+    } else {
+        std.num.min(live_end_line(txt, rel_path, start_line), lines.len())
+    }
+    let in_py_doc = false
+    let in_body_block = false
+    for i in def_idx..eff_end {
         if out.len() >= cap { break }
         let raw = lines[i].trim()
         if raw.is_empty() { continue }
-        let is_comment_or_doc = is_md || raw.starts_with("//") || raw.starts_with("#")
-            || raw.starts_with("*") || raw.starts_with("/*") || raw.starts_with("\"\"\"")
-        if !is_comment_or_doc { continue }
+        let was_doc = in_py_doc || in_body_block
+        if raw.starts_with("\"\"\"") || raw.starts_with("'''") {
+            let q = if raw.starts_with("\"\"\"") { "\"\"\"" } else { "'''" }
+            let rest = raw[3u64..raw.len()].clone()
+            if !rest.contains(q) { in_py_doc = !in_py_doc }
+        } else if in_py_doc && (raw.contains("\"\"\"") || raw.contains("'''")) {
+            in_py_doc = false
+        }
+        if raw.starts_with("/*") && !raw.ends_with("*/") { in_body_block = true }
+        if in_body_block && raw.ends_with("*/") { in_body_block = false }
+        if !was_doc && !in_py_doc && !in_body_block && !is_code_comment_line(raw) { continue }
         let clean = strip_comment_prefix(raw)
         if line_looks_like_invariant(clean) {
             let entry = "${sanitize_code_snippet(clean, 140u64)} (${rel_path}:${i + 1u64})"
@@ -378,6 +686,11 @@ pub fn extract_file_invariants(repo_root: str, rel_path: str, around_line: u64, 
         }
     }
     out
+}
+
+/// Extract verified architectural invariants from doc comments around `around_line` (or doc files).
+pub fn extract_file_invariants(repo_root: str, rel_path: str, around_line: u64, cap: u64) -> Vec<str> needs { std.sys.Fs } {
+    extract_symbol_invariants(repo_root, rel_path, around_line, 0u64, cap)
 }
 
 /// Split identifier into lowercase tokens across `_`, `-`, `/`, `.`, and CamelCase boundaries.
@@ -501,8 +814,14 @@ priv fn build_stack_ascii_diagram(subsystems: Vec<SubsystemInfo>, entrypoints: V
 pub fn build_map_follow_ups_ctx(rep: RepoMapReport, fctx: FollowUpCtx) -> Vec<str> {
     let out: Vec<str> = []
     let rf = bbrain_ctx_flags(fctx)
-    if !rep.central_hubs.is_empty() {
-        let hub = rep.central_hubs[0u64]
+    let first_hub: Option<CentralHubInfo> = .None
+    for h in rep.central_hubs {
+        if !is_map_test_or_torture_path(h.file_path) && !is_generic_hub_name(h.symbol) {
+            first_hub = .Some(h.clone())
+            break
+        }
+    }
+    if first_hub is .Some(hub) {
         let short = short_symbol_name(hub.symbol)
         push_unique_followup(mut out, "bbrain ask ${shell_word("how does $short work?")}$rf", 5u64)
         push_unique_followup(mut out, "bbrain trace ${shell_word(short)} --direction both$rf", 5u64)
@@ -525,7 +844,7 @@ pub fn build_map_follow_ups_ctx(rep: RepoMapReport, fctx: FollowUpCtx) -> Vec<st
     }
     if rep.focus.is_empty() {
         for ss in rep.subsystems {
-            if ss.path != "(root)" && ss.layer != LAYER_TEST && ss.symbols_count > 0u64 {
+            if ss.path != "(root)" && !ss.path.contains("*") && ss.layer != LAYER_TEST && ss.symbols_count > 0u64 {
                 push_unique_followup(mut out, "bbrain map --focus ${shell_word(ss.path)}$rf", 5u64)
                 break
             }
@@ -534,8 +853,7 @@ pub fn build_map_follow_ups_ctx(rep: RepoMapReport, fctx: FollowUpCtx) -> Vec<st
     if !rep.hotspots.is_empty() {
         let hs = rep.hotspots[0u64]
         push_unique_followup(mut out, "bbrain ask ${shell_word("what breaks if I change ${path_basename(hs.file_path)}?")}$rf", 5u64)
-    } else if !rep.central_hubs.is_empty() {
-        let hub = rep.central_hubs[0u64]
+    } else if first_hub is .Some(hub) {
         push_unique_followup(mut out, bcode_read_cmd_ctx(fctx, hub.file_path, hub.line, hub.end_line), 5u64)
     }
     out
@@ -581,18 +899,406 @@ priv fn is_generic_hub_name(raw_name: str) -> bool {
         | "setup" | "teardown" | "from" | "into" | "copy" | "dump" | "dumps" | "loads"
         | "raise" | "assert" | "equal" | "equals" | "exists" | "valid" | "validate"
         | "encode" | "decode" | "write_text" | "read_text" | "to_dict" | "from_dict"
+        | "expect" | "same" | "want" | "must" | "both" | "some" | "none" | "fail"
+        | "pass" | "skip" | "mkdir" | "clock" | "lookup" | "asstring" | "as_string"
+        | "tostring" | "to_string" | "to_str" | "as_str" | "assert_eq" | "assert_ne"
+        | "is_empty" | "is_some" | "is_none" | "unwrap" | "default" | "value" | "print"
+        | "println" | "eprintln" | "debug" | "info" | "warn" | "error"
         | "__init__" | "__str__" | "__repr__" | "__eq__" | "__hash__" | "__len__"
         | "__enter__" | "__exit__" | "__call__" | "__iter__" | "__next__" => true,
         _ => low.starts_with("_"),
     }
 }
 
-/// Build an instant polyglot architecture map over an already-loaded `.bidx` view.
-pub fn run_repo_map_with_view(
+/// Layer classification for `bbrain map`: respects test/torture paths and never tags
+/// backend/CLI systems files (like `client.blood` or `client.py`) as `[ui]`.
+priv fn map_layer_of(rel_path: str, lang: bsafe.index.IndexLang, is_test: bool) -> str {
+    if is_test || is_map_test_or_torture_path(rel_path) { return LAYER_TEST }
+    let base = infer_layer_from_path(rel_path, lang, false)
+    if base == LAYER_UI {
+        if lang == .Blood || lang == .Shell || lang == .Sql { return LAYER_SERVICE }
+        if lang == .Python || lang == .Other {
+            let low = to_lower_ascii(rel_path)
+            let explicit_ui_dir = low.starts_with("ui/") || low.contains("/ui/")
+                || low.starts_with("web/") || low.contains("/web/")
+                || low.starts_with("frontend/") || low.contains("/frontend/")
+                || low.contains("/components/") || low.contains("/pages/")
+            if !explicit_ui_dir { return LAYER_SERVICE }
+        }
+    }
+    base
+}
+
+/// Exclude media/asset-only and generated brain directories from architectural subsystems.
+priv fn is_excluded_subsystem_path(rel_path: str, lang: bsafe.index.IndexLang) -> bool {
+    let low = to_lower_ascii(rel_path.replace("\\", "/"))
+    if low.starts_with("videos/") || low.contains("/videos/")
+        || low.starts_with("video/") || low.contains("/video/")
+        || low.starts_with("media/") || low.contains("/media/")
+        || low.starts_with("recordings/") || low.contains("/recordings/")
+        || low.starts_with("screenshots/") || low.contains("/screenshots/")
+        || low.starts_with("docs/brain/") || low.contains("/docs/brain/") || low == "docs/brain"
+        || low.starts_with(".bbrain/") || low.contains("/.bbrain/")
+        || low.starts_with("dist/") || low.starts_with("build/") || low.starts_with("coverage/")
+    {
+        return true
+    }
+    if lang == .Other {
+        for ext in [
+            ".mp4", ".mov", ".webm", ".avi", ".mkv", ".mp3", ".wav", ".ogg", ".flac",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".pdf",
+            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".zip", ".tar", ".gz", ".bz2",
+            ".xz", ".7z", ".dmg", ".pkg", ".pyc", ".o", ".a", ".so", ".dylib", ".dll",
+            ".exe", ".wasm",
+        ] {
+            if low.ends_with(ext) { return true }
+        }
+    }
+    false
+}
+
+/// When a Blood repo keeps most live `.blood` files in one flat directory (`(root)` or `src`),
+/// cluster them into logical filename-prefix groups (`bpy_*`, `pg_*`, `witness*`, etc.).
+priv fn detect_flat_blood_clusters(
+    view: bsafe.index.MergedIndexView,
+    focus: str,
+    depth: u64,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let dir_files: Map<str, Vec<str>> = Map.new()
+    let total_blood = 0u64
+    for f in view.files() {
+        let rel = f.rel_path.clone()
+        if !focus.is_empty() && !matches_path_filter(rel, focus) { continue }
+        if f.lang != .Blood || f.is_test || is_map_test_or_torture_path(rel) { continue }
+        total_blood += 1u64
+        let dk = subsystem_key(rel, depth)
+        let list = dir_files.remove(dk) ?? []
+        list.push(rel)
+        dir_files.insert(dk, move list)
+    }
+    let best_dir = ""
+    let best_cnt = 0u64
+    for dk in dir_files.keys_view() {
+        let dk_s = dk.clone()
+        let cnt = match dir_files.get_view_str(dk_s) { .Some(v) => v.len(), .None => 0u64 }
+        if cnt > best_cnt {
+            best_cnt = cnt
+            best_dir = dk_s
+        }
+    }
+    if best_cnt < 8u64 || best_cnt * 10u64 < total_blood * 6u64 { return out }
+    let files = match dir_files.get_view_str(best_dir) { .Some(v) => v.clone(), .None => return out }
+    let prefix_cnt: Map<str, u64> = Map.new()
+    let bare_stems: Set<str> = Set.new()
+    let file_stem: Vec<(str, str)> = []
+    for rel in files {
+        let stem = to_lower_ascii(strip_extension(path_basename(rel)))
+        file_stem.push((rel.clone(), stem.clone()))
+        if stem.contains("_") {
+            let p = stem.split("_")[0u64].clone()
+            if p.len() >= 2u64 {
+                prefix_cnt.insert(p.clone(), (prefix_cnt.get_view_str(p) ?? 0u64) + 1u64)
+            }
+        } else if stem.len() >= 2u64 {
+            bare_stems.insert(stem)
+        }
+    }
+    // Include a bare stem file (`witness.blood`) alongside `witness_*.blood` in the same prefix cluster.
+    for st in bare_stems.items_view() {
+        let st_s = st.clone()
+        let cur = prefix_cnt.get_view_str(st_s) ?? 0u64
+        if cur >= 1u64 {
+            prefix_cnt.insert(st_s, cur + 1u64)
+        }
+    }
+    for (rel, stem) in file_stem {
+        let p = if stem.contains("_") { stem.split("_")[0u64].clone() } else { stem.clone() }
+        let cnt = prefix_cnt.get_view_str(p) ?? 0u64
+        if p.len() >= 2u64 && cnt >= 2u64 {
+            let pat = if bare_stems.contains(p) { "$p*" } else { "${p}_*" }
+            let label = if best_dir == "(root)" { pat } else { "$best_dir/$pat" }
+            out.insert(rel.clone(), label)
+        }
+    }
+    out
+}
+
+priv fn structural_subsystem_score(ss: SubsystemInfo) -> u64 {
+    let low = to_lower_ascii(ss.path)
+    let raw = ss.symbols_count * 2u64 + ss.files_count * 4u64
+    let bonus: u64 = if low == "packages/db" || low == "supabase/migrations" || low == "migrations"
+        || low == "src/core" || low == "src/ffi" || low == "src/comp"
+        || low == "scripts" || low == "sitegen" || low.ends_with("/db")
+        || low.ends_with("/migrations") || low.ends_with("/core") || low.ends_with("/ffi")
+    {
+        120u64
+    } else if ss.layer == LAYER_SQL || ss.layer == LAYER_API_ROUTE || ss.layer == LAYER_QUEUE {
+        40u64
+    } else {
+        0u64
+    }
+    let score = raw + bonus
+    if low.starts_with("docs") || low.starts_with("examples") || low.starts_with("demo")
+        || low.starts_with("bench") || low.starts_with("sandbox")
+    {
+        score / 4u64
+    } else {
+        score
+    }
+}
+
+priv fn select_top_subsystems(all_subs: Vec<SubsystemInfo>, max_items: u64) -> Vec<SubsystemInfo> {
+    if all_subs.len() <= max_items {
+        let res = all_subs.clone()
+        res.sort_by(|a, b| {
+            let ra = layer_rank(a.layer)
+            let rb = layer_rank(b.layer)
+            if ra != rb { return ra.cmp(rb) }
+            b.symbols_count.cmp(a.symbols_count)
+        })
+        return res
+    }
+    let ranked = all_subs.clone()
+    ranked.sort_by(|a, b| {
+        let sa = structural_subsystem_score(a)
+        let sb = structural_subsystem_score(b)
+        if sa != sb { return sb.cmp(sa) }
+        std.text.cmp(a.path, b.path)
+    })
+    let picked: Vec<SubsystemInfo> = []
+    let seen: Set<str> = Set.new()
+    // Ensure each present architectural layer gets its strongest representative first.
+    for want_layer in [LAYER_UI, LAYER_API_ROUTE, LAYER_SERVICE, LAYER_QUEUE, LAYER_SQL] {
+        if picked.len() >= max_items { break }
+        for ss in ranked {
+            if ss.layer == want_layer && seen.insert(ss.path.clone()) {
+                picked.push(ss.clone())
+                break
+            }
+        }
+    }
+    for ss in ranked {
+        if picked.len() >= max_items { break }
+        if seen.insert(ss.path.clone()) { picked.push(ss.clone()) }
+    }
+    picked.sort_by(|a, b| {
+        let ra = layer_rank(a.layer)
+        let rb = layer_rank(b.layer)
+        if ra != rb { return ra.cmp(rb) }
+        b.symbols_count.cmp(a.symbols_count)
+    })
+    picked
+}
+
+priv fn is_low_priority_script_path(rel_path: str) -> bool {
+    let low = to_lower_ascii(rel_path.replace("\\", "/"))
+    let base = to_lower_ascii(path_basename(low))
+    low.starts_with("bench/") || low.contains("/bench/")
+        || low.starts_with("benchmarks/") || low.contains("/benchmarks/")
+        || low.starts_with("sandbox/") || low.contains("/sandbox/")
+        || low.starts_with("sandboxes/") || low.contains("/sandboxes/")
+        || low.starts_with("scripts/") || low.contains("/scripts/")
+        || low.starts_with("examples/") || low.contains("/examples/")
+        || low.starts_with("example/") || low.contains("/example/")
+        || low.starts_with("demo/") || low.contains("/demo/")
+        || low.starts_with("demos/") || low.contains("/demos/")
+        || low.starts_with("tools/") || low.contains("/tools/")
+        || low.starts_with("evals/") || low.contains("/evals/")
+        || low.starts_with("experiments/") || low.contains("/experiments/")
+        || low.starts_with("scratch/") || low.contains("/scratch/")
+        || base.starts_with("bench_") || base.starts_with("sandbox_")
+}
+
+priv fn is_frontend_root_entry(rel_path: str) -> bool {
+    let low = to_lower_ascii(rel_path.replace("\\", "/"))
+    low == "src/main.tsx" || low == "src/main.ts" || low == "src/main.jsx" || low == "src/main.js"
+        || low == "src/index.tsx"
+        || low.ends_with("/src/main.tsx") || low.ends_with("/src/main.ts")
+        || low.ends_with("/src/main.jsx") || low.ends_with("/src/main.js")
+        || low.ends_with("/src/index.tsx")
+}
+
+priv fn is_primary_cli_or_main_path(rel_path: str) -> bool {
+    if is_low_priority_script_path(rel_path) { return false }
+    let low = to_lower_ascii(rel_path.replace("\\", "/"))
+    let base = path_basename(low)
+    base == "main.blood" || base == "cli.blood" || base == "main.rs" || base == "main.go"
+        || base == "cli.py" || base == "__main__.py" || base == "cli.ts" || base == "cli.js"
+        || low == "main.py" || low == "src/main.py" || low == "main.ts" || low == "server.ts"
+        || low == "function_app.py" || low.ends_with("/function_app.py")
+}
+
+priv fn entrypoint_priority_tier(ep: EntrypointInfo) -> u64 {
+    if is_low_priority_script_path(ep.file_path) { return 4u64 }
+    if ep.kind == "entrypoint" { return 0u64 }
+    if (ep.kind == "fn" || ep.kind == "method") && is_primary_cli_or_main_path(ep.file_path) { return 0u64 }
+    if ep.kind == "route" { return 1u64 }
+    if ep.kind == "table" || ep.layer == LAYER_UI { return 2u64 }
+    3u64
+}
+
+priv fn collect_deno_serve_files(view: bsafe.index.MergedIndexView, repo_root: str, focus: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    for ce in view.calls() {
+        if !focus.is_empty() && !matches_path_filter(ce.file_path, focus) { continue }
+        if is_map_test_or_torture_path(ce.file_path) { continue }
+        let low_p = to_lower_ascii(ce.file_path)
+        let is_deno = ce.callee_name == "Deno.serve"
+            || (ce.callee_name == "serve" && (low_p.contains("functions/") || low_p.contains("edge/")))
+        if is_deno && !out.contains(ce.file_path) {
+            out.insert(ce.file_path.clone(), ce.line)
+        }
+    }
+    for f in view.files() {
+        let rel = f.rel_path.clone()
+        if out.contains(rel) || !focus.is_empty() && !matches_path_filter(rel, focus) { continue }
+        if (f.lang != .TypeScript && f.lang != .JavaScript) || f.is_test || is_map_test_or_torture_path(rel) { continue }
+        let low_p = to_lower_ascii(rel)
+        if !low_p.contains("functions/") && !low_p.contains("edge/") && !low_p.ends_with("deno.ts") { continue }
+        let full = std.path.join(repo_root, rel)
+        if is_secret_fenced_path(full) { continue }
+        if read_text_bounded(full, 65_536u64) is .Some(txt) {
+            if txt.contains("Deno.serve") {
+                let ln = 1u64
+                let lines = txt.lines()
+                for i in 0u64..lines.len() {
+                    if lines[i].contains("Deno.serve") { ln = i + 1u64; break }
+                }
+                out.insert(rel, ln)
+            }
+        }
+    }
+    out
+}
+
+priv fn build_central_hubs(
+    loaded: LoadedBidx,
+    cent: GraphCentrality,
+    focus: str,
+    max_items: u64,
+) -> Vec<CentralHubInfo> {
+    // Count how many distinct live non-test files define each bare symbol name per language family.
+    let bare_def_files: Map<str, Set<str>> = Map.new()
+    for s in loaded.view.symbols() {
+        if s.kind == .Heading || s.kind == .Route || is_map_test_or_torture_symbol(s, s.file_path) { continue }
+        let lang = view_file_lang(loaded.view, s.file_path)
+        let fam = lang_family_of(lang, s.file_path)
+        if fam.is_empty() || fam == "markdown" { continue }
+        let bkey = symbol_key(fam, short_symbol_name(s.name))
+        let fset = bare_def_files.remove(bkey) ?? Set.new()
+        fset.insert(s.file_path.clone())
+        bare_def_files.insert(bkey, move fset)
+    }
+
+    let scored_hubs: Vec<(u64, CentralHubInfo)> = []
+    let seen_hub: Set<str> = Set.new()
+    for s in loaded.view.symbols() {
+        if s.kind == .Heading || s.kind == .Route || is_map_test_or_torture_symbol(s, s.file_path) { continue }
+        if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
+        let short = short_symbol_name(s.name)
+        if is_generic_hub_name(short) { continue }
+        let lang = view_file_lang(loaded.view, s.file_path)
+        let fam = lang_family_of(lang, s.file_path)
+        let skey = symbol_key(fam.clone(), s.qualified_name)
+        let in_d = cent.in_deg.get_view_str(skey) ?? 0u64
+        let out_d = cent.out_deg.get_view_str(skey) ?? 0u64
+        if in_d == 0u64 && !s.is_pub { continue }
+        let bare_cnt = match bare_def_files.get_view_str(symbol_key(fam, short)) {
+            .Some(fs) => fs.len(),
+            .None => 1u64,
+        }
+        // Drop non-exported local helpers whose bare name is duplicated across >=4 unrelated files.
+        if !s.is_pub && bare_cnt >= 4u64 { continue }
+        let hkey = "${s.file_path}:${s.qualified_name}"
+        if !seen_hub.insert(hkey) { continue }
+        let cf_cnt = match cent.caller_files.get_view_str(skey) {
+            .Some(fs) => fs.len(),
+            .None => 0u64,
+        }
+        let raw_score = in_d * 3u64 + cf_cnt * 2u64 + out_d
+        let div = if bare_cnt >= 3u64 { bare_cnt } else { 1u64 }
+        scored_hubs.push((raw_score / div, CentralHubInfo {
+            symbol: s.qualified_name.clone(),
+            kind: index_symbol_kind_name(s.kind),
+            layer: map_layer_of(s.file_path, lang, false),
+            file_path: s.file_path.clone(),
+            line: s.start_line,
+            end_line: s.end_line,
+            in_degree: in_d,
+            out_degree: out_d,
+            callers_files: cf_cnt,
+        }))
+    }
+    scored_hubs.sort_by(|a, b| {
+        if a.0 != b.0 { return b.0.cmp(a.0) }
+        if a.1.in_degree != b.1.in_degree { return b.1.in_degree.cmp(a.1.in_degree) }
+        std.text.cmp(a.1.symbol, b.1.symbol)
+    })
+    // One entry per call-graph key, so a symbol that several files define does not crowd out the rest of the repo.
+    let central_hubs: Vec<CentralHubInfo> = []
+    let seen_hub_key: Set<str> = Set.new()
+    for (_, h) in move scored_hubs {
+        if central_hubs.len() >= max_items { break }
+        let fam = lang_family_of(view_file_lang(loaded.view, h.file_path), h.file_path)
+        if seen_hub_key.insert(symbol_key(fam, h.symbol)) {
+            central_hubs.push(move h)
+        }
+    }
+    central_hubs
+}
+
+priv fn build_churn_hotspots(
+    churn_map: Map<str, FileChurnStat>,
+    file_sym_counts: Map<str, u64>,
+    file_layers: Map<str, str>,
+    focus: str,
+    max_items: u64,
+) -> Vec<ChurnHotspotInfo> {
+    let hotspots_all: Vec<ChurnHotspotInfo> = []
+    for fp in churn_map.keys_view() {
+        let fp_s = fp.clone()
+        if !focus.is_empty() && !matches_path_filter(fp_s, focus) { continue }
+        let syms_cnt = file_sym_counts.get_view_str(fp_s) ?? 0u64
+        let layer = match file_layers.get_view_str(fp_s) {
+            .Some(l) => l.to_owned(),
+            .None => continue, // only live production files in the current tree
+        }
+        if layer == LAYER_TEST || to_lower_ascii(fp_s).ends_with(".md") { continue }
+        if churn_map.get_view_str(fp_s) is .Some(cs) {
+            if cs.commits < 2u64 { continue }
+            let risk = if cs.commits >= 5u64 && syms_cnt >= 10u64 {
+                "high churn + dense symbol surface"
+            } else if cs.commits >= 5u64 {
+                "frequently modified"
+            } else {
+                "active file"
+            }
+            hotspots_all.push(ChurnHotspotInfo {
+                file_path: fp_s,
+                layer,
+                commits_recent: cs.commits,
+                symbols_count: syms_cnt,
+                last_date: cs.last_date.clone(),
+                last_subject: cs.last_subject.clone(),
+                risk_note: risk,
+            })
+        }
+    }
+    hotspots_all.sort_by(|a, b| {
+        if a.commits_recent != b.commits_recent { return b.commits_recent.cmp(a.commits_recent) }
+        b.symbols_count.cmp(a.symbols_count)
+    })
+    if hotspots_all.len() > max_items { hotspots_all.slice(0u64, max_items) } else { hotspots_all }
+}
+
+priv fn run_repo_map_inner(
     opts: RepoMapOptions,
     loaded: LoadedBidx,
     t0: u64,
-) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    as_of_sha: str,
+    churn_map: Map<str, FileChurnStat>,
+) -> RepoMapReport needs { std.sys.Fs } fails { BrainError } {
     if opts.depth == 0u64 || opts.depth > 6u64 {
         fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
     }
@@ -602,7 +1308,8 @@ pub fn run_repo_map_with_view(
 
     let repo_name = resolve_repo_identity(loaded.repo_root).0
     let cent = compute_symbol_centrality(loaded.view)
-    let (as_of_sha, churn_map) = collect_file_churn_map(opts.db_path, loaded.repo_root)
+    let blood_clusters = detect_flat_blood_clusters(loaded.view, focus, depth)
+    let deno_serves = collect_deno_serve_files(loaded.view, loaded.repo_root, focus)
 
     let lang_files: Map<str, u64> = Map.new()
     let lang_syms: Map<str, u64> = Map.new()
@@ -633,7 +1340,7 @@ pub fn run_repo_map_with_view(
         file_sym_counts.insert(rel.clone(), f_sym_cnt)
         lang_syms.insert(lname.clone(), (lang_syms.get_view_str(lname) ?? 0u64) + f_sym_cnt)
 
-        let layer = infer_layer_from_path(rel, f.lang, f.is_test)
+        let layer = map_layer_of(rel, f.lang, f.is_test)
         file_layers.insert(rel.clone(), layer.clone())
 
         if f.lang == .Markdown {
@@ -668,7 +1375,48 @@ pub fn run_repo_map_with_view(
             continue
         }
 
-        let skey = subsystem_key(rel, depth)
+        // Recognize real file-level frontend/backend entrypoints before subsystem exclusion.
+        if is_frontend_root_entry(rel) {
+            let ep_key = "$LAYER_UI:$rel:entrypoint"
+            if seen_ep.insert(ep_key) && entrypoints.len() < 512u64 {
+                entrypoints.push(EntrypointInfo {
+                    layer: LAYER_UI,
+                    kind: "entrypoint",
+                    name: rel.clone(),
+                    file_path: rel.clone(),
+                    line: 1u64,
+                })
+            }
+        } else if to_lower_ascii(path_basename(rel)) == "function_app.py" {
+            let ep_key = "$LAYER_API_ROUTE:$rel:function_app"
+            if seen_ep.insert(ep_key) && entrypoints.len() < 512u64 {
+                entrypoints.push(EntrypointInfo {
+                    layer: LAYER_API_ROUTE,
+                    kind: "entrypoint",
+                    name: "function_app",
+                    file_path: rel.clone(),
+                    line: 1u64,
+                })
+            }
+        } else if deno_serves.get_view_str(rel) is .Some(dline) {
+            let ep_key = "$LAYER_API_ROUTE:$rel:Deno.serve"
+            if seen_ep.insert(ep_key) && entrypoints.len() < 512u64 {
+                entrypoints.push(EntrypointInfo {
+                    layer: LAYER_API_ROUTE,
+                    kind: "entrypoint",
+                    name: "Deno.serve",
+                    file_path: rel.clone(),
+                    line: dline,
+                })
+            }
+        }
+
+        if is_excluded_subsystem_path(rel, f.lang) { continue }
+
+        let skey = match blood_clusters.get_view_str(rel) {
+            .Some(cl) => cl.to_owned(),
+            .None => subsystem_key(rel, depth),
+        }
         let acc = subs.remove(skey) ?? SubAcc { layer_counts: Map.new(), lang_counts: Map.new(), ranked_syms: [] }
         acc.files += 1u64
         acc.syms += f_sym_cnt
@@ -683,15 +1431,12 @@ pub fn run_repo_map_with_view(
             }
             if s.kind == .Heading || s.kind == .Route { continue }
             let short = short_symbol_name(s.name)
-            if !is_generic_hub_name(short) {
+            if !is_generic_hub_name(short) && !is_map_test_or_torture_symbol(s, rel) {
                 let in_d = symbol_in_degree(cent, f.lang, rel, s.qualified_name)
                 let bonus: u64 = if s.is_pub { 3u64 } else { 1u64 }
                 acc.ranked_syms.push((in_d * 4u64 + bonus, s.qualified_name.clone()))
             }
 
-            // Populate `[Database / SQL]` strictly from real `.sql` migrations / schema files
-            // (never test/corpus strings like `PG_CORPUS` or invalid SQL keywords)!
-            // Route entrypoints come exclusively from mounted `extract_repo_routes` below!
             let valid_table = s.kind == .Table && (f.lang == .Sql || to_lower_ascii(rel).contains("migration") || to_lower_ascii(rel).contains("schema")) && is_valid_sql_table_name(s.name)
             let is_entry = valid_table || short == "main" || short == "cli"
                 || (f.lang == .Vue && s.is_pub)
@@ -701,7 +1446,7 @@ pub fn run_repo_map_with_view(
                     _ => layer.clone(),
                 }
                 let ep_key = "$ep_layer:${s.file_path}:${s.qualified_name}"
-                if seen_ep.insert(ep_key) && entrypoints.len() < max_items * 2u64 {
+                if seen_ep.insert(ep_key) && entrypoints.len() < 512u64 {
                     entrypoints.push(EntrypointInfo {
                         layer: ep_layer,
                         kind: index_symbol_kind_name(s.kind),
@@ -738,11 +1483,14 @@ pub fn run_repo_map_with_view(
         b.files.cmp(a.files)
     })
 
-    // Build sorted subsystems
-    let subsystems: Vec<SubsystemInfo> = []
+    // Build filtered and structurally balanced subsystems
+    let all_subs: Vec<SubsystemInfo> = []
     for sk in subs.keys_view() {
         let sk_owned = sk.clone()
         if subs.get_view_str(sk_owned) is .Some(acc) {
+            let dom_layer = dominant_key(acc.layer_counts, LAYER_SERVICE)
+            let dom_lang = dominant_key(acc.lang_counts, "other")
+            if acc.syms == 0u64 && dom_lang == "other" { continue }
             let ranked = acc.ranked_syms.clone()
             ranked.sort_by(|a, b| b.0.cmp(a.0))
             let top_syms: Vec<str> = []
@@ -750,14 +1498,12 @@ pub fn run_repo_map_with_view(
                 if top_syms.len() >= 4u64 { break }
                 if !top_syms.contains(nm) { top_syms.push(nm.clone()) }
             }
-            let dom_layer = dominant_key(acc.layer_counts, LAYER_SERVICE)
-            let dom_lang = dominant_key(acc.lang_counts, "other")
             let purpose = if top_syms.is_empty() {
                 "$dom_lang $dom_layer modules"
             } else {
                 "key symbols: ${std.text.join(top_syms, ", ")}"
             }
-            subsystems.push(SubsystemInfo {
+            all_subs.push(SubsystemInfo {
                 path: sk_owned,
                 layer: dom_layer,
                 primary_lang: dom_lang,
@@ -768,16 +1514,9 @@ pub fn run_repo_map_with_view(
             })
         }
     }
-    subsystems.sort_by(|a, b| {
-        let ra = layer_rank(a.layer)
-        let rb = layer_rank(b.layer)
-        if ra != rb { return ra.cmp(rb) }
-        b.symbols_count.cmp(a.symbols_count)
-    })
-    if subsystems.len() > max_items { subsystems = subsystems.slice(0u64, max_items) }
+    let subsystems = select_top_subsystems(all_subs, max_items)
 
-    // Populate mounted API route entrypoints from the single authoritative route resolver (`inventory.blood`),
-    // deduplicated and with full APIRouter / Blueprint / Express mount prefixes resolved!
+    // Populate mounted API route entrypoints from the single authoritative route resolver (`inventory.blood`).
     let has_route_candidates = for s in loaded.view.symbols() {
         if s.kind == .Route { break true }
     } else {
@@ -785,12 +1524,11 @@ pub fn run_repo_map_with_view(
     }
     if has_route_candidates {
         let (mounted_routes, _) = extract_repo_routes(loaded.repo_root, loaded.view, focus)
-        let route_eps: Vec<EntrypointInfo> = []
         for rt in mounted_routes {
             let rname = "${rt.method} ${rt.full_path}"
             let ep_key = "$LAYER_API_ROUTE:${rt.file_path}:$rname"
-            if seen_ep.insert(ep_key) && route_eps.len() < max_items {
-                route_eps.push(EntrypointInfo {
+            if seen_ep.insert(ep_key) && entrypoints.len() < 512u64 {
+                entrypoints.push(EntrypointInfo {
                     layer: LAYER_API_ROUTE,
                     kind: "route",
                     name: rname,
@@ -799,105 +1537,27 @@ pub fn run_repo_map_with_view(
                 })
             }
         }
-        if !route_eps.is_empty() {
-            for ep in move entrypoints { route_eps.push(move ep) }
-            entrypoints = move route_eps
-        }
     }
-
-    // Build top central hubs ranked by real call-graph in-degree (excluding generic stdlib method names & raw routes)!
-    let hubs_all: Vec<CentralHubInfo> = []
-    let seen_hub: Set<str> = Set.new()
-    for s in loaded.view.symbols() {
-        if s.is_test || s.kind == .Heading || s.kind == .Route { continue }
-        if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
-        let short = short_symbol_name(s.name)
-        if is_generic_hub_name(short) { continue }
-        let lang = view_file_lang(loaded.view, s.file_path)
-        let skey = symbol_key(lang_family_of(lang, s.file_path), s.qualified_name)
-        let in_d = cent.in_deg.get_view_str(skey) ?? 0u64
-        let out_d = cent.out_deg.get_view_str(skey) ?? 0u64
-        if in_d == 0u64 && !s.is_pub { continue }
-        let hkey = "${s.file_path}:${s.qualified_name}"
-        if !seen_hub.insert(hkey) { continue }
-        let cf_cnt = match cent.caller_files.get_view_str(skey) {
-            .Some(fs) => fs.len(),
-            .None => 0u64,
-        }
-        hubs_all.push(CentralHubInfo {
-            symbol: s.qualified_name.clone(),
-            kind: index_symbol_kind_name(s.kind),
-            layer: infer_layer_from_path(s.file_path, lang, s.is_test),
-            file_path: s.file_path.clone(),
-            line: s.start_line,
-            end_line: s.end_line,
-            in_degree: in_d,
-            out_degree: out_d,
-            callers_files: cf_cnt,
-        })
-    }
-    hubs_all.sort_by(|a, b| {
-        let sa = a.in_degree * 3u64 + a.callers_files * 2u64 + a.out_degree
-        let sb = b.in_degree * 3u64 + b.callers_files * 2u64 + b.out_degree
-        if sa != sb { return sb.cmp(sa) }
-        std.text.cmp(a.symbol, b.symbol)
+    entrypoints.sort_by(|a, b| {
+        let ta = entrypoint_priority_tier(a)
+        let tb = entrypoint_priority_tier(b)
+        if ta != tb { return ta.cmp(tb) }
+        let c = std.text.cmp(a.file_path, b.file_path)
+        if c != .Equal { return c }
+        a.line.cmp(b.line)
     })
-    // One entry per call-graph key, so a symbol that several files define does not crowd out the rest of the repo
-    let central_hubs: Vec<CentralHubInfo> = []
-    let seen_hub_key: Set<str> = Set.new()
-    for h in move hubs_all {
-        if central_hubs.len() >= max_items { break }
-        let fam = lang_family_of(view_file_lang(loaded.view, h.file_path), h.file_path)
-        if seen_hub_key.insert(symbol_key(fam, h.symbol)) {
-            central_hubs.push(move h)
-        }
-    }
 
-    // Extract code invariants from top central hubs if we still have room
+    let central_hubs = build_central_hubs(loaded, cent, focus, max_items)
+
+    // Extract code invariants from top central hubs if we still have room.
     for h in central_hubs {
         if invariants.len() >= 8u64 { break }
-        for inv in extract_file_invariants(loaded.repo_root, h.file_path, h.line, 1u64) {
+        for inv in extract_symbol_invariants(loaded.repo_root, h.file_path, h.line, h.end_line, 1u64) {
             if invariants.len() < 8u64 && !invariants.contains(inv) { invariants.push(inv.clone()) }
         }
     }
 
-    // Build Git churn & risk hotspots
-    let hotspots_all: Vec<ChurnHotspotInfo> = []
-    for fp in churn_map.keys_view() {
-        let fp_s = fp.clone()
-        if !focus.is_empty() && !matches_path_filter(fp_s, focus) { continue }
-        let syms_cnt = file_sym_counts.get_view_str(fp_s) ?? 0u64
-        let layer = match file_layers.get_view_str(fp_s) {
-            .Some(l) => l.to_owned(),
-            .None => continue, // only live production files in the current tree
-        }
-        if layer == LAYER_TEST || to_lower_ascii(fp_s).ends_with(".md") { continue }
-        if churn_map.get_view_str(fp_s) is .Some(cs) {
-            // Trim single-commit noise: only files touched in >= 2 commits qualify as churn hotspots!
-            if cs.commits < 2u64 { continue }
-            let risk = if cs.commits >= 5u64 && syms_cnt >= 10u64 {
-                "high churn + dense symbol surface"
-            } else if cs.commits >= 5u64 {
-                "frequently modified"
-            } else {
-                "active file"
-            }
-            hotspots_all.push(ChurnHotspotInfo {
-                file_path: fp_s,
-                layer,
-                commits_recent: cs.commits,
-                symbols_count: syms_cnt,
-                last_date: cs.last_date.clone(),
-                last_subject: cs.last_subject.clone(),
-                risk_note: risk,
-            })
-        }
-    }
-    hotspots_all.sort_by(|a, b| {
-        if a.commits_recent != b.commits_recent { return b.commits_recent.cmp(a.commits_recent) }
-        b.symbols_count.cmp(a.symbols_count)
-    })
-    let hotspots = if hotspots_all.len() > max_items { hotspots_all.slice(0u64, max_items) } else { hotspots_all }
+    let hotspots = build_churn_hotspots(churn_map, file_sym_counts, file_layers, focus, max_items)
 
     // Build test suite summary
     let test_suites: Vec<TestSuiteInfo> = []
@@ -921,7 +1581,7 @@ pub fn run_repo_map_with_view(
     let report = RepoMapReport {
         repo_name,
         focus,
-        as_of_sha,
+        as_of_sha: as_of_sha.clone(),
         fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
         truncated: loaded.truncated || ep_truncated,
@@ -951,6 +1611,16 @@ pub fn run_repo_map_with_view(
     report
 }
 
+/// Build an instant polyglot architecture map over an already-loaded `.bidx` view.
+pub fn run_repo_map_with_view(
+    opts: RepoMapOptions,
+    loaded: LoadedBidx,
+    t0: u64,
+) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let (as_of_sha, churn_map) = collect_file_churn_map(opts.db_path, loaded.repo_root)
+    run_repo_map_inner(opts, loaded, t0, as_of_sha, churn_map)?
+}
+
 /// Build an instant polyglot architecture map of `opts.repo` (optionally scoped to `--focus`).
 pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
@@ -958,7 +1628,13 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
         fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
     }
     let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
-    run_repo_map_with_view(opts, loaded, t0)?
+    let (as_of_sha, sql_churn) = collect_file_churn_map(opts.db_path, loaded.repo_root)
+    let churn_map = if git_common_dir_of(loaded.repo_root).is_some() {
+        merge_churn_maps(move sql_churn, collect_git_churn_map(loaded.repo_root, as_of_sha))
+    } else {
+        sql_churn
+    }
+    run_repo_map_inner(opts, loaded, t0, as_of_sha, churn_map)?
 }
 
 pub fn format_repo_map_text(rep: RepoMapReport, budget_lines: u64) -> str {
