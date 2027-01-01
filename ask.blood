@@ -1286,8 +1286,7 @@ priv fn collect_bidx_scored_candidates(
         if qrep_status == "GAP" && overlap == 1u64 && q_toks.len() == 1u64 {
             if is_generic_hub_name(q_toks[0u64]) { continue }
         }
-        let short = short_symbol_name(s.name)
-        let in_d = cent.in_deg.get_view_str(short) ?? 0u64
+        let in_d = symbol_in_degree(cent, flang, s.file_path, s.qualified_name)
         let layer = match s.kind {
             .Route => LAYER_API_ROUTE,
             .Table => LAYER_SQL,
@@ -1360,6 +1359,285 @@ priv fn collect_bidx_scored_candidates(
     }
 }
 
+/// Code that the question names itself, and what it names in vain.
+priv struct MentionedCode {
+    cap: u64,
+    refs: Vec<AskCodeRef> = [],
+    seen_sym: Set<str>,
+    seen_loc: Set<str>,
+    trace_targets: Vec<str> = [],
+    missing: Vec<str> = [],
+    unfound_symbols: Vec<str> = [],
+    locked_target: str = "",
+    matched_any: bool = false,
+}
+
+priv fn add_trace_target(mut targets: Vec<str>, short: str) {
+    if targets.len() < 3u64 && !targets.contains(short) { targets.push(short.clone()) }
+}
+
+priv fn symbol_code_ref(repo_root: str, s: bsafe.index.SymbolEntry, lang: bsafe.index.IndexLang) -> AskCodeRef needs { std.sys.Fs } {
+    AskCodeRef {
+        source: SOURCE_VERIFIED_CODE,
+        layer: match s.kind {
+            .Route => LAYER_API_ROUTE,
+            .Table => LAYER_SQL,
+            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+        },
+        symbol: s.qualified_name.clone(),
+        kind: index_symbol_kind_name(s.kind),
+        file_path: s.file_path.clone(),
+        line: s.start_line,
+        end_line: s.end_line,
+        snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
+    }
+}
+
+priv fn file_code_ref(repo_root: str, f: bsafe.index.FileEntry) -> AskCodeRef needs { std.sys.Fs } {
+    AskCodeRef {
+        source: SOURCE_VERIFIED_CODE,
+        layer: infer_layer_from_path(f.rel_path, f.lang, f.is_test),
+        symbol: path_basename(f.rel_path),
+        kind: "file",
+        file_path: f.rel_path.clone(),
+        line: 1u64,
+        end_line: 0u64,
+        snippet: read_line_snippet(repo_root, f.rel_path, 1u64),
+    }
+}
+
+/// Exact mentioned files -> pull their non-test symbols from `.bidx`.
+priv fn collect_mentioned_files(repo_root: str, view: bsafe.index.MergedIndexView, plan: QuestionPlan, mut out: MentionedCode) needs { std.sys.Fs } {
+    for mf in plan.mentioned_files {
+        let matched_any = false
+        for f in view.files() {
+            if !file_matches_mention(f.rel_path, mf) { continue }
+            matched_any = true
+            out.matched_any = true
+            let added_for_file: u64 = 0u64
+            for s in view.file_symbols(f.rel_path) {
+                if s.is_test || s.kind == .Heading { continue }
+                let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
+                let lkey = "${s.file_path}:${s.start_line}"
+                if out.seen_sym.insert(dkey) && out.seen_loc.insert(lkey) {
+                    out.refs.push(symbol_code_ref(repo_root, s, f.lang))
+                    if out.locked_target.is_empty() { out.locked_target = short_symbol_name(s.name) }
+                    add_trace_target(mut out.trace_targets, s.name)
+                    added_for_file += 1u64
+                    if added_for_file >= 4u64 || out.refs.len() >= out.cap { break }
+                }
+            }
+            if added_for_file == 0u64 && out.refs.len() < out.cap {
+                if out.seen_sym.insert("${f.rel_path}:(file)") { out.refs.push(file_code_ref(repo_root, f)) }
+            }
+        }
+        if !matched_any { out.missing.push("file '$mf' was not found in indexed repository") }
+    }
+}
+
+/// Direct hyphenated CLI / script basename match (e.g. `"parent-register"` -> `config/bin/parent-register`)!
+priv fn collect_mentioned_scripts(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    cent: GraphCentrality,
+    question: str,
+    plan: QuestionPlan,
+    q_toks: Vec<str>,
+    mut out: MentionedCode,
+) needs { std.sys.Fs } {
+    for raw_w in question.split(" ") {
+        let wt = to_lower_ascii(trim_question_punct(raw_w))
+        if wt.len() < 4u64 || !wt.contains("-") || wt.starts_with("-") { continue }
+        for f in view.files() {
+            if f.is_test || f.lang == .Markdown { continue }
+            let b_low = to_lower_ascii(path_basename(f.rel_path))
+            if b_low != wt && strip_extension(b_low) != wt { continue }
+            let file_scored: Vec<(i64, AskCodeRef)> = []
+            for s in view.file_symbols(f.rel_path) {
+                if s.is_test || s.kind == .Heading { continue }
+                let f_cr = AskCodeRef {
+                    source: SOURCE_VERIFIED_CODE,
+                    layer: infer_layer_from_path(s.file_path, f.lang, false),
+                    symbol: s.qualified_name.clone(),
+                    kind: index_symbol_kind_name(s.kind),
+                    file_path: s.file_path.clone(),
+                    line: s.start_line,
+                    end_line: s.end_line,
+                    snippet: "",
+                }
+                let in_d = symbol_in_degree(cent, f.lang, s.file_path, s.qualified_name)
+                let sc = score_ask_code_ref(f_cr, q_toks, 40i64, in_d, plan)
+                file_scored.push((sc, move f_cr))
+            }
+            file_scored.sort_by(|a, b| b.0.cmp(a.0))
+            let added_h: u64 = 0u64
+            for (_, cr) in file_scored {
+                if added_h >= 2u64 || out.refs.len() >= out.cap { break }
+                let dkey = code_ref_dedup_key(cr.file_path, cr.symbol)
+                let lkey = "${cr.file_path}:${cr.line}"
+                if out.seen_sym.insert(dkey) && out.seen_loc.insert(lkey) {
+                    let filled = cr.clone()
+                    filled.snippet = read_line_snippet(repo_root, filled.file_path, filled.line)
+                    let short = short_symbol_name(filled.symbol)
+                    if !short.is_empty() { add_trace_target(mut out.trace_targets, short) }
+                    out.refs.push(move filled)
+                    added_h += 1u64
+                }
+            }
+            break
+        }
+    }
+}
+
+/// Live definitions of `short`. `qualified` narrows them to one owner when it is not empty.
+priv fn collect_symbol_definitions(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    short: str,
+    qualified: str,
+    mut out: MentionedCode,
+) -> bool needs { std.sys.Fs } {
+    let matched = false
+    for s in view.find_symbols(short) {
+        if s.is_test || s.kind == .Heading { continue }
+        if !qualified.is_empty() && !symbol_matches_qualified(s, qualified) { continue }
+        matched = true
+        out.matched_any = true
+        if out.locked_target.is_empty() { out.locked_target = short.clone() }
+        let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
+        let lkey = "${s.file_path}:${s.start_line}"
+        if out.seen_sym.insert(dkey) && out.seen_loc.insert(lkey) && out.refs.len() < out.cap {
+            out.refs.push(symbol_code_ref(repo_root, s, view_file_lang(view, s.file_path)))
+        }
+    }
+    matched
+}
+
+/// A mentioned symbol that only the SQLite index knows.
+priv fn collect_symbol_query_hit(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    ms: str,
+    qrep: QueryReport,
+    mut out: MentionedCode,
+) -> bool needs { std.sys.Fs } {
+    let short = short_symbol_name(ms)
+    let low_short = to_lower_ascii(short)
+    let all_q: Vec<QueryHit> = []
+    for h in qrep.already_built { all_q.push(h.clone()) }
+    for h in qrep.in_flight { all_q.push(h.clone()) }
+    for h in qrep.related { all_q.push(h.clone()) }
+    for h in all_q {
+        if h.kind != "symbol" || h.is_test || h.path.is_empty() { continue }
+        let h_short = to_lower_ascii(short_symbol_name(h.ref_id))
+        if h_short != low_short && to_lower_ascii(h.ref_id) != to_lower_ascii(ms) { continue }
+        out.matched_any = true
+        if out.locked_target.is_empty() { out.locked_target = short.clone() }
+        let ln = if h.line > 0 { h.line.to_u64() } else { 1u64 }
+        let dkey = code_ref_dedup_key(h.path, h.ref_id)
+        let lkey = "${h.path}:$ln"
+        if out.seen_sym.insert(dkey) && out.seen_loc.insert(lkey) && out.refs.len() < out.cap {
+            out.refs.push(AskCodeRef {
+                source: SOURCE_VERIFIED_CODE,
+                layer: infer_layer_from_path(h.path, view_file_lang(view, h.path), false),
+                symbol: h.ref_id.clone(),
+                kind: if h.symbol_kind.is_empty() { "symbol" } else { h.symbol_kind.clone() },
+                file_path: h.path.clone(),
+                line: ln,
+                end_line: 0u64,
+                snippet: if !h.snippet.trim().is_empty() { sanitize_code_snippet(h.snippet.trim(), 120u64) } else { read_line_snippet(repo_root, h.path, ln) },
+            })
+        }
+        return true
+    }
+    false
+}
+
+/// A mentioned name that is the stem of a file.
+priv fn collect_symbol_named_file(repo_root: str, view: bsafe.index.MergedIndexView, low_short: str, mut out: MentionedCode) -> bool needs { std.sys.Fs } {
+    for f in view.files() {
+        if f.is_test || f.lang == .Markdown { continue }
+        if to_lower_ascii(strip_extension(path_basename(f.rel_path))) != low_short { continue }
+        out.matched_any = true
+        if out.refs.len() >= out.cap { return true }
+        let syms = view.file_symbols(f.rel_path)
+        if syms.is_empty() {
+            if out.seen_sym.insert("${f.rel_path}:(file)") { out.refs.push(file_code_ref(repo_root, f)) }
+            return true
+        }
+        let s = syms[0u64]
+        if out.seen_sym.insert(code_ref_dedup_key(s.file_path, s.qualified_name)) {
+            let cr = symbol_code_ref(repo_root, s, f.lang)
+            cr.layer = infer_layer_from_path(s.file_path, f.lang, s.is_test)
+            out.refs.push(move cr)
+        }
+        return true
+    }
+    false
+}
+
+/// A mentioned field or local that is no symbol, but does occur in live code.
+priv fn collect_symbol_text_hit(repo_root: str, view: bsafe.index.MergedIndexView, short: str, mut out: MentionedCode) -> bool needs { std.sys.Fs } {
+    for f in view.files() {
+        if f.is_test || f.lang == .Markdown || f.lang == .Other { continue }
+        let .Some(txt) = read_text_bounded(std.path.join(repo_root, f.rel_path), 524_288u64) else { continue }
+        if !txt.contains(short) || find_ident_pos(txt, short, 0u64).is_none() { continue }
+        out.matched_any = true
+        if out.locked_target.is_empty() { out.locked_target = short.clone() }
+        let lines = txt.lines()
+        let hit_ln: u64 = 1u64
+        for li in 0u64..lines.len() {
+            if find_ident_pos(lines[li], short, 0u64).is_some() { hit_ln = li + 1u64; break }
+        }
+        if out.seen_sym.insert(code_ref_dedup_key(f.rel_path, short)) && out.refs.len() < out.cap {
+            out.refs.push(AskCodeRef {
+                source: SOURCE_VERIFIED_CODE,
+                layer: infer_layer_from_path(f.rel_path, f.lang, false),
+                symbol: short.clone(),
+                kind: "symbol",
+                file_path: f.rel_path.clone(),
+                line: hit_ln,
+                end_line: 0u64,
+                snippet: read_line_snippet(repo_root, f.rel_path, hit_ln),
+            })
+        }
+        return true
+    }
+    false
+}
+
+/// Exact mentioned hard symbols / routes / fields — LOCKED to the headline! Soft CamelCase symbols
+/// (e.g. `CacheDb`, `OrderService`) are promoted when the index has them, and NEVER force a `NOT_FOUND`
+/// bailout when BM25 has strong live code/doc hits.
+priv fn collect_mentioned_symbols(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    plan: QuestionPlan,
+    qrep: QueryReport,
+    mut out: MentionedCode,
+) needs { std.sys.Fs } {
+    for ms in plan.mentioned_symbols {
+        let short = short_symbol_name(ms)
+        let qualified = if ms.contains(".") && !ms.starts_with("/") { ms.clone() } else { "" }
+        let matched = collect_symbol_definitions(repo_root, view, short, qualified, mut out)
+            || collect_symbol_query_hit(repo_root, view, ms, qrep, mut out)
+            || collect_symbol_named_file(repo_root, view, to_lower_ascii(short), mut out)
+            || (plan.mutation_focus && collect_symbol_text_hit(repo_root, view, short, mut out))
+        if matched {
+            add_trace_target(mut out.trace_targets, short)
+        } else {
+            out.unfound_symbols.push(ms.clone())
+            out.missing.push("symbol '$ms' was NOT FOUND in the indexed repository")
+        }
+    }
+    for ss in plan.soft_symbols {
+        let short = short_symbol_name(ss)
+        let before = out.refs.len()
+        let _ = collect_symbol_definitions(repo_root, view, short, "", mut out)
+        if out.refs.len() > before { add_trace_target(mut out.trace_targets, short) }
+    }
+}
+
 priv fn collect_bidx_code_refs(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -1369,313 +1647,25 @@ priv fn collect_bidx_code_refs(
     qrep: QueryReport,
     cap: u64,
 ) -> CollectedCodeRefs needs { std.sys.Fs } {
-    let primary_refs: Vec<AskCodeRef> = []
     let secondary_scored: Vec<(i64, AskCodeRef)> = []
-    let seen_sym: Set<str> = Set.new()
-    let seen_loc: Set<str> = Set.new()
-    let trace_targets: Vec<str> = []
-    let missing_mentions: Vec<str> = []
-    let unfound_symbols: Vec<str> = []
-    let locked_target = ""
-    let matched_any_mention = false
     let q_toks = question_concept_tokens_for_plan(question, plan)
     let eff_cap = if plan.sub_clauses.len() >= 2u64 { std.num.max(cap, plan.sub_clauses.len() * 2u64) } else { cap }
 
-    // 1. Exact mentioned files -> pull their non-test symbols from `.bidx`
-    for mf in plan.mentioned_files {
-        let matched_any = false
-        for f in view.files() {
-            if !file_matches_mention(f.rel_path, mf) { continue }
-            matched_any = true
-            matched_any_mention = true
-            let syms = view.file_symbols(f.rel_path)
-            let added_for_file: u64 = 0u64
-            for s in syms {
-                if s.is_test || s.kind == .Heading { continue }
-                let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
-                let lkey = "${s.file_path}:${s.start_line}"
-                if seen_sym.insert(dkey) && seen_loc.insert(lkey) {
-                    let layer = match s.kind {
-                        .Route => LAYER_API_ROUTE,
-                        .Table => LAYER_SQL,
-                        _ => infer_layer_from_path(s.file_path, f.lang, s.is_test),
-                    }
-                    primary_refs.push(AskCodeRef {
-                        source: SOURCE_VERIFIED_CODE,
-                        layer,
-                        symbol: s.qualified_name.clone(),
-                        kind: index_symbol_kind_name(s.kind),
-                        file_path: s.file_path.clone(),
-                        line: s.start_line,
-                        end_line: s.end_line,
-                        snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
-                    })
-                    if locked_target.is_empty() { locked_target = short_symbol_name(s.name) }
-                    if trace_targets.len() < 3u64 && !trace_targets.contains(s.name) {
-                        trace_targets.push(s.name.clone())
-                    }
-                    added_for_file += 1u64
-                    if added_for_file >= 4u64 || primary_refs.len() >= eff_cap { break }
-                }
-            }
-            if added_for_file == 0u64 && primary_refs.len() < eff_cap {
-                let dkey = "${f.rel_path}:(file)"
-                if seen_sym.insert(dkey) {
-                    primary_refs.push(AskCodeRef {
-                        source: SOURCE_VERIFIED_CODE,
-                        layer: infer_layer_from_path(f.rel_path, f.lang, f.is_test),
-                        symbol: path_basename(f.rel_path),
-                        kind: "file",
-                        file_path: f.rel_path.clone(),
-                        line: 1u64,
-                        end_line: 0u64,
-                        snippet: read_line_snippet(repo_root, f.rel_path, 1u64),
-                    })
-                }
-            }
-        }
-        if !matched_any { missing_mentions.push("file '$mf' was not found in indexed repository") }
-    }
-
-    // 1b. Direct hyphenated CLI / script basename match (e.g. `"parent-register"` -> `config/bin/parent-register`)!
-    for raw_w in question.split(" ") {
-        let wt = to_lower_ascii(trim_question_punct(raw_w))
-        if wt.len() >= 4u64 && wt.contains("-") && !wt.starts_with("-") {
-            for f in view.files() {
-                if f.is_test || f.lang == .Markdown { continue }
-                let b_low = to_lower_ascii(path_basename(f.rel_path))
-                if b_low == wt || strip_extension(b_low) == wt {
-                    let syms = view.file_symbols(f.rel_path)
-                    let file_scored: Vec<(i64, AskCodeRef)> = []
-                    for s in syms {
-                        if s.is_test || s.kind == .Heading { continue }
-                        let f_cr = AskCodeRef {
-                            source: SOURCE_VERIFIED_CODE,
-                            layer: infer_layer_from_path(s.file_path, f.lang, false),
-                            symbol: s.qualified_name.clone(),
-                            kind: index_symbol_kind_name(s.kind),
-                            file_path: s.file_path.clone(),
-                            line: s.start_line,
-                            end_line: s.end_line,
-                            snippet: "",
-                        }
-                        let sc = score_ask_code_ref(f_cr, q_toks, 40i64, cent.in_deg.get_view_str(short_symbol_name(s.name)) ?? 0u64, plan)
-                        file_scored.push((sc, move f_cr))
-                    }
-                    file_scored.sort_by(|a, b| b.0.cmp(a.0))
-                    let added_h: u64 = 0u64
-                    for (_, cr) in file_scored {
-                        if added_h >= 2u64 || primary_refs.len() >= eff_cap { break }
-                        let dkey = code_ref_dedup_key(cr.file_path, cr.symbol)
-                        let lkey = "${cr.file_path}:${cr.line}"
-                        if seen_sym.insert(dkey) && seen_loc.insert(lkey) {
-                            let filled = cr.clone()
-                            filled.snippet = read_line_snippet(repo_root, filled.file_path, filled.line)
-                            let short = short_symbol_name(filled.symbol)
-                            if trace_targets.len() < 3u64 && !short.is_empty() && !trace_targets.contains(short) {
-                                trace_targets.push(short)
-                            }
-                            primary_refs.push(move filled)
-                            added_h += 1u64
-                        }
-                    }
-                    break
-                }
-            }
-        }
-    }
-
-    // 2. Exact mentioned hard symbols / routes / fields — LOCKED to the headline!
-    for ms in plan.mentioned_symbols {
-        let short = short_symbol_name(ms)
-        let low_short = to_lower_ascii(short)
-        let matched = false
-        for s in view.find_symbols(short) {
-            if s.is_test || s.kind == .Heading { continue }
-            if ms.contains(".") && !ms.starts_with("/") && !symbol_matches_qualified(s, ms) { continue }
-            matched = true
-            matched_any_mention = true
-            if locked_target.is_empty() { locked_target = short.clone() }
-            let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
-            let lkey = "${s.file_path}:${s.start_line}"
-            if seen_sym.insert(dkey) && seen_loc.insert(lkey) && primary_refs.len() < eff_cap {
-                let lang = view_file_lang(view, s.file_path)
-                let layer = match s.kind {
-                    .Route => LAYER_API_ROUTE,
-                    .Table => LAYER_SQL,
-                    _ => infer_layer_from_path(s.file_path, lang, s.is_test),
-                }
-                primary_refs.push(AskCodeRef {
-                    source: SOURCE_VERIFIED_CODE,
-                    layer,
-                    symbol: s.qualified_name.clone(),
-                    kind: index_symbol_kind_name(s.kind),
-                    file_path: s.file_path.clone(),
-                    line: s.start_line,
-                    end_line: s.end_line,
-                    snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
-                })
-            }
-        }
-        if !matched {
-            let all_q: Vec<QueryHit> = []
-            for h in qrep.already_built { all_q.push(h.clone()) }
-            for h in qrep.in_flight { all_q.push(h.clone()) }
-            for h in qrep.related { all_q.push(h.clone()) }
-            for h in all_q {
-                if h.kind != "symbol" || h.is_test || h.path.is_empty() { continue }
-                let h_short = to_lower_ascii(short_symbol_name(h.ref_id))
-                if h_short == low_short || to_lower_ascii(h.ref_id) == to_lower_ascii(ms) {
-                    matched = true
-                    matched_any_mention = true
-                    if locked_target.is_empty() { locked_target = short.clone() }
-                    let ln = if h.line > 0 { h.line.to_u64() } else { 1u64 }
-                    let dkey = code_ref_dedup_key(h.path, h.ref_id)
-                    let lkey = "${h.path}:$ln"
-                    if seen_sym.insert(dkey) && seen_loc.insert(lkey) && primary_refs.len() < eff_cap {
-                        let lang = view_file_lang(view, h.path)
-                        primary_refs.push(AskCodeRef {
-                            source: SOURCE_VERIFIED_CODE,
-                            layer: infer_layer_from_path(h.path, lang, false),
-                            symbol: h.ref_id.clone(),
-                            kind: if h.symbol_kind.is_empty() { "symbol" } else { h.symbol_kind.clone() },
-                            file_path: h.path.clone(),
-                            line: ln,
-                            end_line: 0u64,
-                            snippet: if !h.snippet.trim().is_empty() { sanitize_code_snippet(h.snippet.trim(), 120u64) } else { read_line_snippet(repo_root, h.path, ln) },
-                        })
-                    }
-                    break
-                }
-            }
-        }
-        if !matched {
-            for f in view.files() {
-                if f.is_test || f.lang == .Markdown { continue }
-                let stem = to_lower_ascii(strip_extension(path_basename(f.rel_path)))
-                if stem == low_short {
-                    matched = true
-                    matched_any_mention = true
-                    let syms = view.file_symbols(f.rel_path)
-                    if !syms.is_empty() && primary_refs.len() < eff_cap {
-                        let s = syms[0u64]
-                        let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
-                        if seen_sym.insert(dkey) {
-                            primary_refs.push(AskCodeRef {
-                                source: SOURCE_VERIFIED_CODE,
-                                layer: infer_layer_from_path(s.file_path, f.lang, s.is_test),
-                                symbol: s.qualified_name.clone(),
-                                kind: index_symbol_kind_name(s.kind),
-                                file_path: s.file_path.clone(),
-                                line: s.start_line,
-                                end_line: s.end_line,
-                                snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
-                            })
-                        }
-                    } else if primary_refs.len() < eff_cap {
-                        let dkey = "${f.rel_path}:(file)"
-                        if seen_sym.insert(dkey) {
-                            primary_refs.push(AskCodeRef {
-                                source: SOURCE_VERIFIED_CODE,
-                                layer: infer_layer_from_path(f.rel_path, f.lang, f.is_test),
-                                symbol: path_basename(f.rel_path),
-                                kind: "file",
-                                file_path: f.rel_path.clone(),
-                                line: 1u64,
-                                end_line: 0u64,
-                                snippet: read_line_snippet(repo_root, f.rel_path, 1u64),
-                            })
-                        }
-                    }
-                    break
-                }
-            }
-        }
-        if !matched && plan.mutation_focus {
-            for f in view.files() {
-                if f.is_test || f.lang == .Markdown || f.lang == .Other { continue }
-                let full = std.path.join(repo_root, f.rel_path)
-                if read_text_bounded(full, 524_288u64) is .Some(txt) {
-                    if txt.contains(short) && find_ident_pos(txt, short, 0u64).is_some() {
-                        matched = true
-                        matched_any_mention = true
-                        if locked_target.is_empty() { locked_target = short.clone() }
-                        let lines = txt.lines()
-                        let hit_ln: u64 = 1u64
-                        for li in 0u64..lines.len() {
-                            if find_ident_pos(lines[li], short, 0u64).is_some() { hit_ln = li + 1u64; break }
-                        }
-                        let dkey = code_ref_dedup_key(f.rel_path, short)
-                        if seen_sym.insert(dkey) && primary_refs.len() < eff_cap {
-                            primary_refs.push(AskCodeRef {
-                                source: SOURCE_VERIFIED_CODE,
-                                layer: infer_layer_from_path(f.rel_path, f.lang, false),
-                                symbol: short.clone(),
-                                kind: "symbol",
-                                file_path: f.rel_path.clone(),
-                                line: hit_ln,
-                                end_line: 0u64,
-                                snippet: read_line_snippet(repo_root, f.rel_path, hit_ln),
-                            })
-                        }
-                        break
-                    }
-                }
-            }
-        }
-        if matched {
-            if !trace_targets.contains(short) && trace_targets.len() < 3u64 {
-                trace_targets.push(short.clone())
-            }
-        } else {
-            unfound_symbols.push(ms.clone())
-            missing_mentions.push("symbol '$ms' was NOT FOUND in the indexed repository")
-        }
-    }
-
-    // 2b. Soft CamelCase symbols (e.g. `CacheDb`, `OrderService`): promote when found in index,
-    //     NEVER force a `NOT_FOUND` bailout when BM25 has strong live code/doc hits!
-    for ss in plan.soft_symbols {
-        let short = short_symbol_name(ss)
-        for s in view.find_symbols(short) {
-            if s.is_test || s.kind == .Heading { continue }
-            matched_any_mention = true
-            if locked_target.is_empty() { locked_target = short.clone() }
-            let dkey = code_ref_dedup_key(s.file_path, s.qualified_name)
-            let lkey = "${s.file_path}:${s.start_line}"
-            if seen_sym.insert(dkey) && seen_loc.insert(lkey) && primary_refs.len() < eff_cap {
-                let lang = view_file_lang(view, s.file_path)
-                let layer = match s.kind {
-                    .Route => LAYER_API_ROUTE,
-                    .Table => LAYER_SQL,
-                    _ => infer_layer_from_path(s.file_path, lang, s.is_test),
-                }
-                primary_refs.push(AskCodeRef {
-                    source: SOURCE_VERIFIED_CODE,
-                    layer,
-                    symbol: s.qualified_name.clone(),
-                    kind: index_symbol_kind_name(s.kind),
-                    file_path: s.file_path.clone(),
-                    line: s.start_line,
-                    end_line: s.end_line,
-                    snippet: read_line_snippet(repo_root, s.file_path, s.start_line),
-                })
-                if !trace_targets.contains(short) && trace_targets.len() < 3u64 {
-                    trace_targets.push(short.clone())
-                }
-            }
-        }
-    }
+    // 1 and 2. Files, scripts and symbols that the question names.
+    let named = MentionedCode { cap: eff_cap, seen_sym: Set.new(), seen_loc: Set.new() }
+    collect_mentioned_files(repo_root, view, plan, mut named)
+    collect_mentioned_scripts(repo_root, view, cent, question, plan, q_toks, mut named)
+    collect_mentioned_symbols(repo_root, view, plan, qrep, mut named)
 
     // BLOCKER 4 HONESTY GUARD: If the user explicitly named hard symbol(s)/file(s) and NONE exist, bail out honestly!
     let asked_explicit_target = !plan.mentioned_symbols.is_empty() || !plan.mentioned_files.is_empty()
-    if asked_explicit_target && !matched_any_mention {
+    if asked_explicit_target && !named.matched_any {
         return CollectedCodeRefs {
             refs: [],
             trace_targets: [],
-            missing_mentions,
+            missing_mentions: std.mem.take(mut named.missing),
             locked_target: "",
-            unfound_symbols,
+            unfound_symbols: std.mem.take(mut named.unfound_symbols),
             matched_any_mention: false,
         }
     }
@@ -1697,13 +1687,15 @@ priv fn collect_bidx_code_refs(
         let ln = if h.line > 0 { h.line.to_u64() } else { 1u64 }
         let dkey = code_ref_dedup_key(h.path, sym_name)
         let lkey = "${h.path}:$ln"
-        if !seen_sym.insert(dkey) || !seen_loc.insert(lkey) { continue }
+        if !named.seen_sym.insert(dkey) || !named.seen_loc.insert(lkey) { continue }
         let end_ln: u64 = 0u64
         let skind = if h.symbol_kind.is_empty() { "symbol" } else { h.symbol_kind.clone() }
+        let qualified = sym_name.clone()
         for s in view.file_symbols(h.path) {
             if s.start_line == ln || s.name == short_symbol_name(sym_name) {
                 end_ln = s.end_line
                 skind = index_symbol_kind_name(s.kind)
+                qualified = s.qualified_name.clone()
                 break
             }
         }
@@ -1724,8 +1716,7 @@ priv fn collect_bidx_code_refs(
             end_line: end_ln,
             snippet: snip,
         }
-        let short = short_symbol_name(sym_name)
-        let in_d = cent.in_deg.get_view_str(short) ?? 0u64
+        let in_d = symbol_in_degree(cent, lang, h.path, qualified)
         let sc = score_ask_code_ref(cr, q_toks, qbonus, in_d, plan)
         secondary_scored.push((sc, move cr))
     }
@@ -1736,7 +1727,7 @@ priv fn collect_bidx_code_refs(
     for _ in 0u64..plan.sub_clauses.len() { clause_best.push([]) }
     collect_bidx_scored_candidates(
         repo_root, view, plan, qrep.status, q_toks, cent,
-        mut seen_sym, mut seen_loc, mut secondary_scored, mut clause_best,
+        mut named.seen_sym, mut named.seen_loc, mut secondary_scored, mut clause_best,
     )
 
     // Sort secondary candidates by TRUE RELEVANCE SCORE descending (NEVER alphabetically by filename!).
@@ -1750,7 +1741,8 @@ priv fn collect_bidx_code_refs(
 
     let refs: Vec<AskCodeRef> = []
     let out_seen: Set<str> = Set.new()
-    for r in move primary_refs {
+    let named_refs = std.mem.take(mut named.refs)
+    for r in move named_refs {
         out_seen.insert(code_ref_dedup_key(r.file_path, r.symbol))
         refs.push(move r)
     }
@@ -1768,9 +1760,7 @@ priv fn collect_bidx_code_refs(
                         filled.snippet = read_line_snippet(repo_root, filled.file_path, filled.line)
                     }
                     let short = short_symbol_name(filled.symbol)
-                    if !short.is_empty() && trace_targets.len() < 3u64 && !trace_targets.contains(short) {
-                        trace_targets.push(short)
-                    }
+                    if !short.is_empty() { add_trace_target(mut named.trace_targets, short) }
                     refs.push(move filled)
                     break
                 }
@@ -1783,19 +1773,17 @@ priv fn collect_bidx_code_refs(
         let dk = code_ref_dedup_key(r.file_path, r.symbol)
         if !out_seen.insert(dk) { continue }
         let short = short_symbol_name(r.symbol)
-        if !short.is_empty() && trace_targets.len() < 3u64 && !trace_targets.contains(short) {
-            trace_targets.push(short)
-        }
+        if !short.is_empty() { add_trace_target(mut named.trace_targets, short) }
         refs.push(move r)
     }
 
     CollectedCodeRefs {
         refs,
-        trace_targets,
-        missing_mentions,
-        locked_target,
-        unfound_symbols,
-        matched_any_mention,
+        trace_targets: std.mem.take(mut named.trace_targets),
+        missing_mentions: std.mem.take(mut named.missing),
+        locked_target: named.locked_target.clone(),
+        unfound_symbols: std.mem.take(mut named.unfound_symbols),
+        matched_any_mention: named.matched_any,
     }
 }
 

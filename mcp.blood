@@ -84,7 +84,8 @@ fn mcp_tools_list_payload() -> str {
     let trace = r#"{"name":"bbrain_trace","description":"Bidirectional cross-stack tracer linking Vue/TS UI <-> API routes <-> Python/TS/Blood services <-> SQL/migrations <-> queues <-> tests/mocks with loop cardinality hints, storage effects, freshness metadata, and follow_ups[].","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Field, column, route, queue, or symbol to trace"},"direction":{"type":"string","enum":["both","up","down"],"default":"both"},"depth":{"type":"integer","default":4,"description":"Traversal depth (1..8)"},"max_hops":{"type":"integer","default":60,"minimum":1,"maximum":5000,"description":"Maximum hops per page (1..5000)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
     let impact = r#"{"name":"bbrain_impact","description":"V10 changed-symbol cross-stack impact since base ref (or dirty worktree), returning impacted callers, UI/API/SQL/queue surfaces, reaching tests, freshness metadata, follow_ups[], and V14 pagination cursors.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","default":50,"description":"Page size (1..500)"},"cursor":{"type":"string","description":"Opaque V14 pagination cursor (bcur_v1_...)"},"#
     let can_del = r#"{"name":"bbrain_can_delete","description":"Safe deletion analysis reporting SAFE_TO_DELETE, HAS_CALLERS, DYNAMIC_DISPATCH_RISK, TEST_ONLY_REFS, NOT_FOUND, or STALE_INDEX with production callers, imports/re-exports, aliased calls, test-only refs, dynamic dispatch hits, export visibility, freshness metadata, and follow_ups[].","inputSchema":{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to evaluate for deletion"},"#
-    "{\"tools\":[$ask$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"question\"]}},$map_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$list_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"kind\"]}},$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}},$callers$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$trace$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"target\"]}},$impact$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$can_del$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}}]}"
+    let status = r#"{"name":"bbrain_status","description":"Index health without indexing or refreshing: as_of_sha, head_rev, stale, index_age_s, dirty file counts of the last refresh, and symbol and file totals.","inputSchema":{"type":"object","properties":{"repo":{"type":"string","description":"Repository or linked worktree"},"repo_filter":{"type":"string","description":"One repository of a multi-repo index"},"db":{"type":"string","description":"Index file, used as given"},"#
+    "{\"tools\":[$ask$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"question\"]}},$map_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$list_tool$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"kind\"]}},$query$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$dupes$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"title\"]}},$brief$MCP_REPO_PROPS},\"required\":[\"action\",\"target\"]}},$callers$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$trace$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"target\"]}},$impact$MCP_FORMAT_PROP,$MCP_REPO_PROPS}}},$can_del$MCP_FORMAT_PROP,$MCP_REPO_PROPS},\"required\":[\"symbol\"]}},$status$MCP_FORMAT_PROP}}}]}"
 }
 
 /// Resolve `(db_path, auto_index_repo, explicit_db, error)` for one MCP tool call.
@@ -169,6 +170,10 @@ priv fn mcp_exec_v200_tool_inner(
     }
     let no_refresh = mcp_bool_arg(args_c, "no_refresh", false)?
     let explicit_db_arg = mcp_str_arg(args_c, "db", "")?.trim()
+    // `bbrain_ask` and `bbrain_map` may build the index first, so they check the name after that.
+    if tool_name != "bbrain_ask" && tool_name != "bbrain_map" {
+        require_mcp_repo_filter(tool_name, ctx, effective_repo, rf_arg)?
+    }
     let fctx = with_follow_up_repo_filter(build_follow_up_ctx(effective_repo, repo_override, explicit_db_arg), rf_arg)
     if tool_name == "bbrain_list" {
         let kind = mcp_str_arg(args_c, "kind", "")?.trim()
@@ -211,7 +216,7 @@ priv fn mcp_exec_v200_tool_inner(
             now_s,
         })? {
             .Some(r) => r,
-            .None => fail BrainError.Usage("no index yet at ${ctx.db_path}. Build it with: bbrain index --db ${shell_word(ctx.db_path)} --repo ."),
+            .None => fail no_index_error(ctx.db_path),
         }
         require_repo_filter("bbrain_ask", ctx.db_path, repo_filter)?
         let budget_lines = mcp_u64_arg(args_c, "max_lines", 0u64)?
@@ -252,19 +257,25 @@ priv fn mcp_exec_v200_tool_inner(
     if tool_name == "bbrain_map" {
         let explicit_db = ctx.explicit_db || !explicit_db_arg.is_empty()
         let now_s = unix_seconds()
-        let rf = match try ensure_fresh_db(FreshDbOptions {
+        require_readable_index(ctx.db_path)?
+        let rf = match ensure_fresh_db(FreshDbOptions {
             db_path: ctx.db_path.clone(),
             repo: effective_repo.clone(),
             shared_default: !explicit_db,
             explicit_repo: !repo_override.is_empty(),
+            repo_filter: rf_arg.clone(),
             no_refresh,
             no_auto_index: explicit_db,
             now_s,
-        }) {
-            .Ok(.Some(r)) => r,
-            .Ok(.None) => AutoRefreshResult {},
-            .Err(_) => AutoRefreshResult {},
+        })? {
+            .Some(r) => r,
+            // Without an index file the map comes from `.bidx` alone, unless the caller named that file.
+            .None => {
+                if explicit_db { fail no_index_error(ctx.db_path) }
+                AutoRefreshResult {}
+            }
         }
+        require_mcp_repo_filter(tool_name, ctx, effective_repo, rf_arg)?
         let budget_lines = mcp_u64_arg(args_c, "max_lines", 0u64)?
         if budget_lines == 0u64 { budget_lines = mcp_u64_arg(args_c, "budget_lines", 0u64)? }
         let rep = run_repo_map(RepoMapOptions {
@@ -395,7 +406,19 @@ pub fn handle_mcp_request_auto(
     now_s: u64,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let info = CallInfo {}
-    handle_tracked_ex(req_json, default_db, "", disabled, home_dir, now_s, mut info,
+    handle_mcp_request_live(req_json, default_db, "", disabled, home_dir, now_s, mut info)
+}
+
+priv fn handle_mcp_request_live(
+    req_json: str,
+    default_db: str,
+    startup_repo: str,
+    disabled: bool,
+    home_dir: str,
+    now_s: u64,
+    mut info: CallInfo,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    handle_tracked_ex(req_json, default_db, startup_repo, disabled, home_dir, now_s, mut info,
         { opts => try ensure_fresh_db(opts) },
         { root, base => read_work_diff(root, base) },
         { db, repo, base => mcp_validate_base_ref(db, repo, base) },
@@ -498,6 +521,376 @@ fn matching_shas(label: str, repos: Set<str>) -> str {
     std.text.join(parts, ",")
 }
 
+/// A `tools/call` whose envelope, tool name and `arguments` object are valid.
+priv struct McpCall {
+    id_raw: str,
+    tool: str,
+    args_json: str,
+}
+
+priv enum McpStep {
+    /// A notification: no reply.
+    Silent,
+    Reply(str),
+    Call(McpCall),
+}
+
+const MCP_PARSE_ERROR: str = "parse error: invalid JSON-RPC message"
+
+/// The raw `id` of a request, or `.None` for a notification. JSON-RPC 2.0 section 4 allows a string, a number
+/// or `null` only. `.Err` carries the finished error reply.
+priv fn mcp_request_id(cur: std.json.Cursor) -> Result<Option<str>, str> {
+    // `get_field` keeps `"id":null` apart from a missing id: only the missing one is a notification.
+    let id_c = match try cur.get_field("id") {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Ok(.None),
+        .Err(_) => return .Err(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    match try id_c.kind() {
+        .Ok(.Str) | .Ok(.Number) | .Ok(.Null) => (),
+        .Ok(_) => return .Err(mcp_error_json("null", -32600, "invalid request: id must be a string, a number or null")),
+        .Err(_) => return .Err(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    let raw = match try id_c.raw() {
+        .Ok(bytes) => std.text.from_utf8_slice(bytes) ?? "null",
+        .Err(_) => return .Err(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    .Ok(.Some(raw))
+}
+
+/// A string member of the envelope: `.None` when it is absent or has another type.
+priv fn mcp_envelope_str(cur: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let field = match try cur.opt_field(key) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Ok(.None),
+        .Err(_) => return .Err(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    match try field.kind() {
+        .Ok(.Str) => (),
+        .Ok(_) => return .Ok(.None),
+        .Err(_) => return .Err(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    match try field.decode<str>() {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(_) => .Ok(.None),
+    }
+}
+
+priv fn mcp_command_label(tool: str) -> str {
+    match tool {
+        "bbrain_ask" => "mcp-ask",
+        "bbrain_map" => "mcp-map",
+        "bbrain_list" => "mcp-list",
+        "bbrain_query" => "mcp-query",
+        "bbrain_dupes" => "mcp-dupes",
+        "bbrain_index" => "mcp-index",
+        "bbrain_investigate" => "mcp-investigate",
+        "bbrain_callers" => "mcp-callers",
+        "bbrain_trace" => "mcp-trace",
+        "bbrain_impact" => "mcp-impact",
+        "bbrain_can_delete" => "mcp-can-delete",
+        "bbrain_status" => "mcp-status",
+        _ => "mcp-unknown",
+    }
+}
+
+/// Check one message and answer everything that needs no index: errors, `initialize`, `ping`, `tools/list`
+/// and every call while `disabled`.
+priv fn route_mcp_request(req_json: str, disabled: bool, mut info: CallInfo) -> McpStep {
+    let cur = std.json.Cursor.new(req_json)
+    match try cur.kind() {
+        .Ok(.Object) => (),
+        .Ok(_) => return .Reply(mcp_error_json("null", -32600, "invalid request: expected JSON object")),
+        .Err(_) => return .Reply(mcp_error_json("null", -32700, MCP_PARSE_ERROR)),
+    }
+    let id_opt = match mcp_request_id(cur) {
+        .Ok(id) => id,
+        .Err(reply) => return .Reply(reply),
+    }
+    let reply_id = id_opt.clone() ?? "null"
+    let jsonrpc = match mcp_envelope_str(cur, "jsonrpc") {
+        .Ok(v) => v ?? "",
+        .Err(reply) => return .Reply(reply),
+    }
+    if jsonrpc != "2.0" {
+        return .Reply(mcp_error_json(reply_id, -32600, "invalid request: jsonrpc must be \"2.0\""))
+    }
+    let method = match mcp_envelope_str(cur, "method") {
+        .Ok(v) => v ?? "",
+        .Err(reply) => return .Reply(reply),
+    }
+    if method.is_empty() {
+        return .Reply(mcp_error_json(reply_id, -32600, "invalid request: method must be a non-empty string"))
+    }
+    // Notifications (no `id` field) receive no JSON-RPC response
+    let id_raw = match id_opt {
+        .Some(s) => s,
+        .None => return .Silent,
+    }
+    match method {
+        "initialize" => {
+            let qver = json_quote_str(version())
+            return .Reply(mcp_result_json(
+                id_raw,
+                "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bbrain\",\"version\":$qver,\"disabled\":$disabled}}",
+            ))
+        }
+        "ping" => return .Reply(mcp_result_json(id_raw, "{}")),
+        "tools/list" => return .Reply(mcp_result_json(id_raw, mcp_tools_list_payload())),
+        "tools/call" => (),
+        _ => return .Reply(mcp_error_json(id_raw, -32601, "method not found: $method")),
+    }
+
+    info.cmd = "mcp-unknown"
+    let params_c = match try cur.opt_field("params") {
+        .Ok(.Some(p)) => p,
+        _ => return .Reply(mcp_error_json(id_raw, -32602, "missing params for tools/call")),
+    }
+    let tool = match try params_c.str_or("name", "") {
+        .Ok(n) => n,
+        .Err(_) => return .Reply(mcp_error_json(id_raw, -32602, "missing tool name")),
+    }
+    info.cmd = mcp_command_label(tool)
+    if disabled {
+        info.code = 0
+        return .Reply(mcp_tool_text_result(id_raw, "{\"disabled\":true,\"reason\":\"BBRAIN_OFF=1\",\"tool\":${json_quote_str(tool)}}", false))
+    }
+    let args_json = match try params_c.opt_field("arguments") {
+        .Ok(.Some(a)) => match try a.kind() {
+            .Ok(.Object) => match try a.raw() {
+                .Ok(bytes) => std.text.from_utf8_slice(bytes) ?? "{}",
+                .Err(_) => return .Reply(mcp_error_json(id_raw, -32602, "invalid arguments")),
+            },
+            .Ok(.Null) => "{}",
+            _ => return .Reply(mcp_error_json(id_raw, -32602, "invalid arguments: expected JSON object")),
+        },
+        .Ok(.None) => "{}",
+        .Err(_) => return .Reply(mcp_error_json(id_raw, -32602, "invalid arguments")),
+    }
+    if info.cmd == "mcp-unknown" || info.cmd == "mcp-index" {
+        return .Reply(mcp_error_json(id_raw, -32602, "unknown tool: $tool"))
+    }
+    .Call(McpCall { id_raw, tool, args_json })
+}
+
+const MCP_BAD_FORMAT: str = "format must be json or text"
+
+/// The text of a failed tool call.
+priv fn mcp_call_error(e: BrainError) -> str {
+    let msg = brain_error_message(e)
+    if msg == MCP_BAD_FORMAT { return msg }
+    "{\"error\":${json_quote_str(msg)}}"
+}
+
+priv fn no_index_error(db_path: str) -> BrainError {
+    BrainError.Usage("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
+}
+
+/// Index and checkout of one tool call.
+priv struct McpTarget {
+    db_path: str,
+    repo: str,
+    explicit_db: bool,
+}
+
+priv fn mcp_call_target(args_c: std.json.Cursor, default_db: str, startup_repo: str, home_dir: str) -> McpTarget needs { std.sys.Fs } fails { BrainError } {
+    let (db_path, repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
+    if !db_err.is_empty() { fail BrainError.Usage(db_err) }
+    McpTarget { db_path, repo, explicit_db }
+}
+
+priv fn mcp_format_arg(args_c: std.json.Cursor, fallback: str) -> str fails { BrainError } {
+    let format = mcp_str_arg(args_c, "format", fallback)?
+    if format != "json" && format != "text" { fail BrainError.Usage(MCP_BAD_FORMAT) }
+    format
+}
+
+/// `repo_filter` must name an indexed repository: a wrong name must not look like "no results".
+/// Without an index file the checkout itself is the only repository there is.
+priv fn require_mcp_repo_filter(tool: str, ctx: McpV200Ctx, repo_root: str, filter: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let want = filter.trim()
+    if want.is_empty() { return }
+    if index_is_complete(ctx.db_path) {
+        require_repo_filter(tool, ctx.db_path, want)?
+        return
+    }
+    let only = if repo_root.is_empty() { "" } else { resolve_repo_identity(repo_root).0 }
+    if !only.is_empty() && only.lower() == want.lower() { return }
+    let known = if only.is_empty() { "none" } else { only }
+    fail BrainError.Usage("${tool}: no repository '$want'. There is no index yet at ${ctx.db_path}. Available: $known")
+}
+
+/// A damaged index must not render as a map without commits. A busy one only lacks them for a moment.
+/// A missing or unfinished file is not damage: the callers handle it.
+priv fn require_readable_index(db_path: str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    if !index_is_complete(db_path) { return }
+    match try indexed_repos(db_path) {
+        .Ok(_) => (),
+        .Err(e) => if !is_transient_read_error(e) {
+            fail BrainError.Usage("cannot read the index $db_path: ${bsqlite.error_text(e)}. Delete that file, then build it again with: bbrain index --db ${shell_word(db_path)} --repo .")
+        },
+    }
+}
+
+/// `bbrain_status`: index health from stored metadata. Never indexes, refreshes or starts a process.
+priv fn mcp_status(args_c: std.json.Cursor, target: McpTarget, now_s: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let format = mcp_format_arg(args_c, "json")?
+    let filter = mcp_str_arg(args_c, "repo_filter", "")?.trim()
+    let named_repo = !mcp_str_arg(args_c, "repo", "")?.trim().is_empty()
+    if !index_is_complete(target.db_path) { fail no_index_error(target.db_path) }
+    require_readable_index(target.db_path)?
+    require_repo_filter("bbrain_status", target.db_path, filter)?
+    let repo = if target.explicit_db && !named_repo { "" } else { target.repo.clone() }
+    if !filter.is_empty() { repo = resolve_db_repo_root(target.db_path, filter, repo) }
+    let rep = run_status(target.db_path, repo, now_s, filter)?
+    if format == "text" { format_status_card(rep) } else { std.json.encode<StatusReport>(rep) }
+}
+
+/// Everything `bbrain_query`, `bbrain_dupes` and `bbrain_investigate` need before the index is refreshed.
+priv fn plan_mcp_legacy_call(
+    tool: str,
+    args_c: std.json.Cursor,
+    target: McpTarget,
+    startup_repo: str,
+    home_dir: str,
+    now_s: u64,
+) -> (McpLegacyArgs, FreshDbOptions) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    if target.db_path.is_empty() { fail BrainError.Usage("missing --db path") }
+    let parsed = parse_mcp_legacy_args(tool, args_c)?
+    let todos_dirs: Vec<str> = []
+    for td in parsed.raw_todos {
+        let ep = expand_tilde_with_home(td, home_dir)
+        if std.sys.Fs.exists(ep) ?? false { todos_dirs.push(move ep) }
+    }
+    if parsed.no_refresh {
+        let exists_ok = if tool == "bbrain_investigate" {
+            index_is_complete(target.db_path)
+        } else {
+            std.sys.Fs.exists(target.db_path) ?? false
+        }
+        if !exists_ok { fail no_index_error(target.db_path) }
+    }
+    let fresh = FreshDbOptions {
+        db_path: target.db_path.clone(),
+        repo: target.repo.clone(),
+        shared_default: !target.explicit_db,
+        explicit_repo: parsed.explicit_repo || !startup_repo.is_empty(),
+        repo_filter: parsed.repo_filter.clone(),
+        todos_dirs,
+        no_refresh: parsed.no_refresh,
+        no_auto_index: target.explicit_db,
+        now_s,
+    }
+    (parsed, fresh)
+}
+
+priv fn finish_mcp_query(move rep: QueryReport, rf: AutoRefreshResult, format: str) -> str {
+    rep.auto_indexed = rf.auto_indexed || rf.refreshed
+    rep.auto_index_ms = if rf.auto_indexed || rf.refreshed { rf.refreshed_in_ms } else { 0.0 }
+    if rf.refreshed {
+        rep.refreshed_in_ms = rf.refreshed_in_ms
+        rep.files_updated = rf.files_updated
+        rep.lock_state = LOCK_REFRESHED
+    }
+    rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
+    let hits: Set<str> = Set.new()
+    for h in rep.already_built { hits.insert(h.repo.clone()) }
+    for h in rep.in_flight { hits.insert(h.repo.clone()) }
+    for h in rep.related { hits.insert(h.repo.clone()) }
+    for h in rep.decisions { hits.insert(h.repo.clone()) }
+    rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
+    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
+    if format == "text" { format_query_card(rep, 0u64) } else { std.json.encode<QueryReport>(rep) }
+}
+
+priv fn finish_mcp_dupes(move rep: DupeReport, rf: AutoRefreshResult, format: str) -> str {
+    rep.auto_indexed = rf.auto_indexed || rf.refreshed
+    rep.auto_index_ms = if rf.auto_indexed || rf.refreshed { rf.refreshed_in_ms } else { 0.0 }
+    if rf.refreshed {
+        rep.refreshed_in_ms = rf.refreshed_in_ms
+        rep.files_updated = rf.files_updated
+        rep.lock_state = LOCK_REFRESHED
+    }
+    rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
+    let hits: Set<str> = Set.new()
+    for h in rep.matches { hits.insert(h.repo.clone()) }
+    rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
+    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
+    if format == "text" { format_dupes_card(rep) } else { std.json.encode<DupeReport>(rep) }
+}
+
+/// `bbrain_query`, `bbrain_dupes` and `bbrain_investigate`. Inlined once per caller because of its closures,
+/// so keep work that needs none of them in the plain functions above.
+@inline
+priv fn exec_mcp_legacy_tool(
+    tool: str,
+    args_c: std.json.Cursor,
+    target: McpTarget,
+    startup_repo: str,
+    home_dir: str,
+    now_s: u64,
+    refresh_db: (FreshDbOptions) -> Result<Option<AutoRefreshResult>, BrainError>,
+    read_diff: (str, str) -> WorkDiff,
+    validate_base: (str, str, str) -> str,
+    check_drift_q: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+    check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let (parsed, fresh) = plan_mcp_legacy_call(tool, args_c, target, startup_repo, home_dir, now_s)?
+    let db_path = target.db_path.clone()
+    let rf = AutoRefreshResult {}
+    if !parsed.no_refresh {
+        rf = match refresh_db(fresh)? {
+            .Some(r) => r,
+            .None => fail no_index_error(db_path),
+        }
+    }
+    require_repo_filter(tool, db_path, parsed.repo_filter)?
+    if tool == "bbrain_investigate" {
+        let draft = draft_brief(BriefOptions {
+            db_path, action: parsed.action.clone(), target: parsed.target.clone(),
+            repo_filter: parsed.repo_filter.clone(), fallback_repo: target.repo.clone(), exceptions: parsed.exceptions,
+            cross_language: parsed.cross_language, no_refresh: parsed.no_refresh, base_ref: parsed.base_ref.clone(), now_s,
+        })?
+        if rf.refreshed || rf.auto_indexed { draft.brief.lock_state = LOCK_REFRESHED }
+        let want_diff = parsed.diff || (parsed.action == "verify" && !parsed.base_ref.is_empty())
+        let work: Option<WorkDiff> = if want_diff { .Some(read_diff(draft.root, parsed.base_ref)) } else { .None }
+        let brief = finish_brief(move draft, work)
+        return if parsed.format == "text" { format_brief(brief) } else { std.json.encode<Brief>(brief) }
+    }
+    if !parsed.base_ref.is_empty() {
+        let base_err = validate_base(db_path, target.repo, parsed.base_ref)
+        if !base_err.is_empty() { fail BrainError.Usage(base_err) }
+    }
+    if tool == "bbrain_query" {
+        let rep = run_query_with_drift(QueryOptions {
+            db_path: db_path.clone(),
+            query: parsed.query.clone(),
+            have_clauses: parsed.have_clauses.clone(),
+            want_clauses: parsed.want_clauses.clone(),
+            repo_filter: parsed.repo_filter.clone(),
+            max_results: parsed.max_results,
+            budget_lines: 0u64,
+            fallback_repo: target.repo.clone(),
+            now_s,
+            no_refresh: parsed.no_refresh,
+            base_ref: parsed.base_ref.clone(),
+        }, { mut db, ov_repo, m, ov => check_drift_q(mut db, db_path, ov_repo, m, ov) })?
+        return finish_mcp_query(move rep, rf, parsed.format)
+    }
+    let rep = run_dupes_with_drift(DupeOptions {
+        db_path: db_path.clone(),
+        title: parsed.title.clone(),
+        excludes: parsed.excludes.clone(),
+        repo_filter: parsed.repo_filter.clone(),
+        max_results: parsed.max_results,
+        fallback_repo: target.repo.clone(),
+        now_s,
+        no_refresh: parsed.no_refresh,
+        base_ref: parsed.base_ref.clone(),
+    }, { mut db, ov_repo, m, ov => check_drift_d(mut db, db_path, ov_repo, m, ov) })?
+    finish_mcp_dupes(move rep, rf, parsed.format)
+}
+
 @inline
 priv fn handle_tracked_ex(
     req_json: str,
@@ -514,327 +907,32 @@ priv fn handle_tracked_ex(
     check_drift_q: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
     check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
-    let cur = std.json.Cursor.new(req_json)
-    match try cur.kind() {
-        .Ok(.Object) => (),
-        .Ok(_) => return .Some(mcp_error_json("null", -32600, "invalid request: expected JSON object")),
-        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
+    let call = match route_mcp_request(req_json, disabled, mut info) {
+        .Silent => return .None,
+        .Reply(reply) => return .Some(reply),
+        .Call(c) => c,
     }
-    let id_opt: Option<str> = match try cur.opt_field("id") {
-        .Ok(.Some(id_c)) => match try id_c.raw() {
-            .Ok(raw_bytes) => match try std.text.from_utf8_slice(raw_bytes) {
-                .Ok(s) => .Some(s),
-                .Err(_) => .Some("null"),
-            },
-            .Err(_) => .Some("null"),
-        },
-        .Ok(.None) => .None,
-        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
-    }
-
-    let jrpc_ok = match try cur.opt_field("jsonrpc") {
-        .Ok(.Some(jc)) => match try jc.kind() {
-            .Ok(.Str) => match try jc.decode<str>() {
-                .Ok(v) => v == "2.0",
-                .Err(_) => false,
-            },
-            .Ok(_) => false,
-            .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
-        },
-        .Ok(.None) => false,
-        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
-    }
-    if !jrpc_ok {
-        let id_s = id_opt ?? "null"
-        return .Some(mcp_error_json(id_s, -32600, "invalid request: jsonrpc must be \"2.0\""))
-    }
-
-    let method = match try cur.opt_field("method") {
-        .Ok(.Some(mc)) => match try mc.kind() {
-            .Ok(.Str) => match try mc.decode<str>() {
-                .Ok(m) => if m.is_empty() {
-                    let id_s = id_opt ?? "null"
-                    return .Some(mcp_error_json(id_s, -32600, "invalid request: missing method"))
-                } else { m },
-                .Err(_) => {
-                    let id_s = id_opt ?? "null"
-                    return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
-                },
-            },
-            .Ok(_) => {
-                let id_s = id_opt ?? "null"
-                return .Some(mcp_error_json(id_s, -32600, "invalid request: bad method"))
-            },
-            .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
-        },
-        .Ok(.None) => {
-            let id_s = id_opt ?? "null"
-            return .Some(mcp_error_json(id_s, -32600, "invalid request: missing method"))
-        },
-        .Err(_) => return .Some(mcp_error_json("null", -32700, "parse error: invalid JSON-RPC message")),
-    }
-
-    // Notifications (no `id` field) receive no JSON-RPC response
-    let id_raw = match id_opt {
-        .Some(s) => s,
-        .None => return .None,
-    }
-
-    if method == "initialize" {
-        let ver = version()
-        let qver = json_quote_str(ver)
-        let dis_s = if disabled { "true" } else { "false" }
-        return .Some(mcp_result_json(
-            id_raw,
-            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bbrain\",\"version\":$qver,\"disabled\":$dis_s}}",
-        ))
-    }
-
-    if method == "ping" {
-        return .Some(mcp_result_json(id_raw, "{}"))
-    }
-
-    if method == "tools/list" {
-        return .Some(mcp_result_json(id_raw, mcp_tools_list_payload()))
-    }
-
-    if method == "tools/call" {
-        info.cmd = "mcp-unknown"
-        let params_c = match try cur.opt_field("params") {
-            .Ok(.Some(p)) => p,
-            _ => return .Some(mcp_error_json(id_raw, -32602, "missing params for tools/call")),
-        }
-        let tool_name = match try params_c.str_or("name", "") {
-            .Ok(n) => n,
-            .Err(_) => return .Some(mcp_error_json(id_raw, -32602, "missing tool name")),
-        }
-        info.cmd = match tool_name {
-            "bbrain_ask" => "mcp-ask",
-            "bbrain_map" => "mcp-map",
-            "bbrain_list" => "mcp-list",
-            "bbrain_query" => "mcp-query",
-            "bbrain_dupes" => "mcp-dupes",
-            "bbrain_index" => "mcp-index",
-            "bbrain_investigate" => "mcp-investigate",
-            "bbrain_callers" => "mcp-callers",
-            "bbrain_trace" => "mcp-trace",
-            "bbrain_impact" => "mcp-impact",
-            "bbrain_can_delete" => "mcp-can-delete",
-            _ => "mcp-unknown",
-        }
-        if disabled {
-            info.code = 0
-            let qtool = json_quote_str(tool_name)
-            return .Some(mcp_tool_text_result(
-                id_raw,
-                "{\"disabled\":true,\"reason\":\"BBRAIN_OFF=1\",\"tool\":$qtool}",
-                false,
-            ))
-        }
-        let args_c = match try params_c.opt_field("arguments") {
-            .Ok(.Some(a)) => match try a.kind() {
-                .Ok(.Object) => a,
-                .Ok(.Null) => std.json.Cursor.new("{}"),
-                _ => return .Some(mcp_error_json(id_raw, -32602, "invalid arguments: expected JSON object")),
-            },
-            .Ok(.None) => std.json.Cursor.new("{}"),
-            .Err(_) => return .Some(mcp_error_json(id_raw, -32602, "invalid arguments")),
-        }
-
-        if tool_name == "bbrain_ask" || tool_name == "bbrain_map" || tool_name == "bbrain_list" || tool_name == "bbrain_callers" || tool_name == "bbrain_trace" || tool_name == "bbrain_impact" || tool_name == "bbrain_can_delete" {
-            let (db_path, auto_repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
-            if !db_err.is_empty() {
-                let msg = json_quote_str(db_err)
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-            }
-            let format = match try mcp_str_arg(args_c, "format", "json") {
-                .Ok(f) => f,
-                .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
-            }
-            if format != "json" && format != "text" {
-                return .Some(mcp_tool_text_result(id_raw, "format must be json or text", true))
-            }
-            let (payload, is_err) = exec_v200(tool_name, args_c, db_path, auto_repo, explicit_db, format)
-            if !is_err { info.code = 0 }
-            return .Some(mcp_tool_text_result(id_raw, payload, is_err))
-        }
-
-        if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" || tool_name == "bbrain_investigate" {
-            let (db_path, auto_repo, explicit_db, db_err) = resolve_mcp_call_db(args_c, default_db, startup_repo, home_dir)
-            if !db_err.is_empty() {
-                let msg = json_quote_str(db_err)
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-            }
-            if db_path.is_empty() {
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":\"missing --db path\"}", true))
-            }
-
-            let parsed = match try parse_mcp_legacy_args(tool_name, args_c) {
-                .Ok(p) => p,
-                .Err(e) => {
-                    let emsg = brain_error_message(e)
-                    if emsg == "format must be json or text" {
-                        return .Some(mcp_tool_text_result(id_raw, emsg, true))
-                    }
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(emsg)}}", true))
-                }
-            }
-
-            let no_refresh = parsed.no_refresh
-            let base_ref = parsed.base_ref.clone()
-            let cross_language = parsed.cross_language
-            let expanded_todos: Vec<str> = []
-            for td in parsed.raw_todos {
-                let ep = expand_tilde_with_home(td, home_dir)
-                if std.sys.Fs.exists(ep) ?? false { expanded_todos.push(move ep) }
-            }
-            let format = parsed.format.clone()
-            let repo_filter = parsed.repo_filter.clone()
-            let rf = AutoRefreshResult {}
-            if no_refresh {
-                let exists_ok = if tool_name == "bbrain_query" || tool_name == "bbrain_dupes" {
-                    std.sys.Fs.exists(db_path) ?? false
-                } else {
-                    index_is_complete(db_path)
-                }
-                if !exists_ok {
-                    let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-                }
-            } else {
-                match refresh_db(FreshDbOptions {
-                    db_path: db_path.clone(),
-                    repo: auto_repo.clone(),
-                    shared_default: !explicit_db,
-                    explicit_repo: parsed.explicit_repo || !startup_repo.is_empty(),
-                    repo_filter: repo_filter.clone(),
-                    todos_dirs: expanded_todos,
-                    no_refresh: false,
-                    no_auto_index: explicit_db,
-                    now_s,
-                }) {
-                    .Ok(.Some(r)) => rf = r,
-                    .Ok(.None) => {
-                        let msg = json_quote_str("no index yet at $db_path. Build it with: bbrain index --db ${shell_word(db_path)} --repo .")
-                        return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-                    }
-                    .Err(e) => {
-                        let msg = json_quote_str(brain_error_message(e))
-                        return .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-                    }
-                }
-            }
-            if (try require_repo_filter(tool_name, db_path, repo_filter)) is .Err(err) {
-                let message = json_quote_str(brain_error_message(err))
-                return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
-            }
-            if !base_ref.is_empty() && (tool_name == "bbrain_query" || tool_name == "bbrain_dupes") {
-                let base_err = validate_base(db_path, auto_repo, base_ref)
-                if !base_err.is_empty() {
-                    let message = json_quote_str(base_err)
-                    return .Some(mcp_tool_text_result(id_raw, "{\"error\":$message}", true))
-                }
-            }
-
-            if tool_name == "bbrain_investigate" {
-                let action = parsed.action.clone()
-                let made = try draft_brief(BriefOptions {
-                    db_path, action: action.clone(), target: parsed.target.clone(),
-                    repo_filter, fallback_repo: auto_repo, exceptions: parsed.exceptions,
-                    cross_language, no_refresh, base_ref: base_ref.clone(), now_s,
-                })
-                let draft = match move made {
-                    .Ok(d) => d,
-                    .Err(e) => return .Some(mcp_tool_text_result(id_raw, "{\"error\":${json_quote_str(brain_error_message(e))}}", true)),
-                }
-                if rf.refreshed || rf.auto_indexed { draft.brief.lock_state = LOCK_REFRESHED }
-                let want_diff = parsed.diff || (action == "verify" && !base_ref.is_empty())
-                let work: Option<WorkDiff> = if want_diff { .Some(read_diff(draft.root, base_ref)) } else { .None }
-                let brief = finish_brief(move draft, work)
-                info.code = 0
-                return .Some(mcp_tool_text_result(id_raw, if format == "text" { format_brief(brief) } else { std.json.encode<Brief>(brief) }, false))
-            }
-
-            if tool_name == "bbrain_query" {
-                return match try run_query_with_drift(QueryOptions {
-                    db_path: db_path.clone(),
-                    query: parsed.query,
-                    have_clauses: parsed.have_clauses,
-                    want_clauses: parsed.want_clauses,
-                    repo_filter,
-                    max_results: parsed.max_results,
-                    budget_lines: 0u64,
-                    fallback_repo: auto_repo,
-                    now_s,
-                    no_refresh,
-                    base_ref,
-                }, { mut db, ov_repo, m, ov => check_drift_q(mut db, db_path, ov_repo, m, ov) }) {
-                    .Ok(rep) => {
-                        rep.auto_indexed = rf.auto_indexed || rf.refreshed
-                        rep.auto_index_ms = if rf.auto_indexed || rf.refreshed { rf.refreshed_in_ms } else { 0.0 }
-                        if rf.refreshed {
-                            rep.refreshed_in_ms = rf.refreshed_in_ms
-                            rep.files_updated = rf.files_updated
-                            rep.lock_state = LOCK_REFRESHED
-                        }
-                        rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
-                        let hits: Set<str> = Set.new()
-                        for h in rep.already_built { hits.insert(h.repo.clone()) }
-                        for h in rep.in_flight { hits.insert(h.repo.clone()) }
-                        for h in rep.related { hits.insert(h.repo.clone()) }
-                        for h in rep.decisions { hits.insert(h.repo.clone()) }
-                        rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
-                        if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
-                        info.code = 0
-                        let encoded = if format == "text" { format_query_card(rep, 0u64) } else { std.json.encode<QueryReport>(rep) }
-                        .Some(mcp_tool_text_result(id_raw, encoded, false))
-                    }
-                    .Err(e) => {
-                        let msg = json_quote_str(brain_error_message(e))
-                        .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-                    }
-                }
-            }
-
-            return match try run_dupes_with_drift(DupeOptions {
-                db_path: db_path.clone(),
-                title: parsed.title,
-                excludes: parsed.excludes,
-                repo_filter,
-                max_results: parsed.max_results,
-                fallback_repo: auto_repo,
-                now_s,
-                no_refresh,
-                base_ref,
-            }, { mut db, ov_repo, m, ov => check_drift_d(mut db, db_path, ov_repo, m, ov) }) {
-                .Ok(rep) => {
-                    rep.auto_indexed = rf.auto_indexed || rf.refreshed
-                    rep.auto_index_ms = if rf.auto_indexed || rf.refreshed { rf.refreshed_in_ms } else { 0.0 }
-                    if rf.refreshed {
-                        rep.refreshed_in_ms = rf.refreshed_in_ms
-                        rep.files_updated = rf.files_updated
-                        rep.lock_state = LOCK_REFRESHED
-                    }
-                    rep.elapsed_ms = round_score_f64(rep.latency_ms + rf.refreshed_in_ms)
-                    let hits: Set<str> = Set.new()
-                    for h in rep.matches { hits.insert(h.repo.clone()) }
-                    rep.as_of_sha = matching_shas(rep.as_of_sha, hits)
-                    if rep.head_rev.contains("@") { rep.head_rev = matching_shas(rep.head_rev, hits) }
-                    info.code = 0
-                    let encoded = if format == "text" { format_dupes_card(rep) } else { std.json.encode<DupeReport>(rep) }
-                    .Some(mcp_tool_text_result(id_raw, encoded, false))
-                }
-                .Err(e) => {
-                    let msg = json_quote_str(brain_error_message(e))
-                    .Some(mcp_tool_text_result(id_raw, "{\"error\":$msg}", true))
-                }
+    let args_c = std.json.Cursor.new(call.args_json)
+    let done = try {
+        let target = mcp_call_target(args_c, default_db, startup_repo, home_dir)?
+        match call.tool {
+            "bbrain_status" => (mcp_status(args_c, target, now_s)?, false),
+            "bbrain_query" | "bbrain_dupes" | "bbrain_investigate" => (exec_mcp_legacy_tool(
+                call.tool, args_c, target, startup_repo, home_dir, now_s,
+                refresh_db, read_diff, validate_base, check_drift_q, check_drift_d,
+            )?, false),
+            _ => {
+                let format = mcp_format_arg(args_c, "json")?
+                exec_v200(call.tool, args_c, target.db_path, target.repo, target.explicit_db, format)
             }
         }
-
-        return .Some(mcp_error_json(id_raw, -32602, "unknown tool: $tool_name"))
     }
-
-    .Some(mcp_error_json(id_raw, -32601, "method not found: $method"))
+    let (payload, is_err) = match done {
+        .Ok(reply) => reply,
+        .Err(e) => (mcp_call_error(e), true),
+    }
+    if !is_err { info.code = 0 }
+    .Some(mcp_tool_text_result(call.id_raw, payload, is_err))
 }
 
 /// Handle one JSON-RPC 2.0 MCP message. Returns `.None` for notifications (requests without `"id"`).
@@ -883,8 +981,7 @@ fn parse_content_length_header(hdr_text: str) -> Option<u64> {
     .None
 }
 
-fn starts_with_content_length_ci(data: [u8], pos: u64) -> bool {
-    let tag = b"content-length:"
+fn starts_with_ascii_ci(data: [u8], pos: u64, tag: [u8]) -> bool {
     if data.len < pos + tag.len {
         return false
     }
@@ -896,8 +993,48 @@ fn starts_with_content_length_ci(data: [u8], pos: u64) -> bool {
     true
 }
 
+/// `Name: value` with an RFC 7230 style name. A JSON message never looks like this.
+priv fn is_frame_header_line(line: [u8]) -> bool {
+    for k in 0u64..line.len {
+        let b = line[k]
+        if b == ':' { return k > 0u64 }
+        let name_byte = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !name_byte { return false }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum HeaderScan {
+    /// Not a header block: read the line as newline-delimited JSON.
+    NotHeader,
+    /// The blank line that ends the block has not arrived yet.
+    NeedMore,
+    /// End of the header text, and start of the body.
+    Block(u64, u64),
+}
+
+/// Find a header block at `start`, with its headers in any order. Only the two headers of the protocol open one,
+/// so a stray `name: value` line never makes the reader wait for a blank line.
+priv fn scan_frame_headers(data: [u8], start: u64) -> HeaderScan {
+    if !starts_with_ascii_ci(data, start, b"content-length:") && !starts_with_ascii_ci(data, start, b"content-type:") {
+        return .NotHeader
+    }
+    let line = start
+    while true {
+        let nl = line
+        while nl < data.len && data[nl] != 10u8 { nl = nl + 1u64 }
+        if nl >= data.len { return .NeedMore }
+        let end = if nl > line && data[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if end == line { return .Block(line, nl + 1u64) }
+        if !is_frame_header_line(data[line..end]) { return .NotHeader }
+        line = nl + 1u64
+    }
+    .NeedMore
+}
+
 /// Extract one complete JSON-RPC message from `buf` starting at `offset`, auto-detecting
-/// either `Content-Length: N\r\n\r\n<body>` framing or newline-delimited JSON (`...\n`).
+/// either a header block with `Content-Length: N` (`Content-Type` may come first) or newline-delimited JSON.
 /// Malformed non-JSON lines are cleanly popped as NDJSON so the stream NEVER stalls!
 /// Returns `Option<(body_json, use_content_length_reply, next_offset)>`.
 fn try_pop_mcp_frame(data: [u8], start: u64, eof: bool) -> Option<(str, bool, u64)> {
@@ -910,44 +1047,26 @@ fn try_pop_mcp_frame(data: [u8], start: u64, eof: bool) -> Option<(str, bool, u6
         return .None
     }
 
-    // Mode B: `Content-Length: N\r\n\r\n<body>` (or `\n\n`) — ONLY when starting with Content-Length header!
-    if starts_with_content_length_ci(data, i) {
-        let sep_pos: Option<(u64, u64)> = match find_bytes_subseq(data, b"\r\n\r\n", i) {
-            .Some(p) => .Some((p, 4u64)),
-            .None => match find_bytes_subseq(data, b"\n\n", i) {
-                .Some(p2) => .Some((p2, 2u64)),
-                .None => .None,
-            },
-        }
-        let (hdr_end, sep_len) = match sep_pos {
-            .Some(pair) => pair,
-            .None => {
-                if !eof { return .None }
-                let j = i
-                while j < n && data[j] != 10u8 { j = j + 1u64 }
-                let body = std.text.from_utf8_slice(data[i..j]) ?? ""
-                return .Some((body, false, if j < n { j + 1u64 } else { n }))
+    // Mode B: header block, blank line (`\r\n\r\n` or `\n\n`), then N bytes of body.
+    match scan_frame_headers(data, i) {
+        .Block(hdr_end, body_start) => {
+            let hdr_str = std.text.from_utf8_slice(data[i..hdr_end]) ?? ""
+            let body_len = match parse_content_length_header(hdr_str) {
+                .Some(l) => l,
+                .None => return .Some(("{malformed-header}", false, body_start)),
             }
-        }
-        let hdr_str = std.text.from_utf8_slice(data[i..hdr_end]) ?? ""
-        let body_len = match parse_content_length_header(hdr_str) {
-            .Some(l) => {
-                if l > 16_777_216u64 {
-                    return .Some(("{malformed-oversize}", true, hdr_end + sep_len))
-                }
-                l
+            if body_len > 16_777_216u64 {
+                return .Some(("{malformed-oversize}", true, body_start))
             }
-            .None => {
-                return .Some(("{malformed-header}", false, hdr_end + sep_len))
+            let body_end = body_start + body_len
+            if body_end > n {
+                return .None
             }
+            let body = std.text.from_utf8_slice(data[body_start..body_end]) ?? ""
+            return .Some((body, true, body_end))
         }
-        let body_start = hdr_end + sep_len
-        let body_end = body_start + body_len
-        if body_end > n {
-            return .None
-        }
-        let body = std.text.from_utf8_slice(data[body_start..body_end]) ?? ""
-        return .Some((body, true, body_end))
+        .NeedMore => if !eof { return .None },
+        .NotHeader => (),
     }
 
     // Mode A: Newline-delimited frame (`{...}\n` or malformed garbage line) — never stalls on bad input!
@@ -996,13 +1115,14 @@ pub fn serve_mcp_stdio_with_flag(
     home_dir: str,
     startup_repo: str = "",
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
-    serve_recorded_with_drift(default_db, startup_repo, disabled, home_dir,
+    let resolved_default = expand_tilde_with_home(default_db, home_dir)
+    serve_mcp_frames(
+        { body, now_s, mut info => handle_mcp_request_live(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info) },
         { _cmd, _us, _bytes, _code => () },
-        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
-        { mut db, _dbp, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) },
     )?
 }
 
+/// The same server for the real CLI: records every call, and keeps the file facts of the last drift check.
 @inline
 fn serve_recorded_with_drift(
     default_db: str,
@@ -1014,6 +1134,24 @@ fn serve_recorded_with_drift(
     check_drift_d: (mut bsqlite.Database, str, str, Map<str, str>, LoadedOverlay) -> bool,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { BrainError } {
     let resolved_default = expand_tilde_with_home(default_db, home_dir)
+    serve_mcp_frames(
+        { body, now_s, mut info => handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info,
+            { opts => try ensure_fresh_db(opts) },
+            { root, base => read_work_diff(root, base) },
+            { db, repo, base => mcp_validate_base_ref(db, repo, base) },
+            { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
+            { mut db, dbp, ov_repo, m, ov => check_drift_q(mut db, dbp, ov_repo, m, ov) },
+            { mut db, dbp, ov_repo, m, ov => check_drift_d(mut db, dbp, ov_repo, m, ov) },
+        ) },
+        { cmd, us, bytes, code => record(cmd, us, bytes, code) },
+    )?
+}
+
+@inline
+priv fn serve_mcp_frames(
+    handle: (str, u64, mut CallInfo) -> Option<str>,
+    record: (str, u64, u64, u8) -> (),
+) needs { std.sys.Clock, std.sys.Stdio } fails { BrainError } {
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
@@ -1029,35 +1167,21 @@ fn serve_recorded_with_drift(
         }
 
         let pos: u64 = 0u64
-        let keep_draining = true
-        while keep_draining {
-            match try_pop_mcp_frame(buf.view_of(), pos, eof) {
-                .Some((body, cl_mode, next_pos)) => {
-                    pos = next_pos
-                    if !body.trim().is_empty() {
-                        let info = CallInfo {}
-                        let start = std.sys.Clock.now()
-                        let now_s = unix_seconds()
-                        if handle_tracked_ex(body, resolved_default, startup_repo, disabled, home_dir, now_s, mut info,
-                            { opts => try ensure_fresh_db(opts) },
-                            { root, base => read_work_diff(root, base) },
-                            { db, repo, base => mcp_validate_base_ref(db, repo, base) },
-                            { tool, args, db, repo, exp_db, fmt => mcp_exec_v200_tool(tool, args, McpV200Ctx { db_path: db.clone(), repo_root: repo.clone(), explicit_db: exp_db, home_dir: home_dir.clone(), format: fmt.clone() }) },
-                            { mut db, dbp, ov_repo, m, ov => check_drift_q(mut db, dbp, ov_repo, m, ov) },
-                            { mut db, dbp, ov_repo, m, ov => check_drift_d(mut db, dbp, ov_repo, m, ov) },
-                        ) is .Some(resp) {
-                            let wire = encode_mcp_reply(resp, cl_mode)
-                            let written = try std.sys.Stdio.write_out(wire)
-                            if info.cmd != "" {
-                                let us = std.sys.Clock.now().saturating_sub(start) / 1000
-                                let ok = written is .Ok(_)
-                                record(info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
-                            }
-                            if written is .Err(e) { fail BrainError.Io(e) }
-                        }
-                    }
+        while try_pop_mcp_frame(buf.view_of(), pos, eof) is .Some((body, cl_mode, next_pos)) {
+            pos = next_pos
+            if body.trim().is_empty() { continue }
+            let info = CallInfo {}
+            let start = std.sys.Clock.now()
+            let now_s = unix_seconds()
+            if handle(body, now_s, mut info) is .Some(resp) {
+                let wire = encode_mcp_reply(resp, cl_mode)
+                let written = try std.sys.Stdio.write_out(wire)
+                if info.cmd != "" {
+                    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+                    let ok = written is .Ok(_)
+                    record(info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
                 }
-                .None => keep_draining = false,
+                if written is .Err(e) { fail BrainError.Io(e) }
             }
         }
         compact_buffer_from(mut buf, pos)

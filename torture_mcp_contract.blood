@@ -1,0 +1,335 @@
+namespace bbrain
+
+// Adversarial torture checks #80–#83 and the unit tests of the same contracts:
+//   #80: a wrong `repo_filter` is an error that names the filter and the indexed repositories, in every MCP tool and in `bbrain ask` inventory questions
+//   #81: `bbrain_status` reports index health and never indexes, refreshes or creates a file
+//   #82: `bbrain_map` reports a damaged index, and still draws a `.bidx`-only map when there is no index file
+//   #83: call-graph centrality keeps methods of the same name apart by class and by language
+
+priv fn mcp_tool_call(tool: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":${json_quote_str(tool)},\"arguments\":$args_json}}"
+}
+
+/// Text payload and `isError` of one tool call.
+priv fn call_mcp_tool(tool: str, args_json: str, home: str) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let resp = handle_mcp_request_auto(mcp_tool_call(tool, args_json), "", false, home, 1_900_000_000u64) ?? ""
+    (mcp_reply_text(resp), resp.contains("\"isError\":true"))
+}
+
+priv fn mcp_reply_text(resp: str) -> str {
+    let text = try {
+        std.json.Cursor.new(resp).field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?.clone()
+    }
+    match text {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+pub fn run_mcp_contract_torture_checks(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    check_repo_filter_everywhere(root, mut cases)?
+    check_mcp_status(root, mut cases)?
+    check_mcp_map_index_errors(root, mut cases)?
+    check_centrality_collisions(root, mut cases)?
+}
+
+// Torture #80
+priv fn check_repo_filter_everywhere(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let home = "$root/filter-home"
+    make_fixture_dir(home)?
+    let alpha = fixture_repo(root, "filter-alpha")?
+    let beta = fixture_repo(root, "filter-beta")?
+    commit_fixture(alpha, [("app.py", "def alpha_entry(amount):\n    return amount\n\ndef alpha_caller():\n    return alpha_entry(1)\n")], [], "feat: alpha")?
+    commit_fixture(beta, [("app.py", "def beta_entry(amount):\n    return amount\n")], [], "feat: beta")?
+    let db = "$root/filter.db"
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [alpha.clone(), beta.clone()], todos_dirs: [], decisions_paths: [] })?
+
+    let wrong: Vec<str> = []
+    let calls: Vec<(str, str)> = [
+        ("bbrain_ask", "\"question\":\"list all routes\""),
+        ("bbrain_ask", "\"question\":\"how does alpha_entry work?\""),
+        ("bbrain_list", "\"kind\":\"routes\""),
+        ("bbrain_map", "\"depth\":2"),
+        ("bbrain_callers", "\"symbol\":\"alpha_entry\""),
+        ("bbrain_can_delete", "\"symbol\":\"alpha_entry\""),
+        ("bbrain_trace", "\"target\":\"alpha_entry\""),
+        ("bbrain_impact", "\"limit\":5"),
+        ("bbrain_status", "\"format\":\"json\""),
+        ("bbrain_query", "\"query\":\"alpha_entry\""),
+    ]
+    let beta_name = path_basename(beta)
+    let alpha_name = path_basename(alpha)
+    for (tool, arg) in calls {
+        for refresh in ["true", "false"] {
+            let common = "$arg,\"db\":${json_quote_str(db)},\"no_refresh\":$refresh"
+            let (bad, bad_err) = call_mcp_tool(tool, "{$common,\"repo_filter\":\"filter-bogus\"}", home)
+            if !bad_err || !bad.contains("filter-bogus") || !bad.contains(alpha_name) || !bad.contains(beta_name) {
+                wrong.push("$tool accepted a bogus filter (no_refresh=$refresh): ${truncate_utf8(bad, 160u64)}")
+            }
+            let (good, good_err) = call_mcp_tool(tool, "{$common,\"repo_filter\":${json_quote_str(alpha_name.upper())}}", home)
+            if good_err || good.is_empty() {
+                wrong.push("$tool refused $alpha_name (no_refresh=$refresh): ${truncate_utf8(good, 160u64)}")
+            }
+        }
+    }
+
+    // Without an index file the checkout is the only repository there is.
+    let bare = "\"repo\":${json_quote_str(alpha)},\"symbol\":\"alpha_entry\",\"no_refresh\":true"
+    let (no_db, no_db_err) = call_mcp_tool("bbrain_callers", "{$bare,\"repo_filter\":\"filter-bogus\"}", home)
+    if !no_db_err || !no_db.contains("filter-bogus") || !no_db.contains(alpha_name) { wrong.push("no index, bogus filter: $no_db") }
+    let (own, own_err) = call_mcp_tool("bbrain_callers", "{$bare,\"repo_filter\":${json_quote_str(alpha_name)}}", home)
+    if own_err { wrong.push("no index, own name: $own") }
+
+    // CLI: an inventory question skips the refresh, but not the argument checks.
+    for question in ["list all routes", "how does alpha_entry work?"] {
+        let bad = try dispatch_with_home(["ask", question.clone(), "--db", db.clone(), "--repo-filter", "filter-bogus"], home)
+        let said = match bad { .Ok(out) => "accepted: $out", .Err(e) => brain_error_message(e) }
+        if said.starts_with("accepted") || !said.contains("filter-bogus") || !said.contains(beta_name) { wrong.push("cli ask '$question': ${truncate_utf8(said, 160u64)}") }
+        let lost = try dispatch_with_home(["ask", question.clone(), "--db", db.clone(), "--todos-dir", "$root/filter-no-such-dir"], home)
+        let lost_said = match lost { .Ok(_) => "accepted", .Err(e) => brain_error_message(e) }
+        if !lost_said.contains("--todos-dir path not found") { wrong.push("cli ask --todos-dir '$question': $lost_said") }
+        if (try dispatch_with_home(["ask", question.clone(), "--db", db.clone(), "--repo-filter", alpha_name.clone()], home)) is .Err(e) {
+            wrong.push("cli ask refused $alpha_name: ${brain_error_message(e)}")
+        }
+    }
+    let inventory = is_inventory_ask_question("list all routes") && !is_inventory_ask_question("how does alpha_entry work?")
+    check_case(mut cases, "repo_filter_is_checked_by_every_mcp_tool_and_inventory_ask", wrong.is_empty() && inventory,
+        "inventory=$inventory wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #81
+priv fn check_mcp_status(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let home = "$root/status-home"
+    make_fixture_dir(home)?
+    let repo = fixture_repo(root, "status-repo")?
+    commit_fixture(repo, [("app.py", "def status_entry():\n    return 1\n")], [], "feat: status")?
+    let db = "$root/status.db"
+    let named = "\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}"
+
+    let (absent, absent_err) = call_mcp_tool("bbrain_status", "{$named}", home)
+    let absent_ok = absent_err && absent.contains("no index yet") && !(std.sys.Fs.exists(db) ?? true)
+
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [], now_s: 1_899_999_940u64 })?
+    let (fresh_json, fresh_err) = call_mcp_tool("bbrain_status", "{$named}", home)
+    let fresh = match try std.json.decode<StatusReport>(fresh_json) { .Ok(r) => r, .Err(_) => StatusReport { db_path: "" } }
+    let head = read_git_head_fast(repo) ?? "none"
+    let fresh_ok = !fresh_err && !fresh.stale && fresh.symbols_count == 1u64 && fresh.total_files == 1u64
+        && (fresh.index_age_s ?? 0u64) == 60u64 && fresh.as_of_sha.len() >= 7u64
+        && head.starts_with(fresh.as_of_sha) && fresh.head_rev.starts_with(fresh.as_of_sha) && !fresh.dirty_files_present
+
+    // A new commit makes it stale. Status says so and leaves the index as it is.
+    commit_fixture(repo, [("more.py", "def status_more():\n    return 2\n")], [], "feat: more")?
+    let (stale_json, _) = call_mcp_tool("bbrain_status", "{$named}", home)
+    let stale = match try std.json.decode<StatusReport>(stale_json) { .Ok(r) => r, .Err(_) => StatusReport { db_path: "" } }
+    let stale_ok = stale.stale && stale.symbols_count == 1u64 && stale.as_of_sha == fresh.as_of_sha && stale.head_rev != fresh.head_rev
+
+    // The offline handler (no process access) answers too, `format` is checked, and damage is an error.
+    let offline = handle_mcp_request_with_home(mcp_tool_call("bbrain_status", "{\"db\":${json_quote_str(db)},\"format\":\"text\"}"), "", false, home, 0u64) ?? ""
+    let (_, format_err) = call_mcp_tool("bbrain_status", "{$named,\"format\":\"xml\"}", home)
+    let torn = "$root/status-torn.db"
+    write_fixture_file(torn, "this is not a database, and it is long enough to have a header of its own ${"x".repeat(4096u64)}")?
+    let (_, torn_err) = call_mcp_tool("bbrain_status", "{\"db\":${json_quote_str(torn)}}", home)
+    let edge_ok = mcp_reply_text(offline).starts_with("STATUS ") && mcp_reply_text(offline).contains("dirty_files=0") && format_err && torn_err
+
+    let tools = mcp_tools_list_payload()
+    let listed: u64 = 0u64
+    for part in tools.split("{\"name\":\"bbrain_") { if part.contains("\",\"description\":") { listed += 1u64 } }
+    let listed_ok = listed == 11u64 && tools.contains("{\"name\":\"bbrain_status\"") && (try std.json.Cursor.new(tools).field("tools")) is .Ok(_)
+    check_case(mut cases, "mcp_status_is_read_only_and_reports_stale_index", absent_ok && fresh_ok && stale_ok && edge_ok && listed_ok,
+        "absent=$absent_ok fresh=$fresh_ok stale=$stale_ok edge=$edge_ok tools=$listed got=${fresh.symbols_count}/${fresh.total_files} age=${fresh.index_age_s ?? 0u64} sha=${fresh.as_of_sha} head=${fresh.head_rev} indexed_stale=${fresh.stale} dirty=${fresh.dirty_files_count}")
+}
+
+// Torture #82
+priv fn check_mcp_map_index_errors(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let home = "$root/map-home"
+    make_fixture_dir(home)?
+    let repo = fixture_repo(root, "map-errors")?
+    commit_fixture(repo, [("app.py", "def map_entry():\n    return 1\n")], [], "feat: map")?
+    let garbage = "not a database ${"z".repeat(8192u64)}"
+    let torn = "$root/map-torn.db"
+    write_fixture_file(torn, garbage)?
+    let at_repo = "\"repo\":${json_quote_str(repo)}"
+
+    let wrong: Vec<str> = []
+    // No index file at all: the map comes from `.bidx`, and a read-only call creates no index.
+    let default_db = default_db_path(repo, home)
+    sync_bidx_for_repo(repo, default_db, 1_900_000_000u64)
+    let (bidx_only, bidx_err) = call_mcp_tool("bbrain_map", "{$at_repo,\"no_refresh\":true}", home)
+    if bidx_err || !bidx_only.contains("map_entry") { wrong.push(".bidx-only map: ${truncate_utf8(bidx_only, 160u64)}") }
+    if std.sys.Fs.exists(default_db) ?? true { wrong.push("a read-only map created $default_db") }
+
+    for refresh in ["true", "false"] {
+        let (named, named_err) = call_mcp_tool("bbrain_map", "{$at_repo,\"db\":${json_quote_str(torn)},\"no_refresh\":$refresh}", home)
+        if !named_err || !named.contains("cannot read the index") { wrong.push("damaged db (no_refresh=$refresh): ${truncate_utf8(named, 160u64)}") }
+        let (gone, gone_err) = call_mcp_tool("bbrain_map", "{$at_repo,\"db\":\"$root/map-gone.db\",\"no_refresh\":$refresh}", home)
+        if !gone_err || !gone.contains("no index yet") { wrong.push("absent db (no_refresh=$refresh): ${truncate_utf8(gone, 160u64)}") }
+    }
+
+    // The default index of the repository is damaged.
+    make_fixture_dir(std.path.parent(default_db) ?? home)?
+    write_fixture_file(default_db, garbage)?
+    for refresh in ["true", "false"] {
+        let (broken, broken_err) = call_mcp_tool("bbrain_map", "{$at_repo,\"no_refresh\":$refresh}", home)
+        if !broken_err || !broken.contains("cannot read the index") { wrong.push("damaged default index (no_refresh=$refresh): ${truncate_utf8(broken, 160u64)}") }
+    }
+    check_case(mut cases, "mcp_map_reports_a_damaged_index_and_draws_without_one", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #83
+priv fn check_centrality_collisions(root: str, mut cases: Vec<TortureCaseResult>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, "centrality")?
+    commit_fixture(repo, [
+        ("orders.py", "class Order:\n    def persist_record(self):\n        return 1\n"),
+        ("invoices.py", "class Invoice:\n    def persist_record(self):\n        return 2\n\n    def finalize(self):\n        return self.persist_record()\n"),
+        ("jobs.py", "from orders import Order\n\ndef job_one(o):\n    return Order.persist_record(o)\n\ndef job_two(o):\n    return Order.persist_record(o)\n\ndef job_three(o):\n    return Order.persist_record(o)\n\ndef job_unknown(thing):\n    return thing.persist_record()\n"),
+        ("store.js", "export function persist_record(row) {\n  return row\n}\n\nexport function jsOne() { return persist_record(1) }\nexport function jsTwo() { return persist_record(2) }\n"),
+    ], [], "feat: same method names")?
+    let rep = run_repo_map(RepoMapOptions { repo: repo.clone(), db_path: "$root/centrality.db", max_items: 50u64 })?
+    let seen: Map<str, (u64, u64)> = Map.new()
+    let found: Vec<str> = []
+    for h in rep.central_hubs {
+        seen.insert("${h.file_path}:${h.symbol}", (h.in_degree, h.callers_files))
+        found.push("${h.symbol}=${h.in_degree}")
+    }
+    let order = seen.get("orders.py:orders.Order.persist_record") ?? (99u64, 99u64)
+    let invoice = seen.get("invoices.py:invoices.Invoice.persist_record") ?? (99u64, 99u64)
+    let js = seen.get("store.js:persist_record") ?? (99u64, 99u64)
+    let ok = order.0 == 3u64 && order.1 == 1u64 && invoice.0 == 1u64 && invoice.1 == 1u64 && js.0 == 2u64 && js.1 == 1u64
+    check_case(mut cases, "map_centrality_separates_same_name_methods", ok,
+        "order=${order.0}/${order.1} invoice=${invoice.0}/${invoice.1} js=${js.0}/${js.1} hubs=[${std.text.join(found, " ")}]")
+}
+
+test "mcp contract torture checks pass" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-mcp-contract-")?
+        defer tmp.close()?
+        let cases: Vec<TortureCaseResult> = []
+        run_mcp_contract_torture_checks(tmp.path(), mut cases)?
+        assert cases.len() == 4u64
+        for c in cases {
+            if !c.passed { std.sys.Stdio.eprintln("${c.name}: ${c.detail}") }
+            assert c.passed
+        }
+    }
+}
+
+priv fn pop_or_stall(data: [u8], at: u64) -> (str, bool, u64) {
+    try_pop_mcp_frame(data, at, false) ?? ("(stalled)", false, data.len)
+}
+
+test "mcp frames accept headers in any order and never stall" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let n = body.len()
+    for (head, sep) in [
+        ("Content-Length: $n\r\n", "\r\n"),
+        ("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: $n\r\n", "\r\n"),
+        ("content-type: application/json\ncontent-length: $n\n", "\n"),
+        ("Content-Length: $n\r\nContent-Type: application/json\r\nX-Trace: a\r\n", "\r\n"),
+    ] {
+        let wire = std.bytes.of_str("$head$sep$body$head$sep$body")
+        let one = head.len() + sep.len() + n
+        let (got, framed, next) = pop_or_stall(wire.view_of(), 0u64)
+        assert got == body && framed && next == one
+        let (again, _, last) = pop_or_stall(wire.view_of(), next)
+        assert again == body && last == 2u64 * one
+        // Every cut of the first frame waits for more input instead of answering early.
+        for cut in 1u64..one {
+            assert try_pop_mcp_frame(wire.view_of()[0u64..cut], 0u64, false).is_none()
+        }
+    }
+
+    // A header without its block, or an unknown `name: value` line, is one bad line. The next message still arrives.
+    for junk in ["Content-Type: application/json", "Content-Length: 5", "X-Trace: a", "garbage"] {
+        let wire = std.bytes.of_str("$junk\n$body\n")
+        let (bad, framed, next) = pop_or_stall(wire.view_of(), 0u64)
+        assert bad == junk && !framed
+        assert pop_or_stall(wire.view_of(), next).0 == body
+    }
+    // A block without `Content-Length` is one bad frame.
+    let no_len = std.bytes.of_str("Content-Type: application/json\r\n\r\n$body\n")
+    let (bad, _, next) = pop_or_stall(no_len.view_of(), 0u64)
+    assert bad == "{malformed-header}"
+    assert pop_or_stall(no_len.view_of(), next).0 == body
+}
+
+test "mcp stdio answers content-type first frames and refuses a structured id" {
+    provide { std.sys.Host, std.os.Libc } {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":\"framed\",\"method\":\"ping\"}"
+        let lines = std.text.join([
+            "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_status\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"s-1\",\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":-4.5,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}",
+            "",
+        ], "\n")
+        let out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("${lines}Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${ping.len()}\r\n\r\n$ping")
+            serve_mcp_stdio_with_flag("/nonexistent/none.db", false, "")?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let got = out.lines()
+        for i in 0u64..4u64 {
+            let c = std.json.Cursor.new(got[i])
+            assert c.field("error")?.field("code")?.as_i64()? == -32600
+            assert c.field("id")?.kind()? == .Null
+            assert !got[i].contains("\"result\"")
+        }
+        assert got[4u64] == "{\"jsonrpc\":\"2.0\",\"id\":\"s-1\",\"result\":{}}"
+        assert got[5u64] == "{\"jsonrpc\":\"2.0\",\"id\":-4.5,\"result\":{}}"
+        assert got[6u64] == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"
+        // The notification gets no reply. The framed request gets a framed one.
+        assert got[7u64].starts_with("Content-Length: ")
+        assert out.ends_with("\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":\"framed\",\"result\":{}}")
+    }
+}
+
+/// `file_path` names the module too, as in Python.
+priv fn candidate(qualified: str, file_path: str, owner: str = "") -> CallCandidate {
+    CallCandidate {
+        qualified: qualified.clone(), file_path: file_path.clone(), owner: owner.clone(),
+        module: if owner.is_empty() { strip_extension(file_path) } else { "" },
+        is_test: file_path.starts_with("test_"),
+    }
+}
+
+priv fn credited(cands: Vec<CallCandidate>, callee: str, caller: str, file_path: str = "run.py") -> str {
+    resolve_call_target(cands, CallSite { callee: callee.clone(), caller: caller.clone(), file_path: file_path.clone() }) ?? "(nobody)"
+}
+
+test "a call is credited to one definition or to none" {
+    let methods: Vec<CallCandidate> = [
+        candidate("orders.Order.save", "orders.py", "Order"),
+        candidate("invoices.Invoice.save", "invoices.py", "Invoice"),
+        candidate("test_store.FakeStore.save", "test_store.py", "FakeStore"),
+    ]
+    assert credited(methods, "Order.save", "run.main") == "orders.Order.save"
+    assert credited(methods, "self.save", "invoices.Invoice.close", "invoices.py") == "invoices.Invoice.save"
+    assert credited(methods, "thing.save", "run.main") == "(nobody)"
+    assert credited(methods, "Other.save", "run.main") == "(nobody)"
+    let one: Vec<CallCandidate> = [
+        candidate("orders.Order.save", "orders.py", "Order"),
+        candidate("test_store.FakeStore.save", "test_store.py", "FakeStore"),
+    ]
+    assert credited(one, "thing.save", "run.main") == "orders.Order.save"
+    assert credited(one, "self.save", "run.Child.close") == "orders.Order.save"
+    assert credited(one, "json.save", "run.main") == "(nobody)"
+    let free: Vec<CallCandidate> = [
+        candidate("store.save", "store.py"),
+        candidate("cache.save", "cache.py"),
+        candidate("orders.Order.save", "orders.py", "Order"),
+    ]
+    assert credited(free, "save", "cache.flush", "cache.py") == "cache.save"
+    assert credited(free, "store.save", "cache.flush", "cache.py") == "store.save"
+    assert credited(free, "save", "run.main") == "(nobody)"
+    assert owner_segment("app.Order.save") == "Order"
+    assert owner_segment("save") == ""
+}

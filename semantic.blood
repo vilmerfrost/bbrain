@@ -4,7 +4,7 @@ namespace bbrain
 /// - dims  0..24 : canonical software/systems concept-cluster projection
 /// - dims 24..44 : signed hashed stemmed-token projection
 /// - dims 44..64 : signed hashed character 3-gram & 4-gram projection
-/// Scored via Blood's `pkg/blas` (`blas.Blas.sdot` / `snrm2` / `sscal`), 100% offline.
+/// Scored with plain Blood loops (`l2_norm_f32`, `semantic_cosine`), 100% offline.
 pub const SEM_DIM: u64 = 64u64
 pub const SEM_CONCEPT_DIM: u64 = 24u64
 pub const SEM_STEM_DIM: u64 = 20u64
@@ -568,7 +568,7 @@ pub fn embed_text_with_concepts(text: str) -> (Vec<f32>, Vec<ConceptHit>) {
 /// - concept-cluster orthogonal basis (`dims 0..24`),
 /// - signed-hash stemmed tokens (`dims 24..44`),
 /// - signed-hash character 3-grams & 4-grams (`dims 44..64`),
-/// normalized via `blas.Blas.snrm2` + `blas.Blas.sscal`.
+/// then L2-normalized in place (`l2_normalize_f32`).
 pub fn embed_text_vec(text: str) -> Vec<f32> {
     let toks = tokenize_index(text)
     let (concepts, mapped_toks, content_toks) = extract_concepts_from_tokens(toks)
@@ -638,21 +638,37 @@ fn embed_from_tokens_and_concepts(
         }
     }
 
-    // L2 normalize using `pkg/blas` (`snrm2` + `sscal`)
-    provide { blas.Ref } {
-        let norm = match try blas.Blas.snrm2(SEM_DIM, vec, 1u64) {
-            .Ok(n) => n,
-            .Err(_) => 0.0f32,
-        }
-        if norm > 1.0e-6f32 {
-            let inv = 1.0f32 / norm
-            match try blas.Blas.sscal(SEM_DIM, inv, mut vec, 1u64) {
-                .Ok(()) => (),
-                .Err(_) => (),
-            }
+    l2_normalize_f32(mut vec)
+    vec
+}
+
+/// Euclidean norm with a scaled `f64` sum, so no square overflows or vanishes.
+/// Same operations in the same order as `blas.Ref.snrm2`, which it replaced: results are bit-identical.
+priv fn l2_norm_f32(x: [f32]) -> f32 {
+    let scale: f64 = 0.0
+    let ssq: f64 = 1.0
+    for i in 0u64..x.len {
+        let ax = x[i].to_f64().abs()
+        if ax == 0.0 { continue }
+        if scale < ax {
+            let r = scale / ax
+            ssq = 1.0 + ssq * r * r
+            scale = ax
+        } else {
+            let r = ax / scale
+            ssq += r * r
         }
     }
-    vec
+    (scale * ssq.sqrt()).to_f32()
+}
+
+/// Scale `x` to unit length. A (near) zero vector stays as it is.
+priv fn l2_normalize_f32(mut x: Vec<f32>) {
+    let norm = l2_norm_f32(x)
+    if norm > 1.0e-6f32 {
+        let inv = 1.0f32 / norm
+        for i in 0u64..x.len() { x[i] = inv * x[i] }
+    }
 }
 
 /// Count how many concepts overlap between pre-extracted query concepts and document concepts.
@@ -707,17 +723,14 @@ fn hash_bytes_fnv(data: [u8]) -> u64 {
     std.hash.fnv1a(data)
 }
 
-/// Cosine similarity between two L2-normalized `SEM_DIM` vectors via `pkg/blas` `sdot`.
+/// Cosine similarity (dot product) of two L2-normalized `SEM_DIM` vectors, clamped to `[-1, 1]`.
 pub fn semantic_cosine(a: [f32], b: [f32]) -> f64 {
     if a.len < SEM_DIM || b.len < SEM_DIM {
         return 0.0
     }
-    let dot = provide { blas.Ref } {
-        match try blas.Blas.sdot(SEM_DIM, a, 1u64, b, 1u64) {
-            .Ok(v) => v.to_f64(),
-            .Err(_) => 0.0,
-        }
-    }
+    let acc: f32 = 0.0f32
+    for i in 0u64..SEM_DIM { acc += a[i] * b[i] }
+    let dot = acc.to_f64()
     if dot > 1.0 {
         1.0
     } else if dot < -1.0 {
@@ -778,4 +791,28 @@ pub fn count_shared_concepts(q_concepts: Vec<ConceptHit>, doc_text: str) -> (u64
     }
     let cov = if q_total_w > 0.0 { shared_w / q_total_w } else { 0.0 }
     (shared, cov)
+}
+
+test "vector helpers match the closed forms of norm, scale and dot product" {
+    assert l2_norm_f32([3.0f32, -4.0f32]) == 5.0f32
+    assert l2_norm_f32([0.0f32, 0.0f32]) == 0.0f32
+    // Squares of these overflow and underflow `f32`.
+    assert l2_norm_f32([3.0e30f32, 4.0e30f32]) == 5.0e30f32
+    assert l2_norm_f32([3.0e-30f32, 4.0e-30f32]) == 5.0e-30f32
+
+    let zero: Vec<f32> = Vec.filled(SEM_DIM, 0.0f32)
+    l2_normalize_f32(mut zero)
+    assert zero == Vec.filled(SEM_DIM, 0.0f32)
+    assert semantic_cosine(zero, zero) == 0.0
+
+    let a: Vec<f32> = Vec.filled(SEM_DIM, 0.0f32)
+    a[0u64] = 3.0f32
+    a[63u64] = 4.0f32
+    l2_normalize_f32(mut a)
+    assert (a[0u64].to_f64() - 0.6).abs() < 1.0e-6 && (a[63u64].to_f64() - 0.8).abs() < 1.0e-6
+    assert (semantic_cosine(a, a) - 1.0).abs() < 1.0e-6
+    let b: Vec<f32> = Vec.filled(SEM_DIM, 0.0f32)
+    b[63u64] = -1.0f32
+    assert (semantic_cosine(a, b) + 0.8).abs() < 1.0e-6
+    assert semantic_cosine(a, [1.0f32]) == 0.0
 }

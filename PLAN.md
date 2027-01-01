@@ -42,8 +42,8 @@
 
 ---
 
-## Slice 1 — Semantic Vectors (`pkg/blas` / Local Embeddings) + Thread/Veto Ingestion
-- Add compact semantic vector search alongside BM25 (hybrid lexical + semantic scoring) using Blood `pkg/blas` (Apple Accelerate SIMD) so paraphrased ideas match even with zero shared keywords.
+## Slice 1 — Semantic Vectors (Local Embeddings) + Thread/Veto Ingestion
+- Add compact semantic vector search alongside BM25 (hybrid lexical + semantic scoring) in plain Blood so paraphrased ideas match even with zero shared keywords.
 - Ingest structured decisions/vetoes from historical session summaries read-only.
 
 ---

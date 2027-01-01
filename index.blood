@@ -5166,26 +5166,72 @@ priv fn parse_repo_file_items(sf: SourceFile, txt: str) -> (Vec<PendingItem>, Ve
     (syms, flag_sigs)
 }
 
+/// What one index run has read and buffered so far. The open databases are linear, so they travel
+/// next to this as `mut` parameters.
+priv struct IndexRun {
+    // Read from the index before the run.
+    existing_sources: Map<str, SourceMeta>,
+    meta_map: Map<str, str>,
+    prior_reverts: Map<str, Vec<PriorRevertInfo>>,
+    plans: Map<str, Refresh>,
+    need_schema_init: bool = true,
+    is_cold_db: bool = false,
+    // Roots and paths of this run. They decide which deleted files are pruned.
+    active_roots: Set<str>,
+    seen_paths: Set<str>,
+    changed: Set<str>,
+    // Buffered writes.
+    updates: Vec<FileUpdate> = [],
+    meta_updates: Vec<(str, str)> = [],
+    pending_overlays: Vec<(str, str, WorktreeStatus)> = [],
+    pending_items_cnt: u64 = 0u64,
+    chunks_flushed: u64 = 0u64,
+    deferred_indexes: bool = false,
+    delta: CorpusDelta,
+    blob_cache: BlobCache,
+    // Counters for `IndexStats`.
+    incremental: bool = false,
+    files_scanned: u64 = 0u64,
+    files_skipped: u64 = 0u64,
+    files_indexed: u64 = 0u64,
+    git_refreshed: u64 = 0u64,
+    git_incremental: u64 = 0u64,
+    git_skipped: u64 = 0u64,
+    items_added: u64 = 0u64,
+    jsonl_ingested: u64 = 0u64,
+    jsonl_malformed: u64 = 0u64,
+}
+
+priv fn new_index_run(opts: IndexOptions) -> IndexRun {
+    let rebuild = opts.full || opts.bypass_blob_cache
+    IndexRun {
+        existing_sources: Map.new(),
+        meta_map: Map.new(),
+        prior_reverts: Map.new(),
+        plans: Map.new(),
+        active_roots: Set.new(),
+        seen_paths: Set.new(),
+        changed: Set.new(),
+        delta: new_corpus_delta(),
+        blob_cache: open_blob_cache_opts(if opts.shared_default { opts.db_path.clone() } else { "" }, rebuild, rebuild || opts.prune_legacy_blobs),
+        incremental: !opts.repos.is_empty() && !opts.full,
+    }
+}
+
+/// Write the buffered updates once there are enough of them, opening the index on the first write.
 priv fn flush_index_chunk_if_needed(
     db_path: str,
-    need_schema_init: bool,
-    is_cold_db: bool,
+    mut run: IndexRun,
     mut db_opt: Option<bsqlite.Database>,
-    mut deferred_indexes: bool,
-    mut updates: Vec<FileUpdate>,
-    mut pending_items_cnt: u64,
-    mut items_added: u64,
-    mut chunks_flushed: u64,
-    mut delta: CorpusDelta,
 ) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
-    if pending_items_cnt < 8_000u64 && updates.len() < 500u64 {
+    if run.pending_items_cnt < 8_000u64 && run.updates.len() < 500u64 {
         return
     }
     let db = match move db_opt {
         .Some(d) => d,
-        .None => match try open_and_prepare_rw(db_path, need_schema_init, is_cold_db) {
+        .None => match try open_and_prepare_rw(db_path, run.need_schema_init, run.is_cold_db) {
             .Ok((d, di)) => {
-                deferred_indexes = di
+                run.deferred_indexes = di
                 d
             }
             .Err(e) => {
@@ -5194,10 +5240,9 @@ priv fn flush_index_chunk_if_needed(
             }
         }
     }
-    let batch = move updates
-    updates = []
-    pending_items_cnt = 0u64
-    let flushed = match try write_updates_chunk(mut db, move batch, is_cold_db, mut delta) {
+    let batch = std.mem.take(mut run.updates)
+    run.pending_items_cnt = 0u64
+    let flushed = match try write_updates_chunk(mut db, move batch, run.is_cold_db, mut run.delta) {
         .Ok(n) => n,
         .Err(e) => {
             db.close()
@@ -5205,9 +5250,9 @@ priv fn flush_index_chunk_if_needed(
             fail BrainError.Db(e)
         }
     }
-    items_added = items_added + flushed
-    chunks_flushed = chunks_flushed + 1u64
-    if is_cold_db && chunks_flushed % 4u64 == 0u64 {
+    run.items_added = run.items_added + flushed
+    run.chunks_flushed = run.chunks_flushed + 1u64
+    if run.is_cold_db && run.chunks_flushed % 4u64 == 0u64 {
         let _ = passive_wal_checkpoint(mut db)
     }
     db_opt = .Some(move db)
@@ -5475,28 +5520,11 @@ priv fn unchanged_code_file_same_content(
     true
 }
 
-priv fn record_skipped_code_file(
-    fp: str,
-    rel: str,
-    root_key: str,
-    mtime_ns: i64,
-    size: i64,
-    st_len: u64,
-    track_hashes: bool,
-    mut cur_hashes: Map<str, (u64, u64)>,
-    mut seen_paths: Set<str>,
-    mut updates: Vec<FileUpdate>,
-    mut files_skipped: u64,
-) needs { std.sys.Fs } {
-    seen_paths.insert(fp.clone())
-    if track_hashes && st_len <= 1_048_576u64 {
-        if file_xxh64_bounded(fp) is .Some((bsz, bh)) {
-            cur_hashes.insert(rel.clone(), (bsz, bh))
-        }
-    }
-    updates.push(FileUpdate {
+priv fn record_skipped_code_file(mut run: IndexRun, ctx: RepoIndexCtx, fp: str, mtime_ns: i64, size: i64) {
+    run.seen_paths.insert(fp.clone())
+    run.updates.push(FileUpdate {
         source_path: fp.clone(),
-        root: root_key.clone(),
+        root: ctx.root_key.clone(),
         kind: "code_skipped",
         mtime_ns,
         size,
@@ -5504,47 +5532,25 @@ priv fn record_skipped_code_file(
         items: [],
         signals: [],
     })
-    files_skipped = files_skipped + 1u64
+    run.files_skipped = run.files_skipped + 1u64
 }
 
-priv fn finalize_repo_profile_and_hashes(
-    repo: str,
-    repo_name: str,
-    root_key: str,
-    profile_files_snapshot: Vec<str>,
-    plan_incremental: bool,
-    force: bool,
-    track_hashes: bool,
-    existing_sources: Map<str, SourceMeta>,
-    meta_map: Map<str, str>,
-    cur_hashes: Map<str, (u64, u64)>,
-    mut seen_paths: Set<str>,
-    mut pending_items_cnt: u64,
-    mut updates: Vec<FileUpdate>,
-    mut meta_updates: Vec<(str, str)>,
-) needs { std.sys.Fs } {
-    let profile_key = "profile:$repo"
-    seen_paths.insert(profile_key.clone())
-    if !plan_incremental && (force || !existing_sources.contains(profile_key)) {
-        if build_repo_profile_item(repo, repo_name, profile_files_snapshot) is .Some(prof_item) {
-            pending_items_cnt = pending_items_cnt + 1u64
-            updates.push(FileUpdate {
-                source_path: profile_key,
-                root: root_key.clone(),
-                kind: "profile",
-                mtime_ns: 0,
-                size: 1,
-                append_only: false,
-                items: [prof_item],
-                signals: [],
-            })
-        }
-    }
-    if track_hashes {
-        let enc_h = encode_file_hashes_meta(cur_hashes)
-        if (meta_map.get_view("file_hashes:$repo") ?? "") != enc_h {
-            meta_updates.push(("file_hashes:$repo", enc_h))
-        }
+priv fn stage_repo_profile(mut run: IndexRun, ctx: RepoIndexCtx, profile_files: Vec<str>) needs { std.sys.Fs } {
+    let profile_key = "profile:${ctx.repo}"
+    run.seen_paths.insert(profile_key.clone())
+    if ctx.plan.incremental || (!ctx.force && run.existing_sources.contains(profile_key)) { return }
+    if build_repo_profile_item(ctx.repo, ctx.repo_name, profile_files) is .Some(prof_item) {
+        run.pending_items_cnt = run.pending_items_cnt + 1u64
+        run.updates.push(FileUpdate {
+            source_path: profile_key,
+            root: ctx.root_key.clone(),
+            kind: "profile",
+            mtime_ns: 0,
+            size: 1,
+            append_only: false,
+            items: [prof_item],
+            signals: [],
+        })
     }
 }
 
@@ -5573,444 +5579,403 @@ priv fn sync_and_prune_index_overlays(
     }
 }
 
+/// One repository of an index run, resolved before any of its files are read.
+priv struct RepoIndexCtx {
+    repo: str,
+    root_key: str,
+    repo_name: str,
+    plan: Refresh,
+    /// Rebuild everything: `--full`, or a name or extractor that changed.
+    force: bool,
+    /// Index committed text. The uncommitted state lives in the overlay of this worktree.
+    use_overlay: bool,
+    dirty: Set<str>,
+    untracked: Set<str>,
+    deleted: Vec<str>,
+}
+
+/// Text of one repository file with the disk facts that its source row stores.
+priv struct RepoFileText {
+    rel: str,
+    source_path: str,
+    text: str,
+    mtime_ns: i64,
+    size: i64,
+}
+
+priv fn text_hash_entry(txt: str) -> (u64, u64) {
+    let tb = std.bytes.of_str(txt)
+    (tb.len(), std.hash.xxh64(tb.view_of(), 0u64))
+}
+
+/// Parse one file (or reuse its cached parse) and buffer the result for the next chunk.
+priv fn stage_repo_file(
+    mut run: IndexRun,
+    mut blob_ro: Option<bsqlite.Database>,
+    ctx: RepoIndexCtx,
+    f: RepoFileText,
+) needs { std.sys.Clock, std.sys.Fs } {
+    run.seen_paths.insert(f.source_path.clone())
+    let sf = SourceFile { repo_name: ctx.repo_name.clone(), rel_path: f.rel.clone(), source_path: f.source_path.clone() }
+    let (syms, flag_sigs) = match blob_cache_lookup(mut run.blob_cache, mut blob_ro, sf, f.text) {
+        .Some(cached) => cached,
+        .None => {
+            let parsed = parse_repo_file_items(sf, f.text)
+            blob_cache_stage(mut run.blob_cache, f.rel, f.text, parsed.0, parsed.1)
+            parsed
+        }
+    }
+    run.pending_items_cnt = run.pending_items_cnt + syms.len()
+    run.updates.push(FileUpdate {
+        source_path: f.source_path.clone(),
+        root: ctx.root_key.clone(),
+        kind: "code",
+        mtime_ns: f.mtime_ns,
+        size: f.size,
+        append_only: false,
+        items: syms,
+        signals: flag_sigs,
+    })
+    run.files_indexed = run.files_indexed + 1u64
+}
+
+/// Resolve the refresh plan and the worktree state of one repository, and record its `indexed_dirty` flag.
+priv fn prepare_repo_index(opts: IndexOptions, mut run: IndexRun, raw_repo: str) -> RepoIndexCtx needs { std.sys.Process } {
+    let repo = strip_trailing_slash(raw_repo)
+    let repo_name = opts.repo_names.get(repo) ?? path_basename(repo)
+    let plan = if opts.git_only { Refresh {} } else { run.plans.remove(repo) ?? plan_refresh(repo, opts.db_path, repo_name, run.meta_map, opts.full) }
+    let (wt_st, dirty, untracked) = shared_worktree_dirty_plan(opts, repo)
+    let shared_git = opts.shared_default && wt_st.is_git && !wt_st.head.is_empty()
+    let use_overlay = shared_git && (!dirty.is_empty() || !untracked.is_empty())
+    if shared_git { run.pending_overlays.push((repo.clone(), repo_name.clone(), wt_st.clone())) }
+    let dirty_val = repo_indexed_dirty_value(opts, repo, use_overlay)
+    if (run.meta_map.get_view("indexed_dirty:$repo") ?? "") != dirty_val {
+        run.meta_updates.push(("indexed_dirty:$repo", dirty_val))
+    }
+    let force = opts.full || plan.renamed
+    RepoIndexCtx { root_key: "repo:$repo", repo, repo_name, plan, force, use_overlay, dirty, untracked, deleted: wt_st.deleted_paths }
+}
+
+/// Files to read for one repository: the changed ones of an incremental plan, otherwise a full scan.
+/// Also records the watermarks that the run will publish for this repository.
+priv fn select_repo_code_files(mut run: IndexRun, ctx: RepoIndexCtx) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let repo = ctx.repo
+    let code_files: Vec<str> = []
+    if ctx.plan.incremental {
+        for fp in ctx.plan.paths {
+            run.changed.insert(fp.clone())
+            if safe_changed_file(repo, rel_path_of(repo, fp)) { code_files.push(fp.clone()) }
+        }
+    } else {
+        run.incremental = false
+        run.active_roots.insert(ctx.root_key.clone())
+        scan_code_files(repo, repo, mut code_files)
+    }
+    if (run.meta_map.get_view("last_indexed_sha:$repo") ?? "") != ctx.plan.head {
+        run.meta_updates.push(("last_indexed_sha:$repo", ctx.plan.head.clone()))
+    }
+    if (run.meta_map.get_view("repo_name:$repo") ?? "") != ctx.repo_name {
+        run.meta_updates.push(("repo_name:$repo", ctx.repo_name.clone()))
+    }
+    if meta_repo_extract_rev_stale(run.meta_map, repo) || (run.meta_map.get_view("extract_rev_repo:$repo") ?? "") != EXTRACT_REV {
+        run.meta_updates.push(("extract_rev_repo:$repo", EXTRACT_REV))
+    }
+    code_files
+}
+
+/// Index the code, configuration and documentation files of one repository.
+priv fn index_repo_code(
+    opts: IndexOptions,
+    mut run: IndexRun,
+    mut db_opt: Option<bsqlite.Database>,
+    mut blob_ro: Option<bsqlite.Database>,
+    ctx: RepoIndexCtx,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = ctx.repo
+    let prev_hashes = parse_file_hashes_meta(run.meta_map.get("file_hashes:$repo") ?? "")
+    let cur_hashes: Map<str, (u64, u64)> = if ctx.plan.incremental { prev_hashes.clone() } else { Map.new() }
+    let code_files = select_repo_code_files(mut run, ctx)
+    let profile_files: Vec<str> = []
+    for fp in code_files {
+        if ctx.use_overlay && ctx.untracked.contains(rel_path_of(repo, fp)) { continue }
+        profile_files.push(fp.clone())
+    }
+    let track_hashes = code_files.len() <= 1000u64
+    for fp in move code_files {
+        let rel = rel_path_of(repo, fp)
+        if ctx.use_overlay && ctx.untracked.contains(rel) { continue }
+        run.files_scanned = run.files_scanned + 1u64
+        let st = match try std.sys.Fs.stat(fp) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let mtime_ns = st.modified.ns
+        let size = st.len.to_i64()
+        if run.existing_sources.get_view(fp) is .Some(prev) {
+            if !ctx.force && !ctx.plan.incremental && !ctx.use_overlay && prev.mtime_ns == mtime_ns && prev.size == size
+                && unchanged_code_file_same_content(fp, rel, track_hashes, prev_hashes, mut cur_hashes) {
+                run.seen_paths.insert(fp.clone())
+                run.files_skipped = run.files_skipped + 1u64
+                continue
+            }
+        }
+        let txt_opt: Option<str> = if ctx.use_overlay && ctx.dirty.contains(rel) {
+            read_committed_file_text(repo, rel)
+        } else {
+            read_text_bounded(fp, 1_048_576u64)
+        }
+        match move txt_opt {
+            .Some(txt) => {
+                if track_hashes { cur_hashes.insert(rel.clone(), text_hash_entry(txt)) }
+                stage_repo_file(mut run, mut blob_ro, ctx, RepoFileText { rel, source_path: fp, text: txt, mtime_ns, size })
+            }
+            .None => {
+                record_skipped_code_file(mut run, ctx, fp, mtime_ns, size)
+                if track_hashes && st.len <= 1_048_576u64 {
+                    if file_xxh64_bounded(fp) is .Some((bsz, bh)) { cur_hashes.insert(rel.clone(), (bsz, bh)) }
+                }
+            }
+        }
+        flush_index_chunk_if_needed(opts.db_path, mut run, mut db_opt)?
+    }
+
+    // Populate the shared committed index for any tracked files deleted in this dirty worktree
+    // (`git show HEAD:<rel>`), while this worktree's own overlay records the deletion!
+    if ctx.use_overlay {
+        for del_rel in ctx.deleted {
+            if is_secret_fenced_path(del_rel) { continue }
+            let del_base = path_basename(del_rel)
+            if !is_code_file(del_base) && !is_config_file(del_base) && !is_repo_doc_file(del_rel) { continue }
+            let del_fp = std.path.join(repo, del_rel)
+            if run.seen_paths.contains(del_fp) { continue }
+            let .Some(txt) = read_committed_file_text(repo, del_rel) else { continue }
+            if track_hashes { cur_hashes.insert(del_rel.clone(), text_hash_entry(txt)) }
+            let size = txt.len().to_i64()
+            stage_repo_file(mut run, mut blob_ro, ctx, RepoFileText { rel: del_rel.clone(), source_path: del_fp, text: txt, mtime_ns: 0, size })
+            flush_index_chunk_if_needed(opts.db_path, mut run, mut db_opt)?
+        }
+    }
+
+    // Synthetic `repo_profile` item summarizing manifests + language ratios (never bumps files_scanned/files_indexed!)
+    stage_repo_profile(mut run, ctx, profile_files)
+    if track_hashes {
+        let enc_h = encode_file_hashes_meta(cur_hashes)
+        if (run.meta_map.get_view("file_hashes:$repo") ?? "") != enc_h {
+            run.meta_updates.push(("file_hashes:$repo", enc_h))
+        }
+    }
+}
+
+/// Index the commits of one repository: none when `HEAD` is unchanged, the new ones when the previous
+/// `HEAD` is an ancestor, otherwise the whole history.
+priv fn index_repo_history(
+    opts: IndexOptions,
+    mut run: IndexRun,
+    mut db_opt: Option<bsqlite.Database>,
+    ctx: RepoIndexCtx,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = ctx.repo
+    let git_source_key = "git:$repo"
+    run.seen_paths.insert(git_source_key.clone())
+    // Resolve once, even for full or capped history.
+    let head_sha = if !ctx.plan.head.is_empty() { ctx.plan.head.clone() } else {
+        match history_head(repo) { .Some(h) => h, .None => return }
+    }
+    if !opts.git_only && !head_sha.is_empty() {
+        let (_, common_key) = resolve_repo_identity(repo)
+        if (run.meta_map.get_view("committed_head:$common_key") ?? "") != head_sha {
+            run.meta_updates.push(("committed_head:$common_key", head_sha.clone()))
+        }
+    }
+    let max_str = "${opts.max_commits}"
+    let prev_head_sha = ""
+    if !ctx.force && run.meta_map.get_view("git_head:$repo") is .Some(prev_h) {
+        if run.meta_map.get_view("git_max:$repo") is .Some(prev_m) {
+            if prev_h == head_sha && prev_m == max_str {
+                run.git_skipped = run.git_skipped + 1u64
+                return
+            }
+            if opts.max_commits == 0u64 && prev_m == "0" && prev_h.len() >= 12u64 && run.existing_sources.contains(git_source_key) {
+                prev_head_sha = prev_h.to_owned()
+            }
+        }
+    }
+    let do_incremental = !prev_head_sha.is_empty()
+        && ((ctx.plan.incremental && (run.meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha, head_sha))
+    if !do_incremental { run.incremental = false }
+    let base = if do_incremental { prev_head_sha } else { "" }
+    let .Some(log_text) = history_log(repo, base, head_sha, opts.max_commits) else { return }
+
+    let ridx = new_revert_index()
+    let cur_seq: i64 = 0
+    let prev_cnt: i64 = 0
+    if do_incremental {
+        cur_seq = meta_u64(run.meta_map, "git_seq:$repo").to_i64()
+        if run.existing_sources.get_view(git_source_key) is .Some(ps) { prev_cnt = ps.doc_count }
+        let prior = run.prior_reverts.remove(git_source_key) ?? []
+        for pr in move prior { register_revert(mut ridx, move pr) }
+    }
+
+    // Zero-copy streaming over `--reverse` git log stdout in 8,000-commit chunks (slashes RAM by ~500 MB on 174k commits!)
+    let parsed_count: u64 = 0u64
+    let is_append = do_incremental
+    let chunk_items: Vec<PendingItem> = []
+    let chunk_sigs: Vec<PendingSignal> = []
+    let pos: u64 = 0u64
+    while next_git_commit_from_stdout(log_text, pos) is .Some((commit, next_pos)) {
+        pos = next_pos
+        cur_seq = cur_seq + 1
+        parsed_count = parsed_count + 1u64
+        process_git_commit_entry(ctx.repo_name, git_source_key, commit, cur_seq, mut ridx, mut chunk_items, mut chunk_sigs)
+        if chunk_items.len() >= 8_000u64 {
+            stage_git_chunk(opts, mut run, ctx, GitChunk {
+                items: std.mem.take(mut chunk_items),
+                signals: std.mem.take(mut chunk_sigs),
+                total: prev_cnt + parsed_count.to_i64(),
+                is_append,
+            })
+            is_append = true
+            flush_index_chunk_if_needed(opts.db_path, mut run, mut db_opt)?
+        }
+    }
+    if !chunk_items.is_empty() || !chunk_sigs.is_empty() || parsed_count == 0u64 {
+        stage_git_chunk(opts, mut run, ctx, GitChunk { items: chunk_items, signals: chunk_sigs, total: prev_cnt + parsed_count.to_i64(), is_append })
+    }
+    run.meta_updates.push(("git_head:$repo", head_sha))
+    run.meta_updates.push(("git_max:$repo", max_str))
+    run.meta_updates.push(("git_seq:$repo", "$cur_seq"))
+    run.git_refreshed = run.git_refreshed + 1u64
+    if do_incremental { run.git_incremental = run.git_incremental + 1u64 }
+}
+
+/// Up to 8,000 parsed commits. `total` counts every commit of the source so far.
+priv struct GitChunk {
+    items: Vec<PendingItem>,
+    signals: Vec<PendingSignal>,
+    total: i64,
+    is_append: bool,
+}
+
+priv fn stage_git_chunk(opts: IndexOptions, mut run: IndexRun, ctx: RepoIndexCtx, move chunk: GitChunk) {
+    run.pending_items_cnt = run.pending_items_cnt + chunk.items.len()
+    run.updates.push(FileUpdate {
+        source_path: "git:${ctx.repo}",
+        root: ctx.root_key.clone(),
+        kind: "git",
+        mtime_ns: opts.max_commits.to_i64(),
+        size: chunk.total,
+        append_only: chunk.is_append,
+        items: move chunk.items,
+        signals: move chunk.signals,
+    })
+}
+
+/// 1A. Code symbols and Git history of every `--repo`, each tagged with its own repository name.
+priv fn index_repos(
+    opts: IndexOptions,
+    mut run: IndexRun,
+    mut db_opt: Option<bsqlite.Database>,
+    mut blob_ro: Option<bsqlite.Database>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    for raw_repo in opts.repos {
+        let ctx = prepare_repo_index(opts, mut run, raw_repo)
+        if !opts.git_only { index_repo_code(opts, mut run, mut db_opt, mut blob_ro, ctx)? }
+        index_repo_history(opts, mut run, mut db_opt, ctx)?
+    }
+}
+
+/// Sources that vanished from the roots of this run (code files are never pruned by `--git-only`).
+priv fn vanished_sources(opts: IndexOptions, run: IndexRun, obsolete: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if opts.git_only && obsolete.is_empty() { return out }
+    for ek in run.existing_sources.keys_view() {
+        if run.existing_sources.get_view(ek) is .Some(meta) {
+            if (run.active_roots.contains(meta.root) || run.changed.contains(ek)) && !run.seen_paths.contains(ek) {
+                out.push(ek.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Index every source of `opts` into `opts.db_path`. Plans, streams repositories and documents in chunks
+/// (flat RSS even on 98k-file / 1.5M-symbol repositories), then publishes counts and watermarks.
 fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
-
+    let run = new_index_run(opts)
     // Fast read-only probe on existing DBs: avoids paying `open_rw` startup cost on warm no-op refreshes!
-    let existing_sources: Map<str, SourceMeta> = Map.new()
-    let meta_map: Map<str, str> = Map.new()
-    let prior_reverts_by_src: Map<str, Vec<PriorRevertInfo>> = Map.new()
-    let need_schema_init = true
-
-    let plans: Map<str, Refresh> = Map.new()
-    if probe_index(opts, t0, mut existing_sources, mut meta_map, mut prior_reverts_by_src, mut need_schema_init, mut plans) is .Some(stats) && obsolete.is_empty() { return stats }
+    if probe_index(opts, t0, mut run.existing_sources, mut run.meta_map, mut run.prior_reverts, mut run.need_schema_init, mut run.plans) is .Some(stats) && obsolete.is_empty() { return stats }
     if !obsolete.is_empty() {
         let db = match try open_db_ro(opts.db_path) { .Ok(d) => d, .Err(e) => fail BrainError.Db(e) }
         defer db.close()
-        if (try read_sources(mut db, "", mut existing_sources)) is .Err(e) { fail BrainError.Db(e) }
+        if (try read_sources(mut db, "", mut run.existing_sources)) is .Err(e) { fail BrainError.Db(e) }
     }
-    let incremental = !opts.repos.is_empty() && !opts.full
-    let changed: Set<str> = Set.new()
-
-    let files_scanned: u64 = 0u64
-    let files_skipped: u64 = 0u64
-    let files_indexed: u64 = 0u64
-    let files_removed: u64 = 0u64
-    let git_refreshed: u64 = 0u64
-    let git_incremental: u64 = 0u64
-    let git_skipped: u64 = 0u64
-    let items_added: u64 = 0u64
-    let jsonl_records_ingested: u64 = 0u64
-    let jsonl_lines_malformed: u64 = 0u64
-
-    // Track roots we are refreshing so we can prune deleted files within those roots
-    let active_roots: Set<str> = Set.new()
-    let seen_paths: Set<str> = Set.new()
-
-    // Streaming chunked state: keeps peak indexer RSS flat even on 98k-file / 1.5M-symbol mega-repos!
-    let is_cold_db = need_schema_init || (meta_u64(meta_map, "total_docs") == 0u64 && existing_sources.is_empty())
-    let db_opt: Option<bsqlite.Database> = .None
-    let deferred_indexes = false
-    let delta = new_corpus_delta()
-    let updates: Vec<FileUpdate> = []
-    let pending_items_cnt: u64 = 0u64
-    let chunks_flushed: u64 = 0u64
-    let meta_updates: Vec<(str, str)> = []
-    let rev_stale = meta_extract_rev_stale(meta_map)
-    let blob_cache = open_blob_cache_opts(
-        if opts.shared_default { opts.db_path.clone() } else { "" },
-        opts.full || opts.bypass_blob_cache,
-        rev_stale || opts.full || opts.bypass_blob_cache || opts.prune_legacy_blobs,
-    )
-    let blob_ro: Option<bsqlite.Database> = .None
-    let pending_overlays: Vec<(str, str, WorktreeStatus)> = []
+    run.is_cold_db = run.need_schema_init || (meta_u64(run.meta_map, "total_docs") == 0u64 && run.existing_sources.is_empty())
+    let rev_stale = meta_extract_rev_stale(run.meta_map)
+    if rev_stale { run.blob_cache.prune_legacy = true }
     for old in obsolete {
-        active_roots.insert("repo:$old")
-        active_roots.insert("git:$old")
+        run.active_roots.insert("repo:$old")
+        run.active_roots.insert("git:$old")
     }
 
-    // 1A. Repos: code symbols + git history (supports repeatable `--repo` with exact repo tagging!)
-    for raw_repo in opts.repos {
-        let repo = strip_trailing_slash(raw_repo)
-        let root_key = "repo:$repo"
-        let repo_name = opts.repo_names.get(repo) ?? path_basename(repo)
-        let plan = if opts.git_only { Refresh {} } else { plans.remove(repo) ?? plan_refresh(repo, opts.db_path, repo_name, meta_map, opts.full) }
-        let (wt_st, dirty_set, untracked_set) = shared_worktree_dirty_plan(opts, repo)
-        let use_overlay = opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() && (!dirty_set.is_empty() || !untracked_set.is_empty())
-        if opts.shared_default && wt_st.is_git && !wt_st.head.is_empty() {
-            pending_overlays.push((repo.clone(), repo_name.clone(), wt_st.clone()))
-        }
-        let dirty_val = repo_indexed_dirty_value(opts, repo, use_overlay)
-        if (meta_map.get_view("indexed_dirty:$repo") ?? "") != dirty_val {
-            meta_updates.push(("indexed_dirty:$repo", dirty_val))
-        }
-        let force = opts.full || plan.renamed
-        if !opts.git_only {
-            let prev_hashes = parse_file_hashes_meta(meta_map.get("file_hashes:$repo") ?? "")
-            let cur_hashes: Map<str, (u64, u64)> = if plan.incremental { prev_hashes.clone() } else { Map.new() }
-            let code_files: Vec<str> = []
-            if plan.incremental {
-                for fp in plan.paths {
-                    changed.insert(fp.clone())
-                    if safe_changed_file(repo, rel_path_of(repo, fp)) { code_files.push(fp.clone()) }
-                }
-            } else {
-                incremental = false
-                active_roots.insert(root_key.clone())
-                scan_code_files(repo, repo, mut code_files)
-            }
-            if (meta_map.get_view("last_indexed_sha:$repo") ?? "") != plan.head {
-                meta_updates.push(("last_indexed_sha:$repo", plan.head.clone()))
-            }
-            if (meta_map.get_view("repo_name:$repo") ?? "") != repo_name {
-                meta_updates.push(("repo_name:$repo", repo_name.clone()))
-            }
-            if meta_repo_extract_rev_stale(meta_map, repo) || (meta_map.get_view("extract_rev_repo:$repo") ?? "") != EXTRACT_REV {
-                meta_updates.push(("extract_rev_repo:$repo", EXTRACT_REV))
-            }
-            let profile_files_snapshot: Vec<str> = []
-            for fp in code_files {
-                let rel_p = rel_path_of(repo, fp)
-                if use_overlay && untracked_set.contains(rel_p) { continue }
-                profile_files_snapshot.push(fp.clone())
-            }
-            let track_hashes = code_files.len() <= 1000u64
-            for fp in move code_files {
-                let rel = rel_path_of(repo, fp)
-                if use_overlay && untracked_set.contains(rel) { continue }
-                files_scanned = files_scanned + 1u64
-                let st = match try std.sys.Fs.stat(fp) {
-                    .Ok(s) => s,
-                    .Err(_) => continue,
-                }
-                let mtime_ns = st.modified.ns
-                let size = st.len.to_i64()
-                if existing_sources.get_view(fp) is .Some(prev) {
-                    if !force && !plan.incremental && !use_overlay && prev.mtime_ns == mtime_ns && prev.size == size
-                        && unchanged_code_file_same_content(fp, rel, track_hashes, prev_hashes, mut cur_hashes) {
-                        seen_paths.insert(fp.clone())
-                        files_skipped = files_skipped + 1u64
-                        continue
-                    }
-                }
-                let txt_opt: Option<str> = if use_overlay && dirty_set.contains(rel) {
-                    read_committed_file_text(repo, rel)
-                } else {
-                    read_text_bounded(fp, 1_048_576u64)
-                }
-                if txt_opt is .Some(txt) {
-                    if track_hashes {
-                        let tb = std.bytes.of_str(txt)
-                        cur_hashes.insert(rel.clone(), (tb.len(), std.hash.xxh64(tb.view_of(), 0u64)))
-                    }
-                    seen_paths.insert(fp.clone())
-                    let sf = SourceFile { repo_name: repo_name.clone(), rel_path: rel.clone(), source_path: fp.clone() }
-                    let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
-                        .Some(cached) => cached,
-                        .None => {
-                            let parsed = parse_repo_file_items(sf, txt)
-                            blob_cache_stage(mut blob_cache, rel, txt, parsed.0, parsed.1)
-                            parsed
-                        }
-                    }
-                    pending_items_cnt = pending_items_cnt + syms.len()
-                    updates.push(FileUpdate {
-                        source_path: fp,
-                        root: root_key.clone(),
-                        kind: "code",
-                        mtime_ns,
-                        size,
-                        append_only: false,
-                        items: syms,
-                        signals: flag_sigs,
-                    })
-                    files_indexed = files_indexed + 1u64
-                } else {
-                    record_skipped_code_file(fp, rel, root_key, mtime_ns, size, st.len, track_hashes, mut cur_hashes, mut seen_paths, mut updates, mut files_skipped)
-                }
-                if (try flush_index_chunk_if_needed(
-                    opts.db_path, need_schema_init, is_cold_db,
-                    mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
-                    mut items_added, mut chunks_flushed, mut delta,
-                )) is .Err(e) {
-                    close_db_opt(move blob_ro)
-                    close_db_opt(move db_opt)
-                    fail e
-                }
-            }
-
-            // Populate the shared committed index for any tracked files deleted in this dirty worktree
-            // (`git show HEAD:<rel>`), while this worktree's own overlay records the deletion!
-            if use_overlay {
-                for del_rel in wt_st.deleted_paths {
-                    if is_secret_fenced_path(del_rel) { continue }
-                    let del_base = path_basename(del_rel)
-                    if !is_code_file(del_base) && !is_config_file(del_base) && !is_repo_doc_file(del_rel) { continue }
-                    let del_fp = std.path.join(repo, del_rel)
-                    if seen_paths.contains(del_fp) { continue }
-                    if read_committed_file_text(repo, del_rel) is .Some(txt) {
-                        if track_hashes {
-                            let tb = std.bytes.of_str(txt)
-                            cur_hashes.insert(del_rel.clone(), (tb.len(), std.hash.xxh64(tb.view_of(), 0u64)))
-                        }
-                        seen_paths.insert(del_fp.clone())
-                        let sf = SourceFile { repo_name: repo_name.clone(), rel_path: del_rel.clone(), source_path: del_fp.clone() }
-                        let (syms, flag_sigs) = match blob_cache_lookup(mut blob_cache, mut blob_ro, sf, txt) {
-                            .Some(cached) => cached,
-                            .None => {
-                                let parsed = parse_repo_file_items(sf, txt)
-                                blob_cache_stage(mut blob_cache, del_rel, txt, parsed.0, parsed.1)
-                                parsed
-                            }
-                        }
-                        pending_items_cnt = pending_items_cnt + syms.len()
-                        updates.push(FileUpdate {
-                            source_path: del_fp,
-                            root: root_key.clone(),
-                            kind: "code",
-                            mtime_ns: 0,
-                            size: txt.len().to_i64(),
-                            append_only: false,
-                            items: syms,
-                            signals: flag_sigs,
-                        })
-                        files_indexed = files_indexed + 1u64
-                        if (try flush_index_chunk_if_needed(
-                            opts.db_path, need_schema_init, is_cold_db,
-                            mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
-                            mut items_added, mut chunks_flushed, mut delta,
-                        )) is .Err(e) {
-                            close_db_opt(move blob_ro)
-                            close_db_opt(move db_opt)
-                            fail e
-                        }
-                    }
-                }
-            }
-
-            // Synthetic `repo_profile` item summarizing manifests + language ratios (never bumps files_scanned/files_indexed!)
-            finalize_repo_profile_and_hashes(
-                repo, repo_name, root_key, profile_files_snapshot, plan.incremental, force, track_hashes,
-                existing_sources, meta_map, cur_hashes, mut seen_paths, mut pending_items_cnt, mut updates, mut meta_updates,
-            )
-        }
-
-        // Resolve once, even for full or capped history.
-        let git_source_key = "git:$repo"
-        seen_paths.insert(git_source_key.clone())
-        let head_sha = if !plan.head.is_empty() { plan.head.clone() } else {
-            match history_head(repo) { .Some(h) => h, .None => continue }
-        }
-        if !opts.git_only && !head_sha.is_empty() {
-            let (_, common_key) = resolve_repo_identity(repo)
-            if (meta_map.get_view("committed_head:$common_key") ?? "") != head_sha {
-                meta_updates.push(("committed_head:$common_key", head_sha.clone()))
-            }
-        }
-        let meta_head_key = "git_head:$repo"
-        let meta_max_key = "git_max:$repo"
-        let max_str: str = ""
-        std.text.push_u64(mut max_str, opts.max_commits)
-
-        let prev_head_opt = meta_map.get_view(meta_head_key)
-        let prev_max_opt = meta_map.get_view(meta_max_key)
-
-        let skip_git = false
-        let try_incremental = false
-        let prev_head_sha = ""
-        if !force && prev_head_opt is .Some(prev_h) {
-            if prev_max_opt is .Some(prev_m) {
-                if prev_h == head_sha && prev_m == max_str {
-                    skip_git = true
-                } else if opts.max_commits == 0u64 && prev_m == "0" && prev_h.len() >= 12u64 && existing_sources.contains(git_source_key) {
-                    try_incremental = true
-                    prev_head_sha = prev_h.to_owned()
-                }
-            }
-        }
-
-        if skip_git {
-            git_skipped = git_skipped + 1u64
-        } else {
-            let do_incremental = try_incremental && ((plan.incremental && (meta_map.get_view("last_indexed_sha:$repo") ?? "") == prev_head_sha) || is_git_ancestor(repo, prev_head_sha, head_sha))
-            if !do_incremental { incremental = false }
-            let base = if do_incremental { prev_head_sha } else { "" }
-            if history_log(repo, base, head_sha, opts.max_commits) is .Some(log_text) {
-                let meta_seq_key = "git_seq:$repo"
-                let base_seq: i64 = if do_incremental {
-                    meta_u64(meta_map, meta_seq_key).to_i64()
-                } else {
-                    0
-                }
-                let prior_revs: Vec<PriorRevertInfo> = if do_incremental {
-                    match prior_reverts_by_src.get_view(git_source_key) {
-                        .Some(rv) => rv.to_owned(),
-                        .None => [],
-                    }
-                } else {
-                    []
-                }
-                let prev_cnt = if do_incremental {
-                    match existing_sources.get_view(git_source_key) {
-                        .Some(ps) => ps.doc_count,
-                        .None => 0,
-                    }
-                } else {
-                    0
-                }
-                let ridx = new_revert_index()
-                for pr in move prior_revs {
-                    register_revert(mut ridx, move pr)
-                }
-
-                // Zero-copy streaming over `--reverse` git log stdout in 8,000-commit chunks (slashes RAM by ~500 MB on 174k commits!)
-                let cur_seq = base_seq
-                let parsed_count: u64 = 0u64
-                let first_git_chunk = true
-                let chunk_items: Vec<PendingItem> = []
-                let chunk_sigs: Vec<PendingSignal> = []
-                let pos: u64 = 0u64
-                while next_git_commit_from_stdout(log_text, pos) is .Some((commit, next_pos)) {
-                    pos = next_pos
-                    cur_seq = cur_seq + 1
-                    parsed_count = parsed_count + 1u64
-                    process_git_commit_entry(
-                        repo_name,
-                        git_source_key,
-                        commit,
-                        cur_seq,
-                        mut ridx,
-                        mut chunk_items,
-                        mut chunk_sigs,
-                    )
-                    if chunk_items.len() >= 8_000u64 {
-                        let is_append = if first_git_chunk { do_incremental } else { true }
-                        first_git_chunk = false
-                        let running_cnt = prev_cnt + parsed_count.to_i64()
-                        pending_items_cnt = pending_items_cnt + chunk_items.len()
-                        updates.push(FileUpdate {
-                            source_path: git_source_key.clone(),
-                            root: root_key.clone(),
-                            kind: "git",
-                            mtime_ns: opts.max_commits.to_i64(),
-                            size: running_cnt,
-                            append_only: is_append,
-                            items: move chunk_items,
-                            signals: move chunk_sigs,
-                        })
-                        chunk_items = []
-                        chunk_sigs = []
-                        if (try flush_index_chunk_if_needed(
-                            opts.db_path, need_schema_init, is_cold_db,
-                            mut db_opt, mut deferred_indexes, mut updates, mut pending_items_cnt,
-                            mut items_added, mut chunks_flushed, mut delta,
-                        )) is .Err(e) {
-                            close_db_opt(move blob_ro)
-                            close_db_opt(move db_opt)
-                            fail e
-                        }
-                    }
-                }
-                let total_commit_cnt = prev_cnt + parsed_count.to_i64()
-                if !chunk_items.is_empty() || !chunk_sigs.is_empty() || parsed_count == 0u64 {
-                    let is_append = if first_git_chunk { do_incremental } else { true }
-                    pending_items_cnt = pending_items_cnt + chunk_items.len()
-                    updates.push(FileUpdate {
-                        source_path: git_source_key.clone(),
-                        root: root_key.clone(),
-                        kind: "git",
-                        mtime_ns: opts.max_commits.to_i64(),
-                        size: total_commit_cnt,
-                        append_only: is_append,
-                        items: move chunk_items,
-                        signals: move chunk_sigs,
-                    })
-                }
-
-                let seq_str: str = ""
-                std.text.push_i64(mut seq_str, cur_seq)
-                meta_updates.push((meta_head_key, head_sha))
-                meta_updates.push((meta_max_key, max_str))
-                meta_updates.push((meta_seq_key, seq_str))
-                git_refreshed = git_refreshed + 1u64
-                if do_incremental {
-                    git_incremental = git_incremental + 1u64
-                }
-            }
-        }
-    }
+    let db_opt: Option<bsqlite.Database> = .None
+    let blob_ro: Option<bsqlite.Database> = .None
+    let repos_done = try index_repos(opts, mut run, mut db_opt, mut blob_ro)
     close_db_opt(move blob_ro)
-    blob_cache_flush(mut blob_cache)
-    let files_reindexed = files_indexed
-    collect_documents(opts, existing_sources, opts.full || rev_stale, mut active_roots, mut seen_paths, mut files_scanned, mut files_skipped, mut files_indexed, mut updates)
+    if repos_done is .Err(e) {
+        close_db_opt(move db_opt)
+        fail e
+    }
+    blob_cache_flush(mut run.blob_cache)
+    let files_reindexed = run.files_indexed
+    collect_documents(opts, run.existing_sources, opts.full || rev_stale, mut run.active_roots, mut run.seen_paths, mut run.files_scanned, mut run.files_skipped, mut run.files_indexed, mut run.updates)
 
     // 1E. Structured JSONL memory ingest (`--jsonl PATH` or `--jsonl -` stdin)
     if (try collect_jsonl_updates(
         opts.jsonl_paths,
         opts.jsonl_stdin_text,
-        mut files_scanned,
-        mut files_indexed,
-        mut jsonl_records_ingested,
-        mut jsonl_lines_malformed,
-        mut updates,
+        mut run.files_scanned,
+        mut run.files_indexed,
+        mut run.jsonl_ingested,
+        mut run.jsonl_malformed,
+        mut run.updates,
     )) is .Err(e) {
         close_db_opt(move db_opt)
         fail e
     }
 
-    // Identify removed files within active roots (skip code-file pruning during `--git-only`)
-    let to_remove: Vec<str> = []
-    if !opts.git_only || !obsolete.is_empty() {
-        let existing_keys = existing_sources.keys_view()
-        for ek in existing_keys {
-            if existing_sources.get_view(ek) is .Some(meta) {
-                if (active_roots.contains(meta.root) || changed.contains(ek)) && !seen_paths.contains(ek) {
-                    to_remove.push(ek.clone())
-                }
-            }
-        }
-    }
-    files_removed = to_remove.len()
+    let to_remove = vanished_sources(opts, run, obsolete)
+    let fresh_meta = finish_index(opts, run.need_schema_init, run.is_cold_db, run.chunks_flushed, run.deferred_indexes, move db_opt,
+        std.mem.take(mut run.updates), t0, obsolete, std.mem.take(mut run.meta_map), std.mem.take(mut run.meta_updates), to_remove,
+        std.mem.replace(mut run.delta, new_corpus_delta()), mut run.items_added)?
+    sync_and_prune_index_overlays(opts, std.mem.take(mut run.pending_overlays))
 
-    let fresh_meta = finish_index(opts, need_schema_init, is_cold_db, chunks_flushed, deferred_indexes, move db_opt,
-        move updates, t0, obsolete, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
-    sync_and_prune_index_overlays(opts, move pending_overlays)
-    let total_items = meta_u64(fresh_meta, "total_docs")
-    let total_postings = meta_u64(fresh_meta, "count_postings")
-    let total_terms = meta_u64(fresh_meta, "count_terms")
-    let todos_count = meta_u64(fresh_meta, "count_todos")
-    let specs_count = meta_u64(fresh_meta, "count_specs")
-    let commits_count = meta_u64(fresh_meta, "count_commits")
-    let symbols_count = meta_u64(fresh_meta, "count_symbols")
-    let decisions_count = meta_u64(fresh_meta, "count_decisions")
-
-    let elapsed_ns = std.perf.now_ns() - t0
     IndexStats {
         db_path: opts.db_path.clone(),
         as_of_sha: match fresh_meta.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => "no-git" },
-        incremental,
+        incremental: run.incremental,
         files_reindexed,
         total_files_count: meta_u64(fresh_meta, "count_files"),
-        files_scanned,
-        files_skipped,
-        files_indexed,
-        files_removed,
-        git_repos_refreshed: git_refreshed,
-        git_repos_incremental: git_incremental,
-        git_repos_skipped: git_skipped,
-        items_added,
-        total_items,
-        total_postings,
-        total_terms,
-        todos_count,
-        specs_count,
-        commits_count,
-        symbols_count,
-        decisions_count,
-        jsonl_records_ingested,
-        jsonl_lines_malformed,
+        files_scanned: run.files_scanned,
+        files_skipped: run.files_skipped,
+        files_indexed: run.files_indexed,
+        files_removed: to_remove.len(),
+        git_repos_refreshed: run.git_refreshed,
+        git_repos_incremental: run.git_incremental,
+        git_repos_skipped: run.git_skipped,
+        items_added: run.items_added,
+        total_items: meta_u64(fresh_meta, "total_docs"),
+        total_postings: meta_u64(fresh_meta, "count_postings"),
+        total_terms: meta_u64(fresh_meta, "count_terms"),
+        todos_count: meta_u64(fresh_meta, "count_todos"),
+        specs_count: meta_u64(fresh_meta, "count_specs"),
+        commits_count: meta_u64(fresh_meta, "count_commits"),
+        symbols_count: meta_u64(fresh_meta, "count_symbols"),
+        decisions_count: meta_u64(fresh_meta, "count_decisions"),
+        jsonl_records_ingested: run.jsonl_ingested,
+        jsonl_lines_malformed: run.jsonl_malformed,
         indexed_at_s: meta_u64(fresh_meta, "indexed_at_s"),
-        elapsed_ms: round_ms_f64(elapsed_ns),
+        elapsed_ms: round_ms_f64(std.perf.now_ns() - t0),
     }
 }
 

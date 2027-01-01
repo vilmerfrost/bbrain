@@ -40,7 +40,7 @@ PAST DECISIONS / VETOES:
 ## Architecture
 
 1. **Incremental Multi-Source Indexer (`index.blood`, `extract_docs.blood`, `signals.blood`):**
-   - Indexes read-only into one local `pkg/bsqlite` database with BM25/FTS + symbol/path token inverted index + 64-dim `pkg/blas` L2 semantic vectors:
+   - Indexes read-only into one local `pkg/bsqlite` database with BM25/FTS + symbol/path token inverted index + 64-dim L2-normalized semantic vectors:
      - **Todos & specs:** `todo` cards (`open`, `doing`, `done`, `dropped`) and markdown specs (`todo-docs/*.md`).
      - **Repo documentation & manifests:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, `PLAN.md`, `STATUS.md`, `BENCHMARKS.md`, and `docs/**/*.md` chunked by `#`/`##`/`###` heading (preserving tables and tagging limitation sections as `doc|negative_constraint`), plus a synthetic `repo_profile` item summarizing package manifests and language breakdown, and `.toml`/`.yaml` policy config stanzas.
      - **Git history:** full commit hashes, subjects, bodies, `--name-status` touched/deleted paths, revert/re-land links, retirement commits, and PR/todo ID references (`T<n>`, `#<n>`).

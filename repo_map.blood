@@ -119,29 +119,144 @@ pub struct RepoMapReport {
 // Shared Graph Centrality, Git Churn & Invariant Extraction
 // ============================================================================
 
+/// Call-graph degrees per symbol. The key is `symbol_key(language family, qualified name)`, so two classes or two
+/// languages with a method of the same name never share a count.
 pub struct GraphCentrality {
     pub in_deg: Map<str, u64>,
     pub out_deg: Map<str, u64>,
     pub caller_files: Map<str, Set<str>>,
 }
 
+/// One definition that a call can reach by its short name.
+priv struct CallCandidate {
+    qualified: str,
+    file_path: str,
+    /// Class of a method (`Order` in `orders.Order.save`), or empty for a free function.
+    owner: str,
+    /// Module or namespace in the qualified name of a free function (`jobs` in `jobs.run_all`).
+    module: str,
+    is_test: bool,
+}
+
+priv struct CallSite {
+    callee: str,
+    caller: str,
+    file_path: str,
+}
+
+priv fn symbol_key(family: str, qualified_name: str) -> str { "$family:$qualified_name" }
+
+pub fn symbol_in_degree(cent: GraphCentrality, lang: bsafe.index.IndexLang, rel_path: str, qualified_name: str) -> u64 {
+    cent.in_deg.get_view_str(symbol_key(lang_family_of(lang, rel_path), qualified_name)) ?? 0u64
+}
+
+/// Last segment before the short name: `Order` in `app.Order.save`, empty for a bare name.
+priv fn owner_segment(qualified: str) -> str {
+    let short = short_symbol_name(qualified)
+    if short.len() + 1u64 >= qualified.len() { return "" }
+    short_symbol_name(qualified[0u64..qualified.len() - short.len() - 1u64].clone())
+}
+
+/// The one definition that fits, first within the file of the call and then in the whole repository.
+priv fn only_candidate(cands: Vec<CallCandidate>, file_path: str, fits: (CallCandidate) -> bool) -> Option<str> {
+    for same_file in [true, false] {
+        let found = ""
+        let several = false
+        for c in cands {
+            if (same_file && c.file_path != file_path) || c.qualified == found || !fits(c) { continue }
+            if !found.is_empty() { several = true }
+            found = c.qualified.clone()
+        }
+        if several { return .None }
+        if !found.is_empty() { return .Some(found) }
+    }
+    .None
+}
+
+/// The definition that a call means, or `.None` when several fit: a guess would move the callers of one class to
+/// another.
+priv fn resolve_call_target(cands: Vec<CallCandidate>, site: CallSite) -> Option<str> {
+    let at = site.file_path
+    let receiver = owner_segment(site.callee)
+    let caller_owner = owner_segment(site.caller)
+    let on_self = receiver == "self" || receiver == "this" || receiver == "cls" || receiver == "Self"
+    if receiver.is_empty() {
+        if only_candidate(cands, at, { c => c.owner.is_empty() }) is .Some(q) { return .Some(q) }
+    } else if !on_self {
+        if only_candidate(cands, at, { c => c.owner == receiver }) is .Some(q) { return .Some(q) }
+        if only_candidate(cands, at, { c =>
+            c.owner.is_empty() && (c.module == receiver || strip_extension(path_basename(c.file_path)) == receiver)
+        }) is .Some(q) { return .Some(q) }
+        // `Other.save()` and `json.dumps()` name something that this repository does not define.
+        let first = receiver.byte(0u64)
+        if (first >= 'A' && first <= 'Z') || is_stdlib_receiver_name(receiver) { return .None }
+    }
+    if (on_self || receiver.is_empty()) && !caller_owner.is_empty() {
+        if only_candidate(cands, at, { c => c.owner == caller_owner }) is .Some(q) { return .Some(q) }
+    }
+    // The receiver is unknown: credit the only definition left. Test doubles do not make a live one ambiguous.
+    let has_live = for c in cands { if !c.is_test { break true } } else { false }
+    let left = ""
+    for c in cands {
+        if (has_live && c.is_test) || c.qualified == left { continue }
+        if !left.is_empty() { return .None }
+        left = c.qualified.clone()
+    }
+    if left.is_empty() { .None } else { .Some(left) }
+}
+
 pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCentrality {
+    let families: Map<str, str> = Map.new()
+    let test_files: Set<str> = Set.new()
+    for f in view.files() {
+        families.insert(f.rel_path.clone(), lang_family_of(f.lang, f.rel_path))
+        if f.is_test { test_files.insert(f.rel_path.clone()) }
+    }
+    let defined: Set<str> = Set.new()
+    for s in view.symbols() { defined.insert("${s.file_path}:${s.qualified_name}") }
+    let candidates: Map<str, Vec<CallCandidate>> = Map.new()
+    for s in view.symbols() {
+        if s.kind == .Heading || s.kind == .Route { continue }
+        let family = families.get_view_str(s.file_path) ?? ""
+        if family.is_empty() || family == "markdown" { continue }
+        let short = short_symbol_name(s.qualified_name)
+        let key = symbol_key(family.to_owned(), short)
+        // `orders` in `orders.load` is a module. `Order` in `orders.Order.save` is a class, here or in another file.
+        let qualifier = owner_segment(s.qualified_name)
+        let is_member = !qualifier.is_empty() && ((qualifier.byte(0u64) >= 'A' && qualifier.byte(0u64) <= 'Z')
+            || defined.contains("${s.file_path}:${s.qualified_name[0u64..s.qualified_name.len() - short.len() - 1u64]}"))
+        let found = candidates.remove(key) ?? []
+        found.push(CallCandidate {
+            qualified: s.qualified_name.clone(),
+            file_path: s.file_path.clone(),
+            owner: if is_member { qualifier.clone() } else { "" },
+            module: if is_member { "" } else { qualifier },
+            is_test: s.is_test || test_files.contains(s.file_path),
+        })
+        candidates.insert(key, move found)
+    }
+
     let in_deg: Map<str, u64> = Map.new()
     let out_deg: Map<str, u64> = Map.new()
     let caller_files: Map<str, Set<str>> = Map.new()
     for ce in view.calls() {
-        let callee = short_symbol_name(ce.callee_name)
-        if !callee.is_empty() {
-            let prev_in = in_deg.get_view_str(callee) ?? 0u64
-            in_deg.insert(callee.clone(), prev_in + 1u64)
-            let fset = caller_files.remove(callee) ?? Set.new()
-            fset.insert(ce.file_path.clone())
-            caller_files.insert(callee, move fset)
+        let family = match families.get_view_str(ce.file_path) {
+            .Some(f) => f.to_owned(),
+            .None => continue,
         }
-        let caller = short_symbol_name(ce.caller_sym)
-        if !caller.is_empty() && caller != "(top-level)" {
-            let prev_out = out_deg.get_view_str(caller) ?? 0u64
-            out_deg.insert(caller, prev_out + 1u64)
+        if !ce.caller_sym.is_empty() && ce.caller_sym != "(top-level)" {
+            let caller = symbol_key(family, ce.caller_sym)
+            out_deg.insert(caller.clone(), (out_deg.get_view_str(caller) ?? 0u64) + 1u64)
+        }
+        if candidates.get_view_str(symbol_key(family, short_symbol_name(ce.callee_name))) is .Some(cands) {
+            let site = CallSite { callee: ce.callee_name.clone(), caller: ce.caller_sym.clone(), file_path: ce.file_path.clone() }
+            if resolve_call_target(cands, site) is .Some(qualified) {
+                let callee = symbol_key(family, qualified)
+                in_deg.insert(callee.clone(), (in_deg.get_view_str(callee) ?? 0u64) + 1u64)
+                let fset = caller_files.remove(callee) ?? Set.new()
+                fset.insert(ce.file_path.clone())
+                caller_files.insert(callee, move fset)
+            }
         }
     }
     GraphCentrality { in_deg, out_deg, caller_files }
@@ -569,7 +684,7 @@ pub fn run_repo_map_with_view(
             if s.kind == .Heading || s.kind == .Route { continue }
             let short = short_symbol_name(s.name)
             if !is_generic_hub_name(short) {
-                let in_d = cent.in_deg.get_view_str(short) ?? 0u64
+                let in_d = symbol_in_degree(cent, f.lang, rel, s.qualified_name)
                 let bonus: u64 = if s.is_pub { 3u64 } else { 1u64 }
                 acc.ranked_syms.push((in_d * 4u64 + bonus, s.qualified_name.clone()))
             }
@@ -698,16 +813,17 @@ pub fn run_repo_map_with_view(
         if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
         let short = short_symbol_name(s.name)
         if is_generic_hub_name(short) { continue }
-        let in_d = cent.in_deg.get_view_str(short) ?? 0u64
-        let out_d = cent.out_deg.get_view_str(short) ?? 0u64
+        let lang = view_file_lang(loaded.view, s.file_path)
+        let skey = symbol_key(lang_family_of(lang, s.file_path), s.qualified_name)
+        let in_d = cent.in_deg.get_view_str(skey) ?? 0u64
+        let out_d = cent.out_deg.get_view_str(skey) ?? 0u64
         if in_d == 0u64 && !s.is_pub { continue }
         let hkey = "${s.file_path}:${s.qualified_name}"
         if !seen_hub.insert(hkey) { continue }
-        let cf_cnt = match cent.caller_files.get_view_str(short) {
+        let cf_cnt = match cent.caller_files.get_view_str(skey) {
             .Some(fs) => fs.len(),
             .None => 0u64,
         }
-        let lang = view_file_lang(loaded.view, s.file_path)
         hubs_all.push(CentralHubInfo {
             symbol: s.qualified_name.clone(),
             kind: index_symbol_kind_name(s.kind),
@@ -726,12 +842,13 @@ pub fn run_repo_map_with_view(
         if sa != sb { return sb.cmp(sa) }
         std.text.cmp(a.symbol, b.symbol)
     })
-    // Deduplicate hubs by short name so one popular helper name doesn't crowd out the rest of the repo
+    // One entry per call-graph key, so a symbol that several files define does not crowd out the rest of the repo
     let central_hubs: Vec<CentralHubInfo> = []
-    let seen_hub_short: Set<str> = Set.new()
+    let seen_hub_key: Set<str> = Set.new()
     for h in move hubs_all {
         if central_hubs.len() >= max_items { break }
-        if seen_hub_short.insert(to_lower_ascii(short_symbol_name(h.symbol))) {
+        let fam = lang_family_of(view_file_lang(loaded.view, h.file_path), h.file_path)
+        if seen_hub_key.insert(symbol_key(fam, h.symbol)) {
             central_hubs.push(move h)
         }
     }

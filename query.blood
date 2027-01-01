@@ -482,9 +482,11 @@ fn indexed_stale(mut db: bsqlite.Database, fallback: str, filter: str) -> bool n
     indexed_stale_with_meta(m, fallback, filter)
 }
 
-pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+/// Index health from stored metadata. Counts cover the whole index, and the dirty counts are those of the last
+/// refresh of this worktree. `repo_filter` scopes `as_of_sha` and `stale` to one repository.
+pub fn run_status(db_path: str, repo_dir: str, now_s: u64, repo_filter: str = "") -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     for attempt in 1u64..13u64 {
-        match try run_status_once(db_path, repo_dir, now_s) {
+        match try run_status_once(db_path, repo_dir, now_s, repo_filter) {
             .Ok(r) => return r.clone(),
             .Err(.Db(e)) => {
                 if attempt < 12u64 && is_transient_read_error(e) { sleep_while_busy(attempt) } else { fail BrainError.Db(e) }
@@ -495,7 +497,7 @@ pub fn run_status(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs
     fail BrainError.Db(bsqlite.Error.Busy)
 }
 
-priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64, repo_filter: str) -> StatusReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     let t0 = std.perf.now_ns()
     let db = match try open_db_ro(db_path) {
         .Ok(d) => d,
@@ -506,7 +508,7 @@ priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64) -> StatusReport
         .Ok(mm) => mm,
         .Err(e) => fail BrainError.Db(e),
     }
-    let as_of_sha = match m.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => "no-git" }
+    let as_of_sha = scope_as_of_sha(match m.get_view("as_of_sha") { .Some(v) => v.to_owned(), .None => "no-git" }, repo_filter)
     let repo_bounds = match m.get_view("repo_bounds") { .Some(v) => v.to_owned(), .None => "" }
     let schema_ver = match m.get_view("schema_version") { .Some(v) => v.to_owned(), .None => "" }
     let idx_fmt = match m.get_view("index_format") { .Some(v) => v.to_owned(), .None => "" }
@@ -519,10 +521,10 @@ priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64) -> StatusReport
             }
         }
     }
-    let stale = indexed_stale(mut db, repo_dir, "")
+    let stale = indexed_stale(mut db, repo_dir, repo_filter)
     let age_s = index_age(meta_u64(m, "indexed_at_s"), now_s)
     let ov = load_worktree_overlay(db_path, repo_dir)
-    let prov = collect_index_provenance(mut db, repo_dir, "", as_of_sha, age_s, ov)
+    let prov = collect_index_provenance(mut db, repo_dir, repo_filter, as_of_sha, age_s, ov)
     StatusReport {
         db_path: db_path.clone(),
         as_of_sha: as_of_sha.clone(),
@@ -553,7 +555,7 @@ priv fn run_status_once(db_path: str, repo_dir: str, now_s: u64) -> StatusReport
 pub fn format_status_card(rep: StatusReport) -> str {
     let stale_tag = if rep.stale { " [STALE: HEAD moved]" } else { "" }
     let repos_s = if rep.repos.is_empty() { "none" } else { std.text.join(rep.repos, ", ") }
-    "STATUS ${rep.db_path} [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}$stale_tag, ${rep.elapsed_ms} ms]\n  repos: $repos_s\n  files: ${rep.total_files}\n  items: total=${rep.total_items} (todos=${rep.todos_count} specs=${rep.specs_count} commits=${rep.commits_count} symbols=${rep.symbols_count} decisions=${rep.decisions_count}) terms=${rep.total_terms} postings=${rep.total_postings}\n"
+    "STATUS ${rep.db_path} [as_of_sha: ${rep.as_of_sha}, ${format_index_age(rep.index_age_s)}$stale_tag, ${rep.elapsed_ms} ms]\n  repos: $repos_s\n  head:  ${rep.head_rev} dirty_files=${rep.dirty_files_count}\n  files: ${rep.total_files}\n  items: total=${rep.total_items} (todos=${rep.todos_count} specs=${rep.specs_count} commits=${rep.commits_count} symbols=${rep.symbols_count} decisions=${rep.decisions_count}) terms=${rep.total_terms} postings=${rep.total_postings}\n"
 }
 
 fn index_age(indexed_at_s: u64, now_s: u64) -> Option<u64> {
@@ -2430,7 +2432,7 @@ priv fn score_tokens_against_db(
         return ([], missing_tokens, mapped_toks, content_toks, feature_terms)
     }
 
-    // 4. Rank lexical candidates, hydrate top-K + top-12 semantic-only candidates, and apply L2 vector cosine via `pkg/blas`
+    // 4. Rank lexical candidates, hydrate top-K + top-12 semantic-only candidates, and apply L2 vector cosine
     let q_len_f = if tokens.is_empty() { 1.0 } else { tokens.len().to_f64() }
     let ranked_ids: Vec<IdScore> = Vec.with_capacity(cands.len())
     let cand_keys = cands.keys_view()
