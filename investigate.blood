@@ -88,6 +88,12 @@ pub struct Brief {
     pub verdict: str = "",
     pub verdict_evidence: str = "",
     pub dynamic_dispatch_caveat: str = "",
+    @std.Json(omit_empty) pub mocked_target_caveat: str = "",
+    /// none, conflict, symbol_only, static or runtime. Only runtime means that the code ran.
+    pub proof_tier: str = "none",
+    pub runtime_verified: bool = false,
+    @std.Json(omit_empty) pub runtime_witness: Option<RuntimeWitness> = .None,
+    pub runtime_witness_stale: bool = false,
     pub lang_family: str = "",
     pub cross_language: bool = false,
     pub as_of_sha: str,
@@ -128,6 +134,8 @@ pub struct Brief {
     @std.Json(omit_empty) pub links: Vec<GraphLink> = [],
     pub files_scanned: u64 = 0,
     pub scan_truncated: bool = false,
+    /// With `--pack`: the sources behind the answer.
+    @std.Json(omit_empty) pub context_pack: Option<ContextPack> = .None,
     pub latency_ms: f64 = 0.0,
 }
 
@@ -370,6 +378,19 @@ fn is_current(g: CodeGraph, prints: str) -> bool {
     true
 }
 
+/// Takes over a verdict with everything that belongs to it.
+fn apply_verdict(mut b: Brief, v: ProofVerdict) {
+    b.verdict = v.verdict.clone()
+    b.verdict_evidence = v.evidence.clone()
+    b.dynamic_dispatch_caveat = v.dynamic_dispatch_caveat.clone()
+    b.mocked_target_caveat = v.mocked_target_caveat.clone()
+    b.proof_tier = v.proof_tier.clone()
+    b.runtime_verified = v.runtime_verified
+    b.runtime_witness = v.runtime_witness.clone()
+    b.runtime_witness_stale = v.runtime_witness_stale
+}
+
+/// A person may verify a ticket or topic too. Such a note covers every function body that it lists.
 /// (tier, reason, what would raise it)
 fn judge_tier(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>) -> (str, str, str) {
     if anchors.is_empty() {
@@ -392,14 +413,15 @@ fn judge_tier(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>) -> (s
         }
         return (TIER_FOUND, why, "Read the symbols and compare them with the request. Do not report this as shipped.")
     }
-    if b.tests_total == 0 { return (TIER_IMPLEMENTED, "the records and the code agree; no test reaches it", "Add a test that calls ${g.syms[anchors[0]].name}.") }
-    let outdated = false
-    for n in b.notes {
-        if n.kind != "verified" { continue }
-        if !b.stale && is_current(g, n.prints) { return (TIER_VERIFIED, "a person confirmed it, and the code has not changed since: ${truncate_utf8(n.body, 100)}", "") }
-        outdated = true
+    if b.proof_tier == PROOF_RUNTIME && b.runtime_witness is .Some(w) {
+        if w.source == "btest" { return (TIER_VERIFIED, "a test ran it and passed, and the files have not changed since: ${w.test_id}", "") }
+        if !b.stale { return (TIER_VERIFIED, "a person confirmed it, and the code has not changed since: ${truncate_utf8(w.test_id, 100)}", "") }
     }
-    if outdated { return (TIER_TESTED, "tests reach it; the recorded verification is older than the code", "Verify it again and record the result in `bbrain web`.") }
+    if b.proof_tier != PROOF_STATIC && b.proof_tier != PROOF_RUNTIME {
+        let near = if b.tests_total == 0 { "no test reaches it" } else { "no test is proven to call it; ${b.tests_total} test file(s) only name it or sit near it" }
+        return (TIER_IMPLEMENTED, "the records and the code agree; $near", "Add a test that calls ${g.syms[anchors[0]].name}.")
+    }
+    if b.runtime_witness_stale || { for n in b.notes { if n.kind == "verified" { break true } } else { false } } { return (TIER_TESTED, "tests reach it; the recorded verification is older than the code", "Verify it again and record the result in `bbrain web`.") }
     (TIER_TESTED, "tests reach it by static calls; bbrain did not run them", "Run the listed tests, then record a verification in `bbrain web`.")
 }
 
@@ -505,7 +527,9 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
     let b = Brief {
         action: opts.action.clone(), target: opts.target.trim(), tier: TIER_GAP, tier_reason: "", query_status: rep.status.clone(),
         query_summary: rep.summary.clone(), verdict: rep.verdict.clone(), verdict_evidence: rep.verdict_evidence.clone(),
-        dynamic_dispatch_caveat: rep.dynamic_dispatch_caveat.clone(), cross_language: opts.cross_language,
+        dynamic_dispatch_caveat: rep.dynamic_dispatch_caveat.clone(), mocked_target_caveat: rep.mocked_target_caveat.clone(),
+        proof_tier: rep.proof_tier.clone(), runtime_verified: rep.runtime_verified, runtime_witness: rep.runtime_witness.clone(),
+        runtime_witness_stale: rep.runtime_witness_stale, cross_language: opts.cross_language,
         as_of_sha: rep.as_of_sha.clone(), head_rev: rep.head_rev.clone(), index_age_s: rep.index_age_s,
         index_age_ms: rep.index_age_ms, lock_state: rep.lock_state.clone(),
         dirty_files_present: rep.dirty_files_present, dirty_files_count: rep.dirty_files_count,
@@ -523,6 +547,14 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         for a in anchors { if !paths.contains(g.syms[a].path) { paths.push(g.syms[a].path.clone()) } }
         b.history = recent_history(mut db, paths, repo)?
         b.notes = read_notes(opts.db_path, opts.target)?
+        // The records decide first. Then the same ladder as in `query` speaks about the symbols of this brief.
+        let settled = b.verdict == VERDICT_CONTRADICTORY || is_withdrawn_status(rep.status) || rep.status == "IN_FLIGHT" || rep.status == "PARTIAL"
+        let concrete: Vec<(str, str, str, i64, str)> = []
+        for a in anchors { if g.syms[a].kind != "file" { concrete.push((g.syms[a].name.clone(), g.syms[a].repo.clone(), g.syms[a].path.clone(), g.syms[a].line.to_i64(), "")) } }
+        if !settled && !concrete.is_empty() {
+            let meta = load_meta_map(mut db)?
+            apply_verdict(mut b, prove_concrete(mut db, meta, ProofScope { fallback_repo: opts.fallback_repo.clone(), db_path: opts.db_path.clone(), repo_filter: opts.repo_filter.clone(), question: opts.target.clone() }, concrete))
+        }
         let idx_root = for (n, r) in roots { if n == repo { break r.clone() } } else { "" }
         let root = if !opts.fallback_repo.is_empty() && !idx_root.is_empty()
             && resolve_repo_identity(opts.fallback_repo).1 == resolve_repo_identity(idx_root).1 {
@@ -566,11 +598,6 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
     let (tier, reason, next) = judge_tier(b, rep, g, anchors)
     b.tier = tier
     b.tier_reason = reason
-    // Keep proof-backed verdict strictly aligned with static call-graph reachability in Brief!
-    if !anchors.is_empty() && b.tests_total == 0u64 && b.verdict == VERDICT_VERIFIED_PRESENT {
-        b.verdict = VERDICT_PARTIAL_OR_UNPROVEN
-        b.verdict_evidence = "concrete symbol found without reaching test in call graph"
-    }
     b.next = if anchors.is_empty() || opts.action != "impact" { next } else {
         "Change it together with its callers${if b.tests.is_empty() { "; no test will catch a mistake" } else { ", then run the listed tests" }}."
     }

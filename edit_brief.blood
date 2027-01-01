@@ -1,0 +1,270 @@
+namespace bbrain
+
+// `brief-edit SYMBOL`: what to know before the first edit, from one load of the shared index. Where the symbol is, what
+// it promises, who breaks with it, and the command that proves the edit.
+
+const EDIT_LIST: u64 = 6
+/// Test files read for static proof. Callers and importers of the symbol come first.
+const EDIT_TEST_FILES: u64 = 40
+
+pub struct EditBriefOptions {
+    pub repo: str,
+    pub db_path: str,
+    pub symbol: str,
+    pub no_refresh: bool = false,
+    pub fctx: FollowUpCtx = FollowUpCtx {},
+}
+
+@derive(std.Json, std.Show)
+pub struct EditBrief {
+    pub symbol: str,
+    pub kind: str = "",
+    pub file_path: str = "",
+    pub start_line: u64 = 0u64,
+    pub end_line: u64 = 0u64,
+    pub signature: str = "",
+    pub is_exported: bool = false,
+    pub other_definitions: Vec<str> = [],
+    /// Indexed commits that name the file. Commits over many files keep only the first names.
+    pub churn_commits: u64 = 0u64,
+    @std.Json(omit_empty) pub last_change: str = "",
+    /// runtime, static or symbol_only.
+    pub proof_tier: str = "symbol_only",
+    pub runtime_verified: bool = false,
+    pub runtime_witness_stale: bool = false,
+    pub must_keep: Vec<str> = [],
+    pub callers_total: u64 = 0u64,
+    pub callers_production: u64 = 0u64,
+    pub callers: Vec<CallerEdgeInfo> = [],
+    pub caller_kinds: Vec<EdgeEvidenceCount> = [],
+    /// Routes, tables, queues and UI places within 3 hops.
+    pub surfaces: Vec<str> = [],
+    pub dynamic_dispatch_risk: bool = false,
+    pub dynamic_dispatch: Vec<str> = [],
+    /// Test IDs whose passing run executed this exact version.
+    pub runtime_tests: Vec<str> = [],
+    /// `file:line` of calls that a test reaches by reading alone.
+    pub static_tests: Vec<str> = [],
+    pub verify_command: str = "",
+    pub warnings: Vec<str> = [],
+    pub edit_commands: Vec<str> = [],
+    pub follow_ups: Vec<str> = [],
+    pub index_source: str = "",
+    pub fresh: bool = true,
+    pub stale: bool = false,
+    pub truncated: bool = false,
+    pub refreshed_in_ms: f64 = 0.0,
+    pub files_updated: u64 = 0u64,
+    pub latency_ms: f64 = 0.0,
+}
+
+priv fn test_suite_of(path: str) -> str {
+    let low = to_lower_ascii(path)
+    if low.ends_with(".py") { return "pytest" }
+    if low.ends_with(".blood") { return "blood" }
+    if low.ends_with(".go") { return "go" }
+    if low.ends_with(".rs") { return "rust" }
+    if is_js_ts_vue_path(path) { "vitest" } else { "" }
+}
+
+/// The nearest folder above `path` that holds `marker`, relative to `root`, or "" for the root itself.
+priv fn package_dir(root: str, path: str, marker: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    while !dir.is_empty() && dir != "." {
+        if std.sys.Fs.exists(std.path.join(std.path.join(root, dir), marker)) ?? false { return dir }
+        dir = std.path.parent(dir) ?? ""
+    }
+    ""
+}
+
+/// Commands that run `tests`, or the tests next to `subject` when there are none. Every one runs as printed.
+pub fn verify_command_for(root: str, subject: str, tests: Vec<str>, fctx: FollowUpCtx) -> str needs { std.sys.Fs } {
+    let at = if fctx.repo_arg.is_empty() { "" } else { " --repo ${shell_word(fctx.repo_arg)}" }
+    let base = if fctx.repo_arg.is_empty() { "." } else { root.clone() }
+    let files: Vec<str> = if tests.is_empty() { [subject.clone()] } else { tests.clone() }
+    let py: Vec<str> = []
+    let out: Vec<str> = []
+    for f in files {
+        let cmd = match test_suite_of(f) {
+            "pytest" => { if !tests.is_empty() && py.len() < 8u64 { py.push(shell_word(if f.starts_with("-") { "./$f" } else { f.clone() })) }; if tests.is_empty() { "btest run --changed-from HEAD --jobs auto --compact$at" } else { "" } }
+            "vitest" => "btest run --vitest --changed-from HEAD --compact$at",
+            "blood" => {
+                let dir = package_dir(root, f, "package.blood")
+                let pkg = if fctx.repo_arg.is_empty() { if dir.is_empty() { "." } else { dir } } else { std.path.join(root, dir) }
+                "btest run --blood-pkg ${shell_word(pkg)}"
+            }
+            "go" => "(cd ${shell_word(base)} && go test ${shell_word("./${std.path.parent(f) ?? ""}")})",
+            "rust" => "(cd ${shell_word(std.path.join(base, package_dir(root, f, "Cargo.toml")))} && cargo test)",
+            _ => "",
+        }
+        if !cmd.is_empty() && !out.contains(cmd) { out.push(cmd) }
+    }
+    if py.is_empty() { return std.text.join(out, " && ") }
+    let first = "btest pytest ${std.text.join(py, " ")} --compact$at"
+    if out.is_empty() { first } else { "$first && ${std.text.join(out, " && ")}" }
+}
+
+priv fn failure_sites(root: str, path: str, a: u64, b: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if is_secret_fenced_path(path) { return out }
+    if read_text_bounded(std.path.join(root, path), REACH_FILE_BYTES) is .Some(text) {
+        let lines = text.lines()
+        for n in a..(b + 1u64) {
+            if n == 0u64 || n > lines.len() || out.len() >= 4u64 { continue }
+            if is_failure_line(lines[n - 1u64]) { out.push("fails: ${sanitize_code_snippet(lines[n - 1u64], 110u64)} ($path:$n)") }
+        }
+    }
+    out
+}
+
+/// Tests of the shared index that call the target when read, likely ones first.
+priv fn static_tests_of(root: str, view: bsafe.index.MergedIndexView, t: ReachTarget) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64)> = []
+    let read = 0u64
+    for rel in tests_in_view(view, t) {
+        if read >= EDIT_TEST_FILES || out.len() >= 12u64 { break }
+        let full = std.path.join(root, rel)
+        if is_secret_fenced_path(full) { continue }
+        let .Some(text) = read_text_bounded(full, REACH_FILE_BYTES) else { continue }
+        read += 1u64
+        let hit = static_reach(text, rel, t)
+        if hit.line != 0u64 { out.push((rel.clone(), hit.line)) }
+    }
+    out
+}
+
+priv fn collect_surfaces(rep: CrossTraceReport, own: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for h in rep.hops {
+        for (name, layer, path, line) in [(h.from_symbol.clone(), h.from_layer.clone(), h.from_path.clone(), h.from_line), (h.to_symbol.clone(), h.to_layer.clone(), h.to_path.clone(), h.to_line)] {
+            if layer == LAYER_SERVICE || layer == LAYER_TEST || layer.is_empty() || short_symbol_name_any(name) == own { continue }
+            if seen.insert("$layer $name") { out.push("$layer $name ($path:$line)") }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Fills the warnings that a careless edit would run into.
+priv fn push_edit_warnings(mut b: EditBrief, cd: CanDeleteReport) {
+    if b.runtime_tests.is_empty() {
+        let fix = if b.static_tests.is_empty() { "add a test before merging" } else { "run the command below first, then edit" }
+        b.warnings.push("0 runtime tests cover this symbol${if b.runtime_witness_stale { " as it is now (an older run no longer matches the files)" } else { "" }} — $fix")
+    }
+    if b.dynamic_dispatch_risk { b.warnings.push("its name also appears in strings or dynamic dispatch: a rename can break callers that no index sees") }
+    if b.stale { b.warnings.push("the index is stale: run `bbrain index`, or leave out --no-refresh") }
+    if b.truncated { b.warnings.push("the index is incomplete${if cd.truncated_reason.is_empty() { "" } else { " (${cd.truncated_reason})" }}: callers may be missing") }
+}
+
+pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let t0 = std.perf.now_ns()
+    let sym = opts.symbol.trim().replace("()", "").replace("::", ".")
+    if sym.is_empty() { fail BrainError.Usage("brief-edit: specify a symbol name, for example: bbrain brief-edit parse_header") }
+    let loaded = load_bidx_view_opts(opts.repo, opts.db_path, opts.no_refresh)?
+    let root = loaded.repo_root.clone()
+    let b = EditBrief {
+        symbol: sym.clone(), index_source: loaded.source.clone(), fresh: !loaded.stale && !loaded.truncated, stale: loaded.stale,
+        truncated: loaded.truncated, refreshed_in_ms: loaded.refreshed_in_ms, files_updated: loaded.files_updated,
+    }
+    let defs: Vec<SymbolDefInfo> = []
+    for d in resolve_target_scope(loaded.view, sym).defs { if !d.is_test { defs.push(d.clone()) } }
+    if defs.is_empty() {
+        let names: Set<str> = Set.new()
+        for f in loaded.view.files() { for s in loaded.view.file_symbols(f.rel_path) { if !s.is_test && names.len() < 5_000u64 && is_near_name(s.name, sym) { names.insert(s.name.clone()) } } }
+        let near: Vec<str> = []
+        for n in names.items_view() { near.push(n.clone()) }
+        near.sort()
+        fail BrainError.Usage("brief-edit: no function or type is named '$sym'.${did_you_mean(short_symbol_name(sym), near)}")
+    }
+    let d = defs[0u64]
+    b.kind = d.kind.clone()
+    b.file_path = d.file_path.clone()
+    b.start_line = d.start_line
+    b.end_line = d.end_line
+    for o in defs.slice(1u64, std.num.min(defs.len(), EDIT_LIST + 1u64)) { b.other_definitions.push("${o.qualified_name} ${o.file_path}:${o.start_line}") }
+    for s in loaded.view.file_symbols(d.file_path) { if s.start_line == d.start_line && s.qualified_name == d.qualified_name { b.signature = sanitize_code_snippet(s.signature, 200u64) } }
+    let full_name = if d.qualified_name.is_empty() { d.name.clone() } else { plain_symbol(d.qualified_name) }
+    let target = reach_target(d.file_path, full_name)
+
+    let cd = run_can_delete_with_view(loaded, full_name, t0)?
+    b.is_exported = cd.is_exported
+    b.dynamic_dispatch_risk = cd.dynamic_dispatch_count > 0u64
+    for h in cd.dynamic_dispatch_hits { if b.dynamic_dispatch.len() < 3u64 { b.dynamic_dispatch.push("${h.file_path}:${h.line} ${h.snippet}") } }
+    let calls = run_callers_with_view(CallersOptions { repo: root.clone(), db_path: opts.db_path.clone(), symbol: full_name.clone(), limit: 500u64, no_refresh: true }, loaded, t0)?
+    b.callers_total = calls.total
+    b.caller_kinds = calls.edge_evidence_counts.clone()
+    for c in calls.callers {
+        if c.is_test { continue }
+        b.callers_production += 1u64
+        if b.callers.len() < EDIT_LIST && c.edge_evidence != EDGE_IMPORT { b.callers.push(c.clone()) }
+    }
+    if (try run_cross_trace_with_view(CrossTraceOptions {
+        repo: root.clone(), db_path: opts.db_path.clone(), target: full_name.clone(), depth: 3u64, max_hops: 120u64, no_refresh: true, fast_mode: true,
+    }, loaded, t0)) is .Ok(tr) { b.surfaces = collect_surfaces(tr, target.name) }
+
+    b.must_keep = extract_file_invariants(root, d.file_path, d.start_line, 4u64)
+    for f in failure_sites(root, d.file_path, d.start_line, d.end_line) { b.must_keep.push(f.clone()) }
+    let churn = collect_file_churn_map(opts.db_path, root).1
+    if churn.contains(d.file_path) {
+        let c = churn.remove(d.file_path) ?? FileChurnStat {}
+        b.churn_commits = c.commits
+        b.last_change = "${c.last_date} ${c.last_subject}".trim()
+    }
+
+    let (ran, old) = live_witnesses(root, opts.db_path, d.file_path, witness_names(full_name))
+    b.runtime_witness_stale = old
+    let files: Vec<str> = []
+    for w in ran { b.runtime_tests.push(w.test_id.clone()); if !files.contains(w.test_path) { files.push(w.test_path.clone()) } }
+    for (rel, line) in static_tests_of(root, loaded.view, target) { b.static_tests.push("$rel:$line"); if !files.contains(rel) { files.push(rel.clone()) } }
+    b.runtime_verified = !b.runtime_tests.is_empty()
+    b.proof_tier = if b.runtime_verified { PROOF_RUNTIME } else if !b.static_tests.is_empty() { PROOF_STATIC } else { PROOF_SYMBOL_ONLY }
+    b.verify_command = verify_command_for(root, d.file_path, files, opts.fctx)
+    push_edit_warnings(mut b, cd)
+    b.edit_commands = bedit_hints(full_name, b.callers_total, opts.fctx)
+    let rf = bbrain_ctx_flags(opts.fctx)
+    push_unique_followup(mut b.follow_ups, bcode_read_cmd_ctx(opts.fctx, d.file_path, d.start_line, d.end_line), 3u64)
+    push_unique_followup(mut b.follow_ups, "bbrain callers ${shell_word(full_name)} --depth 2$rf", 3u64)
+    push_unique_followup(mut b.follow_ups, "bbrain impact ${shell_word(full_name)} --pack$rf", 3u64)
+    b.latency_ms = round_ms_f64(std.perf.now_ns() - t0)
+    b
+}
+
+priv fn is_near_name(have: str, want: str) -> bool {
+    let short = short_symbol_name(want)
+    let gap = if have.len() > short.len() { have.len() - short.len() } else { short.len() - have.len() }
+    gap <= 3u64 || to_lower_ascii(have).contains(to_lower_ascii(short))
+}
+
+priv fn push_list(mut out: Vec<str>, title: str, items: Vec<str>, total: u64, cap: u64) {
+    if items.is_empty() { return }
+    let shown = std.num.min(items.len(), cap)
+    out.push(if total > shown { "$title ($shown of $total)" } else { title.clone() })
+    for i in 0u64..shown { out.push("- ${truncate_utf8(items[i], 190u64)}") }
+}
+
+/// Fewer than 60 lines, whatever the symbol.
+pub fn format_edit_brief(b: EditBrief) -> str {
+    let state = if b.stale { ", STALE" } else if b.truncated { ", TRUNCATED" } else { "" }
+    let out: Vec<str> = [
+        "EDIT ${b.symbol} ${b.file_path}:${b.start_line}-${b.end_line} (${b.kind}${if b.is_exported { ", exported: callers outside this repository are not listed" } else { "" }}, source=${b.index_source}$state, ${b.latency_ms} ms)",
+    ]
+    if !b.signature.is_empty() { out.push("  ${b.signature}") }
+    // Commits over many files are indexed with a cut list, so no hit does not mean no change.
+    out.push(if b.churn_commits == 0u64 { "  churn: no indexed commit names this file" } else { "  churn: ${b.churn_commits} indexed commits, last ${truncate_utf8(b.last_change, 110u64)}" })
+    out.push("  ${proof_label(b.proof_tier, b.runtime_witness_stale)}")
+    push_list(mut out, "WARNINGS", b.warnings, b.warnings.len(), 5u64)
+    push_list(mut out, "MUST KEEP", b.must_keep, b.must_keep.len(), 8u64)
+    push_list(mut out, "OTHER DEFINITIONS", b.other_definitions, b.other_definitions.len(), 3u64)
+    let kinds: Vec<str> = []
+    for k in b.caller_kinds { kinds.push("${k.kind} ${k.count}") }
+    out.push("BLAST RADIUS ${b.callers_total} direct references, ${b.callers_production} in production${if kinds.is_empty() { "" } else { " (${std.text.join(kinds, ", ")})" }}")
+    for c in b.callers { out.push("- [${c.edge_evidence}] ${plain_symbol(c.caller_symbol)} ${c.file_path}:${c.line}") }
+    push_list(mut out, "REACHES", b.surfaces, b.surfaces.len(), 6u64)
+    push_list(mut out, "DYNAMIC DISPATCH RISK", b.dynamic_dispatch, b.dynamic_dispatch.len(), 3u64)
+    push_list(mut out, "TESTS THAT RAN IT", b.runtime_tests, b.runtime_tests.len(), 4u64)
+    push_list(mut out, "TESTS THAT CALL IT, NOT RUN", b.static_tests, b.static_tests.len(), 4u64)
+    if !b.verify_command.is_empty() { out.push("VERIFY"); out.push("  ${b.verify_command}") }
+    if !b.edit_commands.is_empty() { out.push("EDIT WITH"); for c in b.edit_commands { out.push("  $c") } }
+    "${std.text.join(out, "\n")}${format_follow_ups_block(b.follow_ups)}\n"
+}

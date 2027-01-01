@@ -1,0 +1,296 @@
+namespace bbrain
+
+// The proof ladder end to end: what a witness in `witnesses.sqlite` or a human note may raise, and what takes it away.
+
+priv const REAL_PY: str = "class Store:\n    def save(self, x):\n        return x\n\ndef real_fn(x=1):\n    return x + 1\n"
+priv const REAL_TEST: str = "from src.real import real_fn\n\ndef test_real():\n    assert real_fn(1) == 2\n"
+
+/// The same table, journal mode and connection per write that `btest` uses.
+fn put_witness(file: str, repo_id: str, target: (str, str), test_path: str, test_name: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db_rw(file)?
+    defer db.close()
+    let _ = db.query("PRAGMA journal_mode=WAL")?
+    let _ = db.query("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS runtime_witness_v1 (repo_id TEXT NOT NULL, target_path TEXT NOT NULL, target_symbol TEXT NOT NULL, target_sha256 TEXT NOT NULL, test_path TEXT NOT NULL, test_id TEXT NOT NULL, test_sha256 TEXT NOT NULL, engine TEXT NOT NULL, passed_at_s INTEGER NOT NULL, PRIMARY KEY (repo_id, target_path, target_symbol, test_id))")?
+    let _ = db.exec_params("INSERT OR REPLACE INTO runtime_witness_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(target.0), bsqlite.OwnedVal.text(target.1), bsqlite.OwnedVal.text(content_hash_32("$repo_id/${target.0}") ?? "none"),
+        bsqlite.OwnedVal.text(test_path), bsqlite.OwnedVal.text("$test_path::$test_name"), bsqlite.OwnedVal.text(content_hash_32("$repo_id/$test_path") ?? "none"),
+        bsqlite.OwnedVal.text("bpython"), bsqlite.OwnedVal.Int(1_700_000_000i64),
+    ])?
+}
+
+fn put_file(root: str, rel: str, text: str) needs { std.sys.Fs } fails { BrainError } {
+    let full = std.path.join(root, rel)
+    make_fixture_dir(std.path.parent(full) ?? root)?
+    write_fixture_file(full, text)?
+}
+
+fn ask_query(repo: str, db: str, q: str) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    run_query(QueryOptions { db_path: db.clone(), query: q.clone(), have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+}
+
+fn ask_brief(repo: str, db: str, action: str, q: str) -> Brief needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    finish_brief(draft_brief(BriefOptions { db_path: db.clone(), action: action.clone(), target: q.clone(), fallback_repo: repo.clone(), no_refresh: true })?, .None)
+}
+
+fn index_fixture(repo: str, db: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
+}
+
+test "probes 14 15 16: a runtime witness proves the exact bytes and nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        let wit = "$base/witnesses.sqlite"
+        put_file(repo, "src/real.py", REAL_PY)?
+        put_file(repo, "src/only_named.py", "def only_named():\n    return 1\n")?
+        put_file(repo, "tests/test_real.py", REAL_TEST)?
+        put_file(repo, "tests/test_named.py", "from src.only_named import only_named\n\ndef test_named():\n    assert callable(only_named)\n    if False:\n        only_named()\n")?
+        index_fixture(repo, db)?
+
+        // Nothing ran yet: static proof at most, and asking creates no database.
+        let q0 = ask_query(repo, db, "real_fn")?
+        assert q0.verdict == VERDICT_STATICALLY_REACHED && q0.proof_tier == PROOF_STATIC && !q0.runtime_verified && !q0.runtime_witness_stale
+        assert !std.sys.Fs.exists(wit)?
+        // Probe 16: a test that only names the symbol leaves no witness, and the name alone proves nothing.
+        let named = ask_query(repo, db, "only_named")?
+        assert named.verdict == VERDICT_PARTIAL_OR_UNPROVEN && named.proof_tier == PROOF_SYMBOL_ONLY
+
+        // Probe 14: the same answer from every command.
+        put_witness(wit, repo, ("src/real.py", "real_fn"), "tests/test_real.py", "test_real")?
+        let before = content_hash_32(wit)
+        let q1 = ask_query(repo, db, "real_fn")?
+        assert q1.verdict == VERDICT_VERIFIED_PRESENT && q1.proof_tier == PROOF_RUNTIME && q1.runtime_verified
+        let w = q1.runtime_witness ?? RuntimeWitness { source: "", target_path: "", target_symbol: "" }
+        assert w.test_id == "tests/test_real.py::test_real" && w.engine == "bpython" && w.source == "btest" && w.passed_at_s == 1_700_000_000i64
+        let d1 = run_dupes(DupeOptions { db_path: db.clone(), title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+        assert d1.verdict == VERDICT_VERIFIED_PRESENT && d1.runtime_verified
+        for action in ["investigate", "verify"] {
+            let b = ask_brief(repo, db, action, "real_fn")?
+            assert b.verdict == VERDICT_VERIFIED_PRESENT && b.proof_tier == PROOF_RUNTIME && b.runtime_verified
+        }
+        assert format_query_card(q1, 0u64).contains("proof: runtime")
+        assert std.json.encode<QueryReport>(q1).contains("\"proof_tier\":\"runtime\"")
+        // Reading leaves the file as it was.
+        assert content_hash_32(wit) == before
+        // The witness of one symbol says nothing about another one in the same file.
+        assert ask_query(repo, db, "Store")?.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+
+        // Probe 15: one byte in the test or in the target takes the proof away at once.
+        for (rel, text) in [("tests/test_real.py", REAL_TEST), ("src/real.py", REAL_PY)] {
+            put_file(repo, rel, "$text#")?
+            let old = ask_query(repo, db, "real_fn")?
+            assert old.verdict == VERDICT_STATICALLY_REACHED && !old.runtime_verified && old.runtime_witness_stale && old.runtime_witness is .None
+            assert format_query_card(old, 0u64).contains("an older runtime witness no longer matches")
+            put_file(repo, rel, text)?
+            assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_VERIFIED_PRESENT
+        }
+
+        // A class counts when its constructor ran, and a method under its owner.
+        put_witness(wit, repo, ("src/real.py", "Store.save"), "tests/test_real.py", "test_real")?
+        assert live_witnesses(repo, db, "src/real.py", witness_names("Store::save")).0.len() == 1u64
+        assert live_witnesses(repo, db, "src/real.py", witness_names("Other.save")).0.is_empty()
+    }
+}
+
+test "probe 24: a locked, damaged or foreign witness file never blocks or fails an answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-bad-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        let wit = "$base/witnesses.sqlite"
+        put_file(repo, "src/real.py", REAL_PY)?
+        put_file(repo, "tests/test_real.py", REAL_TEST)?
+        index_fixture(repo, db)?
+        put_witness(wit, repo, ("src/real.py", "real_fn"), "tests/test_real.py", "test_real")?
+        {
+            let writer = open_db_rw(wit)?
+            defer writer.close()
+            let _ = writer.exec("BEGIN IMMEDIATE")?
+            let t0 = std.perf.now_ns()
+            let busy = ask_query(repo, db, "real_fn")?
+            assert busy.verdict == VERDICT_VERIFIED_PRESENT || busy.verdict == VERDICT_STATICALLY_REACHED
+            assert std.perf.now_ns() - t0 < 2_000_000_000u64
+            let _ = writer.exec("ROLLBACK")?
+        }
+        {
+            // Nobody can read behind an exclusive lock. The answer then falls back to the static proof after a short wait.
+            let writer = open_db_rw(wit)?
+            defer writer.close()
+            let _ = writer.query("PRAGMA journal_mode=DELETE")?
+            let _ = writer.exec("BEGIN EXCLUSIVE")?
+            let t0 = std.perf.now_ns()
+            assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_STATICALLY_REACHED
+            assert std.perf.now_ns() - t0 < 2_000_000_000u64
+            let _ = writer.exec("ROLLBACK")?
+        }
+        assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_VERIFIED_PRESENT
+        // A path that leaves the repository is no witness, whatever its hashes say.
+        write_fixture_file("$base/outside.py", REAL_PY)?
+        put_witness(wit, repo, ("src/real.py", "real_fn"), "../outside.py", "test_real")?
+        for w in live_witnesses(repo, db, "src/real.py", ["real_fn"]).0 { assert w.test_path == "tests/test_real.py" }
+        for bad in ["", "not a database ${"z".repeat(4096u64)}"] {
+            for side in ["", "-wal", "-shm"] { match try std.sys.Fs.remove("$wit$side") { .Ok(_) | .Err(_) => () } }
+            write_fixture_file(wit, bad)?
+            assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_STATICALLY_REACHED
+        }
+    }
+}
+
+/// One of 18 jobs at once: 12 readers (0 to 11) and 6 writers, each for a few rounds. Returns what went wrong.
+priv fn storm_job(repo: str, db: str, wit: str, job: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    for round in 0u64..4u64 {
+        match try storm_round(repo, db, wit, job, round) {
+            .Ok(wrong) => { if !wrong.is_empty() { return "job $job: $wrong" } }
+            .Err(e) => { return "job $job: ${brain_error_message(e)}" }
+        }
+    }
+    ""
+}
+
+priv fn storm_round(repo: str, db: str, wit: str, job: u64, round: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    if job >= 14u64 {
+        let symbol = if job == 17u64 { "real_fn" } else { "other_$job" }
+        return match try put_witness(wit, repo, ("src/real.py", symbol), "tests/test_real.py", "test_real") { .Ok(_) => "", .Err(e) => "$e" }
+    }
+    if job >= 12u64 {
+        put_file(repo, "src/extra_$job.py", "def extra_${job}_$round():\n    return 1\n")?
+        index_fixture(repo, db)?
+        return ""
+    }
+    let verdict = if job % 3u64 == 0u64 {
+        run_dupes(DupeOptions { db_path: db.clone(), title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?.verdict
+    } else if job % 3u64 == 1u64 { ask_brief(repo, db, "verify", "real_fn")?.verdict } else { ask_query(repo, db, "real_fn")?.verdict }
+    // The witness of `real_fn` was there before the storm, and no writer changes its bytes.
+    if verdict == VERDICT_VERIFIED_PRESENT { "" } else { "verdict $verdict" }
+}
+
+test "probe 24: 12 readers and 6 writers at once lose no proof and meet no lock error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-storm-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        let wit = "$base/witnesses.sqlite"
+        put_file(repo, "src/real.py", REAL_PY)?
+        put_file(repo, "tests/test_real.py", REAL_TEST)?
+        index_fixture(repo, db)?
+        put_witness(wit, repo, ("src/real.py", "real_fn"), "tests/test_real.py", "test_real")?
+        let jobs: Vec<u64> = []
+        for j in 0u64..18u64 { jobs.push(j) }
+        let wrong: Vec<str> = []
+        for w in std.tasks.par_map(jobs, { j => storm_job(repo, db, wit, j) }) { if !w.is_empty() { wrong.push(w.clone()) } }
+        assert std.text.join(wrong, "\n") == ""
+        // Every row that a writer stored is whole.
+        assert live_witnesses(repo, db, "src/real.py", ["real_fn", "other_14", "other_15", "other_16"]).0.len() == 4u64
+    }
+}
+
+test "runtime witnesses in Git: shared by worktrees, keyed by folder, checked against each checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-git-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        make_fixture_dir(repo)?
+        run_git_cmd(repo, ["init", "-q"])?
+        run_git_cmd(repo, ["config", "user.email", "t@example.com"])?
+        run_git_cmd(repo, ["config", "user.name", "T"])?
+        make_fixture_dir("$repo/svc/src")?
+        make_fixture_dir("$repo/svc/tests")?
+        commit_fixture(repo, [("svc/src/real.py", REAL_PY), ("svc/tests/test_real.py", REAL_TEST)], [], "feat: real")?
+        let wit = "$repo/.git/blood-index/v1/witnesses.sqlite"
+        // `btest --repo svc` keys its rows by that folder.
+        put_witness(wit, "$repo/svc", ("src/real.py", "real_fn"), "tests/test_real.py", "test_real")?
+        let found = live_witnesses(repo, "", "svc/src/real.py", ["real_fn"]).0
+        assert found.len() == 1u64 && found[0u64].test_id == "svc/tests/test_real.py::test_real"
+
+        put_witness(wit, repo, ("svc/src/real.py", "real_fn"), "svc/tests/test_real.py", "test_real")?
+        let side = "$base/side"
+        run_git_cmd(repo, ["worktree", "add", "-q", side.clone()])?
+        assert !live_witnesses(side, "", "svc/src/real.py", ["real_fn"]).0.is_empty()
+        // An edit in one worktree demotes only that worktree.
+        put_file(side, "svc/src/real.py", "$REAL_PY\n")?
+        let (gone, old) = live_witnesses(side, "", "svc/src/real.py", ["real_fn"])
+        assert gone.is_empty() && old
+        assert !live_witnesses(repo, "", "svc/src/real.py", ["real_fn"]).0.is_empty()
+    }
+}
+
+test "a human note proves a symbol while its body is unchanged, and never a longer claim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-note-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        put_file(repo, "src/real.py", REAL_PY)?
+        index_fixture(repo, db)?
+        assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+        let draft = draft_brief(BriefOptions { db_path: db.clone(), action: "verify", target: "real_fn", fallback_repo: repo.clone(), no_refresh: true })?
+        let _ = add_note(db, Note { target: "real_fn", kind: "verified", body: "checked by hand", created_s: 5u64, prints: prints_for(draft) })?
+        let ok = ask_query(repo, db, "real_fn")?
+        assert ok.verdict == VERDICT_VERIFIED_PRESENT && (ok.runtime_witness ?? RuntimeWitness { source: "", target_path: "", target_symbol: "" }).source == "human"
+        assert ask_query(repo, db, "real_fn retries forever on every outage")?.verdict != VERDICT_VERIFIED_PRESENT
+        // Another function in the same file may change; this one may not.
+        put_file(repo, "src/real.py", REAL_PY.replace("return x\n", "return x or 0\n"))?
+        assert ask_query(repo, db, "real_fn")?.verdict == VERDICT_VERIFIED_PRESENT
+        put_file(repo, "src/real.py", REAL_PY.replace("return x + 1", "return x + 2"))?
+        let old = ask_query(repo, db, "real_fn")?
+        assert old.verdict == VERDICT_PARTIAL_OR_UNPROVEN && old.runtime_witness_stale
+    }
+}
+
+test "probes 9 11 17 22: mocks, dynamic dispatch, far calls, short names and text in strings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-probes-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        let pad = "# one more line of a long test file\n".repeat(2_800u64)
+        put_file(repo, "src/pay.py", "def charge(x):\n    return x\n")?
+        put_file(repo, "tests/test_pay.py", "from src import pay\n\ndef test_pay(monkeypatch):\n    monkeypatch.setattr(pay, \"charge\", lambda x: 1)\n    assert pay.charge(2) == 1\n")?
+        put_file(repo, "src/words.py", "def find_words(x):\n    # never use eval() here\n    return retrieval(x) + model.eval()\n\ndef retrieval(x):\n    return x\n")?
+        put_file(repo, "tests/test_words.py", "from src.words import find_words\n\ndef test_words():\n    assert find_words(1)\n")?
+        put_file(repo, "src/store.py", "def db(x):\n    return x\n")?
+        put_file(repo, "tests/test_store.py", "from src.store import db\n\n${pad}def test_db():\n    assert db(1)\n")?
+        put_file(repo, "src/mod.py", "TEXT = \"\"\"\ndef ghost_symbol(): pass\nclass GhostClass:\n    pass\n\"\"\"\n\ndef live_symbol():\n    '''\n    def ghost_inner():\n    '''\n    return TEXT\n")?
+        put_file(repo, "src/doc.py", "\"\"\"\ndef ghost_in_docstring(): pass\n\"\"\"\n")?
+        // Common names in many test files: none may be cut off.
+        for i in 0u64..15u64 { put_file(repo, "tests/test_a$i.py", "def test_a$i():\n    db = 1\n    assert db\n")? }
+        index_fixture(repo, db)?
+
+        let mocked = ask_query(repo, db, "charge")?
+        assert mocked.verdict == VERDICT_PARTIAL_OR_UNPROVEN && mocked.mocked_target_caveat.contains("tests/test_pay.py")
+        let words = ask_query(repo, db, "find_words")?
+        assert words.verdict_evidence == "concrete symbol find_words (src/words.py:1) reached by test tests/test_words.py:4 (static call path, not run)"
+        assert words.verdict == VERDICT_STATICALLY_REACHED && words.dynamic_dispatch_caveat.is_empty()
+        assert pad.len() > 90_000u64
+        let far = ask_query(repo, db, "db")?
+        assert far.verdict == VERDICT_STATICALLY_REACHED && far.verdict_evidence.contains("tests/test_store.py:2804")
+        for ghost in ["ghost_symbol", "GhostClass", "ghost_inner", "ghost_in_docstring"] {
+            let g = ask_query(repo, db, ghost)?
+            assert "$ghost ${g.verdict} ${g.proof_tier}" == "$ghost NOT_FOUND none"
+        }
+        assert ask_query(repo, db, "live_symbol")?.verdict == VERDICT_PARTIAL_OR_UNPROVEN
+    }
+}
+
+priv fn hit(clause: str, kind: str, live: str) -> QueryHit { QueryHit { id: 1i64, status: "", title: "", path: "", line: 1i64, score: 1.0, extra: "", clause: clause.clone(), kind: kind.clone(), live_status: live.clone(), ref_id: "$kind $clause" } }
+
+test "V16: records about one clause never contradict another clause" {
+    let done = hit("export as csv", "todo_done", "shipped & ON")
+    let open_other = hit("import from xml", "todo_open", "open")
+    let open_same = hit("export as csv", "todo_open", "open")
+    assert conflict_reason("PARTIAL", [done.clone()], [open_other], []) == ""
+    assert conflict_reason("PARTIAL", [done.clone()], [open_same], []) != ""
+    assert conflict_reason("PARTIAL", [done.clone(), hit("import from xml", "commit", "reverted")], [], []) == ""
+    assert conflict_reason("PARTIAL", [done, hit("export as csv", "commit", "reverted")], [], []) != ""
+}

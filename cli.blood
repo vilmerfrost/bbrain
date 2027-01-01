@@ -8,9 +8,9 @@ pub const BBRAIN_VERSION: str = "2.0.0"
 /// Extraction & redaction revision: bump whenever symbol/sidecar extraction or secret redaction
 /// semantics change within the same `BBRAIN_VERSION` / `SCHEMA_VERSION` so pre-fix SQLite DBs,
 /// `.blobs.db` caches, worktree overlays, and `.bidx` snapshots are never reused as fresh.
-pub const EXTRACT_REV: str = "3"
+pub const EXTRACT_REV: str = "4"
 
-const COMMANDS: str = "index ask map list query dupes callers can-delete investigate impact trace verify status watch web export-site mcp torture-check stress-test"
+const COMMANDS: str = "index ask map list query dupes callers can-delete brief-edit investigate impact trace verify status watch web export-site mcp torture-check stress-test"
 
 fn resolve_command_alias(sub: str) -> str {
     match sub {
@@ -38,7 +38,12 @@ const BRIEF_LINES: str = """
 --json | JSON report
 """
 
-fn takes_words(sub: str) -> bool { sub == "ask" || sub == "list" || sub == "query" || sub == "dupes" || sub == "callers" || sub == "can-delete" || BRIEF_ACTIONS.split(" ").contains(sub) }
+const PACK_LINES: str = """
+--pack | answer with the source slices themselves (definitions, invariants, callers, tests) inside a token budget
+--budget-tokens N | size of the pack, 200..50000, at about 4 bytes per token (default 2400; implies --pack)
+"""
+
+fn takes_words(sub: str) -> bool { sub == "ask" || sub == "list" || sub == "query" || sub == "dupes" || sub == "callers" || sub == "can-delete" || sub == "brief-edit" || BRIEF_ACTIONS.split(" ").contains(sub) }
 
 fn flag_table(sub: str) -> str {
     match sub {
@@ -49,6 +54,7 @@ $REPO_LINE
 --repo-filter NAME | only this repository, for an index with more than one
 --max N | maximum verified code entrypoints to show (default 6)
 --depth N | cross-stack multi-hop traversal depth 1..8 (default 6; 8 for end-to-end flows)
+${PACK_LINES.trim()}
 --budget-lines N | cap the text output after N lines while keeping Explore deeper (default 0: no limit)
 --no-refresh | instant lock-free read against current snapshot; never auto-indexes or refreshes
 --no-auto-index | fail instead of building a missing index automatically
@@ -97,11 +103,19 @@ $REPO_LINE
 --no-refresh | instant lock-free read against current snapshot; refuses deletion on stale snapshots
 --json | JSON report
 """
-        "investigate" => "--base REF | explicit Git base ref for branch comparisons (never hardcoded to main)\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
+        "brief-edit" => """
+$DB_LINE
+$REPO_LINE
+--repo-filter NAME | only this repository, for an index with more than one
+--no-refresh | instant lock-free read against current snapshot; warns when it is stale
+--json | JSON report
+"""
+        "investigate" => "--base REF | explicit Git base ref for branch comparisons (never hardcoded to main)\n${PACK_LINES.trim()}\n$DB_LINE\n${BRIEF_LINES.trim()}\n"
         "impact" => """
 --base REF | explicit Git base ref for changed-symbol cross-stack impact (omit symbol for dirty worktree)
 --limit N | page size 1..500 for changed-symbol impact (default 50)
 --cursor TOKEN | opaque read-revalidated V14 pagination cursor (bcur_v1_...)
+${PACK_LINES.trim()}
 $DB_LINE
 ${BRIEF_LINES.trim()}
 """
@@ -205,19 +219,20 @@ fn command_intro(sub: str) -> (str, str, str) {
         "map" => ("Instant polyglot architecture map & onboarding guide (alias: `bbrain onboard`): subsystems, ASCII stack diagram, call-graph centrality hubs, public entrypoints/routes/tables, Git churn hotspots, test suites, key invariants, and contextual Explore deeper commands.", "bbrain map", ""),
         "list" => ("First-class repo inventory engine with exact totals, V14 cursors, and frameworks_scanned transparency. Kinds: routes, tables, cli, auth, env, jobs, tests (plus --missing-auth for unprotected routes and --target for direct/indirect test coverage).", "bbrain list routes --missing-auth", "KIND"),
         "index" => ("Builds or refreshes the index, shared immutable blob cache, per-worktree dirty overlays, and V06 shared Pure-Blood .bidx snapshot/overlay (`bsafe.index`). Supports --todos-dir, --workspace-config, and --jsonl.", "bbrain index", ""),
-        "query" => ("Use this instead of `grep` and `git log --grep` to ask what is already built. Lock-free warm WAL reads (--no-refresh for instant snapshot), provenance (index_sources, head_rev, index_age_ms, lock_state), and proof-backed verdicts (VERIFIED_PRESENT requires concrete symbol + reaching test; PARTIAL_OR_UNPROVEN flags dynamic-dispatch caveats; CONTRADICTORY; NOT_FOUND).", "bbrain query \"http retry with backoff\"", "\"TEXT\""),
-        "dupes" => ("Use this instead of reading the todo list before adding a todo. Returns proof-backed verdicts (VERIFIED_PRESENT, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic-dispatch caveats instead of blind ALREADY_BUILT claims.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
+        "query" => ("Use this instead of `grep` and `git log --grep` to ask what is already built. Lock-free warm WAL reads (--no-refresh for instant snapshot), provenance (index_sources, head_rev, index_age_ms, lock_state), and verdicts that name their proof: VERIFIED_PRESENT (a btest run or a person checked these exact bytes), STATICALLY_REACHED (a test calls it on paper; nothing ran), PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND.", "bbrain query \"http retry with backoff\"", "\"TEXT\""),
+        "dupes" => ("Use this instead of reading the todo list before adding a todo. Returns the same verdicts as `query` (VERIFIED_PRESENT, STATICALLY_REACHED, PARTIAL_OR_UNPROVEN, CONTRADICTORY, NOT_FOUND) with dynamic-dispatch and mock caveats instead of blind ALREADY_BUILT claims.", "bbrain dupes \"Add HTTP retry with backoff\"", "\"TITLE\""),
         "callers" => ("Use this instead of `grep` to get complete paginated callers with V14 opaque read-revalidated cursors and explicit edge evidence (direct, method, wrapper_as_value, string_dispatch, fixture, exception, cleanup, writer, reader, subprocess).", "bbrain callers parse_header --depth 2 --limit 25 --json", "SYMBOL"),
         "can-delete" => ("Use this before deleting a symbol: reports SAFE_TO_DELETE, HAS_CALLERS, DYNAMIC_DISPATCH_RISK, TEST_ONLY_REFS, NOT_FOUND, or STALE_INDEX with production callers, imports/re-exports, aliased calls, test-only refs, dynamic dispatch hits, and export visibility.", "bbrain can-delete legacy_helper --json", "SYMBOL"),
+        "brief-edit" => ("Use this before the first edit of a function or type: where it is, what it must keep, who breaks with it, its dynamic-dispatch risk, and the exact command that proves the edit. Under 60 lines.", "bbrain brief-edit parse_header", "SYMBOL"),
         "investigate" => ("Use this instead of a chain of searches before starting a ticket or topic: code, language-scoped callers, failure paths, similar code, tests, docs, contradictions, and proof-backed verdict.", "bbrain investigate T42", "\"TICKET OR TOPIC\""),
         "impact" => ("Use this instead of `grep` before changing code: pass a SYMBOL for language-scoped callers/tests, or pass --base REF (or omit symbol) for V10 changed-symbol cross-stack impact powered by bsafe.index with V14 cursors.", "bbrain impact --base main --json", "[SYMBOL]"),
         "trace" => ("Use this instead of opening file after file: bidirectional cross-stack tracer linking Vue/TS UI <-> API routes <-> Python/TS/Blood services <-> SQL/migrations <-> queues <-> tests/mocks with loop cardinality hints and storage effects (pass --exceptions for failure paths).", "bbrain trace discount_cents --direction both --depth 4 --json", "FIELD_OR_SYMBOL"),
-        "verify" => ("Says how much is proven, and never more: SYMBOLS_FOUND, IMPLEMENTED, TESTED or VERIFIED (alias: `bbrain check`). Supports --base REF (never hardcoded to main) and --no-refresh. VERIFIED requires a recorded verification in `bbrain web` on unchanged code; dynamic dispatch is flagged as uncertain.", "bbrain verify T42 --diff --base main", "\"TICKET OR TOPIC\""),
+        "verify" => ("Says how much is proven, and never more: SYMBOLS_FOUND, IMPLEMENTED, TESTED or VERIFIED (alias: `bbrain check`). Supports --base REF (never hardcoded to main) and --no-refresh. TESTED means that a test reaches it on paper. VERIFIED needs a passing btest run that executed it, or a recorded check in `bbrain web`, and unchanged files since.", "bbrain verify T42 --diff --base main", "\"TICKET OR TOPIC\""),
         "web" => ("Opens the index as a local page: search, briefs, call graph, file history and notes. It listens on 127.0.0.1 only and loads nothing from the network.", "bbrain web", ""),
         "export-site" => ("Writes a static, read-only copy of the page for any web host. It holds symbols, calls, commits and documents, and never todos, decisions, vetoes, memory records or notes.", "bbrain export-site --out site", ""),
         "status" => ("Inspects an existing index without modifying it: as_of_sha, head_rev, index age (s/ms), lock_state, worktree overlay dirty counts, index_sources, stale HEAD check, repos, and item counts.", "bbrain status", ""),
         "watch" => ("Use this instead of running `bbrain index` after each save.", "bbrain watch --once", ""),
-        "mcp" => ("MCP server on stdio exposing bbrain_ask, bbrain_map, bbrain_list, bbrain_query, bbrain_dupes, bbrain_investigate, bbrain_callers, bbrain_trace, bbrain_impact, bbrain_can_delete, and bbrain_status. Powered by V06 bsafe.index and V14 cursors.", "bbrain mcp", ""),
+        "mcp" => ("MCP server on stdio exposing bbrain_ask, bbrain_map, bbrain_list, bbrain_query, bbrain_dupes, bbrain_investigate, bbrain_callers, bbrain_trace, bbrain_impact, bbrain_can_delete, bbrain_brief_edit, and bbrain_status. Powered by V06 bsafe.index and V14 cursors.", "bbrain mcp", ""),
         "torture-check" => ("Runs bbrain's own adversarial checks in temporary repositories.", "bbrain torture-check --all", ""),
         "stress-test" => ("Measures concurrent readers and writers.", "bbrain stress-test --queries 100", ""),
         _ => ("", "", ""),
@@ -260,6 +275,7 @@ More commands (`bbrain COMMAND --help` lists all flags):
   list           exact structured repo inventory (routes, tables, cli, auth, env, jobs, tests) with V14 cursors
   callers        complete paginated callers with V14 cursors and edge evidence
   can-delete     check whether a symbol is safe to delete (refuses stale/truncated snapshots)
+  brief-edit     before an edit: location, invariants, blast radius and the command that proves it
   trace          bidirectional cross-stack field & dataflow tracer (UI <-> API <-> Service <-> SQL <-> Queue)
   impact         symbol callers/tests or --base changed-symbol cross-stack impact
   query          ask what is already built, in flight, or a gap
@@ -275,7 +291,8 @@ More commands (`bbrain COMMAND --help` lists all flags):
 
 Inside a Git repository no flag is needed: --repo is that repository and --db is
 ~/.cache/bbrain/REPO-HASH.db (auto-indexed on first use, or run `bbrain index` manually).
-Every answer shows freshness, commit SHA, and next commands.
+Every answer shows freshness, commit SHA, and next commands. Add --pack to ask, impact or investigate to get
+the sources themselves inside a token budget.
 
 ${HELP_INDEXED.trim_start()}
 
@@ -303,16 +320,17 @@ fn command_help(sub: str) -> str {
     if sub == "index" || sub == "query" { out.push("\n${HELP_INDEXED.trim_start()}\n") }
     if sub == "mcp" {
         out.push("\nTools and parameters (all accept repo, repo_filter, db and format=json|text, and all but bbrain_status no_refresh and base):\n")
-        out.push("  bbrain_ask         question, todos_dirs, max_results, depth (1..8), max_lines, no_refresh, format=json|text\n")
+        out.push("  bbrain_ask         question, todos_dirs, max_results, depth (1..8), max_lines, pack, budget_tokens, no_refresh, format=json|text\n")
         out.push("  bbrain_map         focus, depth (1..6), max_items, max_lines, no_refresh, format=json|text\n")
         out.push("  bbrain_list        kind (routes|tables|cli|auth|env|jobs|tests), missing_auth, target, focus, max (1..500), cursor, no_refresh, format=json|text\n")
         out.push("  bbrain_query       query, have, want, todos_dirs, max_results, no_refresh, base, format=json|text\n")
         out.push("  bbrain_dupes       title, exclude, todos_dirs, max_results, no_refresh, base, format=json|text\n")
-        out.push("  bbrain_investigate action (investigate|impact|trace|verify), target, exceptions, diff, base, cross_language, no_refresh, format=text|json\n")
+        out.push("  bbrain_investigate action (investigate|impact|trace|verify), target, exceptions, diff, base, cross_language, pack, budget_tokens, no_refresh, format=text|json\n")
         out.push("  bbrain_callers     symbol, lang, path, depth (1..5), limit (1..500), cursor, repo, db, no_refresh, format=json|text\n")
         out.push("  bbrain_can_delete  symbol, repo, db, no_refresh, format=json|text\n")
+        out.push("  bbrain_brief_edit  symbol, repo, db, no_refresh, format=json|text\n")
         out.push("  bbrain_trace       target, direction (both|up|down), depth (1..8), max_hops (1..5000), cursor, repo, db, no_refresh, format=json|text\n")
-        out.push("  bbrain_impact      base, limit (1..500), cursor, repo, db, no_refresh, format=json|text\n")
+        out.push("  bbrain_impact      base, limit (1..500), cursor, pack, budget_tokens, repo, db, no_refresh, format=json|text\n")
         out.push("  bbrain_status      repo, repo_filter, db, format=json|text (never indexes or refreshes)\n")
         out.push("\nOff switch: BBRAIN_OFF=1 makes every tool answer {\"disabled\":true}.\n")
     }

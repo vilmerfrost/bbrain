@@ -1,0 +1,2359 @@
+namespace bbrain
+
+// Fail-closed static reachability for Python, TS/JS/Vue, Blood, Go and Rust on `bsafe.index.lex_tokens`.
+//
+// Pass 1 walks statements once, folds constant branches, and records per scope: bindings (also dead ones, because
+// CPython hoists them), live words, and function literals. Pass 2 starts at live tests only, resolves each live call
+// by scope rules, and follows local helpers, fixtures and hooks. Anything it cannot prove stays unreached.
+// This is never runtime proof: see `witness.blood`.
+
+pub struct ReachTarget {
+    pub path: str,
+    pub name: str,
+    pub owner: str = "",
+}
+
+pub struct ReachHit {
+    /// Line of the proven call, or 0 when no live test reaches the target.
+    pub line: u64 = 0u64,
+    /// Name of the test that reaches the target (`Class::test_x` in Python).
+    pub test_name: str = "",
+    /// A mock, spy or monkeypatch replaces the target in a test that names it.
+    pub mocked: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum ScopeKind { Module, Class, Func, Block, Comp }
+
+@derive(Copy, Eq)
+priv enum BindKind { Import, Func, Class, Value, Typed, Param, SelfRef, Opaque }
+
+/// `a..b` is a token range, or `a` is a scope for `.Func`, `.Class` and `.SelfRef`.
+priv struct Bind {
+    name: str, kind: BindKind, at: u64, a: u64 = 0u64, b: u64 = 0u64, m: str = "", p: str = "",
+    cond: bool = false, dead: bool = false, assign: bool = false,
+}
+
+priv struct Scope {
+    kind: ScopeKind, name: str, up: u64, fnsc: u64, hdr: u64,
+    binds: Vec<Bind> = [], sites: Vec<(u64, u64)> = [], lits: Vec<u64> = [], params: Vec<str> = [], decos: Vec<u64> = [],
+    bases: Vec<u64> = [], uses: Vec<str> = [], ret: Option<(u64, u64)> = .None, rty: Option<(u64, u64)> = .None,
+    is_test: bool = false, skip: bool = false, fixture: bool = false, autouse: bool = false, lazy: bool = false,
+    mock: bool = false, target: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum ValKind { Other, Target, TClass, TInst, Ctor, Fn, Cls, Inst, Imp }
+
+@derive(Eq)
+priv struct Val { k: ValKind, s: u64, m: str, p: str }
+
+priv struct Az {
+    src: [u8], toks: Vec<bsafe.index.LexToken>, lang: bsafe.index.LexLang, scopes: Vec<Scope>, lit_at: Map<u64, u64>,
+    t: ReachTarget, test_rel: str, same_file: bool, same_dir: bool, g_mock: bool, depth: u64,
+    seen: Set<u64>, root_mock: bool, hit: u64,
+}
+
+pub fn reach_lang_of(path: str) -> Option<bsafe.index.LexLang> {
+    let low = to_lower_ascii(path)
+    for (ext, lang) in [
+        (".py", bsafe.index.LexLang.Python), (".pyi", bsafe.index.LexLang.Python),
+        (".ts", bsafe.index.LexLang.JsTs), (".tsx", bsafe.index.LexLang.JsTs), (".js", bsafe.index.LexLang.JsTs),
+        (".jsx", bsafe.index.LexLang.JsTs), (".mjs", bsafe.index.LexLang.JsTs), (".cjs", bsafe.index.LexLang.JsTs),
+        (".mts", bsafe.index.LexLang.JsTs), (".cts", bsafe.index.LexLang.JsTs), (".vue", bsafe.index.LexLang.JsTs),
+        (".blood", bsafe.index.LexLang.Blood), (".go", bsafe.index.LexLang.Go), (".rs", bsafe.index.LexLang.Rust),
+    ] {
+        if low.ends_with(ext) { return .Some(lang) }
+    }
+    .None
+}
+
+/// Whether a live test in `text` (the file `test_rel`) provably calls `t`.
+pub fn static_reach(text: str, test_rel: str, t: ReachTarget) -> ReachHit {
+    let miss = ReachHit {}
+    let .Some(lang) = reach_lang_of(test_rel) else { return miss }
+    let .Some(target_lang) = reach_lang_of(t.path) else { return miss }
+    if lang != target_lang || t.name.is_empty() || !text.contains(t.name) { return miss }
+    let body = if test_rel.ends_with(".vue") { vue_script_only(text) } else { text.clone() }
+    let bytes = std.bytes.of_str(body)
+    let z = Az {
+        src: bytes.view_of(), toks: bsafe.index.lex_tokens(bytes.view_of(), lang), lang, scopes: [], lit_at: Map.new(),
+        t: ReachTarget { path: t.path.clone(), name: t.name.clone(), owner: t.owner.clone() }, test_rel: test_rel.clone(),
+        same_file: test_rel == t.path, same_dir: (std.path.parent(test_rel) ?? "") == (std.path.parent(t.path) ?? ""),
+        g_mock: false, depth: 0u64, seen: Set.new(), root_mock: false, hit: 0u64,
+    }
+    z.scopes.push(Scope { kind: .Module, name: "", up: 0u64, fnsc: 0u64, hdr: 0u64 })
+    if lang == .Python {
+        let lines = py_lines(z)
+        if !lines.is_empty() { py_block(mut z, lines, 0u64, lines.len(), 0u64, true, false) }
+    } else {
+        br_block(mut z, 0u64, z.toks.len(), 0u64, true, false)
+    }
+    run_roots(mut z)
+}
+
+/// Blanks everything outside `<script>` and keeps the line numbers.
+priv fn vue_script_only(text: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in text.split("\n") {
+        let low = to_lower_ascii(line.trim())
+        if !inside && low.starts_with("<script") { inside = true; out.push(""); continue }
+        if inside && low.starts_with("</script") { inside = false }
+        out.push(if inside { line.clone() } else { "" })
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------------------------------------------------- tokens
+
+priv fn txt(z: Az, i: u64) -> str {
+    if i >= z.toks.len() { return "" }
+    std.text.from_utf8_lossy(z.src[z.toks[i].inner_start..z.toks[i].inner_end])
+}
+
+priv fn ch(z: Az, i: u64) -> u8 { if i < z.toks.len() && z.toks[i].kind == .Mark { z.toks[i].ch } else { 0u8 } }
+
+priv fn is_word(z: Az, i: u64) -> bool { i < z.toks.len() && z.toks[i].kind == .Word }
+
+priv fn is_text(z: Az, i: u64) -> bool { i < z.toks.len() && z.toks[i].kind == .Text }
+
+priv fn wis(z: Az, i: u64, w: str) -> bool {
+    is_word(z, i) && std.bytes.eq(z.src[z.toks[i].inner_start..z.toks[i].inner_end], w)
+}
+
+/// Two marks without space between them, such as `=` `>`.
+priv fn op2(z: Az, i: u64, x: u8, y: u8) -> bool {
+    i + 1u64 < z.toks.len() && ch(z, i) == x && ch(z, i + 1u64) == y && z.toks[i].end == z.toks[i + 1u64].start
+}
+
+/// The token after `i`, or after the bracket that `i` opens.
+priv fn hop(z: Az, i: u64, b: u64) -> u64 {
+    let m = z.toks[i].mate
+    if m > i { std.num.min(m + 1u64, b) } else { i + 1u64 }
+}
+
+priv fn mate_in(z: Az, i: u64, b: u64) -> u64 { std.num.min(z.toks[i].mate, b) }
+
+priv fn find_kw(z: Az, a: u64, b: u64, w: str) -> u64 {
+    let i = a
+    while i < b { if wis(z, i, w) { return i }; i = hop(z, i, b) }
+    b
+}
+
+priv fn find_ch(z: Az, a: u64, b: u64, c: u8) -> u64 {
+    let i = a
+    while i < b { if ch(z, i) == c { return i }; i = hop(z, i, b) }
+    b
+}
+
+/// A lone `=`: no `==`, `<=`, `:=`, `+=` or `=>`.
+priv fn is_plain_eq(z: Az, i: u64) -> bool {
+    if ch(z, i) != '=' || op2(z, i, '=', '=') || op2(z, i, '=', '>') || op2(z, i, '=', '~') { return false }
+    if i == 0u64 || z.toks[i - 1u64].end != z.toks[i].start { return true }
+    match ch(z, i - 1u64) {
+        '=' | '!' | '<' | '>' | ':' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '@' | '?' | '~' | '.' => false,
+        _ => true,
+    }
+}
+
+priv fn find_eq(z: Az, a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b { if is_plain_eq(z, i) { return i }; i = hop(z, i, b) }
+    b
+}
+
+/// Top-level comma parts of `a..b` without empty ones.
+priv fn parts(z: Az, a: u64, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let s = a
+    let i = a
+    while i < b {
+        if ch(z, i) == ',' { if i > s { out.push((s, i)) }; s = i + 1u64 }
+        i = hop(z, i, b)
+    }
+    if s < b { out.push((s, b)) }
+    out
+}
+
+priv fn is_py(z: Az) -> bool { z.lang == .Python }
+priv fn is_js(z: Az) -> bool { z.lang == .JsTs }
+
+/// Blood, Go and Rust: a later `let` shadows from there on, and blocks are scopes.
+priv fn is_seq(z: Az) -> bool { z.lang == .Blood || z.lang == .Go || z.lang == .Rust }
+
+// -------------------------------------------------------------------------------------------------- constant folding
+
+/// 1 is always true, 0 is always false, -1 is unknown.
+priv fn const_eval(z: Az, a0: u64, b0: u64, d: u64) -> i64 {
+    let a = a0
+    let b = b0
+    while b > a + 1u64 && ch(z, a) == '(' && z.toks[a].mate == b - 1u64 {
+        if b - a == 2u64 { return if is_py(z) { 0 } else { -1 } }
+        if find_ch(z, a + 1u64, b - 1u64, ',') < b - 1u64 { return if is_py(z) { 1 } else { -1 } }
+        a += 1u64
+        b -= 1u64
+    }
+    if a >= b || d > 12u64 { return -1 }
+    if b - a == 1u64 { return const_token(z, a, d) }
+    if is_py(z) && (find_kw(z, a, b, "if") < b || find_kw(z, a, b, "lambda") < b || find_kw(z, a, b, "for") < b) { return -1 }
+    for is_or in [true, false] {
+        let all = true
+        let any = false
+        let s = a
+        let i = a
+        while i <= b {
+            let cut = i == b || (if is_or { wis(z, i, "or") && is_py(z) || op2(z, i, '|', '|') } else { wis(z, i, "and") && is_py(z) || op2(z, i, '&', '&') })
+            if cut {
+                if i == b && s == a { break }
+                any = true
+                let v = const_eval(z, s, i, d + 1u64)
+                if v == (if is_or { 1 } else { 0 }) { return v }
+                if v != (if is_or { 0 } else { 1 }) { all = false }
+                if i == b { break }
+                s = if is_word(z, i) { i + 1u64 } else { i + 2u64 }
+                i = s
+                continue
+            }
+            i = hop(z, i, b)
+        }
+        if any { return if all { if is_or { 0 } else { 1 } } else { -1 } }
+    }
+    if wis(z, a, "not") && is_py(z) { return flip(const_eval(z, a + 1u64, b, d + 1u64)) }
+    let cmp = const_compare(z, a, b)
+    if cmp is .Some(v) { return v }
+    if ch(z, a) == '!' && !op2(z, a, '!', '=') { return flip(const_eval(z, a + 1u64, b, d + 1u64)) }
+    let c = ch(z, a)
+    if (c == '[' || c == '{') && z.toks[a].mate == b - 1u64 {
+        if is_js(z) { return 1 }
+        if !is_py(z) { return -1 }
+        if b - a == 2u64 { return 0 }
+        return if ch(z, a + 1u64) == '*' { -1 } else { 1 }
+    }
+    if is_word(z, a) && ch(z, a + 1u64) == '(' && z.toks[a + 1u64].mate == b - 1u64 {
+        let f = txt(z, a)
+        let empty = a + 3u64 == b
+        if f == "bool" || f == "Boolean" || f == "int" { return if empty { 0 } else { const_eval(z, a + 2u64, b - 1u64, d + 1u64) } }
+        if is_py(z) && empty && (f == "set" || f == "list" || f == "dict" || f == "tuple" || f == "str" || f == "frozenset") { return 0 }
+        if f == "len" && is_empty_iter(z, a + 2u64, b - 1u64, d + 1u64) { return 0 }
+        return -1
+    }
+    if b - a == 3u64 && ch(z, a + 1u64) == '.' && wis(z, b - 1u64, "TYPE_CHECKING") { return 0 }
+    -1
+}
+
+priv fn flip(v: i64) -> i64 { if v < 0 { -1 } else { 1 - v } }
+
+priv fn const_token(z: Az, i: u64, d: u64) -> i64 {
+    let w = txt(z, i)
+    match z.toks[i].kind {
+        .Text => if is_py(z) || is_js(z) { if w.is_empty() { 0 } else { 1 } } else { -1 },
+        .Number => match int_value(z, i) { .Some(n) => if n == 0 { 0 } else { 1 }, .None => if w == "0.0" { 0 } else { -1 } },
+        .Word => match w {
+            "False" | "false" | "None" | "null" | "undefined" | "NaN" | "TYPE_CHECKING" => 0,
+            "True" | "true" | "__debug__" => 1,
+            _ => {
+                // A module constant that is bound once, such as `RUN = False`.
+                if d > 4u64 || z.scopes.is_empty() || !starts_with_upper_ascii(w) { return -1 }
+                let found: Option<(u64, u64)> = .None
+                for bd in z.scopes[0u64].binds {
+                    if bd.name != w { continue }
+                    if found.is_some() || bd.kind != .Value || bd.cond { return -1 }
+                    found = .Some((bd.a, bd.b))
+                }
+                if found is .Some(r) { const_eval(z, r.0, r.1, d + 5u64) } else { -1 }
+            }
+        },
+        .Mark => -1,
+    }
+}
+
+/// The value of a plain integer token. Type suffixes such as `0u64` are allowed.
+priv fn int_value(z: Az, i: u64) -> Option<i64> {
+    if i >= z.toks.len() || z.toks[i].kind != .Number { return .None }
+    let s = txt(z, i)
+    let v: i64 = 0
+    let n: u64 = 0u64
+    for x in std.bytes.of_str(s).view_of() {
+        if x >= '0' && x <= '9' {
+            if n > 15u64 { return .None }
+            v = v * 10 + (x - '0').to_i64()
+            n += 1u64
+        } else if x == '_' {
+            continue
+        } else if x == '.' || x == 'x' || x == 'e' || x == 'b' || x == 'o' {
+            return .None
+        } else {
+            break
+        }
+    }
+    if n == 0u64 { .None } else { .Some(v) }
+}
+
+priv fn literal_key(z: Az, a: u64, b: u64) -> Option<(str, i64)> {
+    if b == a + 2u64 && ch(z, a) == '-' { return match int_value(z, a + 1u64) { .Some(n) => .Some(("n", 0 - n)), .None => .None } }
+    if b != a + 1u64 { return .None }
+    if z.toks[a].kind == .Text { return .Some(("s:${txt(z, a)}", 0)) }
+    if int_value(z, a) is .Some(n) { return .Some(("n", n)) }
+    match txt(z, a) {
+        "True" | "true" => .Some(("n", 1)),
+        "False" | "false" => .Some(("n", 0)),
+        "None" | "null" => .Some(("null", 0)),
+        _ => .None,
+    }
+}
+
+priv fn const_compare(z: Az, a: u64, b: u64) -> Option<i64> {
+    let at = b
+    let len: u64 = 1u64
+    let op = ""
+    let i = a
+    while i < b {
+        let found = if op2(z, i, '=', '=') { if ch(z, i + 2u64) == '=' { len = 3u64 } else { len = 2u64 }; "==" }
+            else if op2(z, i, '!', '=') { if ch(z, i + 2u64) == '=' { len = 3u64 } else { len = 2u64 }; "!=" }
+            else if op2(z, i, '<', '=') { len = 2u64; "<=" }
+            else if op2(z, i, '>', '=') { len = 2u64; ">=" }
+            else if ch(z, i) == '<' { len = 1u64; "<" }
+            else if ch(z, i) == '>' { len = 1u64; ">" }
+            else if is_py(z) && wis(z, i, "is") { len = if wis(z, i + 1u64, "not") { 2u64 } else { 1u64 }; if len == 2u64 { "!=" } else { "==" } }
+            else { "" }
+        if !found.is_empty() {
+            if at < b { return .Some(-1) }
+            at = i
+            op = found
+            i += len
+            continue
+        }
+        i = hop(z, i, b)
+    }
+    if at == b { return .None }
+    let rhs = at + (if op == "<" || op == ">" { 1u64 } else if wis(z, at, "is") { if op == "!=" { 2u64 } else { 1u64 } } else if ch(z, at + 2u64) == '=' && (op == "==" || op == "!=") { 3u64 } else { 2u64 })
+    if wis(z, a, "__name__") && op == "==" { return .Some(0) }
+    let .Some(l) = literal_key(z, a, at) else { return .Some(-1) }
+    let .Some(r) = literal_key(z, rhs, b) else { return .Some(-1) }
+    let same = l.0 == r.0 && l.1 == r.1
+    if op == "==" { return .Some(if same { 1 } else { 0 }) }
+    if op == "!=" { return .Some(if same { 0 } else { 1 }) }
+    if l.0 != "n" || r.0 != "n" { return .Some(-1) }
+    let yes = match op { "<" => l.1 < r.1, "<=" => l.1 <= r.1, ">" => l.1 > r.1, _ => l.1 >= r.1 }
+    .Some(if yes { 1 } else { 0 })
+}
+
+/// `[]`, `()`, `range(0)`, `0..0`, `set()`, `enumerate([])`, `[]int{}`.
+priv fn is_empty_iter(z: Az, a0: u64, b: u64, d: u64) -> bool {
+    let a = if wis(z, a0, "new") || ch(z, a0) == '&' { a0 + 1u64 } else { a0 }
+    if a >= b || d > 12u64 { return false }
+    if b == a + 1u64 { return z.toks[a].kind == .Text && txt(z, a).is_empty() }
+    let last = b - 1u64
+    let open = z.toks[last].mate
+    if open < last && open + 1u64 == last && open >= a {
+        if open == a { return true }
+        if ch(z, last) == '}' && ch(z, a) == '[' { return true }
+        if ch(z, last) == ']' && ch(z, open - 1u64) == '!' { return true }
+        if ch(z, last) == ')' {
+            match txt(z, open - 1u64) {
+                "set" | "list" | "dict" | "tuple" | "frozenset" | "zip" | "Set" | "Map" | "Array" => { return true }
+                _ => (),
+            }
+            if open >= a + 2u64 && wis(z, open - 1u64, "new") && (wis(z, a, "Vec") || wis(z, a, "Set") || wis(z, a, "Map")) { return true }
+        }
+    }
+    if open < last && ch(z, last) == ')' && open == a + 1u64 {
+        let args = parts(z, open + 1u64, last)
+        match txt(z, a) {
+            "range" => {
+                if args.len() == 1u64 { return int_value(z, args[0u64].0) is .Some(0) && args[0u64].1 == args[0u64].0 + 1u64 }
+                if args.len() == 2u64 && int_value(z, args[0u64].0) is .Some(lo) && int_value(z, args[1u64].0) is .Some(hi) { return hi <= lo }
+            }
+            "iter" | "enumerate" | "reversed" | "sorted" | "list" | "tuple" | "set" | "zip" | "Array" => {
+                if !args.is_empty() {
+                    if txt(z, a) == "Array" { return int_value(z, args[0u64].0) is .Some(0) }
+                    return is_empty_iter(z, args[0u64].0, args[0u64].1, d + 1u64)
+                }
+            }
+            _ => (),
+        }
+    }
+    if b == a + 4u64 && op2(z, a + 1u64, '.', '.') && int_value(z, a) is .Some(lo) && int_value(z, a + 3u64) is .Some(hi) { return hi <= lo }
+    false
+}
+
+// ------------------------------------------------------------------------------------------------ scopes and bindings
+
+priv fn new_scope(mut z: Az, kind: ScopeKind, name: str, up: u64, hdr: u64) -> u64 {
+    let id = z.scopes.len()
+    let fnsc = if kind == .Func || kind == .Class { id } else { z.scopes[up].fnsc }
+    z.scopes.push(Scope { kind, name: name.clone(), up, fnsc, hdr })
+    id
+}
+
+priv fn bind(mut z: Az, sc: u64, move b: Bind) { if !b.name.is_empty() { z.scopes[sc].binds.push(move b) } }
+
+priv fn bind_opaque(mut z: Az, sc: u64, name: str, at: u64, dead: bool) {
+    bind(mut z, sc, Bind { name: name.clone(), kind: .Opaque, at, dead })
+}
+
+/// Binds every plain name in a pattern: no attribute, call, keyword or type.
+priv fn bind_pattern(mut z: Az, sc: u64, a: u64, b: u64, at: u64, dead: bool) {
+    for i in a..b {
+        if !is_word(z, i) || (i > a && ch(z, i - 1u64) == '.') { continue }
+        let nx = if i + 1u64 < b { ch(z, i + 1u64) } else { 0u8 }
+        if nx == '.' || nx == '(' || (nx == '=' && is_py(z)) || (nx == ':' && is_js(z)) { continue }
+        let w = txt(z, i)
+        match w {
+            "_" | "None" | "True" | "False" | "as" | "in" | "mut" | "ref" | "let" | "const" | "var" | "true" | "false" | "null" | "if" => continue,
+            _ => (),
+        }
+        if is_seq(z) && starts_with_upper_ascii(w) { continue }
+        bind_opaque(mut z, sc, w, at, dead)
+    }
+}
+
+/// Records a live word, and notes a call that replaces the target by a mock.
+priv fn note_word(mut z: Az, i: u64, sc: u64) {
+    let f = z.scopes[sc].fnsc
+    z.scopes[f].sites.push((i, sc))
+    if ch(z, i + 1u64) == '(' && is_mock_call(z, i) { set_mock(mut z, f) }
+}
+
+priv fn set_mock(mut z: Az, f: u64) {
+    // A module mock is hoisted, and a spy in one JavaScript test stays for the next one.
+    if f == 0u64 || is_js(z) { z.g_mock = true } else { z.scopes[f].mock = true }
+}
+
+priv fn is_mock_call(z: Az, i: u64) -> bool {
+    let w = txt(z, i)
+    match w {
+        "setattr" | "patch" | "object" | "multiple" | "spyOn" | "mock" | "doMock" | "unstable_mockModule" | "stub" | "replace" | "method" | "mocked" | "setitem" | "delattr" => (),
+        _ => return false,
+    }
+    let end = mate_in(z, i + 1u64, z.toks.len())
+    for k in (i + 2u64)..end {
+        if is_text(z, k) {
+            let s = txt(z, k)
+            let leaf = short_symbol_name_any(s)
+            if leaf == z.t.name || (!z.t.owner.is_empty() && leaf == z.t.owner) { return true }
+            if is_js(z) && s.contains("/") && module_ok(z, s) { return true }
+        } else if wis(z, k, z.t.name) && (w == "mocked" || ch(z, k + 1u64) == '=') {
+            return true
+        }
+    }
+    false
+}
+
+/// Marks `mod.target = fake`. Returns true when the left side is an attribute of something else than `self`.
+priv fn note_attr_assign(mut z: Az, a: u64, e: u64, sc: u64) {
+    if e < a + 3u64 || !is_word(z, e - 1u64) || ch(z, e - 2u64) != '.' || wis(z, a, "self") || wis(z, a, "this") { return }
+    let w = txt(z, e - 1u64)
+    if w == z.t.name || (!z.t.owner.is_empty() && w == z.t.owner) { set_mock(mut z, z.scopes[sc].fnsc) }
+}
+
+priv fn class_scope_of(z: Az, sc: u64) -> Option<u64> {
+    let s = sc
+    while s != 0u64 {
+        if z.scopes[s].kind == .Class { return .Some(s) }
+        s = z.scopes[s].up
+    }
+    .None
+}
+
+/// A function literal such as a lambda, arrow or closure, known by its first token.
+priv fn new_lit(mut z: Az, hdr: u64, sc: u64) -> u64 {
+    let f = new_scope(mut z, .Func, "", sc, hdr)
+    z.lit_at.insert(hdr, f)
+    let owner = z.scopes[sc].fnsc
+    z.scopes[owner].lits.push(f)
+    f
+}
+
+// ------------------------------------------------------------------------------------------------------ Python walker
+
+@derive(Copy)
+priv struct PyLine { a: u64, b: u64, col: u64 }
+
+priv fn py_lines(z: Az) -> Vec<PyLine> {
+    let out: Vec<PyLine> = []
+    let n = z.toks.len()
+    for i in 0u64..n {
+        // A closing bracket at the start of a line still belongs to the statement above.
+        if i != 0u64 && (!(z.toks[i].first && z.toks[i].up == n) || ch(z, i) == ')' || ch(z, i) == ']' || ch(z, i) == '}') { continue }
+        if !out.is_empty() { let last = out.len() - 1u64; out[last].b = i }
+        out.push(PyLine { a: i, b: n, col: z.toks[i].col })
+    }
+    out
+}
+
+/// The `:` that ends a compound header: not one of a lambda, and not `:=`.
+priv fn header_colon(z: Az, a: u64, b: u64) -> u64 {
+    let i = a
+    let lambdas: u64 = 0u64
+    while i < b {
+        if wis(z, i, "lambda") { lambdas += 1u64 }
+        if ch(z, i) == ':' && !op2(z, i, ':', '=') {
+            if lambdas == 0u64 { return i }
+            lambdas -= 1u64
+        }
+        i = hop(z, i, b)
+    }
+    b
+}
+
+@derive(Copy)
+priv struct PyChain { mode: u8, rest: bool, falls: bool, body: bool, hand: bool }
+
+priv fn py_suite(mut z: Az, ln: [PyLine], k: u64, e: u64, colon: u64, sc: u64, live: bool, cond: bool) -> bool {
+    if colon + 1u64 < ln[k].b { return py_simple(mut z, colon + 1u64, ln[k].b, sc, live, cond) }
+    if k + 1u64 < e { return py_block(mut z, ln, k + 1u64, e, sc, live, cond) }
+    live
+}
+
+/// Walks the lines `lo..hi`. Returns whether the line after them can run.
+priv fn py_block(mut z: Az, ln: [PyLine], lo: u64, hi: u64, sc: u64, live0: bool, cond: bool) -> bool {
+    z.depth += 1u64
+    defer { z.depth -= 1u64 }
+    if z.depth > 60u64 { return false }
+    let live = live0
+    let c = PyChain { mode: 0u8, rest: false, falls: false, body: false, hand: false }
+    let decos: Vec<(u64, u64)> = []
+    let k = lo
+    while k < hi {
+        let s = ln[k]
+        let e = k + 1u64
+        while e < hi && ln[e].col > s.col { e += 1u64 }
+        let a = if wis(z, s.a, "async") { s.a + 1u64 } else { s.a }
+        let kw = if is_word(z, a) { txt(z, a) } else { "" }
+        let nextk = if e < hi && is_word(z, ln[e].a) { txt(z, ln[e].a) } else { "" }
+        if ch(z, a) == '@' { decos.push((a + 1u64, s.b)); k = e; continue }
+        let colon = match kw {
+            "if" | "elif" | "else" | "while" | "for" | "with" | "def" | "class" | "try" | "except" | "finally" | "match" => header_colon(z, a + 1u64, s.b),
+            _ => s.b,
+        }
+        if colon >= s.b || (kw == "match" && (e == k + 1u64 || colon == a + 1u64)) {
+            live = py_simple(mut z, s.a, s.b, sc, live, cond)
+            decos = []
+            k = e
+            continue
+        }
+        match kw {
+            "def" => py_def(mut z, ln, k, e, colon, sc, live, cond, decos, a != s.a),
+            "class" => py_class(mut z, ln, k, e, colon, sc, live, cond, decos),
+            "if" | "elif" => {
+                if kw == "if" { c = PyChain { mode: 1u8, rest: live, falls: false, body: false, hand: false } }
+                let v = const_eval(z, a + 1u64, colon, 0u64)
+                if c.rest { py_expr(mut z, a + 1u64, colon, sc) }
+                let f = py_suite(mut z, ln, k, e, colon, sc, c.rest && v != 0, cond || v != 1)
+                if f { c.falls = true }
+                if v == 1 { c.rest = false }
+                live = c.rest || c.falls
+            }
+            "while" | "for" => {
+                let on = live
+                let forever = false
+                if kw == "while" {
+                    let v = const_eval(z, a + 1u64, colon, 0u64)
+                    if live { py_expr(mut z, a + 1u64, colon, sc) }
+                    on = live && v != 0
+                    forever = v == 1 && !has_word_tok(z, s.a, if e < ln.len() { ln[e].a } else { z.toks.len() }, "break")
+                } else {
+                    let inn = find_kw(z, a + 1u64, colon, "in")
+                    if live && inn < colon { py_expr(mut z, inn + 1u64, colon, sc) }
+                    on = live && inn < colon && !is_empty_iter(z, inn + 1u64, colon, 0u64)
+                    bind_pattern(mut z, sc, a + 1u64, inn, colon, !on)
+                }
+                py_suite(mut z, ln, k, e, colon, sc, on, true)
+                if on && forever { live = false }
+                c = PyChain { mode: 2u8, rest: live, falls: false, body: false, hand: false }
+            }
+            "with" => {
+                if live { py_expr(mut z, a + 1u64, colon, sc) }
+                py_with_binds(mut z, a + 1u64, colon, sc, !live)
+                let f = py_suite(mut z, ln, k, e, colon, sc, live, cond)
+                let swallows = has_word_tok(z, a, colon, "raises") || has_word_tok(z, a, colon, "suppress") || has_word_tok(z, a, colon, "assertRaises") || has_word_tok(z, a, colon, "assertRaisesRegex")
+                live = f || (live && swallows)
+            }
+            "try" => {
+                let trivial = e == k + 2u64 && wis(z, ln[k + 1u64].a, "pass")
+                let f = py_suite(mut z, ln, k, e, colon, sc, live, true)
+                c = PyChain { mode: 3u8, rest: live, falls: false, body: f, hand: live && !trivial }
+                if nextk != "except" && nextk != "finally" { live = f }
+            }
+            "except" => {
+                let as_at = find_kw(z, a + 1u64, colon, "as")
+                if as_at < colon { bind_opaque(mut z, sc, txt(z, as_at + 1u64), colon, !c.hand) }
+                if py_suite(mut z, ln, k, e, colon, sc, c.hand, true) { c.falls = true }
+                live = c.body || c.falls
+            }
+            "finally" => {
+                let f = py_suite(mut z, ln, k, e, colon, sc, c.rest, cond)
+                live = f && (c.body || c.falls)
+            }
+            "else" => {
+                if c.mode == 3u8 {
+                    c.body = py_suite(mut z, ln, k, e, colon, sc, c.body, true)
+                    live = c.body || c.falls
+                } else if c.mode == 2u8 {
+                    live = py_suite(mut z, ln, k, e, colon, sc, c.rest, true)
+                } else {
+                    let f = py_suite(mut z, ln, k, e, colon, sc, c.mode == 1u8 && c.rest, cond || c.falls)
+                    live = f || c.falls
+                }
+            }
+            _ => {
+                if live { py_expr(mut z, a + 1u64, colon, sc) }
+                py_match(mut z, ln, k + 1u64, e, sc, live)
+            }
+        }
+        decos = []
+        k = e
+    }
+    live
+}
+
+priv fn has_word_tok(z: Az, a: u64, b: u64, w: str) -> bool {
+    for i in a..std.num.min(b, z.toks.len()) { if wis(z, i, w) { return true } }
+    false
+}
+
+priv fn py_match(mut z: Az, ln: [PyLine], lo: u64, hi: u64, sc: u64, live: bool) {
+    let k = lo
+    while k < hi {
+        let e = k + 1u64
+        while e < hi && ln[e].col > ln[k].col { e += 1u64 }
+        let a = ln[k].a
+        let colon = header_colon(z, a + 1u64, ln[k].b)
+        if wis(z, a, "case") && colon < ln[k].b {
+            let guard = find_kw(z, a + 1u64, colon, "if")
+            bind_pattern(mut z, sc, a + 1u64, guard, guard, !live)
+            let on = live && (guard == colon || const_eval(z, guard + 1u64, colon, 0u64) != 0)
+            if live && guard < colon { py_expr(mut z, guard + 1u64, colon, sc) }
+            py_suite(mut z, ln, k, e, colon, sc, on, true)
+        }
+        k = e
+    }
+}
+
+priv fn py_with_binds(mut z: Az, a: u64, b: u64, sc: u64, dead: bool) {
+    for i in a..b {
+        if !wis(z, i, "as") { continue }
+        let s = i
+        while s > a && ch(z, s - 1u64) != ',' && z.toks[s - 1u64].mate != b {
+            let m = z.toks[s - 1u64].mate
+            if m > s - 1u64 { break }
+            s = if m < s - 1u64 { m } else { s - 1u64 }
+        }
+        let e = i + 1u64
+        while e < b && ch(z, e) != ',' && ch(z, e) != ')' { e = hop(z, e, b) }
+        if e == i + 2u64 {
+            bind(mut z, sc, Bind { name: txt(z, i + 1u64), kind: .Value, at: b, a: s, b: i, dead, cond: false })
+        } else {
+            bind_pattern(mut z, sc, i + 1u64, e, b, dead)
+        }
+    }
+}
+
+priv fn deco_last_word(z: Az, a: u64, b: u64) -> u64 {
+    let i = a
+    while i + 2u64 < b && ch(z, i + 1u64) == '.' { i += 2u64 }
+    i
+}
+
+/// Sets skip, fixture and mock facts from the decorators of a function or class.
+priv fn py_decorate(mut z: Az, f: u64, decos: Vec<(u64, u64)>) {
+    for (a, b) in decos {
+        let w = deco_last_word(z, a, b)
+        z.scopes[f].decos.push(w)
+        let call = ch(z, w + 1u64) == '('
+        let args = if call { parts(z, w + 2u64, mate_in(z, w + 1u64, b)) } else { [] }
+        match txt(z, w) {
+            "skip" => { z.scopes[f].skip = true }
+            "skipif" | "skipIf" => {
+                if !args.is_empty() {
+                    let (x, y) = args[0u64]
+                    let quoted = y == x + 1u64 && is_text(z, x)
+                    if (quoted && (txt(z, x) == "True" || txt(z, x) == "1")) || (!quoted && const_eval(z, kwarg_value(z, x, y), y, 0u64) == 1) { z.scopes[f].skip = true }
+                }
+            }
+            "skipUnless" => { if !args.is_empty() && const_eval(z, args[0u64].0, args[0u64].1, 0u64) == 0 { z.scopes[f].skip = true } }
+            "xfail" => {
+                for (x, y) in args { if wis(z, x, "run") && const_eval(z, x + 2u64, y, 0u64) == 0 { z.scopes[f].skip = true } }
+            }
+            "parametrize" => { if args.len() >= 2u64 && is_empty_iter(z, args[1u64].0, args[1u64].1, 0u64) { z.scopes[f].skip = true } }
+            "fixture" => {
+                z.scopes[f].fixture = true
+                for (x, y) in args { if wis(z, x, "autouse") && const_eval(z, x + 2u64, y, 0u64) != 0 { z.scopes[f].autouse = true } }
+            }
+            "usefixtures" => { for (x, _) in args { if is_text(z, x) { let u = txt(z, x); z.scopes[f].uses.push(u) } } }
+            _ => (),
+        }
+        for i in a..b { if is_word(z, i) && ch(z, i + 1u64) == '(' && is_mock_call(z, i) { z.scopes[f].mock = true } }
+    }
+}
+
+priv fn kwarg_value(z: Az, a: u64, b: u64) -> u64 { if a + 2u64 < b && is_word(z, a) && is_plain_eq(z, a + 1u64) { a + 2u64 } else { a } }
+
+priv fn py_def(mut z: Az, ln: [PyLine], k: u64, e: u64, colon: u64, sc: u64, live: bool, cond: bool, decos: Vec<(u64, u64)>, is_async: bool) {
+    let a = if wis(z, ln[k].a, "async") { ln[k].a + 1u64 } else { ln[k].a }
+    let name = txt(z, a + 1u64)
+    let f = new_scope(mut z, .Func, name, sc, a)
+    bind(mut z, sc, Bind { name: name.clone(), kind: .Func, at: colon, a: f, cond, dead: !live })
+    z.scopes[f].lazy = is_async
+    py_decorate(mut z, f, decos)
+    let in_class = z.scopes[sc].kind == .Class
+    let open = find_ch(z, a + 1u64, colon, '(')
+    if open < colon {
+        let close = mate_in(z, open, colon)
+        let static_m = for (x, y) in decos { if wis(z, deco_last_word(z, x, y), "staticmethod") { break true } } else { false }
+        let first = true
+        for (x0, y) in parts(z, open + 1u64, close) {
+            let x = x0
+            while x < y && ch(z, x) == '*' { x += 1u64 }
+            if !is_word(z, x) { continue }
+            let pname = txt(z, x)
+            if first && in_class && !static_m {
+                bind(mut z, f, Bind { name: pname, kind: .SelfRef, at: 0u64, a: sc })
+            } else {
+                let ty = if ch(z, x + 1u64) == ':' { x + 2u64 } else { y }
+                bind(mut z, f, Bind { name: pname.clone(), kind: .Param, at: 0u64, a: ty, b: find_eq(z, ty, y) })
+                z.scopes[f].params.push(pname)
+            }
+            first = false
+        }
+        if op2(z, close + 1u64, '-', '>') { z.scopes[f].rty = .Some((close + 3u64, colon)) }
+    }
+    if z.same_file && name == z.t.name && (if in_class { z.scopes[sc].name == z.t.owner } else { z.t.owner.is_empty() && sc == 0u64 }) { z.scopes[f].target = true }
+    let root_name = name.starts_with("test")
+    z.scopes[f].is_test = live && root_name && (sc == 0u64 || (in_class && z.scopes[sc].up == 0u64))
+    let _ = py_suite(mut z, ln, k, e, colon, f, live, false)
+}
+
+priv fn py_class(mut z: Az, ln: [PyLine], k: u64, e: u64, colon: u64, sc: u64, live: bool, cond: bool, decos: Vec<(u64, u64)>) {
+    let a = ln[k].a
+    let name = txt(z, a + 1u64)
+    let c = new_scope(mut z, .Class, name, sc, a)
+    bind(mut z, sc, Bind { name, kind: .Class, at: colon, a: c, cond, dead: !live })
+    py_decorate(mut z, c, decos)
+    if ch(z, a + 2u64) == '(' {
+        for (x, y) in parts(z, a + 3u64, mate_in(z, a + 2u64, colon)) { if find_eq(z, x, y) == y { z.scopes[c].bases.push(y - 1u64) } }
+    }
+    let _ = py_suite(mut z, ln, k, e, colon, c, live, false)
+}
+
+/// Runs the `;` parts of one simple statement.
+priv fn py_simple(mut z: Az, a: u64, b: u64, sc: u64, live0: bool, cond: bool) -> bool {
+    let live = live0
+    let s = a
+    while s < b {
+        let e = find_ch(z, s, b, ';')
+        if s < e { live = py_stmt(mut z, s, e, sc, live, cond) }
+        s = e + 1u64
+    }
+    live
+}
+
+priv fn py_stmt(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) -> bool {
+    let kw = if is_word(z, a) { txt(z, a) } else { "" }
+    match kw {
+        "import" | "from" => { py_import(mut z, a, b, sc, live, cond); return live }
+        "pass" => return live,
+        "return" | "raise" | "break" | "continue" => {
+            if live { py_expr(mut z, a + 1u64, b, sc) }
+            if live && kw == "return" && a + 1u64 < b { z.scopes[z.scopes[sc].fnsc].ret = .Some((a + 1u64, b)) }
+            return false
+        }
+        "global" | "nonlocal" => {
+            // Another function may replace a module name at any time.
+            for i in (a + 1u64)..b { if is_word(z, i) { let n = txt(z, i); bind(mut z, if kw == "global" { 0u64 } else { z.scopes[sc].up }, Bind { name: n, kind: .Opaque, at: z.toks.len(), cond: true, assign: true }) } }
+            return live
+        }
+        "del" => { bind_pattern(mut z, sc, a + 1u64, b, b, !live); return live }
+        "assert" => {
+            let e = find_ch(z, a + 1u64, b, ',')
+            if live { py_expr(mut z, a + 1u64, e, sc) }
+            return live && const_eval(z, a + 1u64, e, 0u64) != 0
+        }
+        _ => (),
+    }
+    let s = a
+    let eq = find_eq(z, a, b)
+    let targets: Vec<(u64, u64)> = []
+    while eq < b { targets.push((s, eq)); s = eq + 1u64; eq = find_eq(z, s, b) }
+    if targets.is_empty() {
+        // `x += 1` rebinds, and `x: int` alone only makes the name local.
+        let op = header_colon(z, a, b)
+        if is_word(z, a) && op == a + 1u64 && op < b { bind_opaque(mut z, sc, txt(z, a), b, true); return live }
+        let aug = a
+        while aug < b && !(ch(z, aug) == '=' && aug > a + 1u64 && !is_plain_eq(z, aug) && !op2(z, aug, '=', '=') && ch(z, aug - 1u64) != '=' && ch(z, aug - 1u64) != '!' && ch(z, aug - 1u64) != '<' && ch(z, aug - 1u64) != '>' && ch(z, aug - 1u64) != ':') { aug = hop(z, aug, b) }
+        if aug < b { bind_pattern(mut z, sc, a, aug, b, !live) }
+        if live { py_expr(mut z, a, b, sc) }
+        return live && !ends_run(z, a, b)
+    }
+    if live { py_expr(mut z, s, b, sc) }
+    for (x, y0) in targets {
+        let c = header_colon(z, x, y0)
+        let y = if c < y0 { c } else { y0 }
+        if y == x + 1u64 && is_word(z, x) {
+            bind(mut z, sc, Bind { name: txt(z, x), kind: .Value, at: b, a: s, b, cond, dead: !live, assign: true })
+        } else if y == x + 3u64 && wis(z, x, "self") && ch(z, x + 1u64) == '.' {
+            if class_scope_of(z, sc) is .Some(cs) { bind(mut z, cs, Bind { name: "self.${txt(z, x + 2u64)}", kind: .Value, at: sc, a: s, b, m: "fn", dead: !live }) }
+        } else {
+            if live { note_attr_assign(mut z, x, y, sc); py_expr(mut z, x, y, sc) }
+            bind_pattern(mut z, sc, x, y, b, !live)
+        }
+    }
+    live
+}
+
+/// `pytest.skip(..)`, `self.fail(..)`, `sys.exit(..)`, `t.Skip()`, `process.exit()`: nothing after it runs.
+priv fn ends_run(z: Az, a: u64, b: u64) -> bool {
+    let i = a
+    while i + 2u64 < b && ch(z, i + 1u64) == '.' && is_word(z, i + 2u64) { i += 2u64 }
+    if !is_word(z, i) { return false }
+    let w = txt(z, i)
+    if z.lang == .Rust { return ch(z, i + 1u64) == '!' && (w == "panic" || w == "todo" || w == "unimplemented" || w == "unreachable") }
+    if ch(z, i + 1u64) != '(' || mate_in(z, i + 1u64, b) + 1u64 != b { return false }
+    match z.lang {
+        .Python => match w { "skip" | "skipTest" | "fail" | "exit" | "_exit" | "abort" | "quit" | "xfail" => true, _ => false },
+        .Go => match w { "Skip" | "Skipf" | "SkipNow" | "Fatal" | "Fatalf" | "FailNow" | "Exit" | "panic" | "Goexit" => true, _ => false },
+        .JsTs => (w == "skip" || w == "exit" || w == "abort" || w == "fail") && i > a && callback_arg(z, i + 1u64, b) is .None,
+        _ => w == "exit" || w == "panic" || w == "abort",
+    }
+}
+
+priv fn py_import(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) {
+    let dead = !live
+    if wis(z, a, "import") {
+        for (x, y) in parts(z, a + 1u64, b) {
+            let as_at = find_kw(z, x, y, "as")
+            let m = ""
+            for i in x..as_at { m.push(if ch(z, i) == '.' { "." } else { txt(z, i) }) }
+            if as_at < y {
+                bind(mut z, sc, Bind { name: txt(z, as_at + 1u64), kind: .Import, at: b, m, cond, dead })
+            } else {
+                bind(mut z, sc, Bind { name: txt(z, x), kind: .Import, at: b, m: txt(z, x), cond, dead })
+            }
+        }
+        return
+    }
+    let imp = find_kw(z, a + 1u64, b, "import")
+    let m = ""
+    for i in (a + 1u64)..imp { m.push(if ch(z, i) == '.' { "." } else { txt(z, i) }) }
+    let (x0, y0) = if ch(z, imp + 1u64) == '(' { (imp + 2u64, mate_in(z, imp + 1u64, b)) } else { (imp + 1u64, b) }
+    if ch(z, x0) == '*' { bind(mut z, sc, Bind { name: "*", kind: .Import, at: b, m, cond, dead }); return }
+    for (x, y) in parts(z, x0, y0) {
+        let local = if x + 2u64 < y && wis(z, x + 1u64, "as") { x + 2u64 } else { x }
+        bind(mut z, sc, Bind { name: txt(z, local), kind: .Import, at: b, m: m.clone(), p: txt(z, x), cond, dead })
+    }
+}
+
+priv fn py_expr(mut z: Az, a: u64, b: u64, sc: u64) {
+    z.depth += 1u64
+    defer { z.depth -= 1u64 }
+    if z.depth > 200u64 { return }
+    let s = a
+    let i = a
+    while i < b {
+        // The body of a lambda reaches to the next comma after its own `:`.
+        if ch(z, i) == ',' { py_seg(mut z, s, i, sc); s = i + 1u64 }
+        // `elem for k, v in xs`: the commas behind `for` belong to the comprehension.
+        if i > s && wis(z, i, "for") { break }
+        if wis(z, i, "lambda") { i = header_colon(z, i + 1u64, b) }
+        if i < b { i = hop(z, i, b) }
+    }
+    py_seg(mut z, s, b, sc)
+}
+
+priv fn py_seg(mut z: Az, a0: u64, b: u64, sc: u64) {
+    let a = a0
+    while a < b && ch(z, a) == '*' { a += 1u64 }
+    if a + 1u64 < b && is_word(z, a) && op2(z, a + 1u64, ':', '=') {
+        bind_opaque(mut z, if z.scopes[sc].kind == .Comp { z.scopes[sc].up } else { sc }, txt(z, a), a, false)
+        a += 3u64
+    } else {
+        a = kwarg_value(z, a, b)
+    }
+    if a >= b { return }
+    let lam = find_kw(z, a, b, "lambda")
+    let f = find_kw(z, a, lam, "for")
+    if f < lam && f > a { py_comp(mut z, a, f, b, sc); return }
+    let c = header_colon(z, a, lam)
+    if c < lam { py_seg(mut z, a, c, sc); py_seg(mut z, c + 1u64, b, sc); return }
+    let q = find_kw(z, a, lam, "if")
+    let e = find_kw(z, q, lam, "else")
+    if q < lam && e < lam {
+        let v = const_eval(z, q + 1u64, e, 0u64)
+        py_seg(mut z, q + 1u64, e, sc)
+        if v != 0 { py_bool(mut z, a, q, sc) }
+        if v != 1 { py_seg(mut z, e + 1u64, b, sc) }
+        return
+    }
+    py_bool(mut z, a, b, sc)
+}
+
+/// Short circuit: nothing after a true `or` part or a false `and` part runs.
+priv fn py_bool(mut z: Az, a: u64, b: u64, sc: u64) {
+    let lam = find_kw(z, a, b, "lambda")
+    for (word, stop) in [("or", 1i64), ("and", 0i64)] {
+        let s = a
+        let at = find_kw(z, s, lam, word)
+        if at >= lam { continue }
+        while true {
+            let e = if at < lam { at } else { b }
+            py_bool(mut z, s, e, sc)
+            if const_eval(z, s, e, 0u64) == stop || at >= lam { return }
+            s = at + 1u64
+            at = find_kw(z, s, lam, word)
+        }
+    }
+    let i = a
+    while i < b {
+        if wis(z, i, "lambda") {
+            let c = header_colon(z, i + 1u64, b)
+            let f = new_lit(mut z, i, sc)
+            for (x, y) in parts(z, i + 1u64, c) { bind_pattern(mut z, f, x, find_eq(z, x, y), 0u64, false) }
+            if c < b { z.scopes[f].ret = .Some((c + 1u64, b)); py_seg(mut z, c + 1u64, b, f) }
+            return
+        }
+        if is_word(z, i) {
+            match txt(z, i) {
+                "yield" => { let g = z.scopes[sc].fnsc; z.scopes[g].lazy = true; if z.scopes[g].ret is .None { z.scopes[g].ret = .Some((i + 1u64, b)) } }
+                "not" | "in" | "is" | "await" | "from" | "None" | "True" | "False" => (),
+                _ => note_word(mut z, i, sc),
+            }
+        } else if z.toks[i].mate > i {
+            py_expr(mut z, i + 1u64, mate_in(z, i, b), sc)
+        }
+        i = hop(z, i, b)
+    }
+}
+
+/// `[elem for x in xs if cond]`. An empty source, a false condition or an unused generator never runs `elem`.
+priv fn py_comp(mut z: Az, a: u64, f0: u64, b: u64, sc: u64) {
+    let c = new_scope(mut z, .Comp, "", sc, a)
+    let on = true
+    let f = f0
+    let first = true
+    while f < b {
+        let inn = find_kw(z, f + 1u64, b, "in")
+        bind_pattern(mut z, c, f + 1u64, inn, 0u64, false)
+        let e = inn + 1u64
+        while e < b && !wis(z, e, "for") && !wis(z, e, "if") && !wis(z, e, "async") { e = hop(z, e, b) }
+        if on { py_bool(mut z, std.num.min(inn + 1u64, b), e, if first { sc } else { c }) }
+        if is_empty_iter(z, inn + 1u64, e, 0u64) { on = false }
+        while e < b && wis(z, e, "if") {
+            let g = e + 1u64
+            while g < b && !wis(z, g, "for") && !wis(z, g, "if") && !wis(z, g, "async") { g = hop(z, g, b) }
+            if on { py_bool(mut z, e + 1u64, g, c) }
+            if const_eval(z, e + 1u64, g, 0u64) == 0 { on = false }
+            e = g
+        }
+        if wis(z, e, "async") { e += 1u64 }
+        f = e
+        first = false
+    }
+    let open = z.toks[a].up
+    if ch(z, open) == '(' {
+        let callee = if open > 0u64 && is_word(z, open - 1u64) { txt(z, open - 1u64) } else { "" }
+        match callee {
+            "" | "map" | "filter" | "iter" | "zip" | "enumerate" | "islice" | "chain" | "return" | "in" | "not" | "and" | "or" | "yield" => { on = false }
+            _ => (),
+        }
+    }
+    if on { py_seg(mut z, a, f0, c) }
+}
+
+// ------------------------------------------------------------------------------- JavaScript, Blood, Go and Rust walker
+
+/// Where the statement at `i` ends: a `;`, or the next line that does not go on with it.
+priv fn stmt_end(z: Az, i: u64, b: u64) -> u64 {
+    let j = i
+    while j < b {
+        if ch(z, j) == ';' { return j }
+        if j > i && z.toks[j].first && !goes_on(z, j) { return j }
+        j = hop(z, j, b)
+    }
+    b
+}
+
+priv fn goes_on(z: Az, j: u64) -> bool {
+    let c = ch(z, j)
+    let p = ch(z, j - 1u64)
+    if z.lang == .Rust { return p != '}' || c == '.' || c == '?' }
+    if p == ')' || p == ']' || p == '}' || p == 0u8 {
+        if p == 0u8 && is_word(z, j - 1u64) {
+            match txt(z, j - 1u64) { "in" | "of" | "instanceof" | "typeof" | "new" | "await" | "extends" | "else" => { return true }, _ => () }
+        }
+    } else if !(op2(z, j - 2u64, '+', '+') || op2(z, j - 2u64, '-', '-') || (p == '?' && z.lang == .Blood) || (p == '!' && is_js(z))) {
+        return true
+    }
+    match c {
+        '.' | '?' | ':' | '=' | '&' | '|' | '+' | '*' | '/' | '%' | '<' | '>' | '^' | ')' | ']' | ',' => true,
+        '-' | '(' | '[' => is_js(z),
+        _ => wis(z, j, "instanceof") || (is_js(z) && wis(z, j, "in")) || (z.lang == .Blood && (wis(z, j, "else") || wis(z, j, "catch"))),
+    }
+}
+
+/// Walks the statements `a..b`. Returns whether what follows can run.
+priv fn br_block(mut z: Az, a: u64, b: u64, sc: u64, live0: bool, cond: bool) -> bool {
+    z.depth += 1u64
+    defer { z.depth -= 1u64 }
+    if z.depth > 60u64 { return false }
+    let live = live0
+    let i = a
+    while i < b {
+        let (next, falls) = br_stmt(mut z, i, b, sc, live, cond)
+        i = std.num.max(next, i + 1u64)
+        live = live && falls
+    }
+    live
+}
+
+/// A `{..}` body in its own scope, or one statement.
+priv fn br_body(mut z: Az, i: u64, b: u64, sc: u64, live: bool, cond: bool) -> (u64, bool) {
+    if ch(z, i) != '{' { return br_stmt(mut z, i, b, sc, live, cond) }
+    let s = new_scope(mut z, .Block, "", sc, i)
+    let m = mate_in(z, i, b)
+    (m + 1u64, br_block(mut z, i + 1u64, m, s, live, cond))
+}
+
+priv fn br_stmt(mut z: Az, i0: u64, b: u64, sc: u64, live: bool, cond: bool) -> (u64, bool) {
+    let i = i0
+    let attr_test = false
+    let attr_skip = false
+    // Attributes, decorators and modifiers.
+    while i < b {
+        if ch(z, i) == '#' && (ch(z, i + 1u64) == '[' || ch(z, i + 2u64) == '[') {
+            let o = if ch(z, i + 1u64) == '[' { i + 1u64 } else { i + 2u64 }
+            let m = mate_in(z, o, b)
+            if wis(z, o + 1u64, "ignore") { attr_skip = true }
+            if wis(z, m - 1u64, "test") || wis(z, o + 1u64, "rstest") || (ch(z, m - 1u64) == ')' && wis(z, z.toks[m - 1u64].mate - 1u64, "test")) { attr_test = true }
+            if wis(z, o + 1u64, "cfg") && !wis(z, o + 3u64, "test") && has_word_tok(z, o, m, "any") && m == o + 5u64 { attr_skip = true }
+            i = m + 1u64
+        } else if ch(z, i) == '@' && is_word(z, i + 1u64) {
+            i = deco_last_word(z, i + 1u64, b) + 1u64
+            if ch(z, i) == '(' { i = mate_in(z, i, b) + 1u64 }
+        } else if is_word(z, i) && (is_word(z, i + 1u64) || ch(z, i + 1u64) == '{' || (wis(z, i, "pub") && ch(z, i + 1u64) == '(')) {
+            match txt(z, i) {
+                "export" | "default" | "pub" | "priv" | "unsafe" | "declare" | "abstract" => { i = hop(z, i + 1u64, b) - (if ch(z, i + 1u64) == '(' && wis(z, i, "pub") { 0u64 } else { hop(z, i + 1u64, b) - i - 1u64 }) }
+                "async" => { if wis(z, i + 1u64, "fn") || wis(z, i + 1u64, "function") { i += 1u64 } else { break } }
+                "const" => { if wis(z, i + 1u64, "fn") || wis(z, i + 1u64, "enum") { i += 1u64 } else { break } }
+                _ => break,
+            }
+        } else { break }
+    }
+    if i >= b { return (b, true) }
+    let c = ch(z, i)
+    if c == ';' || c == ',' { return (i + 1u64, true) }
+    if c == '{' { return br_body(mut z, i, b, sc, live, cond) }
+    let w = if is_word(z, i) && ch(z, i + 1u64) != '.' { txt(z, i) } else { "" }
+    match w {
+        "if" => return br_if(mut z, i, b, sc, live, cond),
+        "while" | "for" | "loop" | "do" => return br_loop(mut z, i, b, sc, live),
+        "try" => { if ch(z, i + 1u64) == '{' { return br_try(mut z, i, b, sc, live) } }
+        "switch" | "select" => {
+            let o = find_ch(z, i + 1u64, b, '{')
+            if o < b { br_switch(mut z, i, o, b, sc, live); return (mate_in(z, o, b) + 1u64, true) }
+        }
+        "match" => { if z.lang != .Go && !is_js(z) { return br_match(mut z, i, b, sc, live) } }
+        "return" | "throw" | "fail" | "break" | "continue" | "goto" => {
+            // In JavaScript a line break ends a bare `return`.
+            let e = if i + 1u64 < b && z.toks[i + 1u64].first && is_js(z) { i + 1u64 } else { stmt_end(z, i, b) }
+            if live { br_expr(mut z, i + 1u64, e, sc) }
+            if live && w == "return" && e > i + 1u64 { z.scopes[z.scopes[sc].fnsc].ret = .Some((i + 1u64, e)) }
+            return (e, false)
+        }
+        "function" | "fn" | "func" => {
+            if is_word(z, i + 1u64) || ch(z, i + 1u64) == '*' || (w == "func" && ch(z, i + 1u64) == '(' && is_word(z, mate_in(z, i + 1u64, b) + 1u64) && sc == 0u64) {
+                return (br_fn(mut z, i, b, sc, live, attr_test, attr_skip), true)
+            }
+        }
+        "class" => return (br_class(mut z, i, b, sc, live), true),
+        "impl" | "mod" | "struct" | "type" | "interface" | "trait" | "enum" | "namespace" | "package" | "union" => {
+            if is_word(z, i + 1u64) || ch(z, i + 1u64) == '<' || ch(z, i + 1u64) == '(' { return (br_item(mut z, i, b, sc, live, w), true) }
+        }
+        "import" | "use" => { if ch(z, i + 1u64) != '(' { return (br_import(mut z, i, b, sc, live), true) } }
+        "const" | "let" | "var" | "static" => { let e = stmt_end(z, i, b); br_decl(mut z, i + 1u64, e, sc, live, cond); return (e, true) }
+        "test" => {
+            if z.lang == .Blood && is_text(z, i + 1u64) && ch(z, i + 2u64) == '{' {
+                let f = new_scope(mut z, .Func, txt(z, i + 1u64), sc, i)
+                z.scopes[f].is_test = live
+                let m = mate_in(z, i + 2u64, b)
+                br_block(mut z, i + 3u64, m, f, live, false)
+                return (m + 1u64, true)
+            }
+        }
+        "else" => return br_body(mut z, i + 1u64, b, sc, live, true),
+        _ => (),
+    }
+    let e = std.num.max(stmt_end(z, i, b), i + 1u64)
+    br_assign(mut z, i, e, sc, live, cond)
+    (e, !ends_run(z, i, e))
+}
+
+/// An expression statement, `x = v`, `x := v` or `mod.target = fake`.
+priv fn br_assign(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) {
+    let k = a
+    while k < b && !is_plain_eq(z, k) && !(z.lang == .Go && op2(z, k, ':', '=')) { k = hop(z, k, b) }
+    if k >= b {
+        if live { br_expr(mut z, a, b, sc) }
+        return
+    }
+    let decl = ch(z, k) == ':'
+    let v = if decl { k + 2u64 } else { k + 1u64 }
+    if live { br_expr(mut z, v, b, sc) }
+    let first = true
+    for (x, y) in parts(z, a, k) {
+        if y == x + 1u64 && is_word(z, x) {
+            let n = txt(z, x)
+            let home = if decl { sc } else { declaring_scope(z, sc, n) }
+            bind(mut z, home, Bind { name: n, kind: if first { .Value } else { .Opaque }, at: b, a: v, b, cond, dead: !live, assign: !decl })
+        } else if y == x + 3u64 && (wis(z, x, "this") || wis(z, x, "self")) && ch(z, x + 1u64) == '.' {
+            if class_scope_of(z, sc) is .Some(cs) { bind(mut z, cs, Bind { name: "self.${txt(z, x + 2u64)}", kind: .Value, at: sc, a: v, b, m: "fn", dead: !live }) }
+        } else if live {
+            note_attr_assign(mut z, x, y, sc)
+            br_expr(mut z, x, y, sc)
+        }
+        first = false
+    }
+}
+
+priv fn declaring_scope(z: Az, sc: u64, name: str) -> u64 {
+    let s = sc
+    while s != 0u64 {
+        for bd in z.scopes[s].binds { if bd.name == name { return s } }
+        s = z.scopes[s].up
+    }
+    0u64
+}
+
+priv fn br_decl(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) {
+    let list: Vec<(u64, u64)> = if is_js(z) { parts(z, a, b) } else { [(a, b)] }
+    for (x0, y) in list {
+        let x = if wis(z, x0, "mut") { x0 + 1u64 } else { x0 }
+        let eq = find_eq(z, x, y)
+        let m = if is_js(z) { required_module(z, eq + 1u64, y) } else { "" }
+        if live && eq < y { br_expr(mut z, eq + 1u64, y, sc) }
+        if is_word(z, x) && ch(z, x + 1u64) != '(' && ch(z, x + 1u64) != '.' && ch(z, x + 1u64) != '{' && !(ch(z, x + 1u64) == ',' ) {
+            let ty = if ch(z, x + 1u64) == ':' { x + 2u64 } else if z.lang == .Go { x + 1u64 } else { eq }
+            let n = txt(z, x)
+            if !m.is_empty() {
+                bind(mut z, sc, Bind { name: n, kind: .Import, at: y, m, cond, dead: !live })
+            } else if ty < eq && is_seq(z) {
+                bind(mut z, sc, Bind { name: n, kind: .Typed, at: y, a: ty, b: eq, cond, dead: !live })
+            } else {
+                bind(mut z, sc, Bind { name: n, kind: .Value, at: y, a: eq + 1u64, b: y, cond, dead: !live })
+            }
+        } else if !m.is_empty() && ch(z, x) == '{' {
+            for (p, q) in parts(z, x + 1u64, mate_in(z, x, eq)) {
+                bind(mut z, sc, Bind { name: txt(z, if ch(z, p + 1u64) == ':' { p + 2u64 } else { p }), kind: .Import, at: y, m: m.clone(), p: txt(z, p), cond, dead: !live || q == p })
+            }
+        } else {
+            bind_pattern(mut z, sc, x, eq, y, !live)
+        }
+    }
+}
+
+/// The path in `require("m")` or `await import("m")`.
+priv fn required_module(z: Az, a0: u64, b: u64) -> str {
+    let a = if wis(z, a0, "await") { a0 + 1u64 } else { a0 }
+    if b == a + 4u64 && (wis(z, a, "require") || wis(z, a, "import")) && is_text(z, a + 2u64) { txt(z, a + 2u64) } else { "" }
+}
+
+/// Binds names in `is .Some(v)`, `let Some(v) =` and Go `v := f();` of a condition.
+priv fn bind_condition(mut z: Az, a: u64, b: u64, sc: u64) {
+    let i = a
+    while i < b {
+        let pat = (z.lang == .Blood && wis(z, i, "is")) || (z.lang == .Rust && wis(z, i, "let"))
+        if pat {
+            let e = i + 1u64
+            while e < b && !is_plain_eq(z, e) && !op2(z, e, '&', '&') && !op2(z, e, '|', '|') { e = hop(z, e, b) }
+            bind_pattern(mut z, sc, i + 1u64, e, i, false)
+            i = e
+            continue
+        }
+        if z.lang == .Go && op2(z, i, ':', '=') { bind_pattern(mut z, sc, a, i, i, false) }
+        i = hop(z, i, b)
+    }
+}
+
+/// The `{` of the body after a condition, past a literal such as `[]int{}`.
+priv fn header_brace(z: Az, a: u64, b: u64) -> u64 {
+    let o = find_ch(z, a, b, '{')
+    while o < b && o > a && mate_in(z, o, b) + 1u64 < b && ch(z, z.toks[o].mate + 1u64) == '{' && !z.toks[z.toks[o].mate + 1u64].first { o = z.toks[o].mate + 1u64 }
+    o
+}
+
+priv fn br_if(mut z: Az, i: u64, b: u64, sc: u64, live: bool, cond: bool) -> (u64, bool) {
+    let paren = is_js(z) && ch(z, i + 1u64) == '('
+    let (ca, cb) = if paren { (i + 2u64, mate_in(z, i + 1u64, b)) } else { (i + 1u64, header_brace(z, i + 1u64, b)) }
+    if cb >= b { return (b, live) }
+    let s = new_scope(mut z, .Block, "", sc, i)
+    bind_condition(mut z, ca, cb, s)
+    let semi = find_ch(z, ca, cb, ';')
+    let v = const_eval(z, if semi < cb { semi + 1u64 } else { ca }, cb, 0u64)
+    if live { br_expr(mut z, ca, cb, s) }
+    let (next, f1) = br_body(mut z, if paren { cb + 1u64 } else { cb }, b, s, live && v != 0, cond || v != 1)
+    let n = if ch(z, next) == ';' && wis(z, next + 1u64, "else") { next + 1u64 } else { next }
+    if n < b && wis(z, n, "else") {
+        let (n2, f2) = br_body(mut z, n + 1u64, b, s, live && v != 1, cond || v != 0)
+        return (n2, (f1 && v != 0) || (f2 && v != 1))
+    }
+    (next, f1 || v != 1)
+}
+
+priv fn br_loop(mut z: Az, i: u64, b: u64, sc: u64, live: bool) -> (u64, bool) {
+    let s = new_scope(mut z, .Block, "", sc, i)
+    if wis(z, i, "do") {
+        let (n, _) = br_body(mut z, i + 1u64, b, s, live, true)
+        if wis(z, n, "while") && ch(z, n + 1u64) == '(' { return (mate_in(z, n + 1u64, b) + 1u64, true) }
+        return (n, true)
+    }
+    let k = if wis(z, i + 1u64, "await") { i + 2u64 } else { i + 1u64 }
+    let paren = is_js(z) && ch(z, k) == '('
+    let (a, e) = if paren { (k + 1u64, mate_in(z, k, b)) } else { (k, header_brace(z, k, b)) }
+    if e >= b { return (b, true) }
+    let on = live
+    let forever = a >= e
+    if wis(z, i, "while") {
+        let v = const_eval(z, a, e, 0u64)
+        bind_condition(mut z, a, e, s)
+        if live { br_expr(mut z, a, e, s) }
+        on = live && v != 0
+        forever = v == 1
+    } else if a < e {
+        let semi = find_ch(z, a, e, ';')
+        let inn = std.num.min(find_kw(z, a, e, "in"), std.num.min(find_kw(z, a, e, "of"), find_kw(z, a, e, "range")))
+        if semi < e {
+            let semi2 = find_ch(z, semi + 1u64, e, ';')
+            br_stmt(mut z, a, semi, s, live, false)
+            if live { br_expr(mut z, semi + 1u64, e, s) }
+            let bad = const_eval(z, semi + 1u64, semi2, 0u64) == 0
+            // `i = 0; i < 0`
+            let start = int_value(z, semi - 1u64)
+            let stop = int_value(z, semi2 - 1u64)
+            let never = start is .Some(lo) && stop is .Some(hi) && semi2 == semi + 4u64 && ch(z, semi + 2u64) == '<' && lo >= hi
+            on = live && !bad && !never
+        } else if inn < e {
+            bind_pattern(mut z, s, a, inn, a, false)
+            if live { br_expr(mut z, inn + 1u64, e, s) }
+            on = live && !is_empty_iter(z, inn + 1u64, e, 0u64)
+        } else {
+            if live { br_expr(mut z, a, e, s) }
+            on = live && const_eval(z, a, e, 0u64) != 0
+        }
+    }
+    let at = if paren { e + 1u64 } else { e }
+    let (n, _) = br_body(mut z, at, b, s, on, true)
+    (n, !(on && forever && !has_word_tok(z, at, n, "break")))
+}
+
+priv fn br_try(mut z: Az, i: u64, b: u64, sc: u64, live: bool) -> (u64, bool) {
+    let trivial = z.toks[i + 1u64].mate == i + 2u64
+    let (n, f) = br_body(mut z, i + 1u64, b, sc, live, true)
+    let falls = f
+    if wis(z, n, "catch") {
+        let s = new_scope(mut z, .Block, "", sc, n)
+        let o = find_ch(z, n + 1u64, b, '{')
+        if o >= b { return (b, falls) }
+        if z.lang == .Blood {
+            br_arms(mut z, o + 1u64, mate_in(z, o, b), s, live && !trivial)
+            n = mate_in(z, o, b) + 1u64
+            falls = true
+        } else {
+            bind_pattern(mut z, s, n + 1u64, o, n, false)
+            let (n2, f2) = br_body(mut z, o, b, s, live && !trivial, true)
+            n = n2
+            falls = falls || f2
+        }
+    }
+    if wis(z, n, "finally") {
+        let (n3, f3) = br_body(mut z, n + 1u64, b, sc, live, false)
+        n = n3
+        falls = falls && f3
+    }
+    (n, falls)
+}
+
+priv fn br_switch(mut z: Az, i: u64, o: u64, b: u64, sc: u64, live: bool) {
+    if live { br_expr(mut z, i + 1u64, o, sc) }
+    let s = new_scope(mut z, .Block, "", sc, o)
+    let end = mate_in(z, o, b)
+    let on = live
+    let k = o + 1u64
+    while k < end {
+        if (wis(z, k, "case") || wis(z, k, "default")) && ch(z, k + 1u64) != '.' {
+            k = find_ch(z, k + 1u64, end, ':') + 1u64
+            on = live
+            continue
+        }
+        let (n, f) = br_stmt(mut z, k, end, s, on, true)
+        on = on && f
+        k = std.num.max(n, k + 1u64)
+    }
+}
+
+priv fn br_match(mut z: Az, i: u64, b: u64, sc: u64, live: bool) -> (u64, bool) {
+    let o = find_ch(z, i + 1u64, b, '{')
+    if o >= b { return (b, true) }
+    if live { br_expr(mut z, i + 1u64, o, sc) }
+    let m = mate_in(z, o, b)
+    let falls = br_arms(mut z, o + 1u64, m, sc, live)
+    (m + 1u64, falls)
+}
+
+/// `pattern if guard => body` arms. Returns whether one of them falls through.
+priv fn br_arms(mut z: Az, a: u64, b: u64, sc: u64, live: bool) -> bool {
+    let falls = false
+    let i = a
+    while i < b {
+        let arrow = i
+        while arrow < b && !op2(z, arrow, '=', '>') { arrow = hop(z, arrow, b) }
+        if arrow >= b { break }
+        let s = new_scope(mut z, .Block, "", sc, i)
+        let guard = find_kw(z, i, arrow, "if")
+        bind_pattern(mut z, s, i, guard, i, false)
+        let on = live && (guard == arrow || const_eval(z, guard + 1u64, arrow, 0u64) != 0)
+        if live && guard < arrow { br_expr(mut z, guard + 1u64, arrow, s) }
+        let at = arrow + 2u64
+        let e = if ch(z, at) == '{' { mate_in(z, at, b) + 1u64 } else { std.num.min(find_ch(z, at, b, ','), stmt_end(z, at, b)) }
+        if br_block(mut z, at, std.num.min(e, b), s, on, true) { falls = true }
+        i = e
+        while i < b && (ch(z, i) == ',' || ch(z, i) == ';') { i += 1u64 }
+        if i < at { i = at }
+    }
+    falls
+}
+
+/// The `{` of a function body. Skips effect rows and result types. Returns `b` for a bare declaration.
+priv fn body_brace(z: Az, a: u64, b: u64) -> u64 {
+    let k = a
+    while k < b && ch(z, k) != ';' {
+        if ch(z, k) == '{' {
+            let w = if is_word(z, k - 1u64) { txt(z, k - 1u64) } else { "" }
+            let skip = match w { "needs" | "fails" | "from" | "interface" | "struct" => true, _ => false } || ch(z, k - 1u64) == ':'
+            if !skip { return k }
+        }
+        if z.toks[k].first && k > a && is_js(z) && ch(z, k) != '{' { return b }
+        k = hop(z, k, b)
+    }
+    b
+}
+
+priv fn br_params(mut z: Az, f: u64, a: u64, b: u64, class_sc: u64) {
+    for (x0, y) in parts(z, a, b) {
+        let x = x0
+        while x < y && (ch(z, x) == '&' || ch(z, x) == '.' || ch(z, x) == '\'' || wis(z, x, "mut") || wis(z, x, "move") || wis(z, x, "ref")) { x += 1u64 }
+        if !is_word(z, x) { bind_pattern(mut z, f, x, find_eq(z, x, y), 0u64, false); continue }
+        let n = txt(z, x)
+        if n == "self" && class_sc != 0u64 { bind(mut z, f, Bind { name: n, kind: .SelfRef, at: 0u64, a: class_sc }); continue }
+        let ty = if ch(z, x + 1u64) == ':' { x + 2u64 } else if z.lang == .Go { x + 1u64 } else { y }
+        bind(mut z, f, Bind { name: n.clone(), kind: if is_seq(z) && ty < y { .Typed } else { .Opaque }, at: 0u64, a: ty, b: y })
+        z.scopes[f].params.push(n)
+    }
+}
+
+/// The class scope named `name` in the file, made when it is missing.
+priv fn class_named(mut z: Az, name: str, hdr: u64) -> u64 {
+    for bd in z.scopes[0u64].binds { if bd.kind == .Class && bd.name == name { return bd.a } }
+    let c = new_scope(mut z, .Class, name, 0u64, hdr)
+    bind(mut z, 0u64, Bind { name: name.clone(), kind: .Class, at: 0u64, a: c })
+    c
+}
+
+/// `function f(..) {..}`, `func (r T) F(..)`, `fn Type.f(..)`. Returns the token after it.
+priv fn br_fn(mut z: Az, i: u64, b: u64, sc: u64, live: bool, attr_test: bool, attr_skip: bool) -> u64 {
+    let k = if ch(z, i + 1u64) == '*' { i + 2u64 } else { i + 1u64 }
+    let class_sc = if z.scopes[sc].kind == .Class { sc } else { 0u64 }
+    let recv = 0u64
+    if ch(z, k) == '(' {
+        recv = k
+        let m = mate_in(z, k, b)
+        let ty = m - 1u64
+        if ch(z, ty) == ']' { ty = z.toks[ty].mate - 1u64 }
+        class_sc = class_named(mut z, txt(z, ty), i)
+        k = m + 1u64
+    }
+    let name = txt(z, k)
+    if z.lang == .Blood && ch(z, k + 1u64) == '.' { class_sc = class_named(mut z, name, i); k += 2u64; name = txt(z, k) }
+    let open = find_ch(z, k + 1u64, b, '(')
+    if open >= b { return b }
+    let close = mate_in(z, open, b)
+    let o = body_brace(z, close + 1u64, b)
+    let f = new_scope(mut z, .Func, name, sc, i)
+    let home = if class_sc != 0u64 { class_sc } else { sc }
+    bind(mut z, home, Bind { name: name.clone(), kind: .Func, at: 0u64, a: f, dead: !live })
+    if recv != 0u64 { br_params(mut z, f, recv + 1u64, mate_in(z, recv, b), class_sc) }
+    br_params(mut z, f, open + 1u64, close, class_sc)
+    let ty = if op2(z, close + 1u64, '-', '>') { close + 3u64 } else if z.lang == .Go { close + 1u64 } else { o }
+    if ty < o && !is_js(z) { z.scopes[f].rty = .Some((ty, o)) }
+    z.scopes[f].lazy = (z.lang == .Rust && i > 0u64 && wis(z, i - 1u64, "async")) || (is_js(z) && ch(z, i + 1u64) == '*')
+    z.scopes[f].skip = attr_skip
+    z.scopes[f].is_test = live && (attr_test || (z.lang == .Go && sc == 0u64 && class_sc == 0u64 && (name.starts_with("Test") || name.starts_with("Fuzz")) && name != "TestMain" && close > open + 1u64))
+    if z.same_file && name == z.t.name && (if class_sc != 0u64 { z.scopes[class_sc].name == z.t.owner } else { z.t.owner.is_empty() }) { z.scopes[f].target = true }
+    if o >= b { return stmt_end(z, close + 1u64, b) }
+    let m = mate_in(z, o, b)
+    br_block(mut z, o + 1u64, m, f, live, false)
+    m + 1u64
+}
+
+priv fn br_class(mut z: Az, i: u64, b: u64, sc: u64, live: bool) -> u64 {
+    let o = find_ch(z, i + 1u64, b, '{')
+    if o >= b { return b }
+    let name = if is_word(z, i + 1u64) && !wis(z, i + 1u64, "extends") { txt(z, i + 1u64) } else { "" }
+    let c = new_scope(mut z, .Class, name, sc, i)
+    bind(mut z, sc, Bind { name: name.clone(), kind: .Class, at: 0u64, a: c, dead: !live })
+    let ext = find_kw(z, i + 1u64, o, "extends")
+    if ext + 1u64 < o {
+        let e = ext + 1u64
+        while e + 2u64 < o && ch(z, e + 1u64) == '.' { e += 2u64 }
+        z.scopes[c].bases.push(e)
+    }
+    let end = mate_in(z, o, b)
+    let k = o + 1u64
+    while k < end {
+        while k < end && (ch(z, k) == ';' || ch(z, k) == '*' || ch(z, k) == '#' || (is_word(z, k) && is_word(z, k + 1u64) && !z.toks[k + 1u64].first)) { k += 1u64 }
+        if k >= end { break }
+        let n = txt(z, k)
+        let p = if ch(z, k + 1u64) == '<' { find_ch(z, k + 1u64, end, '(') } else { k + 1u64 }
+        if is_word(z, k) && ch(z, p) == '(' {
+            let close = mate_in(z, p, end)
+            let bo = body_brace(z, close + 1u64, end)
+            if bo < end {
+                let f = new_scope(mut z, .Func, n, c, k)
+                bind(mut z, c, Bind { name: n, kind: .Func, at: 0u64, a: f })
+                br_params(mut z, f, p + 1u64, close, 0u64)
+                let m = mate_in(z, bo, end)
+                br_block(mut z, bo + 1u64, m, f, live, false)
+                k = m + 1u64
+                continue
+            }
+        }
+        let e = std.num.max(stmt_end(z, k, end), k + 1u64)
+        let eq = find_eq(z, k, e)
+        if is_word(z, k) && eq < e { bind(mut z, c, Bind { name: "self.$n", kind: .Value, at: c, a: eq + 1u64, b: e, m: "fn" }); br_expr(mut z, eq + 1u64, e, c) }
+        k = e
+    }
+    end + 1u64
+}
+
+/// `impl`, `mod`, `struct`, `type` and other items. Returns the token after it.
+priv fn br_item(mut z: Az, i: u64, b: u64, sc: u64, live: bool, w: str) -> u64 {
+    let e = stmt_end(z, i, b)
+    let o = find_ch(z, i + 1u64, b, '{')
+    if w == "package" || o >= b || ((w == "type" || w == "namespace") && o >= e) || (w != "impl" && z.lang == .Rust && e < o) { return std.num.max(e, i + 1u64) }
+    let m = mate_in(z, o, b)
+    if w == "mod" {
+        let s = new_scope(mut z, .Block, txt(z, i + 1u64), sc, i)
+        br_block(mut z, o + 1u64, m, s, live, false)
+    } else if w == "impl" {
+        let wh = find_kw(z, i + 1u64, o, "where")
+        let fr = find_kw(z, i + 1u64, wh, "for")
+        let k = if fr < wh { fr + 1u64 } else { i + 1u64 }
+        if ch(z, k) == '<' { while k < wh && ch(z, k) != '>' { k += 1u64 }; k += 1u64 }
+        while k + 3u64 < wh && op2(z, k + 1u64, ':', ':') { k += 3u64 }
+        let c = class_named(mut z, txt(z, k), i)
+        br_block(mut z, o + 1u64, m, c, live, false)
+    } else if w == "struct" || (w == "type" && wis(z, o - 1u64, "struct")) || (w == "enum" && !is_js(z)) {
+        let c = class_named(mut z, txt(z, i + 1u64), i)
+        if c == 0u64 { return m + 1u64 }
+    }
+    m + 1u64
+}
+
+priv fn br_import(mut z: Az, i: u64, b: u64, sc: u64, live: bool) -> u64 {
+    let e = std.num.max(stmt_end(z, i, b), i + 1u64)
+    match z.lang {
+        .JsTs => {
+            let from = find_kw(z, i, e, "from")
+            if from >= e || !is_text(z, from + 1u64) { return e }
+            let m = txt(z, from + 1u64)
+            if wis(z, i + 1u64, "type") && from > i + 2u64 && ch(z, i + 2u64) != ',' {
+                bind_pattern(mut z, sc, i + 2u64, from, e, !live)
+                return e
+            }
+            for (x, y) in parts(z, i + 1u64, from) {
+                if ch(z, x) == '*' {
+                    bind(mut z, sc, Bind { name: txt(z, x + 2u64), kind: .Import, at: 0u64, m: m.clone() })
+                } else if ch(z, x) == '{' {
+                    for (p, q) in parts(z, x + 1u64, mate_in(z, x, y)) {
+                        let typed = wis(z, p, "type") && q > p + 1u64 && !wis(z, p + 1u64, "as")
+                        let local = txt(z, q - 1u64)
+                        if typed { bind_opaque(mut z, sc, local, 0u64, false); continue }
+                        bind(mut z, sc, Bind { name: local.clone(), kind: .Import, at: 0u64, m: m.clone(), p: if wis(z, p, "default") { local } else { txt(z, p) } })
+                    }
+                } else {
+                    // The name behind a default export is only known when both sides agree.
+                    let local = txt(z, x)
+                    bind(mut z, sc, Bind { name: local.clone(), kind: .Import, at: 0u64, m: m.clone(), p: if local == z.t.name || local == z.t.owner { local } else { "default" } })
+                }
+            }
+        }
+        .Go => {
+            let (a, end) = if ch(z, i + 1u64) == '(' { (i + 2u64, mate_in(z, i + 1u64, b)) } else { (i + 1u64, e) }
+            for k in a..end {
+                if !is_text(z, k) { continue }
+                let m = txt(z, k)
+                let alias = if k > a && !z.toks[k].first && is_word(z, k - 1u64) { txt(z, k - 1u64) } else if k > a && ch(z, k - 1u64) == '.' { "*" } else { path_basename(m) }
+                bind(mut z, sc, Bind { name: alias, kind: .Import, at: 0u64, m })
+            }
+            return std.num.max(end, e)
+        }
+        .Rust => rust_use(mut z, i + 1u64, e, sc, "", 0u64),
+        _ => (),
+    }
+    e
+}
+
+priv fn rust_use(mut z: Az, a: u64, b: u64, sc: u64, prefix: str, d: u64) {
+    if d > 8u64 { return }
+    for (x, y) in parts(z, a, b) {
+        let path = prefix.clone()
+        let last = ""
+        let i = x
+        while i < y {
+            if ch(z, i) == '{' { rust_use(mut z, i + 1u64, mate_in(z, i, y), sc, join_dot(path, last), d + 1u64); last = ""; break }
+            if ch(z, i) == '*' { bind(mut z, sc, Bind { name: "*", kind: .Import, at: 0u64, m: join_dot(path, last) }); last = ""; break }
+            if wis(z, i, "as") { bind(mut z, sc, Bind { name: txt(z, i + 1u64), kind: .Import, at: 0u64, m: path.clone(), p: last.clone() }); last = ""; break }
+            if is_word(z, i) { path = join_dot(path, last); last = txt(z, i) }
+            i += 1u64
+        }
+        if !last.is_empty() { bind(mut z, sc, Bind { name: last.clone(), kind: .Import, at: 0u64, m: path, p: last }) }
+    }
+}
+
+priv fn join_dot(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a.$b" } }
+
+/// Whether the token before `i` ends a value, so that `|`, `{` or `(` after it is no fresh expression.
+priv fn after_value(z: Az, i: u64, a: u64) -> bool {
+    if i <= a { return false }
+    let p = i - 1u64
+    if is_word(z, p) {
+        return match txt(z, p) { "return" | "in" | "if" | "else" | "match" | "move" | "async" | "await" | "case" | "of" | "new" | "typeof" | "fail" | "and" | "or" => false, _ => true }
+    }
+    let c = ch(z, p)
+    c == 0u8 || c == ')' || c == ']' || c == '}'
+}
+
+/// The `=>` of an arrow function whose parameters start at `i`, or `b`.
+priv fn arrow_of(z: Az, i: u64, b: u64) -> u64 {
+    if is_word(z, i) { return if op2(z, i + 1u64, '=', '>') { i + 1u64 } else { b } }
+    if ch(z, i) != '(' { return b }
+    let k = mate_in(z, i, b) + 1u64
+    if op2(z, k, '=', '>') { return k }
+    if ch(z, k) != ':' { return b }
+    let lim = std.num.min(b, k + 40u64)
+    while k < lim && ch(z, k) != ',' && ch(z, k) != ';' { if op2(z, k, '=', '>') { return k }; k = hop(z, k, b) }
+    b
+}
+
+/// A function literal: header token, parameter range and body start. Returns the token after the body.
+priv fn br_lit(mut z: Az, hdr: u64, pa: u64, pb: u64, at: u64, b: u64, sc: u64) -> u64 {
+    let f = new_lit(mut z, hdr, sc)
+    br_params(mut z, f, pa, pb, 0u64)
+    if ch(z, at) == '{' {
+        let m = mate_in(z, at, b)
+        br_block(mut z, at + 1u64, m, f, true, false)
+        return m + 1u64
+    }
+    let e = std.num.min(find_ch(z, at, b, ','), stmt_end(z, at, b))
+    z.scopes[f].ret = .Some((at, e))
+    br_expr(mut z, at, e, f)
+    std.num.max(e, at)
+}
+
+/// Reads a live expression: records words and function literals, and leaves out dead parts.
+priv fn br_expr(mut z: Az, a: u64, b: u64, sc: u64) {
+    z.depth += 1u64
+    defer { z.depth -= 1u64 }
+    if z.depth > 200u64 { return }
+    let seg = a
+    let i = a
+    while i < b {
+        if is_word(z, i) { i = br_word(mut z, i, a, b, sc); continue }
+        let c = ch(z, i)
+        if c == '(' || c == '[' || c == '{' {
+            let m = mate_in(z, i, b)
+            if c == '(' && is_js(z) && !after_value(z, i, a) {
+                let ar = arrow_of(z, i, b)
+                if ar < b { i = br_lit(mut z, i, i + 1u64, m, ar + 2u64, b, sc); continue }
+            }
+            if c == '{' && z.lang == .Blood {
+                let ar = i + 1u64
+                while ar < m && ar < i + 24u64 && (is_word(z, ar) || ch(z, ar) == ',' || ch(z, ar) == '(' || ch(z, ar) == ')' || ch(z, ar) == ':') && !op2(z, ar, '=', '>') { ar += 1u64 }
+                if ar < m && op2(z, ar, '=', '>') {
+                    let f = new_lit(mut z, i, sc)
+                    br_params(mut z, f, i + 1u64, ar, 0u64)
+                    br_block(mut z, ar + 2u64, m, f, true, false)
+                    i = m + 1u64
+                    continue
+                }
+            }
+            if c == '{' && is_seq(z) { br_body(mut z, i, b, sc, true, true) } else { br_expr(mut z, i + 1u64, m, sc) }
+            i = m + 1u64
+            continue
+        }
+        if c == '|' && is_seq(z) && z.lang != .Go && !after_value(z, i, a) {
+            let close = if op2(z, i, '|', '|') { i + 1u64 } else { find_ch(z, i + 1u64, b, '|') }
+            let at = close + 1u64
+            if op2(z, at, '-', '>') { at = find_ch(z, at, b, '{') }
+            i = br_lit(mut z, i, i + 1u64, close, at, b, sc)
+            continue
+        }
+        if op2(z, i, '&', '&') {
+            i += 2u64
+            if const_eval(z, seg, i - 2u64, 0u64) == 0 { while i < b && !op2(z, i, '|', '|') && !seg_stop(z, i) { i = hop(z, i, b) } }
+            continue
+        }
+        if op2(z, i, '|', '|') {
+            let yes = const_eval(z, seg, i, 0u64) == 1
+            i += 2u64
+            if yes { while i < b && !seg_stop(z, i) { i = hop(z, i, b) } } else { seg = i }
+            continue
+        }
+        if op2(z, i, '?', '?') { i += 2u64; continue }
+        if c == '?' && is_js(z) {
+            let colon = i + 1u64
+            let nest: u64 = 0u64
+            while colon < b {
+                if ch(z, colon) == '?' && !op2(z, colon, '?', '?') && !(colon > 0u64 && op2(z, colon - 1u64, '?', '?')) { nest += 1u64 }
+                if ch(z, colon) == ':' { if nest == 0u64 { break }; nest -= 1u64 }
+                colon = hop(z, colon, b)
+            }
+            let v = const_eval(z, seg, i, 0u64)
+            if v != 0 { br_expr(mut z, i + 1u64, colon, sc) }
+            i = colon + 1u64
+            if v == 1 { while i < b && ch(z, i) != ',' && ch(z, i) != ';' { i = hop(z, i, b) } }
+            seg = i
+            continue
+        }
+        if is_plain_eq(z, i) || c == ',' || c == ';' || c == ':' { seg = i + 1u64 }
+        i += 1u64
+    }
+}
+
+priv fn seg_stop(z: Az, i: u64) -> bool {
+    let c = ch(z, i)
+    c == ',' || c == ';' || c == ':' || (c == '?' && !op2(z, i, '?', '?'))
+}
+
+/// One word inside an expression. Returns the next token to read.
+priv fn br_word(mut z: Az, i: u64, a: u64, b: u64, sc: u64) -> u64 {
+    let w = txt(z, i)
+    let attr = i > 0u64 && ch(z, i - 1u64) == '.'
+    if !attr {
+        match w {
+            "function" | "func" | "fn" => {
+                let k = if ch(z, i + 1u64) == '*' { i + 2u64 } else { i + 1u64 }
+                let open = if is_word(z, k) { k + 1u64 } else { k }
+                if ch(z, open) == '(' {
+                    let close = mate_in(z, open, b)
+                    let o = body_brace(z, close + 1u64, b)
+                    if o < b { return br_lit(mut z, i, open + 1u64, close, o, b, sc) }
+                    return close + 1u64
+                }
+            }
+            "class" => { if is_js(z) { return br_class(mut z, i, b, sc, true) } }
+            "if" => { if !is_js(z) { return br_if(mut z, i, b, sc, true, true).0 } }
+            "match" => { if z.lang == .Blood || z.lang == .Rust { return br_match(mut z, i, b, sc, true).0 } }
+            "while" | "for" | "loop" => { if z.lang == .Blood || z.lang == .Rust { return br_loop(mut z, i, b, sc, true).0 } }
+            "else" => { if ch(z, i + 1u64) == '{' { return br_body(mut z, i + 1u64, b, sc, true, true).0 } }
+            "catch" => {
+                if z.lang == .Blood && ch(z, i + 1u64) == '{' {
+                    let m = mate_in(z, i + 1u64, b)
+                    br_arms(mut z, i + 2u64, m, sc, true)
+                    return m + 1u64
+                }
+            }
+            "async" | "await" | "new" | "return" | "typeof" | "void" | "delete" | "in" | "of" | "is" | "as" | "move" | "mut" | "yield" | "go" | "defer" | "try" => { return i + 1u64 }
+            _ => (),
+        }
+        if is_js(z) && op2(z, i + 1u64, '=', '>') { return br_lit(mut z, i, i, i + 1u64, i + 3u64, b, sc) }
+        // `{ run() {..} }` and `{ run(): T {..} }` declare a method. They call nothing.
+        if is_js(z) && ch(z, i + 1u64) == '(' {
+            let close = mate_in(z, i + 1u64, b)
+            let in_object = i > 0u64 && (ch(z, i - 1u64) == '{' || ch(z, i - 1u64) == ',' || wis(z, i - 1u64, "async") || wis(z, i - 1u64, "get") || ch(z, i - 1u64) == '*') && ch(z, z.toks[i].up) == '{'
+            if ch(z, close + 1u64) == '{' || (in_object && ch(z, close + 1u64) == ':') {
+                let o = body_brace(z, close + 1u64, b)
+                if o < b { return br_lit(mut z, i, i + 2u64, close, o, b, sc) }
+            }
+        }
+    }
+    note_word(mut z, i, sc)
+    i + 1u64
+}
+
+// ---------------------------------------------------------------------------------------------------- name resolution
+
+priv fn val(k: ValKind) -> Val { Val { k, s: 0u64, m: "", p: "" } }
+
+/// Path of a module as lower-case segments, seen from the test file.
+priv fn relative_segs(z: Az, ups: u64, rest: str) -> Vec<str> {
+    let dir = std.path.parent(z.test_rel) ?? ""
+    let base: Vec<str> = []
+    for s in dir.replace("\\", "/").split("/") { if !s.is_empty() && s != "." { base.push(to_lower_ascii(s)) } }
+    for _ in 0u64..ups { if !base.is_empty() { base.truncate(base.len() - 1u64) } }
+    for s in split_module_segments_raw(rest, true) { base.push(s.clone()) }
+    base
+}
+
+priv fn module_ok(z: Az, m: str) -> bool {
+    let want = split_module_segments_raw(z.t.path, true)
+    if is_py(z) && m.starts_with(".") {
+        let dots: u64 = 0u64
+        while dots < m.len() && m.byte(dots) == '.' { dots += 1u64 }
+        return segs_prefix(want, relative_segs(z, dots - 1u64, m[dots..m.len()].clone()))
+    }
+    if is_js(z) {
+        if m.starts_with(".") {
+            let ups: u64 = 0u64
+            let rest = m.clone()
+            while true {
+                if rest.starts_with("../") { ups += 1u64; rest = rest[3u64..rest.len()].clone() }
+                else if rest.starts_with("./") { rest = rest[2u64..rest.len()].clone() }
+                else { break }
+            }
+            if rest == ".." { ups += 1u64; rest = "" } else if rest == "." { rest = "" }
+            return segs_prefix(want, relative_segs(z, ups, rest))
+        }
+        let bare = if m.starts_with("@/") || m.starts_with("~/") { m[2u64..m.len()].clone() }
+            else if m.starts_with("#") || m.starts_with("$$") { m[1u64..m.len()].clone() }
+            else if m.starts_with("@") { m[std.num.min((m.find("/") ?? 0u64) + 1u64, m.len())..m.len()].clone() }
+            else { m.clone() }
+        return !bare.is_empty() && import_module_matches_target(bare, z.t.path)
+    }
+    if z.lang == .Go {
+        let dir = split_module_segments_raw(std.path.parent(z.t.path) ?? "", false)
+        return !dir.is_empty() && segs_ends_with(split_module_segments_raw(m, false), dir)
+    }
+    if z.lang == .Rust {
+        let segs = split_module_segments_raw(m, false)
+        let i: u64 = 0u64
+        while i < segs.len() && (segs[i] == "crate" || segs[i] == "super" || segs[i] == "self") { i += 1u64 }
+        if i == segs.len() { return i > 0u64 && (z.same_file || z.same_dir) }
+        if i == 0u64 { i = 1u64 }
+        if i == segs.len() { return z.t.path.ends_with("lib.rs") && !z.same_file }
+        return segs_contains_contiguous(want, segs.slice(i, segs.len()))
+    }
+    import_module_matches_target(m, z.t.path)
+}
+
+/// `have` names the target module, or a package above it that may export it again.
+priv fn segs_prefix(want: Vec<str>, have: Vec<str>) -> bool {
+    if have.len() > want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+
+/// What the dotted member path `p` of module `m` names.
+priv fn import_val(z: Az, m: str, p: str) -> Val {
+    let mem: Vec<str> = if p.is_empty() { [] } else { p.split(".") }
+    let owner = z.t.owner.clone()
+    let n = mem.len()
+    for k in 0u64..n {
+        if k > 0u64 && is_js(z) { break }
+        let left = n - k
+        let hit = if owner.is_empty() { left == 1u64 && mem[k] == z.t.name }
+            else { mem[k] == owner && (left == 1u64 || (left == 2u64 && mem[k + 1u64] == z.t.name)) }
+        let ctor = z.lang == .Go && !owner.is_empty() && left == 1u64 && mem[k] == "New$owner"
+        if !hit && !ctor { continue }
+        let head = std.text.join(mem.slice(0u64, k), ".")
+        let module = if m.is_empty() { head } else if head.is_empty() { "$m" } else if m.ends_with(".") { "$m$head" } else { "$m.$head" }
+        if module.is_empty() || !module_ok(z, module) { continue }
+        if ctor { return val(.Ctor) }
+        return val(if !owner.is_empty() && left == 1u64 { .TClass } else { .Target })
+    }
+    Val { k: .Imp, s: 0u64, m: m.clone(), p: p.clone() }
+}
+
+/// A name that no binding in the file explains: a symbol of the same package, or a builtin.
+priv fn free_name(z: Az, name: str) -> Val {
+    let visible = z.same_dir && (z.lang == .Blood || (z.lang == .Go && !go_external_package(z)))
+    if visible {
+        if z.t.owner.is_empty() { if name == z.t.name { return val(.Target) } }
+        else if name == z.t.owner { return val(.TClass) }
+        else if z.lang == .Go && name == "New${z.t.owner}" { return val(.Ctor) }
+    }
+    if is_seq(z) { return Val { k: .Imp, s: 0u64, m: "", p: name.clone() } }
+    val(.Other)
+}
+
+priv fn go_external_package(z: Az) -> bool {
+    for i in 0u64..std.num.min(z.toks.len(), 4096u64) { if wis(z, i, "package") { return txt(z, i + 1u64).ends_with("_test") } }
+    false
+}
+
+/// All candidates must mean the same thing.
+priv fn agree(vals: Vec<Val>) -> Val {
+    if vals.is_empty() { return val(.Other) }
+    for v in vals { if v != vals[0u64] { return val(.Other) } }
+    Val { k: vals[0u64].k, s: vals[0u64].s, m: vals[0u64].m.clone(), p: vals[0u64].p.clone() }
+}
+
+priv fn lookup(z: Az, name: str, sc: u64, at: u64, d: u64) -> Val {
+    if d > 12u64 { return val(.Other) }
+    let here = z.scopes[sc].fnsc
+    let s = sc
+    while s != 0u64 {
+        // A class body is no scope for the functions inside it.
+        if z.scopes[s].kind != .Class || (s == sc && is_py(z)) {
+            let same = z.scopes[s].fnsc == here
+            let any = false
+            let vals: Vec<Val> = []
+            for bd in z.scopes[s].binds {
+                if bd.name != name { continue }
+                if is_seq(z) {
+                    if same && bd.at > at { continue }
+                    if !bd.assign { vals = [] }
+                }
+                any = true
+                if bd.dead { continue }
+                vals.push(bind_val(z, bd, s, d))
+            }
+            if any {
+                if !is_seq(z) && same {
+                    let bound = for bd in z.scopes[s].binds { if bd.name == name && !bd.dead && bd.at <= at { break true } } else { false }
+                    if !bound { return val(.Other) }
+                }
+                return agree(vals)
+            }
+        }
+        s = z.scopes[s].up
+    }
+    // The last binding of the module wins. A conditional one must agree with what it may replace.
+    let vals: Vec<Val> = []
+    let sealed = false
+    let k = z.scopes[0u64].binds.len()
+    while k > 0u64 && !sealed {
+        k -= 1u64
+        let bd = z.scopes[0u64].binds[k]
+        if bd.dead || (bd.name != name && bd.name != "*") { continue }
+        if bd.name == "*" {
+            let v = import_val(z, bd.m, name)
+            if v.k != .Imp { vals.push(move v); sealed = !bd.cond } else if is_py(z) && !vals.is_empty() { continue } else if is_py(z) { return val(.Other) }
+            continue
+        }
+        vals.push(bind_val(z, bd, 0u64, d))
+        sealed = is_py(z) && !bd.cond
+    }
+    if vals.is_empty() { return free_name(z, name) }
+    agree(vals)
+}
+
+priv fn bind_val(z: Az, bd: Bind, s: u64, d: u64) -> Val {
+    match bd.kind {
+        .Import => import_val(z, bd.m, bd.p),
+        .Func => if z.scopes[bd.a].target { val(.Target) } else { Val { k: .Fn, s: bd.a, m: "", p: "" } },
+        .Class => {
+            if z.same_file && bd.name == z.t.owner { return val(.TClass) }
+            if z.same_file && z.t.owner.is_empty() && bd.name == z.t.name { return val(.Target) }
+            Val { k: .Cls, s: bd.a, m: "", p: "" }
+        }
+        .Value => range_val(z, bd.a, bd.b, s, d + 1u64),
+        .Typed => type_val(z, bd.a, bd.b, s, d + 1u64),
+        .Param => {
+            let fx = find_fixture(z, bd.name, s)
+            if fx is .Some(f) { return fn_result(z, f, d + 1u64) }
+            if bd.a < bd.b { type_val(z, bd.a, bd.b, z.scopes[s].up, d + 1u64) } else { val(.Other) }
+        }
+        .SelfRef => {
+            if z.same_file && z.scopes[bd.a].name == z.t.owner { return val(.TInst) }
+            Val { k: .Inst, s: bd.a, m: "", p: "" }
+        }
+        .Opaque => val(.Other),
+    }
+}
+
+priv fn type_val(z: Az, a0: u64, b0: u64, sc: u64, d: u64) -> Val {
+    let a = a0
+    let b = b0
+    while a < b && (ch(z, a) == '&' || ch(z, a) == '*' || ch(z, a) == '(' || wis(z, a, "mut") || wis(z, a, "view") || wis(z, a, "move")) { a += 1u64 }
+    let e = a
+    while e < b && (is_word(z, e) || ch(z, e) == '.' || ch(z, e) == ':') {
+        if z.toks[e].first && e > a { break }
+        if is_word(z, e) && e > a && is_word(z, e - 1u64) { break }
+        e += 1u64
+    }
+    if e == a { return val(.Other) }
+    let v = value_at(z, e - 1u64, sc, d)
+    match v.k { .TClass => val(.TInst), .Cls => Val { k: .Inst, s: v.s, m: "", p: "" }, _ => val(.Other) }
+}
+
+priv fn fn_result(z: Az, f: u64, d: u64) -> Val {
+    if d > 12u64 { return val(.Other) }
+    if !is_seq(z) && z.scopes[f].ret is .Some((a, b)) { return range_val(z, a, b, f, d + 1u64) }
+    if z.scopes[f].rty is .Some((x, y)) { return type_val(z, x, y, z.scopes[f].up, d + 1u64) }
+    val(.Other)
+}
+
+/// First token of the postfix expression that ends at `end`.
+priv fn chain_start(z: Az, end: u64) -> u64 {
+    let i = end
+    while true {
+        let m = z.toks[i].mate
+        if m < i {
+            if m == 0u64 { return 0u64 }
+            let p = m - 1u64
+            let value = is_operand_word(z, p) || ch(z, p) == ')' || ch(z, p) == ']'
+            if !value || (ch(z, i) == '}' && !is_word(z, p)) { return m }
+            i = p
+            continue
+        }
+        if (ch(z, i) == '?' || ch(z, i) == '!') && i > 0u64 { i -= 1u64; continue }
+        let base = base_before(z, i)
+        if base is .Some(x) { i = x; continue }
+        return i
+    }
+    end
+}
+
+priv fn is_operator_word(w: str) -> bool {
+    match w {
+        "return" | "and" | "or" | "not" | "in" | "if" | "else" | "await" | "assert" | "new" | "of" | "typeof" | "yield" | "is" | "lambda" | "elif" | "while" | "case" | "match" | "go" | "defer" | "try" | "for" | "with" | "move" | "throw" | "raise" | "fail" => true,
+        _ => false,
+    }
+}
+
+/// A word that is a value. After a dot even `new` is only a name.
+priv fn is_operand_word(z: Az, i: u64) -> bool { is_word(z, i) && ((i > 0u64 && ch(z, i - 1u64) == '.') || !is_operator_word(txt(z, i))) }
+
+/// The end of the receiver in front of a word: `a` in `a.b`, `a?.b` and `a::b`.
+priv fn base_before(z: Az, i: u64) -> Option<u64> {
+    if !is_word(z, i) || i < 2u64 { return .None }
+    let p = if ch(z, i - 1u64) == '.' { i - 2u64 } else if i >= 3u64 && op2(z, i - 2u64, ':', ':') { i - 3u64 } else { return .None }
+    let ok = is_operand_word(z, p) || z.toks[p].mate < p || ch(z, p) == '?' || ch(z, p) == '!' || z.toks[p].kind == .Text
+    if ok { .Some(p) } else { .None }
+}
+
+priv fn range_val(z: Az, a0: u64, b0: u64, sc: u64, d: u64) -> Val {
+    let a = a0
+    let b = b0
+    while a < b && (wis(z, a, "await") || wis(z, a, "new") || wis(z, a, "async") || wis(z, a, "move") || wis(z, a, "mut") || wis(z, a, "try") || ch(z, a) == '&' || ch(z, a) == '*') { a += 1u64 }
+    if b > a + 1u64 && ch(z, a) == '(' && z.toks[a].mate == b - 1u64 && arrow_of(z, a, b) >= b { return range_val(z, a + 1u64, b - 1u64, sc, d + 1u64) }
+    if a >= b || d > 12u64 { return val(.Other) }
+    if z.lit_at.lookup(a) is .Some(f) {
+        // `(() => x)()` has more behind the literal than its own body.
+        let called = ch(z, b - 1u64) == ')' && z.toks[b - 1u64].mate > a && ch(z, z.toks[b - 1u64].mate - 1u64) == '}'
+        return if called { val(.Other) } else { Val { k: .Fn, s: f, m: "", p: "" } }
+    }
+    if chain_start(z, b - 1u64) != a { return val(.Other) }
+    value_at(z, b - 1u64, sc, d + 1u64)
+}
+
+/// What the postfix expression that ends at token `end` means in scope `sc`.
+priv fn value_at(z: Az, end: u64, sc: u64, d: u64) -> Val {
+    if d > 12u64 || end >= z.toks.len() { return val(.Other) }
+    if is_word(z, end) {
+        let w = txt(z, end)
+        if base_before(z, end) is .Some(p) { return member(z, value_at(z, p, sc, d + 1u64), w, d) }
+        if end > 0u64 && (ch(z, end - 1u64) == '.' || ch(z, end - 1u64) == '#') { return val(.Other) }
+        if (w == "this" && is_js(z)) || (w == "Self" && z.lang == .Rust) {
+            let .Some(c) = class_scope_of(z, sc) else { return val(.Other) }
+            let own = z.same_file && z.scopes[c].name == z.t.owner
+            if w == "Self" { return if own { val(.TClass) } else { Val { k: .Cls, s: c, m: "", p: "" } } }
+            return if own { val(.TInst) } else { Val { k: .Inst, s: c, m: "", p: "" } }
+        }
+        return lookup(z, w, sc, end, d + 1u64)
+    }
+    let c = ch(z, end)
+    if (c == '?' || c == '!') && end > 0u64 { return value_at(z, end - 1u64, sc, d + 1u64) }
+    let m = z.toks[end].mate
+    if m >= end { return val(.Other) }
+    if m == 0u64 || !(is_operand_word(z, m - 1u64) || z.toks[m - 1u64].mate < m - 1u64) {
+        return if c == ')' && m + 1u64 < end { range_val(z, m + 1u64, end, sc, d + 1u64) } else { val(.Other) }
+    }
+    if c == ']' { return val(.Other) }
+    let f = value_at(z, m - 1u64, sc, d + 1u64)
+    match f.k {
+        .TClass => val(.TInst),
+        .Cls => Val { k: .Inst, s: f.s, m: "", p: "" },
+        .Ctor => if c == ')' { val(.TInst) } else { val(.Other) },
+        .Fn => if c == ')' { fn_result(z, f.s, d + 1u64) } else { val(.Other) },
+        _ => val(.Other),
+    }
+}
+
+priv fn member(z: Az, base: Val, w: str, d: u64) -> Val {
+    match base.k {
+        .Imp => import_val(z, base.m, if base.p.is_empty() { w.clone() } else { "${base.p}.$w" }),
+        .TClass => {
+            if w == z.t.name { return val(.Target) }
+            if (z.lang == .Blood || z.lang == .Rust) && (w == "new" || w == "default" || w == "init" || w == "from" || w == "open" || w.starts_with("with_")) { return val(.Ctor) }
+            val(.Other)
+        }
+        .TInst => if w == z.t.name { val(.Target) } else { val(.Other) },
+        .Cls | .Inst => class_member(z, base.s, w, d + 1u64),
+        _ => val(.Other),
+    }
+}
+
+priv fn class_member(z: Az, c: u64, w: str, d: u64) -> Val {
+    if d > 12u64 { return val(.Other) }
+    let vals: Vec<Val> = []
+    for bd in z.scopes[c].binds {
+        // `self.x = ..` is read in the method that holds it.
+        if !bd.dead && (bd.name == w || bd.name == "self.$w") { vals.push(bind_val(z, bd, if bd.m == "fn" { bd.at } else { c }, d)) }
+    }
+    if !vals.is_empty() { return agree(vals) }
+    for t in z.scopes[c].bases {
+        let b = value_at(z, t, z.scopes[c].up, d + 1u64)
+        if b.k == .TClass { if w == z.t.name { return val(.Target) } }
+        if b.k == .Cls {
+            let v = class_member(z, b.s, w, d + 1u64)
+            if v.k != .Other { return v }
+        }
+    }
+    val(.Other)
+}
+
+// ------------------------------------------------------------------------------------------- roots and call traversal
+
+priv fn find_fixture(z: Az, name: str, f: u64) -> Option<u64> {
+    let s = z.scopes[f].up
+    while true {
+        for bd in z.scopes[s].binds { if bd.kind == .Func && !bd.dead && bd.name == name && z.scopes[bd.a].fixture { return .Some(bd.a) } }
+        if s == 0u64 { return .None }
+        s = z.scopes[s].up
+    }
+    .None
+}
+
+/// The `(` of a call on the word at `i`, past generics and `?.`.
+priv fn call_paren(z: Az, i: u64) -> Option<u64> {
+    let n = i + 1u64
+    if ch(z, n) == '(' { return .Some(n) }
+    if is_js(z) && ch(z, n) == '.' && ch(z, n + 1u64) == '(' { return .Some(n + 1u64) }
+    if is_js(z) && ch(z, n) == '!' && ch(z, n + 1u64) == '(' { return .Some(n + 1u64) }
+    if z.lang == .Go && ch(z, n) == '[' && z.toks[n].mate < z.toks.len() && ch(z, z.toks[n].mate + 1u64) == '(' { return .Some(z.toks[n].mate + 1u64) }
+    if z.lang == .Rust && op2(z, n, ':', ':') { n += 2u64 }
+    if ch(z, n) != '<' || !(is_js(z) || z.lang == .Rust || z.lang == .Blood) || z.toks[n].start != z.toks[n - 1u64].end { return .None }
+    let depth: u64 = 0u64
+    for k in n..std.num.min(n + 40u64, z.toks.len()) {
+        let c = ch(z, k)
+        if c == '<' { depth += 1u64 }
+        if c == '>' { depth -= 1u64; if depth == 0u64 { return if ch(z, k + 1u64) == '(' { .Some(k + 1u64) } else { .None } } }
+        if c == ';' || c == '{' || c == '(' || c == '=' || c == '+' { return .None }
+    }
+    .None
+}
+
+/// Whether the argument `a..b` of an enclosing call is a function that the callee runs at once.
+priv fn runs_argument(z: Az, a: u64, f: u64) -> bool {
+    let open = z.toks[a].up
+    if ch(z, open) != '(' || open == 0u64 || !is_word(z, open - 1u64) { return false }
+    let close = z.toks[open].mate
+    if close >= z.toks.len() { return false }
+    let callee = txt(z, open - 1u64)
+    let attr = ch(z, open - 2u64) == '.' || (open >= 3u64 && op2(z, open - 3u64, ':', ':'))
+    let args = parts(z, open + 1u64, close)
+    let idx = for k in 0u64..args.len() { if a >= args[k].0 && a < args[k].1 { break k } } else { return false }
+    let (x, y) = args[idx]
+    let key = if is_py(z) && kwarg_value(z, x, y) != x { txt(z, x) } else { "" }
+    if is_py(z) {
+        match callee {
+            "Thread" | "Process" | "Timer" => {
+                let fits = key == "target" || key == "function" || (callee == "Timer" && idx == 1u64 && key.is_empty())
+                return fits && started(z, f)
+            }
+            _ => (),
+        }
+        if !key.is_empty() { return false }
+        return match callee {
+            "submit" | "apply" | "call_soon" | "call_soon_threadsafe" | "addCleanup" | "addAsyncCleanup" | "to_thread" | "run_in_threadpool" | "run_sync" | "reduce" | "benchmark" => idx == 0u64,
+            "starmap" => idx == 0u64 && attr,
+            "map" => {
+                if idx != 0u64 || args.len() < 2u64 || is_empty_iter(z, args[1u64].0, args[1u64].1, 0u64) { return false }
+                if attr { return true }
+                // The builtin is lazy, so something must use it up.
+                let out = z.toks[open].up
+                out < z.toks.len() && out > 0u64 && match txt(z, out - 1u64) { "list" | "tuple" | "set" | "sorted" | "sum" | "any" | "all" | "max" | "min" | "dict" => true, _ => false }
+            }
+            "assertRaises" | "assertWarns" | "raises" | "warns" | "run_in_executor" | "call_later" | "call_at" => idx == 1u64,
+            "assertRaisesRegex" | "assertWarnsRegex" => idx == 2u64,
+            _ => false,
+        }
+    }
+    if is_js(z) {
+        return match callee {
+            "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap" | "reduce" | "sort" => {
+                // `[].forEach(..)` runs nothing.
+                attr && idx == 0u64 && !(open >= 4u64 && ch(z, open - 3u64) == ']' && z.toks[open - 3u64].mate + 1u64 == open - 3u64)
+            }
+            "then" | "finally" => attr && idx == 0u64,
+            "act" | "waitFor" | "renderHook" | "Promise" | "throws" | "rejects" | "doesNotThrow" | "doesNotReject" | "nextTick" => idx == 0u64,
+            "step" => idx == 1u64,
+            "expect" => {
+                let k = close + 1u64
+                while ch(z, k) == '.' && is_word(z, k + 1u64) { if txt(z, k + 1u64).starts_with("toThrow") { return idx == 0u64 && ch(z, k + 2u64) == '(' }; k += 2u64 }
+                false
+            }
+            _ => false,
+        }
+    }
+    match callee {
+        "Run" | "Panics" | "NotPanics" | "Eventually" => z.lang == .Go && idx == 1u64,
+        "Fuzz" | "Do" | "Go" => z.lang == .Go && idx == 0u64,
+        "for_each" | "any" | "all" | "sort_by" | "sort_by_key" | "retain" | "catch_unwind" | "AssertUnwindSafe" | "spawn" | "scope" => z.lang != .Go && idx == 0u64,
+        "map" | "filter" | "each" => z.lang == .Blood && idx == 0u64,
+        _ => false,
+    }
+}
+
+priv fn started(z: Az, f: u64) -> bool {
+    for (i, _) in z.scopes[f].sites { if (wis(z, i, "start") || wis(z, i, "run")) && ch(z, i - 1u64) == '.' && ch(z, i + 1u64) == '(' { return true } }
+    false
+}
+
+/// `(() => x())()`, `func() {..}()`, or an argument of an eager runner.
+priv fn lit_runs(z: Az, l: u64, f: u64) -> bool {
+    let h = z.scopes[l].hdr
+    let a = if h > 0u64 && (wis(z, h - 1u64, "async") || wis(z, h - 1u64, "move")) { h - 1u64 } else { h }
+    let up = z.toks[h].up
+    if ch(z, up) == '(' && up + 1u64 == a && z.toks[up].mate < z.toks.len() {
+        let after = z.toks[up].mate + 1u64
+        // In Python a new line outside brackets is a new statement; in JavaScript `(` goes on with the line above.
+        let whole = up == 0u64 || (is_py(z) && z.toks[up].first && z.toks[up].up == z.toks.len()) || !(is_operand_word(z, up - 1u64) || ch(z, up - 1u64) == ')')
+        let sole = parts(z, up + 1u64, z.toks[up].mate).len() == 1u64
+        if whole && sole && ch(z, after) == '(' { return true }
+    }
+    if z.lang == .Go && wis(z, h, "func") {
+        let o = body_brace(z, mate_in(z, h + 1u64, z.toks.len()) + 1u64, z.toks.len())
+        if o < z.toks.len() && ch(z, z.toks[o].mate + 1u64) == '(' { return true }
+    }
+    runs_argument(z, h, f)
+}
+
+/// A coroutine or generator runs only when something awaits it or uses it up.
+priv fn is_consumed(z: Az, i: u64, open: u64) -> bool {
+    let s = chain_start(z, i)
+    if z.lang == .Rust { return wis(z, z.toks[open].mate + 2u64, "await") || ch(z, z.toks[s].up) == '(' }
+    if s > 0u64 && is_word(z, s - 1u64) { match txt(z, s - 1u64) { "await" | "in" | "from" | "with" => { return true }, _ => () } }
+    let up = z.toks[s].up
+    ch(z, up) == '(' && up > 0u64 && is_operand_word(z, up - 1u64)
+}
+
+priv fn visit(mut z: Az, f: u64, d: u64) {
+    if d > 64u64 || !z.seen.insert(f) { return }
+    if z.scopes[f].mock { z.root_mock = true }
+    let (fixture, is_test) = (z.scopes[f].fixture, z.scopes[f].is_test)
+    if is_py(z) && (fixture || is_test) {
+        for p in z.scopes[f].params.clone() { if find_fixture(z, p, f) is .Some(x) { visit(mut z, x, d + 1u64) } }
+        for p in z.scopes[f].uses.clone() { if find_fixture(z, p, f) is .Some(x) { visit(mut z, x, d + 1u64) } }
+    }
+    for w in z.scopes[f].decos.clone() {
+        // A local decorator runs, and so does the wrapper that it returns.
+        let v = value_at(z, w, z.scopes[f].up, 0u64)
+        if v.k == .Fn {
+            visit(mut z, v.s, d + 1u64)
+            let r = if z.scopes[v.s].ret is .Some((a, b)) { range_val(z, a, b, v.s, 0u64) } else { val(.Other) }
+            if r.k == .Fn { visit(mut z, r.s, d + 1u64) }
+        }
+    }
+    for (i, sc) in z.scopes[f].sites.clone() {
+        let open = call_paren(z, i)
+        let tagged = is_js(z) && is_text(z, i + 1u64) && z.toks[i + 1u64].start == z.toks[i].end && z.src[z.toks[i + 1u64].start] == '`'
+        let called = open.is_some() || tagged || (is_js(z) && i > 0u64 && wis(z, i - 1u64, "new"))
+        if !called {
+            let nx = ch(z, i + 1u64)
+            if !(nx == ',' || nx == ')') || !runs_argument(z, i, f) { continue }
+            let s = chain_start(z, i)
+            let pb = if s > 0u64 { ch(z, s - 1u64) } else { 0u8 }
+            if pb != '(' && pb != ',' && pb != '=' { continue }
+        }
+        let v = value_at(z, i, sc, 0u64)
+        match v.k {
+            .Target => { if z.hit == 0u64 { z.hit = z.toks[i].line } }
+            .Fn => {
+                let wait = z.scopes[v.s].lazy && !z.scopes[v.s].fixture
+                if z.scopes[v.s].fixture && is_py(z) { continue }
+                if wait && !(open is .Some(o) && is_consumed(z, i, o)) { continue }
+                visit(mut z, v.s, d + 1u64)
+            }
+            .Cls => {
+                for n in ["__init__", "constructor"] {
+                    let m = class_member(z, v.s, n, 0u64)
+                    if m.k == .Fn { visit(mut z, m.s, d + 1u64) }
+                }
+            }
+            _ => (),
+        }
+    }
+    for l in z.scopes[f].lits.clone() { if lit_runs(z, l, f) { visit(mut z, l, d + 1u64) } }
+}
+
+priv fn begin_root(mut z: Az) { z.seen = Set.new(); z.root_mock = false; z.hit = 0u64 }
+
+priv fn run_roots(mut z: Az) -> ReachHit {
+    if is_js(z) {
+        let roots: Vec<(u64, str, bool)> = []
+        let hooks: Vec<u64> = []
+        js_register(mut z, 0u64, false, mut roots, mut hooks, 0u64)
+        let only = for (_, _, o) in roots { if o { break true } } else { false }
+        for (f, name, o) in roots {
+            if only && !o { continue }
+            begin_root(mut z)
+            for h in hooks { visit(mut z, h, 0u64) }
+            visit(mut z, f, 0u64)
+            if z.hit != 0u64 && !z.g_mock { return ReachHit { line: z.hit, test_name: name.clone() } }
+        }
+        return ReachHit { mocked: z.g_mock }
+    }
+    let skip_all = is_py(z) && py_module_skipped(z)
+    let mocked = z.g_mock
+    for f in 1u64..z.scopes.len() {
+        if !z.scopes[f].is_test || z.scopes[f].skip || skip_all { continue }
+        let c = z.scopes[f].up
+        let in_class = c != 0u64 && z.scopes[c].kind == .Class
+        let name = if in_class { "${z.scopes[c].name}::${z.scopes[f].name}" } else { z.scopes[f].name.clone() }
+        if is_py(z) && !is_last_def(z, f, c) { continue }
+        if is_py(z) && in_class {
+            if !is_last_def(z, c, z.scopes[c].up) || z.scopes[c].skip || (!z.scopes[c].name.starts_with("Test") && z.scopes[c].bases.is_empty()) || class_off(z, c) { continue }
+        }
+        begin_root(mut z)
+        if is_py(z) {
+            if in_class && z.scopes[c].mock { z.root_mock = true }
+            for s in [0u64, c] {
+                let extra: Vec<u64> = []
+                for bd in z.scopes[s].binds { if bd.kind == .Func && !bd.dead && (z.scopes[bd.a].autouse || is_setup_hook(bd.name)) { extra.push(bd.a) } }
+                for x in extra { visit(mut z, x, 0u64) }
+            }
+            for u in z.scopes[c].uses.clone() { if find_fixture(z, u, f) is .Some(x) { visit(mut z, x, 0u64) } }
+        }
+        visit(mut z, f, 0u64)
+        if z.hit == 0u64 { continue }
+        if z.root_mock || z.g_mock { mocked = true; continue }
+        return ReachHit { line: z.hit, test_name: name }
+    }
+    ReachHit { mocked }
+}
+
+/// A later `def` or assignment of the same name replaces a test before it is collected.
+priv fn is_last_def(z: Az, f: u64, s: u64) -> bool {
+    let k = z.scopes[s].binds.len()
+    while k > 0u64 {
+        k -= 1u64
+        let bd = z.scopes[s].binds[k]
+        if !bd.dead && bd.name == z.scopes[f].name { return bd.a == f && (bd.kind == .Func || bd.kind == .Class) }
+    }
+    false
+}
+
+priv fn is_setup_hook(n: str) -> bool {
+    match n {
+        "setUp" | "tearDown" | "asyncSetUp" | "asyncTearDown" | "setUpClass" | "tearDownClass" | "setup_method" | "teardown_method" | "setup_class" | "teardown_class"
+        | "setUpModule" | "tearDownModule" | "setup_module" | "teardown_module" | "setup_function" | "teardown_function" => true,
+        _ => false,
+    }
+}
+
+/// `pytestmark = pytest.mark.skip` skips the whole file.
+priv fn py_module_skipped(z: Az) -> bool {
+    for bd in z.scopes[0u64].binds { if bd.name == "pytestmark" && !bd.dead && bd.kind == .Value && mark_skips(z, bd.a, bd.b) { return true } }
+    false
+}
+
+priv fn mark_skips(z: Az, a: u64, b: u64) -> bool {
+    for i in a..b {
+        if wis(z, i, "skip") { return true }
+        if wis(z, i, "skipif") && ch(z, i + 1u64) == '(' {
+            let args = parts(z, i + 2u64, mate_in(z, i + 1u64, b))
+            if !args.is_empty() && const_eval(z, args[0u64].0, args[0u64].1, 0u64) == 1 { return true }
+        }
+    }
+    false
+}
+
+/// `__test__ = False` or a skipping `pytestmark` in the class.
+priv fn class_off(z: Az, c: u64) -> bool {
+    for bd in z.scopes[c].binds {
+        if bd.kind != .Value || bd.dead { continue }
+        if bd.name == "__test__" && const_eval(z, bd.a, bd.b, 0u64) == 0 { return true }
+        if bd.name == "pytestmark" && mark_skips(z, bd.a, bd.b) { return true }
+    }
+    false
+}
+
+/// The function argument of the call at `(`: a literal, or a name that is no string, number or object.
+priv fn callback_arg(z: Az, open: u64, b: u64) -> Option<u64> {
+    for (x, _) in parts(z, open + 1u64, mate_in(z, open, b)) {
+        let h = if wis(z, x, "async") { x + 1u64 } else { x }
+        if z.lit_at.lookup(h) is .Some(f) { return .Some(f) }
+        if wis(z, h, "function") || arrow_of(z, h, mate_in(z, open, b)) < mate_in(z, open, b) { return .Some(0u64) }
+    }
+    .None
+}
+
+/// Finds the tests and hooks that run when the code of scope `f` runs.
+priv fn js_register(mut z: Az, f: u64, only: bool, mut roots: Vec<(u64, str, bool)>, mut hooks: Vec<u64>, d: u64) {
+    if d > 24u64 { return }
+    let done: Set<u64> = Set.new()
+    for (i, sc) in z.scopes[f].sites.clone() {
+        if i > 0u64 && ch(z, i - 1u64) == '.' { continue }
+        let w = txt(z, i)
+        let kind: u8 = match w {
+            "describe" | "suite" | "context" | "fdescribe" => 1u8,
+            "test" | "it" | "fit" | "specify" => 2u8,
+            "beforeEach" | "beforeAll" | "afterEach" | "afterAll" | "before" | "after" | "setup" | "teardown" => 3u8,
+            "xit" | "xtest" | "xdescribe" | "xcontext" => 4u8,
+            _ => 0u8,
+        }
+        if kind == 0u8 {
+            if call_paren(z, i).is_some() {
+                let v = value_at(z, i, sc, 0u64)
+                if v.k == .Fn { js_register(mut z, v.s, only, mut roots, mut hooks, d + 1u64) }
+            }
+            continue
+        }
+        let skip = kind == 4u8
+        let mine = only || w == "fit" || w == "fdescribe"
+        let last = ""
+        let k = i + 1u64
+        let cb: Option<u64> = .None
+        let name = ""
+        while k < z.toks.len() {
+            if ch(z, k) == '.' && is_word(z, k + 1u64) {
+                last = txt(z, k + 1u64)
+                if last == "skip" || last == "todo" || last == "fixme" { skip = true }
+                if last == "only" { mine = true }
+                k += 2u64
+                continue
+            }
+            if is_text(z, k) && last == "each" { k += 1u64; while k < z.toks.len() && ch(z, k) != '(' { k += 1u64 }; continue }
+            if ch(z, k) != '(' { break }
+            let close = mate_in(z, k, z.toks.len())
+            let args = parts(z, k + 1u64, close)
+            cb = callback_arg(z, k, z.toks.len())
+            if !args.is_empty() {
+                let (x, y) = args[0u64]
+                if last == "skipIf" && const_eval(z, x, y, 0u64) == 1 { skip = true }
+                if last == "runIf" && const_eval(z, x, y, 0u64) == 0 { skip = true }
+                if (last == "each" || last == "for") && is_empty_iter(z, x, y, 0u64) { skip = true }
+                if is_text(z, x) { name = txt(z, x) }
+                for (p, q) in args {
+                    if ch(z, p) != '{' { continue }
+                    for (o1, o2) in parts(z, p + 1u64, mate_in(z, p, q)) {
+                        if (wis(z, o1, "skip") || wis(z, o1, "todo")) && ch(z, o1 + 1u64) == ':' && const_eval(z, o1 + 2u64, o2, 0u64) != 0 { skip = true }
+                    }
+                }
+                let (x2, y2) = args[args.len() - 1u64]
+                if cb is .None && args.len() > 1u64 && y2 == x2 + 1u64 && is_word(z, x2) {
+                    let v = value_at(z, x2, sc, 0u64)
+                    if v.k == .Fn { cb = .Some(v.s) }
+                }
+            }
+            if cb.is_some() { break }
+            last = ""
+            k = close + 1u64
+        }
+        let .Some(fx) = cb else { continue }
+        if fx == 0u64 { continue }
+        done.insert(fx)
+        if skip { continue }
+        match kind {
+            1u8 => js_register(mut z, fx, mine, mut roots, mut hooks, d + 1u64),
+            2u8 => { roots.push((fx, name, mine)) }
+            _ => { hooks.push(fx) }
+        }
+    }
+    for l in z.scopes[f].lits.clone() {
+        if !done.contains(l) && lit_runs(z, l, f) { js_register(mut z, l, only, mut roots, mut hooks, d + 1u64) }
+    }
+}

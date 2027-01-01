@@ -102,6 +102,12 @@ pub struct QueryReport {
     pub verdict: str = "",
     pub verdict_evidence: str = "",
     pub dynamic_dispatch_caveat: str = "",
+    @std.Json(omit_empty) pub mocked_target_caveat: str = "",
+    /// none, conflict, symbol_only, static or runtime. Only runtime means that the code ran.
+    pub proof_tier: str = "none",
+    pub runtime_verified: bool = false,
+    @std.Json(omit_empty) pub runtime_witness: Option<RuntimeWitness> = .None,
+    pub runtime_witness_stale: bool = false,
     pub index_sources: Vec<str> = [],
     pub omissions: Vec<str> = [],
     pub omitted: u64 = 0u64,
@@ -208,6 +214,12 @@ pub struct DupeReport {
     pub verdict: str = "",
     pub verdict_evidence: str = "",
     pub dynamic_dispatch_caveat: str = "",
+    @std.Json(omit_empty) pub mocked_target_caveat: str = "",
+    /// none, conflict, symbol_only, static or runtime. Only runtime means that the code ran.
+    pub proof_tier: str = "none",
+    pub runtime_verified: bool = false,
+    @std.Json(omit_empty) pub runtime_witness: Option<RuntimeWitness> = .None,
+    pub runtime_witness_stale: bool = false,
     pub index_sources: Vec<str> = [],
     pub omissions: Vec<str> = [],
     pub omitted: u64 = 0u64,
@@ -3769,6 +3781,8 @@ fn empty_repo_report(opts: QueryOptions, clauses: Vec<ClauseInput>, query_displa
         related: [],
         gaps: empty_gaps,
         decisions: [],
+        verdict: VERDICT_NOT_FOUND,
+        verdict_evidence: "no indexed items for this repo",
         latency_ms: ms,
         elapsed_ms: ms,
     }
@@ -5163,7 +5177,7 @@ priv fn run_query_once(
     let (status, summary) = summarize_clauses(buckets.clause_results)
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
     let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings, opts.repo_filter)
+    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings, opts.repo_filter, opts.db_path)
     let omissions: Vec<str> = []
     let omitted: u64 = warnings_omitted
     if total_built_cand > already_built.len() {
@@ -5211,6 +5225,11 @@ priv fn run_query_once(
         verdict: pv.verdict,
         verdict_evidence: pv.evidence,
         dynamic_dispatch_caveat: pv.dynamic_dispatch_caveat,
+        mocked_target_caveat: pv.mocked_target_caveat,
+        proof_tier: pv.proof_tier,
+        runtime_verified: pv.runtime_verified,
+        runtime_witness: pv.runtime_witness,
+        runtime_witness_stale: pv.runtime_witness_stale,
         index_sources: prov.index_sources,
         omissions,
         omitted,
@@ -5299,6 +5318,7 @@ pub fn format_query_card(rep: QueryReport, budget_lines: u64) -> str {
     }
     let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
     lines.push("STATUS: ${rep.status} (${rep.summary}) [as_of_sha: ${rep.as_of_sha}$rf_part, ${format_index_age(rep.index_age_s)}$ai_part, ${ms} ms]$stale_tag")
+    if !rep.verdict.is_empty() { push_verdict_lines(mut lines, rep.verdict, rep.verdict_evidence, rep.proof_tier, rep.runtime_witness_stale, rep.dynamic_dispatch_caveat, rep.mocked_target_caveat) }
 
     if rep.clauses.len() > 1u64 {
         lines.push("")
@@ -5751,7 +5771,7 @@ priv fn run_dupes_once(
 
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
     let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict, opts.repo_filter)
+    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict, opts.repo_filter, opts.db_path)
     let omissions: Vec<str> = []
     let omitted: u64 = 0u64
     if matches.len() > capped.len() {
@@ -5783,6 +5803,11 @@ priv fn run_dupes_once(
         verdict: pv.verdict,
         verdict_evidence: pv.evidence,
         dynamic_dispatch_caveat: pv.dynamic_dispatch_caveat,
+        mocked_target_caveat: pv.mocked_target_caveat,
+        proof_tier: pv.proof_tier,
+        runtime_verified: pv.runtime_verified,
+        runtime_witness: pv.runtime_witness,
+        runtime_witness_stale: pv.runtime_witness_stale,
         index_sources: prov.index_sources,
         omissions,
         omitted,
@@ -5796,6 +5821,11 @@ priv fn run_dupes_once(
     }
 }
 
+/// The verdict with its proof and caveats, for every text card.
+fn push_verdict_lines(mut lines: Vec<str>, verdict: str, evidence: str, tier: str, stale: bool, dyn_caveat: str, mocked: str) {
+    lines.push("VERDICT: $verdict ($evidence) [${proof_label(tier, stale)}]")
+    for c in [dyn_caveat.clone(), mocked.clone()] { if !c.is_empty() { lines.push("CAVEAT: $c") } }
+}
 pub fn format_dupes_card(rep: DupeReport) -> str {
     let lines: Vec<str> = []
     let stale_tag = if rep.stale { " [STALE: run bbrain index]" } else { "" }
@@ -5804,19 +5834,13 @@ pub fn format_dupes_card(rep: DupeReport) -> str {
     if rep.matches.is_empty() {
         lines.push("DUPES: none found for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}$base_tag, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms$v_tag]$stale_tag")
         if !rep.verdict.is_empty() && rep.verdict != VERDICT_NOT_FOUND && !rep.verdict_evidence.is_empty() {
-            lines.push("VERDICT: ${rep.verdict} (${rep.verdict_evidence})")
-        }
-        if !rep.dynamic_dispatch_caveat.is_empty() {
-            lines.push("CAVEAT: ${rep.dynamic_dispatch_caveat}")
+            push_verdict_lines(mut lines, rep.verdict, rep.verdict_evidence, rep.proof_tier, rep.runtime_witness_stale, rep.dynamic_dispatch_caveat, rep.mocked_target_caveat)
         }
     } else {
         let cnt = rep.matches.len()
         lines.push("DUPES ($cnt match(es)) for \"${rep.title}\" [as_of_sha: ${rep.as_of_sha}$base_tag, ${format_index_age(rep.index_age_s)}, ${rep.latency_ms} ms$v_tag]$stale_tag:")
         if !rep.verdict.is_empty() && !rep.verdict_evidence.is_empty() {
-            lines.push("VERDICT: ${rep.verdict} (${rep.verdict_evidence})")
-        }
-        if !rep.dynamic_dispatch_caveat.is_empty() {
-            lines.push("CAVEAT: ${rep.dynamic_dispatch_caveat}")
+            push_verdict_lines(mut lines, rep.verdict, rep.verdict_evidence, rep.proof_tier, rep.runtime_witness_stale, rep.dynamic_dispatch_caveat, rep.mocked_target_caveat)
         }
         for m in rep.matches {
             let tag = match m.kind {

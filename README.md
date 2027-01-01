@@ -19,6 +19,8 @@ bbrain can-delete legacy_helper --json                 # safe deletion verdict (
 bbrain query "http retry with backoff"                 # auto-indexes & auto-refreshes incrementally on HEAD/dirty/non-git changes
 bbrain query --no-refresh "http retry with backoff"    # instant read-only snapshot (typically <50 ms on lightly loaded hosts, depending on workload) with honest fresh/stale tracking
 bbrain dupes "Add HTTP retry with backoff"             # proof-backed verdict (not blind ALREADY_BUILT)
+bbrain brief-edit parse_header                         # before you edit: location, rules, callers, tests, and the command that checks it
+bbrain ask "how does login work?" --pack               # the answer plus the code to read, inside a token budget
 bbrain trace discount_cents --direction both --json    # bidirectional cross-stack UI <-> API <-> service <-> SQL <-> queue <-> test trace
 bbrain impact --base main --json                       # V10 changed-symbol cross-stack impact + reaching tests
 bbrain investigate "retry backoff"                     # one brief: code, language-scoped callers, failures, tests, docs, gaps
@@ -41,36 +43,46 @@ On the first `ask`, `map`, `query`, or `dupes`, bbrain builds a missing index an
 
 **Upgrading to 2.0.0** `bbrain 2.0.0` syncs the V06 shared Pure-Blood codebase index (`bsafe.index` committed `snapshot.bidx` + per-worktree `wt-<hash>.overlay.bidx` under `<git-common-dir>/blood-index/v1/`, or beside `--db` outside Git) on every `index` / `refresh` so `bbrain`, `bcode`, `bedit`, `bsynth`, `blint`, and `btest` share the exact same lock-free snapshot (typically `< 50 ms` warm on lightly loaded hosts, depending on workload) while keeping linked worktree edits isolated, canonicalizing subdirectory `--repo` calls to the Git root, and never persisting truncated snapshots or returning `SAFE_TO_DELETE` on truncated indexes (`TRUNCATED_INDEX`). New commands: `bbrain ask`, `bbrain list`, `bbrain map` / `bbrain onboard`, `bbrain callers`, `bbrain can-delete`, bidirectional cross-stack `bbrain trace`, and `bbrain impact --base <ref>`.
 
+### Before and after an edit
+
+- `bbrain brief-edit <symbol>` (`--repo`, `--db`, `--no-refresh`, `--json`) answers in fewer than 60 lines: where the symbol is, its signature, the rules its documentation states, its callers, the tests that reach it, and the command that checks the edit: `btest` with those test files for Python, `btest run --vitest` or `--blood-pkg` for TypeScript and Blood, `go test` or `cargo test` for the package. A name with several definitions lists them instead of picking one.
+- `--pack` on `ask`, `impact` and `investigate` adds the source to read: exact line ranges of the definition, its callers and its tests, each once and each with a badge: `RUNTIME_PASS`, `STATIC_ONLY` or `NOT_PROVEN`. `--budget-tokens N` (200 to 50000, default 2400) bounds it. The tokens are an estimate. What does not fit is named, and secrets are masked.
+- From 3 callers on, the `Explore deeper:` commands also give `bedit rename-symbol` and `bedit propagate-param`, always with `--dry-run`.
+
 ### MCP
 
 Run `bbrain mcp` to use the current repository or supply `repo` per call (`bbrain mcp` speaks JSON-RPC 2.0 on stdio and rejects `--json` with exit `2`). Default indexes auto-create when missing, and both default and existing explicit `db` + `repo` indexes refresh automatically when stale (including Git HEAD moves, dirty worktree edits, and non-Git same-size edits) unless `"no_refresh": true` is passed (which returns `fresh: false` when disk drifted). Explicit database paths are not auto-created: a `db` that is missing or damaged is an error (`"isError": true`) in every tool. `bbrain_map` still renders from `.bidx` alone when there is no index file and you pass no `db`. Tools support `repo_filter`, `no_refresh`, and `base` (explicit Git base ref, never hardcoded to `main`). A `repo_filter` that names no indexed repository is an error that lists the available ones. Use `"format":"text"` for a compact card. JSON is the default, except for `bbrain_investigate`, which answers in text. Only repositories with hits contribute SHAs.
 
-- `bbrain_ask`: `question` (required), `todos_dirs`, `max_results`, `depth` (1–8), `max_lines`, `no_refresh`, `format`.
+- `bbrain_ask`: `question` (required), `todos_dirs`, `max_results`, `depth` (1–8), `max_lines`, `pack`, `budget_tokens`, `no_refresh`, `format`.
+- `bbrain_brief_edit`: `symbol` (required), `no_refresh`, `format`.
 - `bbrain_map`: `focus`, `depth` (1–6), `max_items` (default 8, up to 200), `max_lines`, `no_refresh`, `format`.
 - `bbrain_list`: `kind` (`routes`, `tables`, `cli`, `auth`, `env`, `jobs`, `tests`, required), `missing_auth`, `target`, `focus`, `max` (1–500), `cursor`, `no_refresh`, `format`.
 - `bbrain_query`: `query`, `have`, `want`, `todos_dirs`, `no_refresh`, `base`, `max_results`.
 - `bbrain_dupes`: `title` (required), `exclude`, `todos_dirs`, `no_refresh`, `base`, `max_results`.
-- `bbrain_investigate`: `action` (`investigate`, `impact`, `trace`, `verify`), `target`, `exceptions`, `diff`, `base`, `cross_language`, `no_refresh`.
+- `bbrain_investigate`: `action` (`investigate`, `impact`, `trace`, `verify`), `target`, `exceptions`, `diff`, `base`, `cross_language`, `pack`, `budget_tokens`, `no_refresh`.
 - `bbrain_callers`: `symbol` (required), `lang`, `path`, `depth` (1–5), `limit` (1–500), `cursor` (`bcur_v1_...`).
 - `bbrain_can_delete`: `symbol` (required).
 - `bbrain_trace`: `target` (required), `direction` (`both`, `up`, `down`), `depth` (1–8), `max_hops` (1–5000), `cursor` (`bcur_v1_...`).
-- `bbrain_impact`: `base`, `limit` (1–500), `cursor` (`bcur_v1_...`).
+- `bbrain_impact`: `base`, `limit` (1–500), `cursor` (`bcur_v1_...`), `pack`, `budget_tokens`.
 - `bbrain_status`: `repo`, `repo_filter`, `db`, `format`. Reports `as_of_sha`, `head_rev`, `stale`, `index_age_s`, the dirty file counts of the last refresh, and symbol and file totals. It never indexes or refreshes, and the totals cover the whole index.
 
 The server reads newline-delimited JSON, or frames with a `Content-Length` header (`Content-Type` may come before or after it). A request `id` must be a string, a number or `null`. Any other type gets error `-32600`.
 
 ### Proof-backed verdicts & dynamic-dispatch caveat
 
-Every `query`, `dupes`, and `investigate`/`verify` JSON response includes a proof-backed `verdict`, `verdict_evidence`, and `dynamic_dispatch_caveat` alongside the legacy status summary:
+Every `query`, `dupes`, and `investigate`/`verify` JSON response includes a `verdict`, its `verdict_evidence`, and how it was proven: `proof_tier` (`runtime`, `static`, `symbol_only`, `conflict` or `none`), `runtime_verified`, `runtime_witness` and `runtime_witness_stale`. All four commands use the same ladder:
 
 | Verdict | Proof required |
 |---|---|
-| `VERIFIED_PRESENT` | Concrete non-test implementation symbol **and** static reaching-test evidence (binding class methods to their receiver class, resolving simple Python/TS import aliases, checking module qualifiers, and filtering common local shadowing/rebindings, comments, and unreferenced test helpers without executing test code), with zero contradictions and no dynamic-dispatch-only uncertainty |
-| `PARTIAL_OR_UNPROVEN` | Symbol, commit, doc, or todo match found without reaching test evidence, or when dynamic dispatch / reflection uncertainty (`getattr`, `importlib`, `eval`, `Reflect`, registry tables, etc.) is detected |
+| `VERIFIED_PRESENT` | The symbol ran. Either `btest` recorded a passing test that executed it, and both files still have the same SHA-256, or a person recorded a verification in `bbrain web` and the body has not changed since |
+| `STATICALLY_REACHED` | A test calls the symbol on a path that bbrain can prove from the source. Nothing ran. Run `btest` to get `VERIFIED_PRESENT` |
+| `PARTIAL_OR_UNPROVEN` | A symbol, commit, document or todo matches, but no test provably reaches it, a test replaces it with a mock (`mocked_target_caveat`), or dynamic dispatch hides the callers (`dynamic_dispatch_caveat`: `getattr`, `importlib`, `eval`, `Reflect`, registry tables) |
 | `CONTRADICTORY` | Conflicting records/todos (e.g., open vs. done, or superseded/reverted/excluded/flag-OFF conflicting with live code or active veto) |
 | `NOT_FOUND` | No matching implementation symbol, todo, spec, or commit |
 
-Static reaching-test analysis inspects test sources without executing test code: it filters common local shadowing/rebindings (parameters, assignments, loop/comprehension/context/`match` bindings), comments, and unreferenced helpers, and flags dynamic dispatch or reflection in `dynamic_dispatch_caveat` (naming the mechanism and `file:line`, never claiming `VERIFIED_PRESENT`). Control-flow-dependent dead branches (such as `if False:`), uninvoked helper references (such as `callable(helper)`), and post-`match` capture leakage are outside static reachability and are verified at runtime by `btest`.
+**Runtime proof.** `btest` writes what each passing test executed to `<git-common-dir>/blood-index/v1/witnesses.sqlite`, or beside `--db` outside Git. bbrain only reads that file. One changed byte in the test or in the code ends the proof at once (`runtime_witness_stale: true`), also in each linked worktree on its own. Without the file, or behind a lock that lasts longer than 250 ms, the static proof answers.
+
+**Static proof.** The analyzer reads the test as tokens and follows calls in Python, TypeScript/JavaScript, Blood, Go and Rust. It fails closed: what it cannot decide is not a proof. These never count: a name that is only mentioned (`callable(f)`), comments and strings, code after `return` or a skip, constant-false branches and empty loops, skipped or ignored tests, closures and helpers that nothing calls, a name that is shadowed or bound again, and a method on a receiver of unknown class. A real call can therefore stay `PARTIAL_OR_UNPROVEN` until `btest` runs it.
 
 ### What each query status proves
 
@@ -204,7 +216,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (101 tests). Build the release and run `./bbrain torture-check --all` (83 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (131 tests). Build the release and run `./bbrain torture-check --all` (83 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

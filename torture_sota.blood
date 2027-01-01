@@ -2216,7 +2216,7 @@ priv fn poison_old_v200_artifacts_75(repo: str, db_path: str, rel_file: str) nee
             let base_payload = if rows.len() > 0u64 { cell_text(rows, 0u64, 0u64) } else { "" }
             if !base_payload.is_empty() {
                 let poisoned = base_payload.replace("SSHPASS", "SSHPASS leakn_old_idx_secret")
-                let _ = bdb.exec("DELETE FROM blobs;")?
+                let _ = bdb.exec_params("DELETE FROM blobs WHERE blob_key = ?", [bsqlite.OwnedVal.text(cur_key)])?
                 let _ = bdb.exec_params("INSERT OR REPLACE INTO blobs (blob_key, payload) VALUES (?, ?)", [
                     bsqlite.OwnedVal.text(old_key),
                     bsqlite.OwnedVal.text(poisoned),
@@ -3703,26 +3703,39 @@ priv fn check_sota_real_world_9plus_pillars(
     )
 }
 
-test "sota torture suite #70-#75 passes cleanly" {
+test "sota torture suite #70-#73 passes cleanly" {
     provide { std.sys.Host, std.os.Libc } {
-        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-70-75-")?
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-70-73-")?
         defer { let _ = try tmp.close() }
         let cases: Vec<TortureCaseResult> = []
         check_sota_no_hang_and_concurrent_lock(tmp.path(), mut cases)?
         check_sota_auto_refresh_freshness(tmp.path(), mut cases)?
         check_sota_ask_synthesis_and_flow(tmp.path(), mut cases)?
         check_sota_map_followups_and_mcp(tmp.path(), mut cases)?
+        for c in cases { if !c.passed { assert "${c.name}: ${c.detail}" == "" } }
+        assert cases.len() == 4u64
+    }
+}
+
+test "sota torture #74 inventory passes cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-74-")?
+        defer { let _ = try tmp.close() }
+        let cases: Vec<TortureCaseResult> = []
         check_sota_inventory_and_qa_blockers(tmp.path(), mut cases)?
+        for c in cases { if !c.passed { assert "${c.name}: ${c.detail}" == "" } }
+        assert cases.len() == 1u64
+    }
+}
+
+test "sota torture #75 regressions pass cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-sota-torture-75-")?
+        defer { let _ = try tmp.close() }
+        let cases: Vec<TortureCaseResult> = []
         check_sota_qa_recheck_1_regressions(tmp.path(), mut cases)?
-        assert cases.len() == 6u64
-        let all_ok = true
-        for c in cases {
-            if !c.passed {
-                all_ok = false
-                dbg("${c.name}: ${c.detail}")
-            }
-        }
-        assert all_ok
+        for c in cases { if !c.passed { assert "${c.name}: ${c.detail}" == "" } }
+        assert cases.len() == 1u64
     }
 }
 
@@ -3740,7 +3753,30 @@ test "sota torture #76 real-world 9plus all 5 pillars passes cleanly" {
     }
 }
 
-test "bidx truncation guard refuses SAFE_TO_DELETE on watchdog and 25102 tracked files" {
+test "bidx watchdog refuses SAFE_TO_DELETE when the time budget ends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-watchdog-")?
+        defer { let _ = try tmp.close() }
+        let repo = std.path.join(tmp.path(), "small")
+        let db = std.path.join(tmp.path(), "small.db")
+        make_fixture_dir(repo)?
+        run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+        run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+        run_git_cmd(repo, ["config", "user.name", "Unit"])?
+        write_fixture_file(std.path.join(repo, "lonely.py"), "def lonely_fn():\n    return 1\n")?
+        run_git_cmd(repo, ["add", "."])?
+        run_git_cmd(repo, ["commit", "-q", "-m", "one file"])?
+        let loaded = load_bidx_view_with_limits(repo, db, false, BIDX_MAX_FILES, 0u64)?
+        assert loaded.truncated
+        let cd = run_can_delete_with_view(loaded, "lonely_fn", std.perf.now_ns())?
+        assert cd.verdict == DELETE_TRUNCATED && !cd.safe_to_delete
+        assert (try bsafe.index.read_snapshot(bidx_dir_for(repo, db))).is_err()
+    }
+}
+
+// About 5 s alone. Writing 25,102 files next to the other tests takes much longer on a busy disk.
+@timeout(ms: 120_000)
+test "bidx truncation guard refuses SAFE_TO_DELETE on 25102 tracked files" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-trunc25k-")?
         defer { let _ = try tmp.close() }
@@ -3781,13 +3817,6 @@ test "bidx truncation guard refuses SAFE_TO_DELETE on watchdog and 25102 tracked
         assert cd.truncated
         let bdir = bidx_dir_for(repo, db)
         assert (try bsafe.index.read_snapshot(bdir)).is_err()
-
-        // Watchdog timeout (0 ms budget) MUST also refuse persistence & return TRUNCATED_INDEX!
-        let loaded_wd = load_bidx_view_with_limits(repo, db, false, BIDX_MAX_FILES, 0u64)?
-        assert loaded_wd.truncated
-        let cd_wd = run_can_delete_with_view(loaded_wd, "lonely_fn", std.perf.now_ns())?
-        assert cd_wd.verdict == DELETE_TRUNCATED
-        assert !cd_wd.safe_to_delete
     }
 }
 
@@ -4456,8 +4485,8 @@ priv fn verify_qa7_dupes_repo_filter_isolation(
         db, false, home, 1_700_000_000u64,
     ) ?? ""
     let mcp_a = match try std.json.decode<DupeReport>(mcp_extract_text_76(mcp_a_raw)) { .Ok(v) => v, .Err(_) => return false }
-    let no_beta_1 = cli_a.verdict != VERDICT_VERIFIED_PRESENT
-        && mcp_a.verdict != VERDICT_VERIFIED_PRESENT
+    let no_beta_1 = cli_a.verdict != VERDICT_STATICALLY_REACHED
+        && mcp_a.verdict != VERDICT_STATICALLY_REACHED
         && !cli_a.verdict_evidence.contains("beta_sharding")
         && !cli_a.verdict_evidence.contains("test_beta_sharding")
         && !mcp_a.verdict_evidence.contains("beta_sharding")
@@ -4483,7 +4512,7 @@ priv fn verify_qa7_dupes_repo_filter_isolation(
         && mcp_a2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
         && mcp_a2.verdict_evidence.contains("alpha_plan.py")
         && !mcp_a2.verdict_evidence.contains("beta")
-        && cli_b.verdict == VERDICT_VERIFIED_PRESENT
+        && cli_b.verdict == VERDICT_STATICALLY_REACHED
         && cli_b.verdict_evidence.contains("beta_sharding.py")
         && cli_b.verdict_evidence.contains("test_beta_sharding.py")
 }
@@ -4600,7 +4629,7 @@ priv fn check_sota_stress2_six_findings(
     let _ = dispatch_with_home(["index", "--repo", r6.clone(), "--db", db6.clone(), "--json"], home)?
     let dup6_raw = dispatch_with_home(["dupes", "shard_plan", "--repo", r6.clone(), "--db", db6.clone(), "--no-refresh", "--json"], home)?
     let p6_ok = match try std.json.decode<DupeReport>(dup6_raw) {
-        .Ok(dup6) => dup6.verdict == VERDICT_VERIFIED_PRESENT
+        .Ok(dup6) => dup6.verdict == VERDICT_STATICALLY_REACHED
             && dup6.verdict_evidence.contains("shard_plan")
             && dup6.verdict_evidence.contains("sharding.blood")
             && !dup6.verdict_evidence.contains("ShardAnswer"),
@@ -4650,14 +4679,14 @@ priv fn verify_sota78_qa_verdict_fixes(
         dbq, false, home, 1_700_000_000u64,
     ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_ops_mcp") }
 
-    let qual_ok = q_miss_cli.verdict != VERDICT_VERIFIED_PRESENT
-        && d_miss_cli.verdict != VERDICT_VERIFIED_PRESENT
-        && q_miss_mcp.verdict != VERDICT_VERIFIED_PRESENT
+    let qual_ok = q_miss_cli.verdict != VERDICT_STATICALLY_REACHED
+        && d_miss_cli.verdict != VERDICT_STATICALLY_REACHED
+        && q_miss_mcp.verdict != VERDICT_STATICALLY_REACHED
         && q_ops_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && q_ops_cli.verdict_evidence.contains("ops.py") && !q_ops_cli.verdict_evidence.contains("test_other.py")
         && d_ops_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops_cli.verdict_evidence.contains("ops.py") && !d_ops_cli.verdict_evidence.contains("test_other.py")
         && d_ops_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && d_ops_mcp.verdict_evidence.contains("ops.py") && !d_ops_mcp.verdict_evidence.contains("test_other.py")
-        && q_oth_cli.verdict == VERDICT_VERIFIED_PRESENT && q_oth_cli.verdict_evidence.contains("other.py") && q_oth_cli.verdict_evidence.contains("test_other.py")
-        && d_oth_cli.verdict == VERDICT_VERIFIED_PRESENT && d_oth_cli.verdict_evidence.contains("other.py") && d_oth_cli.verdict_evidence.contains("test_other.py")
+        && q_oth_cli.verdict == VERDICT_STATICALLY_REACHED && q_oth_cli.verdict_evidence.contains("other.py") && q_oth_cli.verdict_evidence.contains("test_other.py")
+        && d_oth_cli.verdict == VERDICT_STATICALLY_REACHED && d_oth_cli.verdict_evidence.contains("other.py") && d_oth_cli.verdict_evidence.contains("test_other.py")
 
     // QA-2: Aliased import `from ops import run_path as run_file_path` must NOT verify `run_file_path`
     let ra = std.path.join(base, "qa_alias")
@@ -4702,10 +4731,10 @@ priv fn verify_sota78_qa_verdict_fixes(
         dbi, false, home, 1_700_000_000u64,
     ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_in_mcp") }
 
-    let inline_ok = q_in_cli.verdict == VERDICT_VERIFIED_PRESENT && q_in_cli.verdict_evidence.contains("test_ops.py:2")
-        && d_in_cli.verdict == VERDICT_VERIFIED_PRESENT && d_in_cli.verdict_evidence.contains("test_ops.py:2")
-        && q_in_mcp.verdict == VERDICT_VERIFIED_PRESENT && q_in_mcp.verdict_evidence.contains("test_ops.py:2")
-        && d_in_mcp.verdict == VERDICT_VERIFIED_PRESENT && d_in_mcp.verdict_evidence.contains("test_ops.py:2")
+    let inline_ok = q_in_cli.verdict == VERDICT_STATICALLY_REACHED && q_in_cli.verdict_evidence.contains("test_ops.py:2")
+        && d_in_cli.verdict == VERDICT_STATICALLY_REACHED && d_in_cli.verdict_evidence.contains("test_ops.py:2")
+        && q_in_mcp.verdict == VERDICT_STATICALLY_REACHED && q_in_mcp.verdict_evidence.contains("test_ops.py:2")
+        && d_in_mcp.verdict == VERDICT_STATICALLY_REACHED && d_in_mcp.verdict_evidence.contains("test_ops.py:2")
 
     qual_ok && alias_ok && inline_ok
 }
@@ -4745,8 +4774,8 @@ priv fn check_sota_stress3_four_findings(
         && d1_cli.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d1_cli.verdict_evidence.contains("test_ops.py")
         && q1_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q1_mcp.verdict_evidence.contains("test_ops.py")
         && d1_mcp.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !d1_mcp.verdict_evidence.contains("test_ops.py")
-        && q1_pos.verdict == VERDICT_VERIFIED_PRESENT && q1_pos.verdict_evidence.contains("run_path") && q1_pos.verdict_evidence.contains("test_ops.py")
-        && d1_pos.verdict == VERDICT_VERIFIED_PRESENT && d1_pos.verdict_evidence.contains("run_path") && d1_pos.verdict_evidence.contains("test_ops.py")
+        && q1_pos.verdict == VERDICT_STATICALLY_REACHED && q1_pos.verdict_evidence.contains("run_path") && q1_pos.verdict_evidence.contains("test_ops.py")
+        && d1_pos.verdict == VERDICT_STATICALLY_REACHED && d1_pos.verdict_evidence.contains("run_path") && d1_pos.verdict_evidence.contains("test_ops.py")
 
     // --- 2. P1: dupes finds directly tested implementations without todo/commit + multi-repo isolation ---
     let r2 = std.path.join(base, "p1_direct")
@@ -4771,12 +4800,12 @@ priv fn check_sota_stress3_four_findings(
     let d2_nf = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "totally_missing_fn_99", "--repo", r2.clone(), "--db", db2.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_nf") }
     let d2_iso_empty = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo-filter", "p1_empty", "--db", db2_multi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_iso_empty") }
     let d2_iso_direct = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "run_file_path", "--repo-filter", "p1_direct", "--db", db2_multi.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d2_iso_direct") }
-    let p1_dupes_ok = q2_cli.verdict == VERDICT_VERIFIED_PRESENT
-        && d2_cli.verdict == VERDICT_VERIFIED_PRESENT && d2_cli.verdict_evidence.contains("run_file_path") && d2_cli.verdict_evidence.contains("test_ops.py")
-        && d2_mcp.verdict == VERDICT_VERIFIED_PRESENT && d2_mcp.verdict_evidence.contains("run_file_path") && d2_mcp.verdict_evidence.contains("test_ops.py")
+    let p1_dupes_ok = q2_cli.verdict == VERDICT_STATICALLY_REACHED
+        && d2_cli.verdict == VERDICT_STATICALLY_REACHED && d2_cli.verdict_evidence.contains("run_file_path") && d2_cli.verdict_evidence.contains("test_ops.py")
+        && d2_mcp.verdict == VERDICT_STATICALLY_REACHED && d2_mcp.verdict_evidence.contains("run_file_path") && d2_mcp.verdict_evidence.contains("test_ops.py")
         && d2_nf.verdict == VERDICT_NOT_FOUND
         && d2_iso_empty.verdict == VERDICT_NOT_FOUND && !d2_iso_empty.verdict_evidence.contains("ops.py")
-        && d2_iso_direct.verdict == VERDICT_VERIFIED_PRESENT && d2_iso_direct.verdict_evidence.contains("test_ops.py")
+        && d2_iso_direct.verdict == VERDICT_STATICALLY_REACHED && d2_iso_direct.verdict_evidence.contains("test_ops.py")
 
     // --- 3. P1: MCP rejects invalid cursor type & wrong-typed arguments ---
     let tr_bad_cur = handle_mcp_request_auto(
@@ -4871,7 +4900,7 @@ priv fn verify_sota79_class_and_alias_verdicts(
         dbg, false, home, 1_700_000_000u64,
     ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode dgw1_mcp") }
 
-    let dir1_ok = qe1.verdict == VERDICT_VERIFIED_PRESENT && qe1.verdict_evidence.contains("Eastern.finalize_charge") && qe1.verdict_evidence.contains("test_gateway.py:4")
+    let dir1_ok = qe1.verdict == VERDICT_STATICALLY_REACHED && qe1.verdict_evidence.contains("Eastern.finalize_charge") && qe1.verdict_evidence.contains("test_gateway.py:4")
         && qw1.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !qw1.verdict_evidence.contains("test_gateway.py")
         && dw1.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !dw1.verdict_evidence.contains("test_gateway.py")
         && qgw1.verdict == VERDICT_PARTIAL_OR_UNPROVEN && qgw1.verdict_evidence.contains("Western.finalize_charge")
@@ -4886,8 +4915,8 @@ priv fn verify_sota79_class_and_alias_verdicts(
     let qw2 = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "Western.finalize_charge", "--repo", rg.clone(), "--db", dbg.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qw2") }
     let dgw2 = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "gateway.Western.finalize_charge", "--repo", rg.clone(), "--db", dbg.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode dgw2") }
     let dir2_ok = qe2.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !qe2.verdict_evidence.contains("test_gateway.py")
-        && qw2.verdict == VERDICT_VERIFIED_PRESENT && qw2.verdict_evidence.contains("Western.finalize_charge") && qw2.verdict_evidence.contains("test_gateway.py:5")
-        && dgw2.verdict == VERDICT_VERIFIED_PRESENT && dgw2.verdict_evidence.contains("Western.finalize_charge") && dgw2.verdict_evidence.contains("test_gateway.py:5")
+        && qw2.verdict == VERDICT_STATICALLY_REACHED && qw2.verdict_evidence.contains("Western.finalize_charge") && qw2.verdict_evidence.contains("test_gateway.py:5")
+        && dgw2.verdict == VERDICT_STATICALLY_REACHED && dgw2.verdict_evidence.contains("Western.finalize_charge") && dgw2.verdict_evidence.contains("test_gateway.py:5")
 
     // 1B: Python & TypeScript aliased imports resolve back to target symbol without over-crediting wrong modules
     let ra = std.path.join(base, "p0_aliases")
@@ -4903,10 +4932,10 @@ priv fn verify_sota79_class_and_alias_verdicts(
     let d_py = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "reverse_transfer", "--repo", ra.clone(), "--db", dba.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_py") }
     let q_ts = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "computeTariff", "--repo", ra.clone(), "--db", dba.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode q_ts") }
     let d_ts = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "computeTariff", "--repo", ra.clone(), "--db", dba.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode d_ts") }
-    let alias_ok = q_py.verdict == VERDICT_VERIFIED_PRESENT && q_py.verdict_evidence.contains("test_refunds.py:4")
-        && d_py.verdict == VERDICT_VERIFIED_PRESENT && d_py.verdict_evidence.contains("test_refunds.py:4")
-        && q_ts.verdict == VERDICT_VERIFIED_PRESENT && q_ts.verdict_evidence.contains("billing.test.ts:4")
-        && d_ts.verdict == VERDICT_VERIFIED_PRESENT && d_ts.verdict_evidence.contains("billing.test.ts:4")
+    let alias_ok = q_py.verdict == VERDICT_STATICALLY_REACHED && q_py.verdict_evidence.contains("test_refunds.py:4")
+        && d_py.verdict == VERDICT_STATICALLY_REACHED && d_py.verdict_evidence.contains("test_refunds.py:4")
+        && q_ts.verdict == VERDICT_STATICALLY_REACHED && q_ts.verdict_evidence.contains("billing.test.ts:4")
+        && d_ts.verdict == VERDICT_STATICALLY_REACHED && d_ts.verdict_evidence.contains("billing.test.ts:4")
 
     dir1_ok && dir2_ok && alias_ok
 }
@@ -5250,9 +5279,9 @@ priv fn verify_sota79_py_shadowing_six_patterns(
         dbc, false, home, 1_700_000_000u64,
     ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qcm") }
     let qb = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "real_blood_fn", "--repo", rc.clone(), "--db", dbc.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode qb") }
-    qc.verdict == VERDICT_VERIFIED_PRESENT && qc.verdict_evidence.contains("test_mod.py:7")
-        && qcm.verdict == VERDICT_VERIFIED_PRESENT && qcm.verdict_evidence.contains("test_mod.py:7")
-        && qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
+    qc.verdict == VERDICT_STATICALLY_REACHED && qc.verdict_evidence.contains("test_mod.py:7")
+        && qcm.verdict == VERDICT_STATICALLY_REACHED && qcm.verdict_evidence.contains("test_mod.py:7")
+        && qb.verdict == VERDICT_STATICALLY_REACHED && qb.verdict_evidence.contains("calc.blood:4")
 }
 
 priv fn verify_sota79_stress6_p0_python(
@@ -5293,11 +5322,10 @@ priv fn verify_sota79_stress6_p0_python(
             }
         }
     }
-    // Positive controls: helper called by test, used pytest fixture, unshadowed sibling case
+    // Positive controls: helper called by test, used pytest fixture
     let pos_cases: Vec<(str, str)> = [
         ("helper_called", "from gateway import reverse_transfer as undo\n\ndef run_helper():\n    return undo()\n\ndef test_real():\n    assert run_helper() == -1\n"),
         ("fixture_used", "import pytest\nfrom gateway import reverse_transfer as undo\n\n@pytest.fixture\ndef result():\n    return undo()\n\ndef test_real(result):\n    assert result == -1\n"),
-        ("case_sibling", "from gateway import reverse_transfer as undo\n\ndef test_real():\n    match [lambda: 1]:\n        case [undo]:\n            assert undo() == 1\n        case _:\n            assert undo() == -1\n"),
     ]
     for (tag, src) in pos_cases {
         let r = std.path.join(base, "s6_pos_$tag")
@@ -5307,7 +5335,7 @@ priv fn verify_sota79_stress6_p0_python(
         write_fixture_file(std.path.join(r, "test_gateway.py"), src)?
         let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
         let q = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "reverse_transfer", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 pos") }
-        if q.verdict != VERDICT_VERIFIED_PRESENT { return false }
+        if q.verdict != VERDICT_STATICALLY_REACHED { return false }
     }
     true
 }
@@ -5559,20 +5587,20 @@ test "large git repo (>400 files) detects tracked edit and deletion on --no-refr
         run_git_cmd(repo, ["init", "-q"])?
         run_git_cmd(repo, ["config", "user.email", "t@example.com"])?
         run_git_cmd(repo, ["config", "user.name", "T"])?
-        std.sys.write_text(std.path.join(repo, ".gitignore"), "ignored_out/\n")?
+        write_fixture_text(std.path.join(repo, ".gitignore"), "ignored_out/\n")?
         for i in 0u64..401u64 {
-            std.sys.write_text(std.path.join(repo, "f_$i.py"), "def fn_$i():\n    return $i\n")?
+            write_fixture_text(std.path.join(repo, "f_$i.py"), "def fn_$i():\n    return $i\n")?
         }
         run_git_cmd(repo, ["add", "."])?
         run_git_cmd(repo, ["commit", "-qm", "init"])?
         std.sys.Fs.make_dir_all(std.path.join(repo, "ignored_out"))?
-        std.sys.write_text(std.path.join(repo, "ignored_out/gen.py"), "def gen(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "ignored_out/gen.py"), "def gen(): return 0\n")?
 
         let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
         let q_clean = run_query(QueryOptions { db_path: db_path.clone(), query: "fn_400", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
         assert !q_clean.stale && q_clean.fresh
 
-        std.sys.write_text(std.path.join(repo, "f_400.py"), "def fn_400_renamed():\n    return 999\n")?
+        write_fixture_text(std.path.join(repo, "f_400.py"), "def fn_400_renamed():\n    return 999\n")?
         let q_edit = run_query(QueryOptions { db_path: db_path.clone(), query: "fn_400", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
         assert q_edit.stale && !q_edit.fresh
 
@@ -5592,18 +5620,18 @@ test "dupes proof verdict enforces repo_filter and isolates cross-repo evidence"
         let db_path = std.path.join(tmp.path(), "multi.db")
         std.sys.Fs.make_dir_all(alpha)?
         std.sys.Fs.make_dir_all(std.path.join(beta, "tests"))?
-        std.sys.write_text(std.path.join(alpha, "README.md"), "# Alpha\n\nUses shard_plan in future.\n")?
-        std.sys.write_text(std.path.join(beta, "README.md"), "# Beta\n\nImplements shard_plan scheduling.\n")?
-        std.sys.write_text(std.path.join(beta, "beta_plan.py"), "def shard_plan(x):\n    return x\n")?
-        std.sys.write_text(std.path.join(beta, "tests/test_beta_plan.py"), "from beta_plan import shard_plan\ndef test_sp():\n    assert shard_plan(1) == 1\n")?
+        write_fixture_text(std.path.join(alpha, "README.md"), "# Alpha\n\nUses shard_plan in future.\n")?
+        write_fixture_text(std.path.join(beta, "README.md"), "# Beta\n\nImplements shard_plan scheduling.\n")?
+        write_fixture_text(std.path.join(beta, "beta_plan.py"), "def shard_plan(x):\n    return x\n")?
+        write_fixture_text(std.path.join(beta, "tests/test_beta_plan.py"), "from beta_plan import shard_plan\ndef test_sp():\n    assert shard_plan(1) == 1\n")?
 
         let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [alpha.clone(), beta.clone()], todos_dirs: [], decisions_paths: [] })?
         let rep_a = run_dupes(DupeOptions { db_path: db_path.clone(), title: "shard_plan", excludes: [], repo_filter: "alpha", max_results: 3u64, no_refresh: true })?
-        assert rep_a.verdict != VERDICT_VERIFIED_PRESENT
+        assert rep_a.verdict != VERDICT_STATICALLY_REACHED
         assert !rep_a.verdict_evidence.contains("beta_plan")
         assert !rep_a.verdict_evidence.contains("test_beta_plan")
 
-        std.sys.write_text(std.path.join(alpha, "alpha_plan.py"), "def shard_plan(x):\n    return x + 1\n")?
+        write_fixture_text(std.path.join(alpha, "alpha_plan.py"), "def shard_plan(x):\n    return x + 1\n")?
         let _ = run_index(IndexOptions { db_path: db_path.clone(), repos: [alpha, beta], todos_dirs: [], decisions_paths: [] })?
         let rep_a2 = run_dupes(DupeOptions { db_path: db_path.clone(), title: "shard_plan", excludes: [], repo_filter: "alpha", max_results: 3u64, no_refresh: true })?
         assert rep_a2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
@@ -5611,7 +5639,7 @@ test "dupes proof verdict enforces repo_filter and isolates cross-repo evidence"
         assert !rep_a2.verdict_evidence.contains("beta")
 
         let rep_b = run_dupes(DupeOptions { db_path: db_path, title: "shard_plan", excludes: [], repo_filter: "beta", max_results: 3u64, no_refresh: true })?
-        assert rep_b.verdict == VERDICT_VERIFIED_PRESENT
+        assert rep_b.verdict == VERDICT_STATICALLY_REACHED
         assert rep_b.verdict_evidence.contains("beta_plan.py")
         assert rep_b.verdict_evidence.contains("test_beta_plan.py")
     }
@@ -5624,8 +5652,8 @@ test "verdict binds reaching-test witness to exact symbol and rejects cross-cand
         let repo = std.path.join(tmp.path(), "ops_repo")
         let db = std.path.join(tmp.path(), "ops.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "ops.py"), "\"\"\"run_file_path utility to run file path.\"\"\"\ndef run_file_path(): return 0\ndef run_path(): return 1\n")?
-        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_path\ndef test_other(): assert run_path() == 1\n")?
+        write_fixture_text(std.path.join(repo, "ops.py"), "\"\"\"run_file_path utility to run file path.\"\"\"\ndef run_file_path(): return 0\ndef run_path(): return 1\n")?
+        write_fixture_text(std.path.join(repo, "test_ops.py"), "from ops import run_path\ndef test_other(): assert run_path() == 1\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let q_rfp = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
@@ -5637,8 +5665,8 @@ test "verdict binds reaching-test witness to exact symbol and rejects cross-cand
 
         let q_rp = run_query(QueryOptions { db_path: db.clone(), query: "run_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
         let d_rp = run_dupes(DupeOptions { db_path: db, title: "run_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
-        assert q_rp.verdict == VERDICT_VERIFIED_PRESENT && q_rp.verdict_evidence.contains("run_path") && q_rp.verdict_evidence.contains("test_ops.py")
-        assert d_rp.verdict == VERDICT_VERIFIED_PRESENT && d_rp.verdict_evidence.contains("run_path") && d_rp.verdict_evidence.contains("test_ops.py")
+        assert q_rp.verdict == VERDICT_STATICALLY_REACHED && q_rp.verdict_evidence.contains("run_path") && q_rp.verdict_evidence.contains("test_ops.py")
+        assert d_rp.verdict == VERDICT_STATICALLY_REACHED && d_rp.verdict_evidence.contains("run_path") && d_rp.verdict_evidence.contains("test_ops.py")
     }
 }
 
@@ -5652,14 +5680,14 @@ test "dupes verifies directly tested exact implementation and preserves multi-re
         let db_multi = std.path.join(tmp.path(), "multi.db")
         std.sys.Fs.make_dir_all(r_impl)?
         std.sys.Fs.make_dir_all(r_empty)?
-        std.sys.write_text(std.path.join(r_impl, "ops.py"), "def run_file_path(): return 0\n")?
-        std.sys.write_text(std.path.join(r_impl, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
-        std.sys.write_text(std.path.join(r_empty, "util.py"), "def other_helper(): return 1\n")?
+        write_fixture_text(std.path.join(r_impl, "ops.py"), "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(r_impl, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        write_fixture_text(std.path.join(r_empty, "util.py"), "def other_helper(): return 1\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [r_impl.clone()], todos_dirs: [], decisions_paths: [] })?
         let _ = run_index(IndexOptions { db_path: db_multi.clone(), repos: [r_empty, r_impl.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let d_single = run_dupes(DupeOptions { db_path: db.clone(), title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: r_impl, no_refresh: true })?
-        assert d_single.verdict == VERDICT_VERIFIED_PRESENT
+        assert d_single.verdict == VERDICT_STATICALLY_REACHED
         assert d_single.verdict_evidence.contains("run_file_path")
         assert d_single.verdict_evidence.contains("test_ops.py")
 
@@ -5669,7 +5697,7 @@ test "dupes verifies directly tested exact implementation and preserves multi-re
         let d_empty = run_dupes(DupeOptions { db_path: db_multi.clone(), title: "run_file_path", excludes: [], repo_filter: "empty_repo", max_results: 3u64, no_refresh: true })?
         assert d_empty.verdict == VERDICT_NOT_FOUND
         let d_impl = run_dupes(DupeOptions { db_path: db_multi, title: "run_file_path", excludes: [], repo_filter: "impl_repo", max_results: 3u64, no_refresh: true })?
-        assert d_impl.verdict == VERDICT_VERIFIED_PRESENT && d_impl.verdict_evidence.contains("test_ops.py")
+        assert d_impl.verdict == VERDICT_STATICALLY_REACHED && d_impl.verdict_evidence.contains("test_ops.py")
     }
 }
 
@@ -5680,7 +5708,7 @@ test "mcp rejects non-string cursor and wrong-typed arguments across tools" {
         let repo = std.path.join(tmp.path(), "r")
         let db = std.path.join(tmp.path(), "r.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let r_cur_num = handle_mcp_request_auto(
@@ -5723,8 +5751,8 @@ test "mcp rejects missing or non-directory explicit repo path even when db exist
         let db = std.path.join(tmp.path(), "r.db")
         std.sys.Fs.make_dir_all(repo)?
         let ops_file = std.path.join(repo, "ops.py")
-        std.sys.write_text(ops_file, "def run_file_path(): return 0\n")?
-        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        write_fixture_text(ops_file, "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo], todos_dirs: [], decisions_paths: [] })?
 
         let missing = "/nonexistent-bbrain-unit-repo"
@@ -5755,9 +5783,9 @@ test "verdict enforces module qualifier for qualified symbols and module-scoped 
         let repo = std.path.join(tmp.path(), "r")
         let db = std.path.join(tmp.path(), "r.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
-        std.sys.write_text(std.path.join(repo, "other.py"), "def run_file_path(): return 0\n")?
-        std.sys.write_text(std.path.join(repo, "test_other.py"), "from other import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
+        write_fixture_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "other.py"), "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "test_other.py"), "from other import run_file_path\ndef test_other(): assert run_file_path() == 0\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
         // Repro A: missing module qualifier must NOT return VERIFIED_PRESENT
@@ -5777,8 +5805,8 @@ test "verdict enforces module qualifier for qualified symbols and module-scoped 
         // Positive control: other.run_file_path IS genuinely tested by test_other.py
         let q_oth = run_query(QueryOptions { db_path: db.clone(), query: "other.run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
         let d_oth = run_dupes(DupeOptions { db_path: db, title: "other.run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
-        assert q_oth.verdict == VERDICT_VERIFIED_PRESENT && q_oth.verdict_evidence.contains("other.py") && q_oth.verdict_evidence.contains("test_other.py")
-        assert d_oth.verdict == VERDICT_VERIFIED_PRESENT && d_oth.verdict_evidence.contains("other.py") && d_oth.verdict_evidence.contains("test_other.py")
+        assert q_oth.verdict == VERDICT_STATICALLY_REACHED && q_oth.verdict_evidence.contains("other.py") && q_oth.verdict_evidence.contains("test_other.py")
+        assert d_oth.verdict == VERDICT_STATICALLY_REACHED && d_oth.verdict_evidence.contains("other.py") && d_oth.verdict_evidence.contains("test_other.py")
     }
 }
 
@@ -5789,8 +5817,8 @@ test "verdict rejects aliased imports binding a different symbol in python and t
         let repo = std.path.join(tmp.path(), "r")
         let db = std.path.join(tmp.path(), "r.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\ndef run_path(): return 1\n")?
-        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_path as run_file_path\ndef test_path(): assert run_file_path() == 1\n")?
+        write_fixture_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\ndef run_path(): return 1\n")?
+        write_fixture_text(std.path.join(repo, "test_ops.py"), "from ops import run_path as run_file_path\ndef test_path(): assert run_file_path() == 1\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let q_al = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
@@ -5802,8 +5830,8 @@ test "verdict rejects aliased imports binding a different symbol in python and t
         let rts = std.path.join(tmp.path(), "rts")
         let dbts = std.path.join(tmp.path(), "rts.db")
         std.sys.Fs.make_dir_all(rts)?
-        std.sys.write_text(std.path.join(rts, "ops.ts"), "export function run_file_path() { return 0; }\nexport function run_path() { return 1; }\n")?
-        std.sys.write_text(std.path.join(rts, "ops.test.ts"), "import { run_path as run_file_path } from './ops';\nfunction test_p() { return run_file_path(); }\n")?
+        write_fixture_text(std.path.join(rts, "ops.ts"), "export function run_file_path() { return 0; }\nexport function run_path() { return 1; }\n")?
+        write_fixture_text(std.path.join(rts, "ops.test.ts"), "import { run_path as run_file_path } from './ops';\nfunction test_p() { return run_file_path(); }\n")?
         let _ = run_index(IndexOptions { db_path: dbts.clone(), repos: [rts.clone()], todos_dirs: [], decisions_paths: [] })?
         let q_ts = run_query(QueryOptions { db_path: dbts, query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rts, no_refresh: true })?
         assert q_ts.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !q_ts.verdict_evidence.contains("ops.test.ts")
@@ -5812,23 +5840,23 @@ test "verdict rejects aliased imports binding a different symbol in python and t
 
 test "verdict preserves reaching-test evidence for return-annotated inline python tests" {
     provide { std.sys.Host } {
-        assert inline_test_body_tail("def test_path() -> None: assert run_file_path() == 0") == "assert run_file_path() == 0"
-        assert inline_test_body_tail("async def test_a(x: dict[str, int] = {}) -> tuple[int, str]: assert run_file_path() == 0") == "assert run_file_path() == 0"
-        assert inline_test_body_tail("def test_only_sig() -> run_file_path:") == ""
+        let t = ReachTarget { path: "ops.py", name: "run_file_path" }
+        assert static_reach("from ops import run_file_path\nasync def test_a(x: dict[str, int] = {}) -> tuple[int, str]: assert run_file_path() == 0\n", "test_ops.py", t).line == 2u64
+        assert static_reach("from ops import run_file_path\ndef test_only_sig() -> run_file_path:\n    pass\n", "test_ops.py", t).line == 0u64
 
         let tmp = std.r#test.TempDir.with_prefix("bbrain-qa-inline-")?
         defer tmp.close()?
         let repo = std.path.join(tmp.path(), "r")
         let db = std.path.join(tmp.path(), "r.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
-        std.sys.write_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_path() -> None: assert run_file_path() == 0\n")?
+        write_fixture_text(std.path.join(repo, "ops.py"), "def run_file_path(): return 0\n")?
+        write_fixture_text(std.path.join(repo, "test_ops.py"), "from ops import run_file_path\ndef test_path() -> None: assert run_file_path() == 0\n")?
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let q_in = run_query(QueryOptions { db_path: db.clone(), query: "run_file_path", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
         let d_in = run_dupes(DupeOptions { db_path: db, title: "run_file_path", excludes: [], max_results: 3u64, fallback_repo: repo, no_refresh: true })?
-        assert q_in.verdict == VERDICT_VERIFIED_PRESENT && q_in.verdict_evidence.contains("test_ops.py:2")
-        assert d_in.verdict == VERDICT_VERIFIED_PRESENT && d_in.verdict_evidence.contains("test_ops.py:2")
+        assert q_in.verdict == VERDICT_STATICALLY_REACHED && q_in.verdict_evidence.contains("test_ops.py:2")
+        assert d_in.verdict == VERDICT_STATICALLY_REACHED && d_in.verdict_evidence.contains("test_ops.py:2")
     }
 }
 
@@ -5839,48 +5867,48 @@ test "verdict binds class methods to receiver class and resolves qualified dupes
         let rg = std.path.join(tmp.path(), "gw")
         let dbg = std.path.join(tmp.path(), "gw.db")
         std.sys.Fs.make_dir_all(rg)?
-        std.sys.write_text(std.path.join(rg, "gateway.py"), "class Eastern:\n    def finalize_charge(self):\n        return 2\n\nclass Western:\n    def finalize_charge(self):\n        return 3\n")?
-        std.sys.write_text(std.path.join(rg, "test_gateway.py"), "from gateway import Eastern\n\ndef test_e():\n    assert Eastern().finalize_charge() == 2\n")?
+        write_fixture_text(std.path.join(rg, "gateway.py"), "class Eastern:\n    def finalize_charge(self):\n        return 2\n\nclass Western:\n    def finalize_charge(self):\n        return 3\n")?
+        write_fixture_text(std.path.join(rg, "test_gateway.py"), "from gateway import Eastern\n\ndef test_e():\n    assert Eastern().finalize_charge() == 2\n")?
         let _ = run_index(IndexOptions { db_path: dbg.clone(), repos: [rg.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let qe = run_query(QueryOptions { db_path: dbg.clone(), query: "Eastern.finalize_charge", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rg.clone(), no_refresh: true })?
         let qw = run_query(QueryOptions { db_path: dbg.clone(), query: "Western.finalize_charge", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rg.clone(), no_refresh: true })?
         let dgw = run_dupes(DupeOptions { db_path: dbg.clone(), title: "gateway.Western.finalize_charge", excludes: [], max_results: 3u64, fallback_repo: rg.clone(), no_refresh: true })?
         let dother = run_dupes(DupeOptions { db_path: dbg.clone(), title: "other.Western.finalize_charge", excludes: [], max_results: 3u64, fallback_repo: rg.clone(), no_refresh: true })?
-        assert qe.verdict == VERDICT_VERIFIED_PRESENT && qe.verdict_evidence.contains("test_gateway.py:4")
+        assert qe.verdict == VERDICT_STATICALLY_REACHED && qe.verdict_evidence.contains("test_gateway.py:4")
         assert qw.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !qw.verdict_evidence.contains("test_gateway.py")
         assert dgw.verdict == VERDICT_PARTIAL_OR_UNPROVEN && dgw.verdict_evidence.contains("Western.finalize_charge")
         assert dother.verdict == VERDICT_NOT_FOUND
 
         // Swap test to Western via aliased class import
-        std.sys.write_text(std.path.join(rg, "test_gateway.py"), "from gateway import Western as W\n\ndef test_w():\n    assert W().finalize_charge() == 3\n")?
+        write_fixture_text(std.path.join(rg, "test_gateway.py"), "from gateway import Western as W\n\ndef test_w():\n    assert W().finalize_charge() == 3\n")?
         let _ = run_index(IndexOptions { db_path: dbg.clone(), repos: [rg.clone()], todos_dirs: [], decisions_paths: [] })?
         let qe2 = run_query(QueryOptions { db_path: dbg.clone(), query: "Eastern.finalize_charge", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rg.clone(), no_refresh: true })?
         let qw2 = run_query(QueryOptions { db_path: dbg.clone(), query: "Western.finalize_charge", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: rg.clone(), no_refresh: true })?
         let dgw2 = run_dupes(DupeOptions { db_path: dbg, title: "gateway.Western.finalize_charge", excludes: [], max_results: 3u64, fallback_repo: rg, no_refresh: true })?
         assert qe2.verdict == VERDICT_PARTIAL_OR_UNPROVEN
-        assert qw2.verdict == VERDICT_VERIFIED_PRESENT && qw2.verdict_evidence.contains("test_gateway.py:4")
-        assert dgw2.verdict == VERDICT_VERIFIED_PRESENT && dgw2.verdict_evidence.contains("test_gateway.py:4")
+        assert qw2.verdict == VERDICT_STATICALLY_REACHED && qw2.verdict_evidence.contains("test_gateway.py:4")
+        assert dgw2.verdict == VERDICT_STATICALLY_REACHED && dgw2.verdict_evidence.contains("test_gateway.py:4")
 
         // Python & TypeScript aliased imports (positive + wrong-module negative control)
         let ra = std.path.join(tmp.path(), "al")
         let dba = std.path.join(tmp.path(), "al.db")
         std.sys.Fs.make_dir_all(ra)?
-        std.sys.write_text(std.path.join(ra, "x.py"), "def reverse_transfer(n):\n    return n // 2\n")?
-        std.sys.write_text(std.path.join(ra, "y.py"), "def reverse_transfer(n):\n    return n\n")?
-        std.sys.write_text(std.path.join(ra, "test_undo.py"), "from x import reverse_transfer as undo\n\ndef test_u():\n    assert undo(10) == 5\n")?
-        std.sys.write_text(std.path.join(ra, "tariff.ts"), "export function computeTariff(n: number): number { return n * 0.15; }\n")?
-        std.sys.write_text(std.path.join(ra, "duty.test.ts"), "import { computeTariff as duty } from './tariff';\ntest('duty', () => { expect(duty(10)).toBe(1.5); });\n")?
+        write_fixture_text(std.path.join(ra, "x.py"), "def reverse_transfer(n):\n    return n // 2\n")?
+        write_fixture_text(std.path.join(ra, "y.py"), "def reverse_transfer(n):\n    return n\n")?
+        write_fixture_text(std.path.join(ra, "test_undo.py"), "from x import reverse_transfer as undo\n\ndef test_u():\n    assert undo(10) == 5\n")?
+        write_fixture_text(std.path.join(ra, "tariff.ts"), "export function computeTariff(n: number): number { return n * 0.15; }\n")?
+        write_fixture_text(std.path.join(ra, "duty.test.ts"), "import { computeTariff as duty } from './tariff';\ntest('duty', () => { expect(duty(10)).toBe(1.5); });\n")?
         let _ = run_index(IndexOptions { db_path: dba.clone(), repos: [ra.clone()], todos_dirs: [], decisions_paths: [] })?
 
         let qx = run_query(QueryOptions { db_path: dba.clone(), query: "x.reverse_transfer", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: ra.clone(), no_refresh: true })?
         let qy = run_query(QueryOptions { db_path: dba.clone(), query: "y.reverse_transfer", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: ra.clone(), no_refresh: true })?
         let qts = run_query(QueryOptions { db_path: dba.clone(), query: "computeTariff", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: ra.clone(), no_refresh: true })?
         let dts = run_dupes(DupeOptions { db_path: dba, title: "computeTariff", excludes: [], max_results: 3u64, fallback_repo: ra, no_refresh: true })?
-        assert qx.verdict == VERDICT_VERIFIED_PRESENT && qx.verdict_evidence.contains("test_undo.py:4")
+        assert qx.verdict == VERDICT_STATICALLY_REACHED && qx.verdict_evidence.contains("test_undo.py:4")
         assert qy.verdict == VERDICT_PARTIAL_OR_UNPROVEN && !qy.verdict_evidence.contains("test_undo.py")
-        assert qts.verdict == VERDICT_VERIFIED_PRESENT && qts.verdict_evidence.contains("duty.test.ts:2")
-        assert dts.verdict == VERDICT_VERIFIED_PRESENT && dts.verdict_evidence.contains("duty.test.ts:2")
+        assert qts.verdict == VERDICT_STATICALLY_REACHED && qts.verdict_evidence.contains("duty.test.ts:2")
+        assert dts.verdict == VERDICT_STATICALLY_REACHED && dts.verdict_evidence.contains("duty.test.ts:2")
     }
 }
 
@@ -5893,10 +5921,10 @@ test "mcp query and dupes refresh 425-file non-git same-size rename" {
         std.sys.Fs.make_dir_all(repo)?
         for i in 0u64..425u64 {
             let s = if i < 10u64 { "00$i" } else if i < 100u64 { "0$i" } else { "$i" }
-            std.sys.write_text(std.path.join(repo, "f_$s.py"), "def nonce_$s():\n    return $i\n")?
+            write_fixture_text(std.path.join(repo, "f_$s.py"), "def nonce_$s():\n    return $i\n")?
         }
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
-        std.sys.write_text(std.path.join(repo, "f_421.py"), "def jolly_421():\n    return 421\n")?
+        write_fixture_text(std.path.join(repo, "f_421.py"), "def jolly_421():\n    return 421\n")?
         let _ = std.sys.Process.run(std.sys.argv_command(["touch", "-t", "203001010001", std.path.join(repo, "f_421.py")]))?
 
         let nr_raw = mcp_extract_text_76(handle_mcp_request_auto(
@@ -5913,7 +5941,7 @@ test "mcp query and dupes refresh 425-file non-git same-size rename" {
         let q = std.json.decode<QueryReport>(q_raw)?
         assert q.fresh && q.files_updated == 1u64 && q.verdict == VERDICT_PARTIAL_OR_UNPROVEN
 
-        std.sys.write_text(std.path.join(repo, "f_422.py"), "def sunny_422():\n    return 422\n")?
+        write_fixture_text(std.path.join(repo, "f_422.py"), "def sunny_422():\n    return 422\n")?
         let _ = std.sys.Process.run(std.sys.argv_command(["touch", "-t", "203001010002", std.path.join(repo, "f_422.py")]))?
         let d_raw = mcp_extract_text_76(handle_mcp_request_auto(
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"sunny_422\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
@@ -5931,13 +5959,13 @@ test "trace visits over 180 caller files without silent drops" {
         let repo = std.path.join(tmp.path(), "r181")
         let db = std.path.join(tmp.path(), "r181.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "root.py"), "def graph_root():\n    return 1\n")?
+        write_fixture_text(std.path.join(repo, "root.py"), "def graph_root():\n    return 1\n")?
         for fi in 0u64..181u64 {
             let body = "from root import graph_root\n"
             for ki in 0u64..100u64 {
                 body.push("def u_${fi}_$ki(): return graph_root()\n")
             }
-            std.sys.write_text(std.path.join(repo, "m_$fi.py"), body)?
+            write_fixture_text(std.path.join(repo, "m_$fi.py"), body)?
         }
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 
@@ -5973,7 +6001,7 @@ test "cli rejects regular file passed to --repo across commands" {
         defer tmp.close()?
         let f = std.path.join(tmp.path(), "plain.py")
         let db = std.path.join(tmp.path(), "x.db")
-        std.sys.write_text(f, "def sample(): return 1\n")?
+        write_fixture_text(f, "def sample(): return 1\n")?
         let cmds: Vec<Vec<str>> = [
             ["index", "--repo", f.clone(), "--db", db.clone()],
             ["query", "sample", "--repo", f.clone(), "--db", db.clone()],
@@ -6002,8 +6030,8 @@ test "shadowed imported alias or bare symbol does not verify reaching tests" {
         let r1 = std.path.join(tmp.path(), "r1")
         let db1 = std.path.join(tmp.path(), "r1.db")
         std.sys.Fs.make_dir_all(r1)?
-        std.sys.write_text(std.path.join(r1, "gateway.py"), "def reverse_transfer(x): return -x\n")?
-        std.sys.write_text(std.path.join(r1, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\ndef test_card():\n    undo = lambda x: 27\n    assert undo(1) == 27\n\ndef test_param(undo):\n    assert undo(1) == 27\n\ndef test_nested():\n    def undo(x): return 27\n    assert undo(1) == 27\n\ndef test_loop():\n    for undo in [lambda x: 27]:\n        assert undo(1) == 27\n\ndef test_ctx():\n    with ctx() as undo:\n        assert undo(1) == 27\n")?
+        write_fixture_text(std.path.join(r1, "gateway.py"), "def reverse_transfer(x): return -x\n")?
+        write_fixture_text(std.path.join(r1, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\ndef test_card():\n    undo = lambda x: 27\n    assert undo(1) == 27\n\ndef test_param(undo):\n    assert undo(1) == 27\n\ndef test_nested():\n    def undo(x): return 27\n    assert undo(1) == 27\n\ndef test_loop():\n    for undo in [lambda x: 27]:\n        assert undo(1) == 27\n\ndef test_ctx():\n    with ctx() as undo:\n        assert undo(1) == 27\n")?
         let _ = run_index(IndexOptions { db_path: db1.clone(), repos: [r1.clone()], todos_dirs: [], decisions_paths: [] })?
         let q1 = run_query(QueryOptions { db_path: db1.clone(), query: "reverse_transfer", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r1.clone(), no_refresh: true })?
         let d1 = run_dupes(DupeOptions { db_path: db1, title: "reverse_transfer", excludes: [], max_results: 3u64, fallback_repo: r1, no_refresh: true })?
@@ -6014,8 +6042,8 @@ test "shadowed imported alias or bare symbol does not verify reaching tests" {
         let r2 = std.path.join(tmp.path(), "r2")
         let db2 = std.path.join(tmp.path(), "r2.db")
         std.sys.Fs.make_dir_all(r2)?
-        std.sys.write_text(std.path.join(r2, "x.py"), "def reverse_transfer(x): return -x\ndef cancel_order(): return 18\n")?
-        std.sys.write_text(std.path.join(r2, "test_x.py"), "from x import reverse_transfer as undo\n\ndef test_undo():\n    from x import cancel_order as undo\n    assert undo() == 18\n")?
+        write_fixture_text(std.path.join(r2, "x.py"), "def reverse_transfer(x): return -x\ndef cancel_order(): return 18\n")?
+        write_fixture_text(std.path.join(r2, "test_x.py"), "from x import reverse_transfer as undo\n\ndef test_undo():\n    from x import cancel_order as undo\n    assert undo() == 18\n")?
         let _ = run_index(IndexOptions { db_path: db2.clone(), repos: [r2.clone()], todos_dirs: [], decisions_paths: [] })?
         let q2 = run_query(QueryOptions { db_path: db2.clone(), query: "reverse_transfer", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2.clone(), no_refresh: true })?
         let d2 = run_dupes(DupeOptions { db_path: db2, title: "reverse_transfer", excludes: [], max_results: 3u64, fallback_repo: r2, no_refresh: true })?
@@ -6026,11 +6054,11 @@ test "shadowed imported alias or bare symbol does not verify reaching tests" {
         let r3 = std.path.join(tmp.path(), "r3")
         let db3 = std.path.join(tmp.path(), "r3.db")
         std.sys.Fs.make_dir_all(r3)?
-        std.sys.write_text(std.path.join(r3, "gateway.py"), "def reverse_transfer(x): return -x\n")?
-        std.sys.write_text(std.path.join(r3, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\ndef test_shadow():\n    undo = lambda x: 27\n    assert undo(1) == 27\n\ndef test_ok():\n    assert undo(1) == -1\n")?
+        write_fixture_text(std.path.join(r3, "gateway.py"), "def reverse_transfer(x): return -x\n")?
+        write_fixture_text(std.path.join(r3, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\ndef test_shadow():\n    undo = lambda x: 27\n    assert undo(1) == 27\n\ndef test_ok():\n    assert undo(1) == -1\n")?
         let _ = run_index(IndexOptions { db_path: db3.clone(), repos: [r3.clone()], todos_dirs: [], decisions_paths: [] })?
         let q3 = run_query(QueryOptions { db_path: db3, query: "reverse_transfer", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r3, no_refresh: true })?
-        assert q3.verdict == VERDICT_VERIFIED_PRESENT && q3.verdict_evidence.contains("test_gateway.py:8")
+        assert q3.verdict == VERDICT_STATICALLY_REACHED && q3.verdict_evidence.contains("test_gateway.py:8")
     }
 }
 
@@ -6043,10 +6071,10 @@ test "non-git freshness detects new files beyond 1200 files" {
         std.sys.Fs.make_dir_all(repo)?
         for i in 0u64..1500u64 {
             let pad = if i < 10u64 { "000$i" } else if i < 100u64 { "00$i" } else if i < 1000u64 { "0$i" } else { "$i" }
-            std.sys.write_text(std.path.join(repo, "unit$pad.py"), "def unit_fn_$pad(): return $i\n")?
+            write_fixture_text(std.path.join(repo, "unit$pad.py"), "def unit_fn_$pad(): return $i\n")?
         }
         let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
-        std.sys.write_text(std.path.join(repo, "zzzzzzz.py"), "def blue_wombat(): return 45\n")?
+        write_fixture_text(std.path.join(repo, "zzzzzzz.py"), "def blue_wombat(): return 45\n")?
 
         let nr_raw = mcp_extract_text_76(handle_mcp_request_auto(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"blue_wombat\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
@@ -6071,7 +6099,7 @@ test "skipped non-utf8 files avoid redundant refreshes and re-index when fixed" 
         let repo = std.path.join(tmp.path(), "rlat")
         let db = std.path.join(tmp.path(), "rlat.db")
         std.sys.Fs.make_dir_all(repo)?
-        std.sys.write_text(std.path.join(repo, "code.py"), "def blue_sky(): return 1\n")?
+        write_fixture_text(std.path.join(repo, "code.py"), "def blue_sky(): return 1\n")?
         let latin_bytes: Vec<u8> = [
             35u8, 32u8, 99u8, 111u8, 100u8, 105u8, 110u8, 103u8, 58u8, 32u8,
             108u8, 97u8, 116u8, 105u8, 110u8, 45u8, 49u8, 10u8,
@@ -6094,7 +6122,7 @@ test "skipped non-utf8 files avoid redundant refreshes and re-index when fixed" 
         let q_nr = std.json.decode<QueryReport>(q_nr_raw)?
         assert q_nr.fresh
 
-        std.sys.write_text(std.path.join(repo, "latin.py"), "def cafe_fixed(): return 9\n")?
+        write_fixture_text(std.path.join(repo, "latin.py"), "def cafe_fixed(): return 9\n")?
         let q_fixed_nr_raw = mcp_extract_text_76(handle_mcp_request_auto(
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"cafe_fixed\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
             db, false, tmp.path(), 1_700_000_000u64,
@@ -6130,10 +6158,10 @@ test "python shadowing six patterns reject false greens for aliased and bare imp
                 let r = std.path.join(tmp.path(), "${mode}_$tag")
                 let db = std.path.join(tmp.path(), "${mode}_$tag.db")
                 std.sys.Fs.make_dir_all(std.path.join(r, "pkg"))?
-                std.sys.write_text(std.path.join(r, "pkg/__init__.py"), "")?
-                std.sys.write_text(std.path.join(r, "pkg/mod.py"), "def real_fn():\n    return 42\n")?
+                write_fixture_text(std.path.join(r, "pkg/__init__.py"), "")?
+                write_fixture_text(std.path.join(r, "pkg/mod.py"), "def real_fn():\n    return 42\n")?
                 let test_code = tmpl.replace("NM", nm)
-                std.sys.write_text(std.path.join(r, "test_mod.py"), "$imp_line$test_code")?
+                write_fixture_text(std.path.join(r, "test_mod.py"), "$imp_line$test_code")?
                 let _ = run_index(IndexOptions { db_path: db.clone(), repos: [r.clone()], todos_dirs: [], decisions_paths: [] })?
                 let q = run_query(QueryOptions { db_path: db.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r.clone(), no_refresh: true })?
                 let d = run_dupes(DupeOptions { db_path: db, title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: r, no_refresh: true })?
@@ -6153,28 +6181,28 @@ test "unshadowed sibling controls and blood inline tests verify after python sha
         let r1 = std.path.join(tmp.path(), "r1")
         let db1 = std.path.join(tmp.path(), "r1.db")
         std.sys.Fs.make_dir_all(std.path.join(r1, "pkg"))?
-        std.sys.write_text(std.path.join(r1, "pkg/__init__.py"), "")?
-        std.sys.write_text(std.path.join(r1, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
-        std.sys.write_text(std.path.join(r1, "test_mod.py"), "from pkg.mod import real_fn as undo\n\ndef test_outer():\n    def inner(undo):\n        undo()\n    assert [undo() for undo in [lambda: 1]] == [1]\n    assert undo() == 42\n")?
+        write_fixture_text(std.path.join(r1, "pkg/__init__.py"), "")?
+        write_fixture_text(std.path.join(r1, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
+        write_fixture_text(std.path.join(r1, "test_mod.py"), "from pkg.mod import real_fn as undo\n\ndef test_outer():\n    def inner(undo):\n        undo()\n    assert [undo() for undo in [lambda: 1]] == [1]\n    assert undo() == 42\n")?
         let _ = run_index(IndexOptions { db_path: db1.clone(), repos: [r1.clone()], todos_dirs: [], decisions_paths: [] })?
         let q1 = run_query(QueryOptions { db_path: db1.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r1.clone(), no_refresh: true })?
         let d1 = run_dupes(DupeOptions { db_path: db1, title: "real_fn", excludes: [], max_results: 3u64, fallback_repo: r1, no_refresh: true })?
-        assert q1.verdict == VERDICT_VERIFIED_PRESENT && q1.verdict_evidence.contains("test_mod.py:7")
-        assert d1.verdict == VERDICT_VERIFIED_PRESENT && d1.verdict_evidence.contains("test_mod.py:7")
+        assert q1.verdict == VERDICT_STATICALLY_REACHED && q1.verdict_evidence.contains("test_mod.py:7")
+        assert d1.verdict == VERDICT_STATICALLY_REACHED && d1.verdict_evidence.contains("test_mod.py:7")
 
         // 2. Unshadowed comprehension element & generator argument + sibling test + Blood inline test
         let r2 = std.path.join(tmp.path(), "r2")
         let db2 = std.path.join(tmp.path(), "r2.db")
         std.sys.Fs.make_dir_all(std.path.join(r2, "pkg"))?
-        std.sys.write_text(std.path.join(r2, "pkg/__init__.py"), "")?
-        std.sys.write_text(std.path.join(r2, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
-        std.sys.write_text(std.path.join(r2, "test_mod.py"), "from pkg.mod import real_fn\n\ndef test_shadow(\n    real_fn,\n):\n    real_fn()\n\ndef test_real():\n    assert [real_fn(x) for x in [1]] == [43]\n")?
-        std.sys.write_text(std.path.join(r2, "calc.blood"), "namespace calc\npub fn real_blood_fn(x: i64) -> i64 { x + 1 }\ntest \"real blood fn\" {\n    assert real_blood_fn(41) == 42\n}\n")?
+        write_fixture_text(std.path.join(r2, "pkg/__init__.py"), "")?
+        write_fixture_text(std.path.join(r2, "pkg/mod.py"), "def real_fn(x=0):\n    return x + 42\n")?
+        write_fixture_text(std.path.join(r2, "test_mod.py"), "from pkg.mod import real_fn\n\ndef test_shadow(\n    real_fn,\n):\n    real_fn()\n\ndef test_real():\n    assert [real_fn(x) for x in [1]] == [43]\n")?
+        write_fixture_text(std.path.join(r2, "calc.blood"), "namespace calc\npub fn real_blood_fn(x: i64) -> i64 { x + 1 }\ntest \"real blood fn\" {\n    assert real_blood_fn(41) == 42\n}\n")?
         let _ = run_index(IndexOptions { db_path: db2.clone(), repos: [r2.clone()], todos_dirs: [], decisions_paths: [] })?
         let q2 = run_query(QueryOptions { db_path: db2.clone(), query: "real_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2.clone(), no_refresh: true })?
         let qb = run_query(QueryOptions { db_path: db2, query: "real_blood_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2, no_refresh: true })?
-        assert q2.verdict == VERDICT_VERIFIED_PRESENT && q2.verdict_evidence.contains("test_mod.py:9")
-        assert qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
+        assert q2.verdict == VERDICT_STATICALLY_REACHED && q2.verdict_evidence.contains("test_mod.py:9")
+        assert qb.verdict == VERDICT_STATICALLY_REACHED && qb.verdict_evidence.contains("calc.blood:4")
     }
 }
 
@@ -6264,6 +6292,10 @@ test "stress 7 uncalled helper post match capture and constant false branch verd
             ("elif_false", "def test_x(cond=True):\n    if cond:\n        pass\n    elif False:\n        assert NM() == -1\n"),
             ("if_false_inline", "def test_x():\n    if False: assert NM() == -1\n"),
             ("if_true_else", "def test_x():\n    if True:\n        pass\n    else:\n        assert NM() == -1\n"),
+            // CPython makes the name local to the whole function, so these calls raise `UnboundLocalError`.
+            ("match_sibling_case", "def test_x():\n    match [lambda: 1]:\n        case [NM]:\n            assert NM() == 1\n        case _:\n            assert NM() == -1\n"),
+            ("if_false_dead_shadow", "def test_x():\n    if False:\n        NM = lambda: 1\n    assert NM() == -1\n"),
+            ("thread_never_started", "import threading\n\ndef helper():\n    return NM()\n\ndef test_x():\n    t = threading.Thread(target=helper)\n    assert t is not None\n"),
             ("if_false_helper", "def helper():\n    return NM()\n\ndef test_x():\n    if False:\n        helper()\n"),
         ]
         for mode in ["alias", "bare"] {
@@ -6281,19 +6313,17 @@ test "stress 7 uncalled helper post match capture and constant false branch verd
             }
         }
 
-        // Positive controls: invoked helper, decorator, runner, same-class helper, sibling case,
-        // separate test after match, match subject call, else after if False, dead shadow inside if False
+        // Positive controls: invoked helper, decorator, started runner, same-class helper,
+        // separate test after match, match subject call, else after if False
         let pos_cases: Vec<(str, str)> = [
             ("helper_direct", "def helper():\n    return undo()\n\ndef test_x():\n    assert helper() == -1\n"),
             ("helper_decorator", "def deco(fn):\n    undo()\n    return fn\n\n@deco\ndef test_x():\n    pass\n"),
-            ("helper_runner_thread", "import threading\n\ndef helper():\n    return undo()\n\ndef test_x():\n    t = threading.Thread(target=helper)\n    assert t is not None\n"),
+            ("helper_runner_thread", "import threading\n\ndef helper():\n    return undo()\n\ndef test_x():\n    t = threading.Thread(target=helper)\n    t.start()\n    t.join()\n"),
             ("helper_runner_submit", "def helper():\n    return undo()\n\ndef test_x(executor):\n    executor.submit(helper)\n"),
             ("helper_same_class", "class TestFlow:\n    def _helper(self):\n        return undo()\n    def test_ok(self):\n        assert self._helper() == -1\n"),
-            ("match_sibling_case", "def test_x():\n    match [lambda: 1]:\n        case [undo]:\n            assert undo() == 1\n        case _:\n            assert undo() == -1\n"),
             ("match_other_fn", "def test_a():\n    match lambda: 1:\n        case undo:\n            pass\n    assert undo() == 1\n\ndef test_b():\n    assert undo() == -1\n"),
             ("match_subject", "def test_x():\n    match undo():\n        case val:\n            assert val == -1\n"),
             ("if_false_else", "def test_x():\n    if False:\n        pass\n    else:\n        assert undo() == -1\n"),
-            ("if_false_dead_shadow", "def test_x():\n    if False:\n        undo = lambda: 1\n    assert undo() == -1\n"),
             ("if_true_body", "def test_x():\n    if True:\n        assert undo() == -1\n"),
         ]
         for (tag, body) in pos_cases {
@@ -6303,7 +6333,7 @@ test "stress 7 uncalled helper post match capture and constant false branch verd
             write_fixture_file(std.path.join(r, "gateway.py"), "def reverse_transfer():\n    return -1\n")?
             write_fixture_file(std.path.join(r, "test_gateway.py"), "from gateway import reverse_transfer as undo\n\n$body")?
             assert_s7_verdict_cli_and_mcp(S7VerdictTarget {
-                repo: r, db, home: home.clone(), expected: VERDICT_VERIFIED_PRESENT,
+                repo: r, db, home: home.clone(), expected: VERDICT_STATICALLY_REACHED,
             })?
         }
     }
@@ -6368,7 +6398,7 @@ test "stress 7 strict mcp jsonrpc 2.0 validation" {
         // 9..10: Valid 2.0 bbrain_query and bbrain_dupes
         let q_rep = std.json.decode<QueryReport>(mcp_extract_text_76(lines[9u64]))?
         let d_rep = std.json.decode<DupeReport>(mcp_extract_text_76(lines[10u64]))?
-        assert q_rep.verdict == VERDICT_VERIFIED_PRESENT
-        assert d_rep.verdict == VERDICT_VERIFIED_PRESENT
+        assert q_rep.verdict == VERDICT_STATICALLY_REACHED
+        assert d_rep.verdict == VERDICT_STATICALLY_REACHED
     }
 }

@@ -1,0 +1,141 @@
+namespace bbrain
+
+// `--pack`, `brief-edit` and the `bedit` hints.
+
+priv fn agent_fixture(base: str) -> (str, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = "$base/repo"
+    let db = "$base/idx.db"
+    let body = "def charge_card(amount):\n    # Amounts must always be positive cents, never euros.\n    if amount <= 0:\n        raise ValueError(\"amount\")\n"
+    let fake_key = "sk-"; fake_key.push("proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD")
+    put_file(repo, "src/billing.py", "API_KEY = \"${fake_key}\"\n\n$body    return amount\n\ndef lonely_helper():\n    return 1\n")?
+    let calls = ""
+    for i in 0u64..4u64 { calls.push("def checkout_$i(x):\n    total = x\n    return charge_card(total)\n\n") }
+    put_file(repo, "src/checkout.py", "from src.billing import charge_card\n\n$calls")?
+    let long = "def long_job(x):\n"
+    for i in 0u64..120u64 { long.push(if i == 60u64 { "    if x == 60: pass\n    raise RuntimeError(\"middle\")\n" } else { "    step_$i = x + $i\n" }) }
+    put_file(repo, "src/long_job.py", "$long    return x\n")?
+    put_file(repo, "tests/test_billing.py", "from src.billing import charge_card\n\ndef test_charge():\n    assert charge_card(2) == 2\n")?
+    index_fixture(repo, db)?
+    (repo, db)
+}
+
+test "pack: exact ranges, one budget, no secret, and badges that name the proof" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-pack-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let (repo, db) = agent_fixture(base)?
+        sync_bidx_for_repo(repo, db, 1_700_000_000u64)
+        let plan = brief_pack_plan(ask_brief(repo, db, "investigate", "charge_card")?)
+        plan.defs.push(PackRef { symbol: "API_KEY", path: "src/billing.py", line: 1u64, end: 1u64 })
+        for budget in [200u64, 300, 500, 900, 2400] {
+            let p = build_pack(repo, db, plan, budget)
+            let text = format_pack(p)
+            assert p.used_tokens <= budget
+            assert p.used_tokens == (text.len() + 4u64) / 4u64
+            assert !text.contains("abcdefghijklmnopqrstuvwxyz0123456789ABCD")
+            for s in p.slices {
+                let lines = (std.sys.Fs.read_text("$repo/${s.file}")?).split("\n")
+                if s.start_line > 1u64 { assert s.text == std.text.join(lines.slice(s.start_line - 1u64, s.end_line), "\n") }
+            }
+        }
+        let full = build_pack(repo, db, plan, 2400u64)
+        let text = format_pack(full)
+        for want in ["=== src/billing.py:3-7 definition charge_card\n", "raise ValueError", "must always be positive cents", "=== src/checkout.py:3-7 caller checkout_0", "tests/test_billing.py:3-4 test test_charge [STATIC_ONLY]"] {
+            if !text.contains(want) { assert text == want }
+        }
+        put_witness("$base/witnesses.sqlite", repo, ("src/billing.py", "charge_card"), "tests/test_billing.py", "test_charge")?
+        assert format_pack(build_pack(repo, db, plan, 2400u64)).contains("tests/test_billing.py:3-4 test test_charge [RUNTIME_PASS]")
+
+        // A long function: its first and last lines, and where it fails.
+        let long = build_pack(repo, db, brief_pack_plan(ask_brief(repo, db, "investigate", "long_job")?), 2400u64)
+        let shape: Vec<str> = []
+        for s in long.slices { shape.push("${s.role} ${s.start_line}-${s.end_line} ${s.partial}") }
+        assert std.text.join(shape, ", ") == "definition 1-20 true, failure 63-63 true, definition 104-123 true"
+    }
+}
+
+test "pack: the same answer through ask, impact and investigate, on the command line and through MCP" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-pack-cli-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let (repo, db) = agent_fixture(base)?
+        let at: Vec<str> = ["--repo", repo.clone(), "--db", db.clone()]
+        for head in [["ask", "how does charge_card work?"], ["impact", "charge_card"], ["investigate", "charge_card"]] {
+            let args: Vec<str> = []
+            for a in head { args.push(a.clone()) }
+            for a in at { args.push(a.clone()) }
+            let plain = dispatch_with_home(args, base)?
+            assert !plain.contains("CONTEXT PACK")
+            args.push("--pack")
+            let packed = dispatch_with_home(args, base)?
+            if !packed.contains("definition charge_card") { assert packed == "a pack with charge_card" }
+            args.push("--json")
+            assert dispatch_with_home(args, base)?.contains("\"context_pack\":{\"budget_tokens\":2400")
+        }
+        for (n, ok) in [("199", false), ("200", true), ("50001", false)] {
+            assert (try dispatch_with_home(["investigate", "charge_card", "--budget-tokens", n.clone(), "--repo", repo.clone(), "--db", db.clone()], base)).is_ok() == ok
+        }
+        let where_at = "\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)},\"format\":\"text\""
+        for (tool, arg) in [("bbrain_ask", "\"question\":\"how does charge_card work?\""), ("bbrain_investigate", "\"action\":\"investigate\",\"target\":\"charge_card\"")] {
+            let (said, failed) = call_mcp_tool(tool, "{$arg,$where_at,\"pack\":true,\"budget_tokens\":600}", base)
+            assert !failed && said.contains("budget 600 tokens") && said.contains("definition charge_card")
+            let (_, refused) = call_mcp_tool(tool, "{$arg,$where_at,\"budget_tokens\":7}", base)
+            assert refused
+        }
+    }
+}
+
+test "brief-edit: location, rules, callers, tests and a command that runs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-edit-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let (repo, db) = agent_fixture(base)?
+        let text = dispatch_with_home(["brief-edit", "charge_card", "--repo", repo.clone(), "--db", db.clone()], base)?
+        assert text.lines().len() < 60u64
+        assert text.starts_with("EDIT charge_card src/billing.py:3-7 (fn") && text.contains("must always be positive cents") && text.contains("raise ValueError")
+        assert text.contains("VERIFY\n  btest pytest tests/test_billing.py --compact --repo ${shell_word(repo)}\n")
+        assert text.contains("0 runtime tests cover this symbol — run the command below first") && text.contains("tests/test_billing.py:4")
+        assert text.contains("bedit rename-symbol charge_card NEW_NAME --repo")
+
+        put_witness("$base/witnesses.sqlite", repo, ("src/billing.py", "charge_card"), "tests/test_billing.py", "test_charge")?
+        let ran = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "charge_card" })?
+        assert ran.proof_tier == PROOF_RUNTIME && ran.runtime_tests.contains("tests/test_billing.py::test_charge") && ran.warnings.is_empty()
+        let alone = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "lonely_helper" })?
+        assert alone.edit_commands.is_empty() && alone.warnings[0u64].contains("add a test before merging") && !alone.verify_command.is_empty()
+        match try run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "charge_cart" }) {
+            .Ok(_) => assert false,
+            .Err(e) => assert brain_error_message(e).contains("Did you mean charge_card?"),
+        }
+        let (said, failed) = call_mcp_tool("bbrain_brief_edit", "{\"symbol\":\"charge_card\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}", base)
+        let got = std.json.decode<EditBrief>(said)?
+        assert !failed && got.start_line == 3u64 && got.end_line == 7u64 && got.runtime_verified && got.callers_production >= 4u64
+    }
+}
+
+test "brief-edit: each language gets a command of its own test runner" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-edit-lang-")?
+        defer tmp.close()?
+        let root = tmp.path()
+        put_file(root, "tool/package.blood", "")?
+        let none = FollowUpCtx {}
+        assert verify_command_for(root, "a.py", ["tests/test a.py", "tests/test_b.py"], none) == "btest pytest 'tests/test a.py' tests/test_b.py --compact"
+        assert verify_command_for(root, "a.ts", ["a.test.ts"], none) == "btest run --vitest --changed-from HEAD --compact"
+        assert verify_command_for(root, "tool/a.blood", ["tool/a.blood"], none) == "btest run --blood-pkg tool"
+        assert verify_command_for(root, "a.py", ["tests/test_a.py", "a.test.ts"], none) == "btest pytest tests/test_a.py --compact && btest run --vitest --changed-from HEAD --compact"
+        assert verify_command_for(root, "a.py", [], none) == "btest run --changed-from HEAD --jobs auto --compact"
+    }
+}
+
+test "bedit hints: from 3 callers on, quoted for the shell, never for a name that reads as a flag" {
+    let none = FollowUpCtx {}
+    assert bedit_hints("parse", 2u64, none).is_empty()
+    assert bedit_hints("parse", 3u64, none) == ["bedit rename-symbol parse NEW_NAME --dry-run", "bedit propagate-param parse --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --dry-run"]
+    assert bedit_hints("a; rm -rf ~", 9u64, FollowUpCtx { repo_arg: "/x y" })[0u64] == "bedit rename-symbol 'a; rm -rf ~' NEW_NAME --repo '/x y' --dry-run"
+    for bad in ["--root", "-x", "a\nb", "a\x1b[2J", "", "  "] { assert bedit_hints(bad, 9u64, none).is_empty() }
+    let rep = CallersReport { symbol: "parse", depth: 1u64, total: 3u64 }
+    assert std.text.join(build_callers_follow_ups_ctx(rep, none), "\n").contains("bedit rename-symbol parse NEW_NAME --dry-run")
+}

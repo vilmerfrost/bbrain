@@ -1,0 +1,370 @@
+namespace bbrain
+
+// The proof ladder behind every verdict. Static analysis may say at most `STATICALLY_REACHED`. `VERIFIED_PRESENT` needs
+// a record that the code ran: a passing test in `witnesses.sqlite` (written by `btest`) or a human check from
+// `bbrain web`, and the bytes it was made for must still be on disk.
+
+pub const PROOF_NONE: str = "none"
+pub const PROOF_CONFLICT: str = "conflict"
+pub const PROOF_SYMBOL_ONLY: str = "symbol_only"
+pub const PROOF_STATIC: str = "static"
+pub const PROOF_RUNTIME: str = "runtime"
+
+const WITNESS_ROWS: u64 = 200
+/// The longest wait for a commit of `btest`, 250 ms. After that the static proof answers.
+const WITNESS_WAIT_NS: u64 = 250_000_000
+const REACH_FILE_BYTES: u64 = 1_048_576
+/// All test files that one question may read. A hit ends the search long before.
+const REACH_TOTAL_BYTES: u64 = 67_108_864
+
+/// A record that the target ran: `source` is `btest` or `human`.
+@derive(std.Json, std.Show)
+pub struct RuntimeWitness {
+    pub source: str,
+    pub target_path: str,
+    pub target_symbol: str,
+    pub test_path: str = "",
+    pub test_id: str = "",
+    pub engine: str = "",
+    pub passed_at_s: i64 = 0i64,
+}
+
+/// What is known about one symbol, or about the best of several.
+pub struct SymbolProof {
+    pub tier: str = "symbol_only",
+    pub ref_id: str = "",
+    pub path: str = "",
+    pub line: i64 = 0i64,
+    /// `file:line` of the proven call.
+    pub test_location: str = "",
+    pub test_name: str = "",
+    pub witness: Option<RuntimeWitness> = .None,
+    /// A witness exists, but the target or the test changed after it.
+    pub stale: bool = false,
+    pub mocked_in: str = "",
+    /// The byte limit ended the search before every test file was read.
+    pub partial: bool = false,
+}
+
+/// Short text for cards: what the tier means.
+pub fn proof_label(tier: str, stale: bool) -> str {
+    let base = match tier {
+        "runtime" => "proof: runtime, the code ran and is unchanged",
+        "static" => "proof: static call path from a test, not run",
+        "conflict" => "proof: conflicting records",
+        "none" => "proof: none",
+        _ => "proof: symbol only, no test proven to reach it",
+    }
+    if stale { "$base; an older runtime witness no longer matches the files" } else { base }
+}
+
+/// The first 16 bytes of the SHA-256 of a file, as 32 hex digits. The same form as `FileEntry.content_hash`.
+pub fn content_hash_32(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let sum = std.crypto.sha256(bytes.view_of())
+    .Some(std.enc.hex_str(sum[0u64..16u64]))
+}
+
+priv fn is_plain_rel(p: str) -> bool { !p.is_empty() && !p.starts_with("/") && !p.split("/").contains("..") }
+
+/// Places where `btest` leaves witnesses: the shared Git directory, or beside the index outside Git.
+fn witness_db_paths(root: str, db_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [std.path.join(bidx_dir_for(root, db_path), "witnesses.sqlite")]
+    if git_common_dir_of(root) is .None {
+        if !db_path.is_empty() && db_path != ":memory:" { out.push(std.path.join(std.path.parent(db_path) ?? ".", "witnesses.sqlite")) }
+        out.push(std.path.join(root, "witnesses.sqlite"))
+    }
+    out
+}
+
+/// `Owner.name` or `name` of a name from the shared index, which puts modules and namespaces in front. Types start with
+/// a capital letter; any other owner is a module.
+pub fn plain_symbol(qualified: str) -> str {
+    let (owner, short) = split_qualified_symbol(qualified)
+    let near = short_symbol_name_any(owner)
+    if starts_with_upper_ascii(near) { "$near.$short" } else { short }
+}
+
+/// How `btest` may have recorded a symbol: a class runs through its constructor.
+pub fn witness_names(ref_id: str) -> Vec<str> {
+    let (owner, short) = split_qualified_symbol(ref_id)
+    let out: Vec<str> = [ref_id.replace("::", ".")]
+    let other = if owner.is_empty() { "$short.__init__" } else { "${short_symbol_name_any(owner)}.$short" }
+    if !out.contains(other) { out.push(other) }
+    out
+}
+
+pub fn reach_target(path: str, ref_id: str) -> ReachTarget {
+    let (owner, short) = split_qualified_symbol(ref_id)
+    ReachTarget { path: path.clone(), name: short, owner: if owner.is_empty() { "" } else { short_symbol_name_any(owner) } }
+}
+
+/// Every witness of `names` in `sym_path` whose target and test are unchanged on disk, newest first, and whether only
+/// outdated ones exist. Opens the database read-only, never makes it, and never waits for a writer.
+pub fn live_witnesses(root: str, db_path: str, sym_path: str, names: Vec<str>) -> (Vec<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let canon = std.sys.Fs.resolve(root) ?? root.clone()
+    let out: Vec<RuntimeWitness> = []
+    let stale = false
+    let hashes: Map<str, str> = Map.new()
+    for file in witness_db_paths(root, db_path) {
+        if !(std.sys.Fs.exists(file) ?? false) { continue }
+        // A missing table, a damaged file or a held lock means: no witness, and the static proof still counts.
+        let rows = match try wait_for_witness_rows(file, canon, sym_path, names) { .Ok(r) => r, .Err(_) => continue }
+        for (base, w, target_sha, test_sha) in rows {
+            if !is_plain_rel(w.target_path) || !is_plain_rel(w.test_path) { continue }
+            let dir = if base.is_empty() { "$canon" } else { std.path.join(canon, base) }
+            let ok = for (rel, want) in [(w.target_path.clone(), target_sha.clone()), (w.test_path.clone(), test_sha.clone())] {
+                let full = std.path.join(dir, rel)
+                if !hashes.contains(full) { hashes.insert(full.clone(), content_hash_32(full) ?? "") }
+                let have = hashes.get(full) ?? ""
+                if have.is_empty() || have != want { break false }
+            } else { true }
+            if ok {
+                let show = if base.is_empty() { "" } else { "$base/" }
+                out.push(RuntimeWitness {
+                    source: "btest", target_path: "$show${w.target_path}", target_symbol: w.target_symbol.clone(),
+                    test_path: "$show${w.test_path}", test_id: "$show${w.test_id}", engine: w.engine.clone(), passed_at_s: w.passed_at_s,
+                })
+            } else { stale = true }
+        }
+    }
+    let only_old = stale && out.is_empty()
+    (out, only_old)
+}
+
+/// Reads again while `btest` commits, for `WITNESS_WAIT_NS` at most. Opening the file fails at once when it is busy,
+/// so a busy timeout alone would lose a proof at random.
+priv fn wait_for_witness_rows(file: str, canon: str, sym_path: str, names: Vec<str>) -> Vec<(str, RuntimeWitness, str, str)> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let t0 = std.perf.now_ns()
+    let attempt = 1u64
+    while true {
+        return read_witness_rows(file, canon, sym_path, names) catch {
+            bsqlite.Error.Busy | bsqlite.Error.Io => {
+                if std.perf.now_ns() - t0 >= WITNESS_WAIT_NS { fail bsqlite.Error.Busy }
+                sleep_while_busy(attempt)
+                attempt += 1u64
+                continue
+            }
+            e => fail e
+        }
+    }
+    fail bsqlite.Error.Busy
+}
+
+/// Rows as (folder of the recorded repo inside `canon`, witness, target hash, test hash), newest first.
+priv fn read_witness_rows(file: str, canon: str, sym_path: str, names: Vec<str>) -> Vec<(str, RuntimeWitness, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(file)?
+    defer db.close()
+    db.set_busy_timeout(std.time.Duration { ns: 0 })
+    // `btest --repo sub` records paths below `sub`, so the same file has one key per parent folder.
+    let keys: Vec<(str, str, str)> = [(canon.clone(), "", sym_path.clone())]
+    for i in 0u64..sym_path.len() {
+        if sym_path.byte(i) == '/' { keys.push(("$canon/${sym_path[0u64..i]}", sym_path[0u64..i].clone(), sym_path[(i + 1u64)..sym_path.len()].clone())) }
+    }
+    let cols = "SELECT target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s FROM runtime_witness_v1"
+    let out: Vec<(str, RuntimeWitness, str, str)> = []
+    for name in names {
+        for (repo_id, base, rel) in keys {
+            let rows = db.query_params("$cols WHERE repo_id = ? AND target_path = ? AND target_symbol = ? ORDER BY passed_at_s DESC LIMIT $WITNESS_ROWS",
+                [bsqlite.OwnedVal.text(repo_id), bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(name)])?
+            push_witness_rows(mut out, rows, base, rel)
+        }
+        // Linked worktrees share this file. The content hashes decide whether their runs count here too.
+        if out.is_empty() {
+            let rows = db.query_params("$cols WHERE target_path = ? AND target_symbol = ? ORDER BY passed_at_s DESC LIMIT $WITNESS_ROWS",
+                [bsqlite.OwnedVal.text(sym_path), bsqlite.OwnedVal.text(name)])?
+            push_witness_rows(mut out, rows, "", sym_path)
+        }
+    }
+    out
+}
+
+priv fn push_witness_rows(mut out: Vec<(str, RuntimeWitness, str, str)>, rows: bsqlite.RowSet, base: str, rel: str) {
+    for i in 0u64..rows.len() {
+        out.push((base.clone(), RuntimeWitness {
+            source: "btest", target_path: rel.clone(), target_symbol: cell_text(rows, i, 0u64), test_path: cell_text(rows, i, 2u64),
+            test_id: cell_text(rows, i, 3u64), engine: cell_text(rows, i, 5u64), passed_at_s: cell_int(rows, i, 6u64),
+        }, cell_text(rows, i, 1u64), cell_text(rows, i, 4u64)))
+    }
+}
+
+/// What a proof is asked for: `question` is the text of the user.
+pub struct ProofScope {
+    pub fallback_repo: str,
+    pub db_path: str,
+    pub repo_filter: str = "",
+    pub question: str = "",
+}
+
+/// A `verified` note from `bbrain web` that covers this symbol, with all its function bodies unchanged. A note about the
+/// symbol answers a question about the symbol, not a longer claim; that needs a note about the same words.
+pub fn find_human_witness(root: str, at: ProofScope, sym_path: str, ref_id: str) -> (Option<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let db_path = at.db_path
+    if db_path.is_empty() || !(std.sys.Fs.exists(notes_path(db_path)) ?? false) { return (.None, false) }
+    let short = short_symbol_name_any(ref_id)
+    let keys: Vec<str> = [at.question.clone()]
+    if to_lower_ascii(short_symbol_name_any(at.question.trim().replace("()", ""))) == to_lower_ascii(short) { keys.push(ref_id.clone()); keys.push(short.clone()) }
+    let stale = false
+    let seen: Set<i64> = Set.new()
+    for key in keys {
+        if key.trim().is_empty() { continue }
+        let notes = match try read_notes(db_path, key) { .Ok(n) => n, .Err(_) => continue }
+        for n in notes {
+            if n.kind != "verified" || !seen.insert(n.id) { continue }
+            let paths: Vec<str> = []
+            let covers = false
+            for l in n.prints.lines() {
+                let hash_at = l.find("#") ?? l.len()
+                let p = l[0u64..hash_at].clone()
+                if p == sym_path && (l.starts_with("$sym_path#$ref_id=") || l.starts_with("$sym_path#$short=")) { covers = true }
+                if is_plain_rel(p) && !paths.contains(p) { paths.push(p) }
+            }
+            if !covers { continue }
+            if is_current(graph_of_files(root, paths), n.prints) {
+                return (.Some(RuntimeWitness { source: "human", target_path: sym_path.clone(), target_symbol: ref_id.clone(), test_id: truncate_utf8(n.body, 120u64), passed_at_s: n.created_s.to_i64() }), false)
+            }
+            stale = true
+        }
+    }
+    (.None, stale)
+}
+
+/// Symbols and body hashes of a few live files, without edges.
+fn graph_of_files(root: str, paths: Vec<str>) -> CodeGraph needs { std.sys.Fs } {
+    let g = empty_graph()
+    let uses: Vec<RawUse> = []
+    for rel in paths {
+        let full = std.path.join(root, rel)
+        if is_secret_fenced_path(full) { continue }
+        if read_text_bounded(full, REACH_FILE_BYTES) is .Some(text) {
+            add_file(mut g, mut uses, SourceFile { repo_name: "", rel_path: rel.clone(), source_path: full.clone() }, text, if is_code_file(path_basename(rel)) { "" } else { detect_shebang_lang(full) })
+        }
+    }
+    g
+}
+
+priv fn add_test(mut out: Vec<str>, mut seen: Set<str>, rel: str) {
+    if is_test_path(rel) && reach_lang_of(rel).is_some() && seen.insert(rel.clone()) { out.push(rel.clone()) }
+}
+
+/// Callers and importers of the target in the shared index.
+priv fn add_near_tests(mut out: Vec<str>, mut seen: Set<str>, v: bsafe.index.MergedIndexView, t: ReachTarget) {
+    for name in [t.name.clone(), t.owner.clone()] {
+        if name.is_empty() { continue }
+        for c in v.find_callers(name) { add_test(mut out, mut seen, c.file_path) }
+    }
+    for m in v.find_importers(t.path) { add_test(mut out, mut seen, m.file_path) }
+}
+
+/// The file itself, where Blood and Rust keep tests beside the code.
+priv fn add_own_file(mut out: Vec<str>, mut seen: Set<str>, path: str) {
+    if (path.ends_with(".blood") || path.ends_with(".rs")) && seen.insert(path.clone()) { out.push(path.clone()) }
+}
+
+/// Files whose name holds the stem of the target first, then the others.
+priv fn add_by_stem(mut out: Vec<str>, mut seen: Set<str>, rest: Vec<str>, path: str) {
+    let stem = to_lower_ascii(strip_extension(path_basename(path)))
+    for near in [true, false] { for r in rest { if to_lower_ascii(path_basename(r)).contains(stem) == near { add_test(mut out, mut seen, r) } } }
+}
+
+/// Test files of the shared index that may reach the target, likely ones first.
+pub fn tests_in_view(v: bsafe.index.MergedIndexView, t: ReachTarget) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if reach_lang_of(t.path) is .None { return out }
+    add_own_file(mut out, mut seen, t.path)
+    add_near_tests(mut out, mut seen, v, t)
+    let rest: Vec<str> = []
+    for f in v.files() { rest.push(f.rel_path.clone()) }
+    add_by_stem(mut out, mut seen, rest, t.path)
+    out
+}
+
+/// The same with the files of the SQLite index. Every test file of the repository is in the list.
+priv fn candidate_tests(mut db: bsqlite.Database, view: Option<bsafe.index.MergedIndexView>, root: str, src_root: str, t: ReachTarget) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if reach_lang_of(t.path) is .None { return out }
+    add_own_file(mut out, mut seen, t.path)
+    if view is .Some(v) { add_near_tests(mut out, mut seen, v, t) }
+    let rest: Vec<str> = []
+    if view is .Some(v) { for f in v.files() { rest.push(f.rel_path.clone()) } }
+    let rows = if src_root.is_empty() { try db.query("SELECT path FROM sources WHERE kind = 'code'") } else {
+        try db.query_params("SELECT path FROM sources WHERE kind = 'code' AND root = ?", [bsqlite.OwnedVal.text("repo:$src_root")])
+    }
+    if rows is .Ok(rs) {
+        for i in 0u64..rs.len() {
+            let full = cell_text(rs, i, 0u64)
+            let rel = if !src_root.is_empty() && full.starts_with("$src_root/") { rel_path_of(src_root, full) } else { rel_path_of(root, full) }
+            rest.push(rel)
+        }
+    }
+    add_by_stem(mut out, mut seen, rest, t.path)
+    out
+}
+
+/// The best proof for any of `symbols`, given as (ref_id, repo, path, line): runtime before static before nothing.
+pub fn prove_symbols(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofScope, symbols: Vec<(str, str, str, i64)>) -> SymbolProof needs { std.sys.Clock, std.sys.Fs } {
+    let filter_low = to_lower_ascii(at.repo_filter.trim())
+    let best = SymbolProof {}
+    let asked: Vec<(str, str, str, i64, str)> = []
+    for (ref_id, repo, path, line) in symbols {
+        if asked.len() >= 6u64 || !repo_matches_filter(repo, filter_low) { continue }
+        let root = find_repo_root_for_name(meta, repo, at.fallback_repo)
+        if !root.is_empty() && !path.is_empty() { asked.push((ref_id.clone(), repo.clone(), path.clone(), line, root)) }
+    }
+    for (ref_id, _, path, line, root) in asked {
+        let (all, old) = live_witnesses(root, at.db_path, path, witness_names(ref_id))
+        let ran: Option<RuntimeWitness> = if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
+        let (seen_by, old_note) = if ran.is_some() { (Option<RuntimeWitness>.None, false) } else { find_human_witness(root, at, path, ref_id) }
+        let w = if ran.is_some() { ran } else { seen_by }
+        if w is .Some(x) { return SymbolProof { tier: PROOF_RUNTIME, ref_id: ref_id.clone(), path: path.clone(), line, test_location: x.test_id.clone(), test_name: x.test_id.clone(), witness: .Some(x.clone()) } }
+        if old || old_note { best.stale = true }
+    }
+    let views: Map<str, Option<bsafe.index.MergedIndexView>> = Map.new()
+    let budget = REACH_TOTAL_BYTES
+    for (ref_id, repo, path, line, root) in asked {
+        if !views.contains(root) { views.insert(root.clone(), load_bidx_view_cached(root, at.db_path)) }
+        let view = views.remove(root) ?? .None
+        let target = reach_target(path, ref_id)
+        let files = candidate_tests(mut db, view, root, find_indexed_source_root_for_repo(meta, repo, root), target)
+        views.insert(root.clone(), move view)
+        for rel in files {
+            if budget == 0u64 { best.partial = true; break }
+            let full = std.path.join(root, rel)
+            if is_secret_fenced_path(full) { continue }
+            let .Some(text) = read_text_bounded(full, REACH_FILE_BYTES) else { continue }
+            budget = if budget > text.len() { budget - text.len() } else { 0u64 }
+            let hit = static_reach(text, rel, target)
+            if hit.line != 0u64 {
+                best.tier = PROOF_STATIC
+                best.ref_id = ref_id.clone()
+                best.path = path.clone()
+                best.line = line
+                best.test_location = "$rel:${hit.line}"
+                best.test_name = hit.test_name
+                best.mocked_in = ""
+                return best
+            }
+            if hit.mocked && best.mocked_in.is_empty() { best.mocked_in = rel.clone() }
+        }
+    }
+    best
+}
+
+/// Verdict, evidence and caveats for a proof about concrete symbols.
+pub fn verdict_of_proof(p: SymbolProof, first: (str, str, i64), dyn_caveat: str) -> ProofVerdict {
+    let mocked = if p.mocked_in.is_empty() { "" } else { "a mock replaces ${first.0} in ${p.mocked_in}, so its calls there prove nothing" }
+    if p.tier == PROOF_RUNTIME && p.witness is .Some(w) {
+        let how = if w.source == "human" { "checked by a person in `bbrain web`: ${w.test_id}" } else { "reached by test ${w.test_id} (${w.engine} run passed, files unchanged)" }
+        return ProofVerdict { verdict: VERDICT_VERIFIED_PRESENT, evidence: "concrete symbol ${p.ref_id} (${p.path}:${p.line}) $how", dynamic_dispatch_caveat: dyn_caveat.clone(), proof_tier: PROOF_RUNTIME, runtime_verified: true, runtime_witness: p.witness.clone() }
+    }
+    if !dyn_caveat.is_empty() {
+        return ProofVerdict { verdict: VERDICT_PARTIAL_OR_UNPROVEN, evidence: "symbol ${first.0} matched under dynamic dispatch / reflection; runtime behavior unproven", dynamic_dispatch_caveat: dyn_caveat.clone(), mocked_target_caveat: mocked, proof_tier: PROOF_SYMBOL_ONLY, runtime_witness_stale: p.stale }
+    }
+    if p.tier == PROOF_STATIC {
+        return ProofVerdict { verdict: VERDICT_STATICALLY_REACHED, evidence: "concrete symbol ${p.ref_id} (${p.path}:${p.line}) reached by test ${p.test_location} (static call path, not run)", dynamic_dispatch_caveat: "", proof_tier: PROOF_STATIC, runtime_witness_stale: p.stale }
+    }
+    let limit = if p.partial { "; the search stopped at its size limit" } else { "" }
+    ProofVerdict { verdict: VERDICT_PARTIAL_OR_UNPROVEN, evidence: "concrete symbol ${first.0} (${first.1}:${first.2}) found without reaching test evidence$limit", dynamic_dispatch_caveat: "", mocked_target_caveat: mocked, proof_tier: PROOF_SYMBOL_ONLY, runtime_witness_stale: p.stale }
+}

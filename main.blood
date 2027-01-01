@@ -113,6 +113,14 @@ fn auto_refresh_if_needed(args: Args, target: Target, home: str) -> AutoRefreshR
     }
 }
 
+/// The token budget of `--pack`, or 0 without it.
+fn pack_budget(args: Args) -> u64 fails { BrainError } {
+    if !has_flag(args, "--pack") && !has_flag(args, "--budget-tokens") { return 0u64 }
+    let n = flag_number(args, "--budget-tokens", PACK_DEFAULT_TOKENS)
+    check_pack_budget(args.sub, n)?
+    n
+}
+
 fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t_cmd = std.perf.now_ns()
     let question = std.text.join(args.words, " ").trim()
@@ -124,6 +132,7 @@ fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.
     if depth == 0u64 || depth > 8u64 {
         fail BrainError.Usage("ask: --depth must be between 1 and 8, got $depth")
     }
+    let budget = pack_budget(args)?
     let target = resolve_target_for_db(command_target(args, home)?, args)
     let no_refresh = has_flag(args, "--no-refresh")
     let inv_fast = is_inventory_ask_question(question)
@@ -167,8 +176,10 @@ fn cmd_ask(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.
     } else {
         LOCK_FREE
     }
+    if budget != 0u64 && report.inventory.is_none() { report.context_pack = .Some(build_pack(target.repo, target.db, ask_pack_plan(report), budget)) }
     report.elapsed_ms = round_ms_f64(std.perf.now_ns() - t_cmd)
     if has_flag(args, "--json") { return "${std.json.encode<AskReport>(report)}\n" }
+    if report.context_pack is .Some(p) { return format_packed(ask_headline(report), p, report.follow_ups) }
     format_ask_brief(report, budget_lines)
 }
 
@@ -357,6 +368,7 @@ fn cmd_dupes_ex(
 fn cmd_brief(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let words = std.text.join(args.words, " ")
     if words.trim().is_empty() { fail BrainError.Usage("${args.sub}: name a ticket, a topic or a symbol, for example: ${command_intro(args.sub).1}") }
+    let budget = pack_budget(args)?
     let target = command_target(args, home)?
     let no_refresh = has_flag(args, "--no-refresh")
     let base_ref = flag_value(args, "--base")
@@ -378,8 +390,11 @@ fn cmd_brief(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, st
     if rf.refreshed { draft.brief.lock_state = LOCK_REFRESHED }
     let want_diff = has_flag(args, "--diff") || (args.sub == "verify" && !base_ref.is_empty())
     let work: Option<WorkDiff> = if want_diff { .Some(read_work_diff(draft.root, base_ref)) } else { .None }
+    let root = draft.root.clone()
     let brief = finish_brief(move draft, work)
+    if budget != 0u64 { brief.context_pack = .Some(build_pack(root, target.db, brief_pack_plan(brief), budget)) }
     if has_flag(args, "--json") { return "${std.json.encode<Brief>(brief)}\n" }
+    if brief.context_pack is .Some(p) { return format_packed(brief_headline(brief), p, []) }
     format_brief(brief)
 }
 
@@ -421,6 +436,17 @@ fn cmd_can_delete(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.F
     format_can_delete_text(rep)
 }
 
+fn cmd_brief_edit(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let symbol = std.text.join(args.words, " ").trim()
+    if symbol.is_empty() { fail BrainError.Usage("brief-edit: specify a symbol name, for example: bbrain brief-edit parse_header") }
+    let target = resolve_target_for_db(command_target(args, home)?, args)
+    require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
+    let fctx = with_follow_up_repo_filter(build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db")), flag_value(args, "--repo-filter"))
+    let rep = run_edit_brief(EditBriefOptions { repo: target.repo, db_path: target.db, symbol, no_refresh: has_flag(args, "--no-refresh"), fctx })?
+    if has_flag(args, "--json") { return "${std.json.encode<EditBrief>(rep)}\n" }
+    format_edit_brief(rep)
+}
+
 fn cmd_trace(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     if has_flag(args, "--exceptions") && !has_flag(args, "--direction") && !has_flag(args, "--depth") {
         return cmd_brief(args, home)?
@@ -457,16 +483,19 @@ fn cmd_impact(args: Args, home: str) -> str needs { std.sys.Clock, std.sys.Fs, s
     let target = resolve_target_for_db(command_target(args, home)?, args)
     require_repo_filter(args.sub, target.db, flag_value(args, "--repo-filter"))?
     let fctx = with_follow_up_repo_filter(build_follow_up_ctx(target.repo, flag_value(args, "--repo"), flag_value(args, "--db")), flag_value(args, "--repo-filter"))
+    let budget = pack_budget(args)?
     let rep = run_changed_impact(ImpactOptions {
-        repo: target.repo,
-        db_path: target.db,
+        repo: target.repo.clone(),
+        db_path: target.db.clone(),
         base_ref: flag_value(args, "--base"),
         limit: flag_number(args, "--limit", 50u64),
         cursor: flag_value(args, "--cursor"),
         no_refresh: has_flag(args, "--no-refresh"),
     })?
     rep.follow_ups = build_impact_follow_ups_ctx(rep, fctx)
+    if budget != 0u64 { rep.context_pack = .Some(build_pack(target.repo, target.db, impact_pack_plan(rep), budget)) }
     if has_flag(args, "--json") { return "${std.json.encode<ImpactReport>(rep)}\n" }
+    if rep.context_pack is .Some(p) { return format_packed(impact_headline(rep), p, rep.follow_ups) }
     format_impact_text(rep)
 }
 
@@ -588,6 +617,7 @@ fn dispatch_with_home(raw: Vec<str>, home: str) -> str needs { std.os.Libc, std.
         "dupes" => cmd_dupes(args, home)?,
         "callers" => cmd_callers(args, home)?,
         "can-delete" => cmd_can_delete(args, home)?,
+        "brief-edit" => cmd_brief_edit(args, home)?,
         "trace" => cmd_trace(args, home)?,
         "impact" => cmd_impact(args, home)?,
         "status" => cmd_status(args, home)?,

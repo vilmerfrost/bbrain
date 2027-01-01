@@ -1,0 +1,415 @@
+namespace bbrain
+
+// Probes of the static reach analyzer (V1-V14 of the adversarial matrix). Each row is one small test file and the
+// line of the call that must be proven, or 0 when nothing may be claimed.
+
+priv struct ReachCase { label: str, line: u64, src: str }
+
+priv fn run_reach_cases(test_rel: str, t: ReachTarget, cases: Vec<ReachCase>) -> Vec<str> {
+    let bad: Vec<str> = []
+    for c in cases {
+        let got = static_reach(c.src, test_rel, t)
+        if got.line != c.line { bad.push("${c.label}: want line ${c.line}, got ${got.line}") }
+    }
+    bad
+}
+
+priv fn rc(label: str, line: u64, src: str) -> ReachCase { ReachCase { label: label.clone(), line, src: src.clone() } }
+
+priv const PY_IMP: str = "import pytest\nfrom src.mod import target\n"
+
+priv fn py(label: str, line: u64, body: str) -> ReachCase { rc(label, line, "$PY_IMP$body") }
+
+priv fn py_target() -> ReachTarget { ReachTarget { path: "src/mod.py", name: "target" } }
+
+test "reach python: real calls are credited at their own line" {
+    let bad = run_reach_cases("tests/test_mod.py", py_target(), [
+        py("direct", 4u64, "def test_x():\n    assert target(1) == 2\n"),
+        py("one line", 3u64, "def test_x() -> None: assert target() == 0\n"),
+        py("async", 4u64, "async def test_x():\n    await target()\n"),
+        rc("alias", 3u64, "from src.mod import target as t\ndef test_x():\n    t()\n"),
+        rc("module alias", 3u64, "import src.mod as m\ndef test_x():\n    m.target()\n"),
+        rc("dotted module", 3u64, "import src.mod\ndef test_x():\n    src.mod.target()\n"),
+        rc("from package", 3u64, "from src import mod\ndef test_x():\n    mod.target()\n"),
+        rc("star", 3u64, "from src.mod import *\ndef test_x():\n    target()\n"),
+        rc("local import", 3u64, "def test_x():\n    from src.mod import target\n    target()\n"),
+        py("helper", 4u64, "def helper():\n    return target()\ndef test_x():\n    helper()\n"),
+        py("fixture", 5u64, "@pytest.fixture\ndef fx():\n    return target()\ndef test_x(fx):\n    assert fx\n"),
+        py("autouse", 5u64, "@pytest.fixture(autouse=True)\ndef fx():\n    target()\ndef test_x():\n    pass\n"),
+        py("usefixtures", 5u64, "@pytest.fixture\ndef fx():\n    target()\n@pytest.mark.usefixtures('fx')\ndef test_x():\n    pass\n"),
+        py("class and setUp", 5u64, "class TestA(Base):\n    def setUp(self):\n        target()\n    def test_x(self):\n        pass\n"),
+        py("self helper", 5u64, "class TestA:\n    def _h(self):\n        target()\n    def test_x(self):\n        self._h()\n"),
+        py("else of if false", 7u64, "def test_x():\n    if False:\n        pass\n    else:\n        target()\n"),
+        py("if true", 5u64, "def test_x():\n    if True:\n        target()\n"),
+        py("unknown condition", 5u64, "def test_x(n):\n    if n:\n        target()\n"),
+        py("comprehension", 4u64, "def test_x():\n    return [target(x) for x in [1]]\n"),
+        py("sum of generator", 4u64, "def test_x():\n    assert sum(target(x) for x in [1])\n"),
+        py("f-string", 4u64, "def test_x():\n    print(f\"{target()}\")\n"),
+        py("lambda in raises", 4u64, "def test_x():\n    pytest.raises(ValueError, lambda: target())\n"),
+        py("name in raises", 4u64, "def test_x():\n    pytest.raises(ValueError, target, 1)\n"),
+        py("after raises block", 6u64, "def test_x():\n    with pytest.raises(E):\n        raise E()\n    target()\n"),
+        py("called lambda", 4u64, "def test_x():\n    f = lambda: target()\n    f()\n"),
+        py("immediate lambda", 4u64, "def test_x():\n    (lambda: target())()\n"),
+        py("thread", 6u64, "import threading\ndef test_x():\n    def h():\n        target()\n    threading.Thread(target=h).start()\n"),
+        py("submit", 4u64, "def test_x(pool):\n    pool.submit(target, 1)\n"),
+        py("list of map", 4u64, "def test_x():\n    list(map(target, [1]))\n"),
+        py("alias variable", 5u64, "def test_x():\n    f = target\n    f()\n"),
+        py("decorator", 5u64, "def deco(fn):\n    def wrap():\n        target()\n        return fn()\n    return wrap\n@deco\ndef test_x():\n    pass\n"),
+        py("finally", 7u64, "def test_x():\n    try:\n        return 1\n    finally:\n        target()\n"),
+        py("match subject", 4u64, "def test_x():\n    match target():\n        case 1:\n            pass\n"),
+        py("match body", 6u64, "def test_x(v):\n    match v:\n        case 1:\n            target()\n"),
+        py("skipif false", 5u64, "@pytest.mark.skipif(False, reason='x')\ndef test_x():\n    target()\n"),
+        py("decoy in string, then call", 5u64, "def test_x():\n    s = '# not a comment'\n    target()\n"),
+    ])
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach python: V1 V2 V6 V12 mentions, comments and lazy uses prove nothing" {
+    let bad = run_reach_cases("tests/test_mod.py", py_target(), [
+        py("V1 callable", 0u64, "def test_x():\n    assert callable(target)\n"),
+        py("V1 assign", 0u64, "def test_x():\n    _ = target\n"),
+        py("V1 isinstance", 0u64, "def test_x(x):\n    assert isinstance(target, type(x))\n"),
+        py("V1 annotation", 0u64, "def test_x():\n    x: Annotated[int, target] = 1\n"),
+        py("V1 parameter annotation", 0u64, "def test_x(a: target() = 1):\n    pass\n"),
+        py("V1 is not none", 0u64, "def test_x():\n    assert target is not None\n"),
+        py("V2 comment", 0u64, "def test_x():\n    pass#target()\n"),
+        py("V2 docstring", 0u64, "def test_x():\n    \"\"\"target()\"\"\"\n"),
+        py("V6 lambda", 0u64, "def test_x():\n    f = lambda: target()\n"),
+        py("V6 nested def", 0u64, "def test_x():\n    def inner():\n        target()\n"),
+        py("V6 lambda in callable", 0u64, "def test_x():\n    assert callable(lambda: target())\n"),
+        py("V11 f-string text", 0u64, "def test_x():\n    print(f\"{'target()'}\")\n"),
+        py("V12 lazy map", 0u64, "def test_x():\n    map(target, [1])\n"),
+        py("V12 raises match", 0u64, "def test_x():\n    pytest.raises(ValueError, match=target)\n"),
+        py("lazy generator", 0u64, "def test_x():\n    g = (target(x) for x in [1])\n"),
+        py("unused generator function", 0u64, "def h():\n    yield target()\ndef test_x():\n    h()\n"),
+        py("coroutine without await", 0u64, "async def h():\n    target()\ndef test_x():\n    h()\n"),
+        py("thread without start", 0u64, "def test_x():\n    Thread(target=target)\n"),
+        py("uncalled helper", 0u64, "def helper():\n    target()\ndef test_x():\n    pass\n"),
+        py("helper only mentioned", 0u64, "def helper():\n    target()\ndef test_x():\n    assert callable(helper)\n"),
+        py("assert message", 0u64, "def test_x():\n    assert True, target()\n"),
+        py("no test function", 0u64, "def check():\n    target()\n"),
+        rc("wrong module", 0u64, "from src.other import target\ndef test_x():\n    target()\n"),
+        rc("not imported", 0u64, "def test_x():\n    target()\n"),
+        rc("type import", 0u64, "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from src.mod import target\ndef test_x():\n    target()\n"),
+    ])
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach python: V3 V5 dead code and skipped tests prove nothing" {
+    let cases: Vec<ReachCase> = []
+    for c in ["False", "None", "0", "\"\"", "[]", "{}", "()", "1 > 2", "2 == 3", "not True", "x and False", "False and x", "bool(0)", "bool()", "0 or None", "not 1", "'a' == 'b'", "TYPE_CHECKING", "typing.TYPE_CHECKING", "(False)", "len([])", "set()", "1 is 2"] {
+        cases.push(py("if $c", 0u64, "def test_x(x):\n    if $c:\n        target()\n"))
+        cases.push(py("while $c", 0u64, "def test_x(x):\n    while $c:\n        target()\n"))
+    }
+    for c in ["return", "raise E()", "pytest.skip('x')", "pytest.fail('x')", "self.skipTest('x')", "sys.exit(1)", "assert False", "assert 0, 'x'", "return 1; x = 2", "while True: pass"] {
+        cases.push(py("after $c", 0u64, "def test_x(self):\n    $c\n    target()\n"))
+    }
+    for c in ["break", "continue"] { cases.push(py("after $c", 0u64, "def test_x(x):\n    for i in x:\n        $c\n        target()\n")) }
+    for c in ["[]", "()", "range(0)", "range(3, 1)", "set()", "\"\"", "enumerate([])", "{}"] {
+        cases.push(py("for in $c", 0u64, "def test_x():\n    for i in $c:\n        target()\n"))
+        cases.push(py("comprehension in $c", 0u64, "def test_x():\n    return [target(i) for i in $c]\n"))
+    }
+    for c in ["False and target()", "True or target()", "target() if False else 0", "0 if True else target()", "x and False and target()", "[target(i) for i in x if False]"] {
+        cases.push(py("expression $c", 0u64, "def test_x(x):\n    y = $c\n"))
+    }
+    for c in ["@pytest.mark.skip", "@pytest.mark.skip(reason='x')", "@pytest.mark.skipif(True, reason='x')", "@pytest.mark.skipif(1 == 1, reason='x')", "@unittest.skip('x')", "@unittest.skipIf(True, 'x')", "@unittest.skipUnless(False, 'x')", "@pytest.mark.xfail(run=False)", "@pytest.mark.parametrize('a', [])"] {
+        cases.push(py("decorator $c", 0u64, "$c\ndef test_x():\n    target()\n"))
+        cases.push(py("class decorator $c", 0u64, "$c\nclass TestA:\n    def test_x(self):\n        target()\n"))
+    }
+    cases.push(py("if and else return", 0u64, "def test_x(x):\n    if x:\n        return\n    else:\n        raise E\n    target()\n"))
+    cases.push(py("elif after true", 0u64, "def test_x(x):\n    if True:\n        pass\n    elif x:\n        target()\n"))
+    cases.push(py("except of pass", 0u64, "def test_x():\n    try:\n        pass\n    except E:\n        target()\n"))
+    cases.push(py("pytestmark", 0u64, "pytestmark = pytest.mark.skip\ndef test_x():\n    target()\n"))
+    cases.push(py("class not collected", 0u64, "class Helper:\n    def test_x(self):\n        target()\n"))
+    cases.push(py("__test__", 0u64, "class TestA:\n    __test__ = False\n    def test_x(self):\n        target()\n"))
+    cases.push(py("constant flag", 0u64, "RUN = False\ndef test_x():\n    if RUN:\n        target()\n"))
+    cases.push(py("module exit", 0u64, "pytest.skip('x', allow_module_level=True)\ndef test_x():\n    target()\n"))
+    let bad = run_reach_cases("tests/test_mod.py", py_target(), cases)
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach python: V7 V8 V9 V10 shadowing, late rebinding and mocks fail closed" {
+    let bad = run_reach_cases("tests/test_mod.py", py_target(), [
+        py("V7 duplicate test, last wins", 0u64, "def test_x():\n    target()\ndef test_x():\n    pass\n"),
+        py("V7 duplicate helper", 0u64, "def h():\n    target()\ndef h():\n    pass\ndef test_x():\n    h()\n"),
+        py("V7 dead duplicate is ignored", 4u64, "def h():\n    target()\nif False:\n    def h():\n        pass\ndef test_x():\n    h()\n").fix_line(4u64),
+        py("V10 late rebinding", 0u64, "def test_x():\n    target()\ntarget = fake\n"),
+        py("V10 late def", 0u64, "def test_x():\n    target()\ndef target():\n    pass\n"),
+        py("V10 global", 0u64, "def swap():\n    global target\n    target = fake\ndef test_x():\n    target()\n"),
+        py("V8 local assignment after use", 0u64, "def test_x():\n    target()\n    target = 1\n"),
+        py("V8 dead local assignment", 0u64, "def test_x():\n    if False:\n        target = 1\n    target()\n"),
+        py("V8 for target", 0u64, "def test_x(xs):\n    for target in xs:\n        target()\n"),
+        py("V8 with target", 0u64, "def test_x():\n    with open() as target:\n        target()\n"),
+        py("V8 parameter", 0u64, "def test_x(target):\n    target()\n"),
+        py("V8 except name", 0u64, "def test_x():\n    try:\n        f()\n    except E as target:\n        target()\n"),
+        py("V8 tuple", 0u64, "def test_x():\n    a, target = f()\n    target()\n"),
+        py("V8 walrus", 0u64, "def test_x():\n    if (target := f()):\n        target()\n"),
+        py("V8 comprehension target", 0u64, "def test_x(xs):\n    [target() for target in xs]\n"),
+        py("V8 lambda parameter", 0u64, "def test_x():\n    (lambda target: target())(f)\n"),
+        py("V8 match capture", 0u64, "def test_x(v):\n    match v:\n        case [target]:\n            pass\n        case _:\n            target()\n"),
+        py("V8 enclosing function", 0u64, "def test_x():\n    target = f\n    def inner():\n        target()\n    inner()\n"),
+        py("V8 class body is no scope", 6u64, "class TestA:\n    target = 1\n    def test_x(self):\n        target()\n"),
+        py("V9 setattr", 0u64, "def test_x(monkeypatch):\n    monkeypatch.setattr('src.mod.target', f)\n    target()\n"),
+        py("V9 setattr on module", 0u64, "def test_x(monkeypatch):\n    monkeypatch.setattr(mod, 'target', f)\n    target()\n"),
+        py("V9 patch", 0u64, "def test_x():\n    with patch('src.mod.target'):\n        target()\n"),
+        py("V9 patch decorator", 0u64, "@patch('src.mod.target')\ndef test_x(m):\n    target()\n"),
+        py("V9 patch.object", 0u64, "def test_x():\n    with patch.object(mod, 'target'):\n        target()\n"),
+        py("V9 mocker", 0u64, "def test_x(mocker):\n    mocker.patch('src.mod.target')\n    target()\n"),
+        py("V9 patch in fixture", 0u64, "@pytest.fixture\ndef fx(monkeypatch):\n    monkeypatch.setattr('src.mod.target', f)\ndef test_x(fx):\n    target()\n"),
+        py("V9 attribute assignment", 0u64, "def test_x():\n    mod.target = f\n    target()\n"),
+        py("V9 mock in another test", 7u64, "def test_a(monkeypatch):\n    monkeypatch.setattr('src.mod.target', f)\ndef test_x():\n    pass\n    target()\n"),
+    ])
+    assert std.text.join(bad, "\n") == ""
+    let m = static_reach("${PY_IMP}def test_x(monkeypatch):\n    monkeypatch.setattr('src.mod.target', f)\n    target()\n", "tests/test_mod.py", py_target())
+    assert m.mocked && m.line == 0u64
+}
+
+priv fn ReachCase.fix_line(move c: ReachCase, line: u64) -> ReachCase { c.line = line; c }
+
+test "reach python: names bound over several lines or by match hide the target" {
+    let bad = run_reach_cases("tests/test_mod.py", py_target(), [
+        py("multi-line comprehension", 0u64, "def test_x():\n    assert [\n        target()\n        for target in [lambda: 1]\n    ] == [1]\n"),
+        py("multi-line unpack", 0u64, "def test_x():\n    (\n        target,\n        other,\n    ) = (lambda: 1, 2)\n    assert target() == 1\n"),
+        py("multi-line for", 0u64, "def test_x():\n    for (\n        target,\n        x,\n    ) in [(lambda: 1, 0)]:\n        assert target() == 1\n"),
+        py("for without space", 0u64, "def test_x():\n    for(target, x) in [(lambda: 1, 0)]:\n        assert target() == 1\n"),
+        py("match sequence", 0u64, "def test_x():\n    match [lambda: 1]:\n        case [target]:\n            assert target() == 1\n"),
+        py("match mapping", 0u64, "def test_x(v):\n    match v:\n        case {\"k\": target}:\n            assert target() == 1\n"),
+        py("match class", 0u64, "def test_x(v):\n    match v:\n        case Box(fn=target):\n            assert target() == 1\n"),
+        py("match guard", 0u64, "def test_x(v):\n    match v:\n        case [target] if target() == 1:\n            pass\n"),
+        py("comprehension with two names", 0u64, "def test_x():\n    assert {k: target() for k, target in [('a', lambda: 1)]} == {'a': 1}\n"),
+        py("nested unpack", 0u64, "def test_x():\n    (p, q), (target, r) = (1, 2), (lambda: 1, 3)\n    target()\n"),
+        py("with tuple", 0u64, "def test_x():\n    with ctx() as (target, y): target()\n"),
+        py("chained assign", 0u64, "def test_x():\n    another = target = lambda x=1: x\n    target()\n"),
+        py("lambda parameter", 0u64, "def test_x():\n    assert (lambda target: target())(lambda: 1) == 1\n"),
+        py("keyword parameter", 0u64, "def test_x(\n    a: int = 1,\n    *args,\n    target: object = lambda: 1,\n    **kwargs,\n) -> None:\n    target()\n"),
+        py("unused helper", 0u64, "def unused():\n    target()\n"),
+        py("helper result", 4u64, "def run_helper():\n    return target()\n\ndef test_x():\n    assert run_helper() == -1\n"),
+        py("fixture result", 5u64, "@pytest.fixture\ndef result():\n    return target()\n\ndef test_x(result):\n    assert result == -1\n"),
+    ])
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach python: V8 a method needs a proven receiver" {
+    let t = ReachTarget { path: "src/svc.py", name: "run", owner: "Svc" }
+    let imp = "from src.svc import Svc\n"
+    let yes: Vec<(str, str)> = [
+        ("direct", "def test_x():\n    Svc().run()\n"),
+        ("variable", "def test_x():\n    s = Svc(1)\n    s.run()\n"),
+        ("class call", "def test_x(s):\n    Svc.run(s)\n"),
+        ("with", "def test_x():\n    with Svc() as s:\n        s.run()\n"),
+        ("fixture", "@pytest.fixture\ndef s():\n    return Svc()\ndef test_x(s):\n    s.run()\n"),
+        ("yield fixture", "@pytest.fixture\ndef s():\n    yield Svc()\ndef test_x(s):\n    s.run()\n"),
+        ("self attribute", "class TestA(T):\n    def setUp(self):\n        self.s = Svc()\n    def test_x(self):\n        self.s.run()\n"),
+        ("factory", "def make():\n    return Svc()\ndef test_x():\n    make().run()\n"),
+        ("subclass", "class Sub(Svc):\n    pass\ndef test_x():\n    Sub().run()\n"),
+        ("annotation", "def test_x(s: Svc):\n    s.run()\n"),
+    ]
+    let no: Vec<(str, str)> = [
+        ("local fake", "def test_x():\n    Svc\n    LocalFake().run()\n"),
+        ("fake class with the same method", "class Fake:\n    def run(self): pass\ndef test_x():\n    Svc()\n    Fake().run()\n"),
+        ("unknown receiver", "def test_x(thing):\n    Svc()\n    thing.run()\n"),
+        ("rebound receiver", "def test_x():\n    s = Svc()\n    s = Fake()\n    s.run()\n"),
+        ("override", "class Sub(Svc):\n    def run(self): pass\ndef test_x():\n    Sub().run()\n"),
+        ("bare name", "def test_x():\n    Svc()\n    run()\n"),
+        ("unbound reference", "def test_x():\n    Svc().run\n"),
+        ("patched class", "def test_x():\n    with patch('src.svc.Svc'):\n        Svc().run()\n"),
+        ("local class", "class Svc:\n    def run(self): pass\ndef test_x():\n    Svc().run()\n"),
+        ("method call on result", "def test_x():\n    Svc().other().run()\n"),
+    ]
+    let bad: Vec<str> = []
+    for (label, src) in yes { if static_reach("$imp$src", "tests/test_svc.py", t).line == 0u64 { bad.push("missed $label") } }
+    for (label, src) in no { if static_reach("$imp$src", "tests/test_svc.py", t).line != 0u64 { bad.push("false proof $label") } }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach typescript: V1 V3 V5 V6 V9 V11 in calls, skips, closures and mocks" {
+    let t = ReachTarget { path: "src/mod.ts", name: "target" }
+    let imp = "import { target } from '../src/mod';\n"
+    let yes: Vec<(str, str)> = [
+        ("direct", "test('a', () => { expect(target(1)).toBe(2); });"),
+        ("nested describe", "describe('d', () => { it('a', async () => { await target(); }); });"),
+        ("function callback", "it('a', function () { target(); });"),
+        ("expression body", "it('a', () => target());"),
+        ("generic call", "it('a', () => { target<number>(1); });"),
+        ("helper const", "const h = () => { target(); };\nit('a', () => { h(); });"),
+        ("hoisted helper", "it('a', () => { h(); });\nfunction h(): void { target(); }"),
+        ("beforeEach", "beforeEach(() => { target(); });\nit('a', () => {});"),
+        ("forEach", "it('a', () => { [1].forEach((x) => { target(x); }); });"),
+        ("toThrow", "it('a', () => { expect(() => target()).toThrow(); });"),
+        ("toThrow by name", "it('a', () => { expect(target).toThrow(); });"),
+        ("immediate", "it('a', () => { (() => { target(); })(); });"),
+        ("V11 regex", "it('a', () => { const r = /foo'bar/; target(); });"),
+        ("template", "it('a', () => { const s = `x $${target()} y`; });"),
+        ("ternary live", "it('a', () => { const s = true ? target() : 0; });"),
+        ("else live", "it('a', () => { if (false) { f(); } else { target(); } });"),
+        ("no braces", "it('a', () => { if (x) target(); });"),
+        ("each", "it.each([1, 2])('a %s', (x) => { target(x); });"),
+        ("no semicolons", "it('a', () => {\n  const x = 1\n  target()\n})"),
+        ("new", "it('a', () => { new target(); });"),
+        ("describe.only", "describe.only('d', () => { it('a', () => { target(); }); });"),
+    ]
+    let no: Vec<(str, str)> = [
+        ("V1 mention", "it('a', () => { expect(target).toBeDefined(); });"),
+        ("V1 typeof", "it('a', () => { expect(typeof target).toBe('function'); });"),
+        ("V2 comment", "it('a', () => { /* target() */ // target()\n });"),
+        ("V3 it.skip", "it.skip('a', () => { target(); });"),
+        ("V3 test.skip", "test.skip('a', () => { target(); });"),
+        ("V3 xit", "xit('a', () => { target(); });"),
+        ("V3 describe.skip", "describe.skip('d', () => { it('a', () => { target(); }); });"),
+        ("V3 todo", "it.todo('a', () => { target(); });"),
+        ("V3 skipIf", "it.skipIf(true)('a', () => { target(); });"),
+        ("V3 runIf", "it.runIf(false)('a', () => { target(); });"),
+        ("V3 skip option", "test('a', { skip: true }, () => { target(); });"),
+        ("V3 empty each", "it.each([])('a', () => { target(); });"),
+        ("V3 another test only", "it.only('b', () => {});\nit('a', () => { target(); });"),
+        ("V3 outside a test", "target();\nit('a', () => {});"),
+        ("V3 scope pop", "it('a', () => { const target = f; });\nfunction g() { target(); }"),
+        ("V5 if false", "it('a', () => { if (false) { target(); } });"),
+        ("V5 if not true", "it('a', () => { if (!true) target(); });"),
+        ("V5 x && false", "it('a', () => { if (x && false) { target(); } });"),
+        ("V5 null", "it('a', () => { if (null) { target(); } });"),
+        ("V5 compare", "it('a', () => { if (1 > 2) { target(); } if (2 === 3) { target(); } });"),
+        ("V5 after return", "it('a', () => { return; target(); });"),
+        ("V5 after return lines", "it('a', () => {\n  return\n  target()\n})"),
+        ("V5 after throw", "it('a', () => { throw new Error('x'); target(); });"),
+        ("V5 short circuit", "it('a', () => { false && target(); true || target(); });"),
+        ("V5 ternary", "it('a', () => { const s = false ? target() : 0; });"),
+        ("V5 empty loop", "it('a', () => { for (const x of []) { target(); } });"),
+        ("V5 counted loop", "it('a', () => { for (let i = 0; i < 0; i++) { target(); } });"),
+        ("V5 while false", "it('a', () => { while (false) { target(); } });"),
+        ("V5 empty forEach", "it('a', () => { [].forEach(() => { target(); }); });"),
+        ("V6 closure", "it('a', () => { const f = () => target(); });"),
+        ("V6 function", "it('a', () => { function f() { target(); } });"),
+        ("V6 expect of closure", "it('a', () => { expect(() => target()).toBeDefined(); });"),
+        ("V6 object method", "it('a', () => { const o = { run() { target(); } }; });"),
+        ("V8 parameter", "it('a', () => { ((target) => { target(); })(f); });"),
+        ("V8 inner const", "it('a', () => { const target = f; target(); });"),
+        ("V9 spyOn", "it('a', () => { vi.spyOn(mod, 'target'); target(); });"),
+        ("V9 jest.mock", "jest.mock('../src/mod');\nit('a', () => { target(); });"),
+        ("V9 vi.mock", "vi.mock('../src/mod', () => ({ target: f }));\nit('a', () => { target(); });"),
+        ("V9 mocked", "it('a', () => { vi.mocked(target).mockReturnValue(1); target(); });"),
+        ("V9 attribute", "it('a', () => { mod.target = f; target(); });"),
+        ("V11 string", "it('a', () => { const s = 'target()'; });"),
+        ("V11 template text", "it('a', () => { const s = `target()`; });"),
+        ("V11 regex text", "it('a', () => { const r = /target()/; });"),
+    ]
+    let bad: Vec<str> = []
+    for (label, src) in yes { if static_reach("$imp$src", "tests/mod.test.ts", t).line == 0u64 { bad.push("missed $label") } }
+    for (label, src) in no { if static_reach("$imp$src", "tests/mod.test.ts", t).line != 0u64 { bad.push("false proof $label") } }
+    for (label, src) in [
+        ("wrong module", "import { target } from '../src/other';\nit('a', () => { target(); });"),
+        ("other symbol as target", "import { other as target } from '../src/mod';\nit('a', () => { target(); });"),
+        ("type import", "import type { target } from '../src/mod';\nit('a', () => { target(); });"),
+        ("no import", "it('a', () => { target(); });"),
+    ] { if static_reach(src, "tests/mod.test.ts", t).line != 0u64 { bad.push("false proof $label") } }
+    for (label, src) in [
+        ("alias", "import { target as t } from '../src/mod';\nit('a', () => { t(); });"),
+        ("namespace", "import * as m from '../src/mod';\nit('a', () => { m.target(); });"),
+        ("require", "const { target: t } = require('../src/mod');\nit('a', () => { t(); });"),
+        ("dynamic import", "it('a', async () => { const { target } = await import('../src/mod'); target(); });"),
+        ("path alias", "import { target } from '@/mod';\nit('a', () => { target(); });"),
+        ("multi line import", "import {\n  other,\n  target,\n} from '../src/mod.js';\nit('a', () => { target(); });"),
+    ] { if static_reach(src, "tests/mod.test.ts", t).line == 0u64 { bad.push("missed $label") } }
+    let m = ReachTarget { path: "src/svc.ts", name: "run", owner: "Svc" }
+    let svc = "import { Svc } from '../src/svc';\n"
+    if static_reach("${svc}it('a', () => { const s = new Svc(); s.run(); });", "tests/svc.test.ts", m).line != 2u64 { bad.push("missed method") }
+    if static_reach("${svc}class Fake { run() {} }\nit('a', () => { new Svc(); new Fake().run(); });", "tests/svc.test.ts", m).line != 0u64 { bad.push("false proof fake") }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach blood: V3 V5 V6 inline tests, dead code, shadowing and closures" {
+    let t = ReachTarget { path: "calc.blood", name: "target" }
+    let own = "namespace calc\npub fn target(x: i64) -> i64 { x + 1 }\n"
+    let yes: Vec<(str, str)> = [
+        ("inline", "test \"a\" { assert target(1) == 2 }"),
+        ("helper", "fn h() -> i64 { target(1) }\ntest \"a\" { assert h() == 2 }"),
+        ("provide", "test \"a\" { provide { std.sys.Host } { assert target(1) == 2 } }"),
+        ("if let", "test \"a\" { if f() is .Some(v) { target(v) } }"),
+        ("match arm", "test \"a\" { match f() { 1 => target(1), _ => 0 } }"),
+        ("closure any", "test \"a\" { assert xs.any({ x => target(x) == 1 }) }"),
+        ("interpolation", "test \"a\" { assert \"$${target(1)}\" == \"2\" }"),
+        ("catch arm", "test \"a\" { let x = f() catch { E { .. } => target(1) } }"),
+        ("let else", "test \"a\" {\n    let .Some(x) = f() else { return }\n    target(x)\n}"),
+    ]
+    let no: Vec<(str, str)> = [
+        ("outside a test", "fn h() -> i64 { target(1) }\ntest \"a\" { assert true }"),
+        ("string", "test \"a\" { assert \"target(1)\" != \"\" }"),
+        ("comment", "test \"a\" { // target(1)\n assert true }"),
+        ("if false", "test \"a\" { if false { target(1) } }"),
+        ("after return", "test \"a\" {\n    return\n    target(1)\n}"),
+        ("after fail", "test \"a\" {\n    fail E.Bad\n    target(1)\n}"),
+        ("empty loop", "test \"a\" { for x in [] { target(x) } }"),
+        ("empty range", "test \"a\" { for x in 0u64..0u64 { target(x) } }"),
+        ("closure", "test \"a\" { let f = { x => target(x) } }"),
+        ("shadow", "test \"a\" { let target = f; target(1) }"),
+        ("mention", "test \"a\" { let g = target }"),
+        ("short circuit", "test \"a\" { let b = false && target(1) == 2 }"),
+        ("while false", "test \"a\" { while false { target(1) } }"),
+    ]
+    let bad: Vec<str> = []
+    for (label, src) in yes { if static_reach("$own$src", "calc.blood", t).line == 0u64 { bad.push("missed $label") } }
+    for (label, src) in no { if static_reach("$own$src", "calc.blood", t).line != 0u64 { bad.push("false proof $label") } }
+    if static_reach("namespace calc\ntest \"a\" { assert target(1) == 2 }", "calc_test.blood", t).line != 2u64 { bad.push("missed sibling test file") }
+    if static_reach("namespace calc\nfn target(x: i64) -> i64 { x }\ntest \"a\" { assert target(1) == 2 }", "calc_test.blood", t).line != 0u64 { bad.push("false proof local copy") }
+    if static_reach("namespace other\ntest \"a\" { assert target(1) == 2 }", "pkg/other_test.blood", t).line != 0u64 { bad.push("false proof other package") }
+    let m = ReachTarget { path: "store.blood", name: "save", owner: "Store" }
+    if static_reach("test \"a\" { let s = Store.new(); s.save() }", "store_test.blood", m).line != 1u64 { bad.push("missed method") }
+    if static_reach("test \"a\" { let s = Store { n: 1 }\n s.save() }", "store_test.blood", m).line != 2u64 { bad.push("missed struct literal") }
+    if static_reach("test \"a\" { let s = Fake.new(); Store.new(); s.save() }", "store_test.blood", m).line != 0u64 { bad.push("false proof receiver") }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach go and rust: V3 V5 V6 skips, ignored tests, dead code and closures" {
+    let g = ReachTarget { path: "calc/calc.go", name: "Target" }
+    let bad: Vec<str> = []
+    for (label, src, want) in [
+        ("direct", "package calc\nfunc TestA(t *testing.T) { if Target(1) != 2 { t.Fatal() } }", true),
+        ("external", "package calc_test\nimport \"example.com/app/calc\"\nfunc TestA(t *testing.T) { calc.Target(1) }", true),
+        ("subtest", "package calc\nfunc TestA(t *testing.T) { t.Run(\"x\", func(t *testing.T) { Target(1) }) }", true),
+        ("immediate", "package calc\nfunc TestA(t *testing.T) { func() { Target(1) }() }", true),
+        ("helper", "package calc\nfunc h() int { return Target(1) }\nfunc TestA(t *testing.T) { h() }", true),
+        ("skip", "package calc\nfunc TestA(t *testing.T) {\n\tt.Skip()\n\tTarget(1)\n}", false),
+        ("skip message", "package calc\nfunc TestA(t *testing.T) {\n\tt.Skipf(\"x\")\n\tTarget(1)\n}", false),
+        ("no test", "package calc\nfunc helper() { Target(1) }", false),
+        ("if false", "package calc\nfunc TestA(t *testing.T) { if false { Target(1) } }", false),
+        ("return", "package calc\nfunc TestA(t *testing.T) {\n\treturn\n\tTarget(1)\n}", false),
+        ("closure", "package calc\nfunc TestA(t *testing.T) { f := func() { Target(1) }; _ = f }", false),
+        ("mention", "package calc\nfunc TestA(t *testing.T) { _ = Target }", false),
+        ("shadow", "package calc\nfunc TestA(t *testing.T) { Target := f; Target(1) }", false),
+        ("other package", "package calc_test\nimport \"example.com/app/other\"\nfunc TestA(t *testing.T) { other.Target(1) }", false),
+        ("empty range", "package calc\nfunc TestA(t *testing.T) { for range []int{} { Target(1) } }", false),
+        ("panic", "package calc\nfunc TestA(t *testing.T) {\n\tpanic(\"x\")\n\tTarget(1)\n}", false),
+    ] { if (static_reach(src, "calc/calc_test.go", g).line != 0u64) != want { bad.push("go $label") } }
+    let r = ReachTarget { path: "src/calc.rs", name: "target" }
+    for (label, src, want) in [
+        ("direct", "pub fn target(x: i32) -> i32 { x }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn a() { assert_eq!(target(1), 2); }\n}", true),
+        ("tokio", "pub fn target() {}\nmod tests { use super::*; #[tokio::test] async fn a() { target(); } }", true),
+        ("ignored", "pub fn target() {}\nmod tests { use super::*; #[test] #[ignore] fn a() { target(); } }", false),
+        ("no attribute", "pub fn target() {}\nmod tests { use super::*; fn a() { target(); } }", false),
+        ("if false", "pub fn target() {}\nmod tests { use super::*; #[test] fn a() { if false { target(); } } }", false),
+        ("panic", "pub fn target() {}\nmod tests { use super::*; #[test] fn a() { panic!(\"x\"); target(); } }", false),
+        ("closure", "pub fn target() {}\nmod tests { use super::*; #[test] fn a() { let f = || target(); } }", false),
+        ("called closure", "pub fn target() {}\nmod tests { use super::*; #[test] fn a() { let f = || target(); f(); } }", true),
+        ("lifetime and char", "pub fn target() {}\nmod tests { use super::*; #[test] fn a<'a>() { let c = '{'; target(); } }", true),
+        ("shadow", "pub fn target() {}\nmod tests { use super::*; #[test] fn a() { let target = f; target(); } }", false),
+    ] { if (static_reach(src, "src/calc.rs", r).line != 0u64) != want { bad.push("rust $label") } }
+    if static_reach("use app::calc::target;\n#[test]\nfn a() { target(1); }", "tests/it.rs", r).line != 3u64 { bad.push("rust integration") }
+    if static_reach("use app::other::target;\n#[test]\nfn a() { target(1); }", "tests/it.rs", r).line != 0u64 { bad.push("rust wrong module") }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "reach: V13 V14 long files and one letter symbols" {
+    let pad = "# filler line that only makes the file long enough\n".repeat(4_000u64)
+    let src = "from src.q import q\n${pad}def test_q():\n    assert q(1)\n"
+    assert src.len() > 65_536u64
+    let t = ReachTarget { path: "src/q.py", name: "q" }
+    assert static_reach(src, "tests/test_q.py", t).line == 4_003u64
+    assert static_reach("from src.q import qq\ndef test_q():\n    qq(1)\n", "tests/test_q.py", t).line == 0u64
+    // Broken or hostile text gives no proof and never fails.
+    for s in ["def test_x(:\n target(", "((((((", "it('a', () => {", "\"\"\"", "}}}}", "def", "class", "@", "if", "for", "lambda"] {
+        for f in ["tests/test_mod.py", "tests/mod.test.ts", "x_test.blood", "x_test.go", "tests/x.rs"] {
+            let p = f.split(".")
+            assert static_reach("$s target", f, ReachTarget { path: "src/mod.${p[p.len() - 1u64]}", name: "target" }).line == 0u64
+        }
+    }
+}

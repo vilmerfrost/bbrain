@@ -1,0 +1,349 @@
+namespace bbrain
+
+// Laws checked on random values (`bsafe.prop`). A broken law prints its smallest counterexample and the seed.
+
+// --------------------------------------------------------------------------- 1. what the static analyzer may claim
+
+/// One statement of a random test. `what`: 0 call, 1 only named, 2 in a comment, 3 uncalled lambda, 4 called lambda,
+/// 5 call of a helper, 6 return, 7 in a string, 8 local name of the same spelling, 9 call through a format string,
+/// 10 lazy map. `around`: 0 none, 1..=4 never true, 5 always true, 6 the `else` of a false branch, 7 short circuit.
+@derive(Copy, std.Show)
+priv struct SynStmt { what: u64, around: u64 }
+
+/// `import`: 0 right, 1 another module, 2 under an alias, 3 inside a dead branch. `rebind`: 0 no, 1 before the test,
+/// 2 after it. `helper`: 0 empty, 1 calls the target, 2 calls it but is defined again empty, 3 the other way round.
+@derive(std.Show)
+priv struct SynProg { import: u64, rebind: u64, helper: u64, skip: bool, mock: bool, again: bool, body: Vec<SynStmt> }
+
+priv fn gen_prog(mut r: bsafe.prop.Rng) -> SynProg {
+    let body: Vec<SynStmt> = []
+    for _ in 0u64..r.range_u64(1u64, 6u64) { body.push(SynStmt { what: r.range_u64(0u64, 11u64), around: if r.bool() { 0u64 } else { r.range_u64(0u64, 8u64) } }) }
+    // Most programs are close to a plain call, else the interesting parts would hide each other.
+    SynProg {
+        import: if r.range_u64(0u64, 4u64) == 0u64 { r.range_u64(1u64, 4u64) } else { 0u64 },
+        rebind: if r.range_u64(0u64, 6u64) == 0u64 { r.range_u64(1u64, 3u64) } else { 0u64 },
+        helper: r.range_u64(0u64, 4u64), skip: r.range_u64(0u64, 10u64) == 0u64, mock: r.range_u64(0u64, 10u64) == 0u64,
+        again: r.range_u64(0u64, 10u64) == 0u64, body,
+    }
+}
+
+priv fn shrink_prog(p: SynProg, k: u64) -> Option<SynProg> {
+    let q = p.clone()
+    if k < p.body.len() { let _ = try q.body.remove(k); return .Some(q) }
+    match k - p.body.len() {
+        0u64 => { q.import = 0u64 }
+        1u64 => { q.rebind = 0u64 }
+        2u64 => { q.helper = 0u64 }
+        3u64 => { q.skip = false }
+        4u64 => { q.mock = false }
+        5u64 => { q.again = false }
+        _ => return .None,
+    }
+    .Some(q)
+}
+
+priv fn is_expr(what: u64) -> bool { what == 0u64 || what == 1u64 || what == 3u64 || what == 4u64 || what == 5u64 || what == 7u64 || what == 9u64 || what == 10u64 }
+
+/// Whether a run reaches the target. Known by construction; mocks count as never, because a claim must fail closed.
+priv fn oracle_reaches(p: SynProg, py: bool) -> bool {
+    let bound = (p.import == 0u64 || p.import == 2u64) && p.rebind == 0u64
+    if p.skip || p.mock || !bound { return false }
+    // Python: the last definition of the test counts. TypeScript runs both.
+    if py && p.again { return false }
+    let hidden = false
+    for s in p.body {
+        // A name bound anywhere in a Python function is local in all of it. In TypeScript the block decides.
+        if s.what == 8u64 && (py || s.around == 0u64) { hidden = true }
+    }
+    for s in p.body {
+        let on = s.around == 0u64 || s.around == 5u64 || s.around == 6u64
+        if !on { continue }
+        match s.what {
+            0u64 | 4u64 | 9u64 => if !hidden { return true },
+            5u64 => if p.helper == 1u64 || p.helper == 3u64 { return true },
+            6u64 => return false,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn render_py(p: SynProg) -> str {
+    let name = if p.import == 2u64 { "alias" } else { "target" }
+    let out = "import pytest\n"
+    out.push(match p.import {
+        0u64 => "from src.mod import target\n",
+        1u64 => "from src.other import target\n",
+        2u64 => "from src.mod import target as alias\n",
+        _ => "if False:\n    from src.mod import target\n",
+    })
+    if p.rebind == 1u64 { out.push("$name = lambda *a: 0\n") }
+    let real = "def helper():\n    return $name()\n"
+    let empty = "def helper():\n    return 0\n"
+    out.push(match p.helper { 0u64 => empty.clone(), 1u64 => real.clone(), 2u64 => "$real$empty", _ => "$empty$real" })
+    if p.skip { out.push("@pytest.mark.skip\n") }
+    out.push("def test_x(monkeypatch, x):\n")
+    if p.mock { out.push("    monkeypatch.setattr('src.mod.target', lambda: 1)\n") }
+    for s in p.body {
+        let line = match s.what {
+            0u64 => "$name()", 1u64 => "assert callable($name)", 2u64 => "pass#$name()", 3u64 => "f = lambda: $name()",
+            4u64 => "(lambda: $name())()", 5u64 => "helper()", 6u64 => "return", 7u64 => "print('$name()')", 8u64 => "$name = len",
+            9u64 => "print(f\"{$name()}\")", _ => "map($name, [1])",
+        }
+        let around = if s.around == 7u64 && (!is_expr(s.what) || s.what == 1u64 || s.what == 3u64) { 1u64 } else { s.around }
+        out.push(match around {
+            0u64 => "    $line\n", 1u64 => "    if False:\n        $line\n", 2u64 => "    if x and False:\n        $line\n",
+            3u64 => "    for _ in []:\n        $line\n", 4u64 => "    if 1 > 2:\n        $line\n", 5u64 => "    if True:\n        $line\n",
+            6u64 => "    if False:\n        pass\n    else:\n        $line\n", _ => "    False and $line\n",
+        })
+    }
+    if p.again { out.push("def test_x():\n    pass\n") }
+    if p.rebind == 2u64 { out.push("$name = lambda *a: 0\n") }
+    out
+}
+
+priv fn render_ts(p: SynProg) -> str {
+    let name = if p.import == 2u64 { "alias" } else { "target" }
+    let out = match p.import {
+        0u64 => "import { target } from '../src/mod';\n",
+        1u64 => "import { target } from '../src/other';\n",
+        2u64 => "import { target as alias } from '../src/mod';\n",
+        _ => "if (false) { const { target } = require('../src/mod'); }\n",
+    }
+    if p.mock { out.push("vi.mock('../src/mod', () => ({ target: () => 1 }));\n") }
+    if p.rebind == 1u64 { out.push("$name = () => 0;\n") }
+    let real = "function helper() { return $name(); }\n"
+    // Two functions of one name are a syntax error in a module.
+    out.push(if p.helper == 1u64 || p.helper == 3u64 { real } else { "function helper() { return 0; }\n" })
+    out.push(if p.skip { "test.skip('x', (x) => {\n" } else { "test('x', (x) => {\n" })
+    for s in p.body {
+        let line = match s.what {
+            0u64 => "$name();", 1u64 => "expect(typeof $name).toBe('function');", 2u64 => "x++;//$name()", 3u64 => "var f = () => $name();",
+            4u64 => "(() => $name())();", 5u64 => "helper();", 6u64 => "return;", 7u64 => "console.log('$name()');", 8u64 => "const $name = () => 0;",
+            9u64 => "console.log(`$${$name()}`);", _ => "expect([1].map).not.toBe($name);",
+        }
+        let around = if s.around == 7u64 && (!is_expr(s.what) || s.what == 3u64) { 1u64 } else { s.around }
+        out.push(match around {
+            0u64 => "  $line\n", 1u64 => "  if (false) {\n    $line\n  }\n", 2u64 => "  if (x && false) {\n    $line\n  }\n",
+            3u64 => "  for (const _ of []) {\n    $line\n  }\n", 4u64 => "  if (1 > 2) {\n    $line\n  }\n", 5u64 => "  if (true) {\n    $line\n  }\n",
+            6u64 => "  if (false) {\n  } else {\n    $line\n  }\n", _ => "  false && $line\n",
+        })
+    }
+    out.push("});\n")
+    if p.again { out.push("test('x', () => {});\n") }
+    if p.rebind == 2u64 { out.push("$name = () => 0;\n") }
+    out
+}
+
+priv fn claims(p: SynProg, py: bool) -> bool {
+    if py { static_reach(render_py(p), "tests/test_mod.py", ReachTarget { path: "src/mod.py", name: "target" }).line != 0u64 }
+    else { static_reach(render_ts(p), "tests/mod.test.ts", ReachTarget { path: "src/mod.ts", name: "target" }).line != 0u64 }
+}
+
+priv fn soundness(p: SynProg, py: bool) -> bsafe.prop.PropOutcome {
+    if claims(p, py) && !oracle_reaches(p, py) { return .Fail { reason: "claimed, but no run gets there:\n${if py { render_py(p) } else { render_ts(p) }}" } }
+    .Pass
+}
+
+test "law 1: a static claim always has a run behind it, in Python and TypeScript" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check("python soundness", 95u64, 500u64, { mut r => gen_prog(mut r) }, { p, k => shrink_prog(p, k) }, { p => soundness(p, true) }))
+    bsafe.prop.assert_prop(bsafe.prop.prop_check("typescript soundness", 96u64, 500u64, { mut r => gen_prog(mut r) }, { p, k => shrink_prog(p, k) }, { p => soundness(p, false) }))
+    // The law would also hold for an analyzer that never claims anything.
+    for py in [true, false] {
+        let real = 0u64
+        let seen = 0u64
+        let missed = ""
+        for i in 0u64..250u64 {
+            let r = bsafe.prop.Rng.for_run(97u64, i)
+            let p = gen_prog(mut r)
+            if oracle_reaches(p, py) { real += 1u64; if claims(p, py) { seen += 1u64 } else { let s = if py { render_py(p) } else { render_ts(p) }; if missed.is_empty() || s.len() < missed.len() { missed = s } } }
+        }
+        assert real > 30u64
+        if seen * 100u64 < real * 95u64 { assert "$seen of $real, for example:\n$missed" == "" }
+    }
+}
+
+// ------------------------------------------------------------------------- 2. an overlay equals a full index
+
+/// The files of a commit, and what the worktree did: 0 nothing, 1 edit, 2 same-size edit, 3 delete, 4 no text any more,
+/// 5 a new file, 6 a file that must stay out.
+@derive(std.Show)
+priv struct Edits { names: Vec<u64>, ops: Vec<u64> }
+
+priv fn gen_edits(mut r: bsafe.prop.Rng) -> Edits {
+    let e = Edits { names: [], ops: [] }
+    for _ in 0u64..r.range_u64(1u64, 7u64) { e.names.push(r.range_u64(0u64, 5u64)); e.ops.push(r.range_u64(0u64, 7u64)) }
+    e
+}
+
+priv fn facts_of(rel: str, bytes: Vec<u8>) -> Option<bsafe.index.FileFacts> { bbrain_extract_file_facts(rel, bytes.view_of(), bytes.len(), 0i64) }
+
+/// Every fact that an answer can come from, in one order.
+priv fn view_facts(v: bsafe.index.MergedIndexView) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in v.files() {
+        out.push("file ${f.rel_path} ${f.size_bytes} ${f.content_hash}")
+        for s in v.file_symbols(f.rel_path) { out.push("symbol ${s.file_path} ${s.qualified_name} ${s.start_line}-${s.end_line}") }
+    }
+    for c in v.calls() { out.push("call ${c.file_path}:${c.line} ${c.caller_sym} ${c.callee_name}") }
+    for i in v.imports() { out.push("import ${i.file_path}:${i.line}") }
+    for n in 0u64..5u64 { for c in v.find_callers("fn_$n") { out.push("caller of fn_$n ${c.file_path}:${c.line}") } }
+    out.sort()
+    out
+}
+
+priv fn overlay_law(e: Edits) -> bsafe.prop.PropOutcome {
+    let base: Vec<bsafe.index.FileFacts> = []
+    let full: Vec<bsafe.index.FileFacts> = []
+    let added: Vec<bsafe.index.FileFacts> = []
+    let modified: Vec<bsafe.index.FileFacts> = []
+    let deleted: Vec<str> = []
+    for i in 0u64..e.names.len() {
+        let rel = if e.ops[i] == 6u64 { "pkg/.env" } else { "pkg/m$i.py" }
+        let n = e.names[i]
+        let old = std.bytes.of_str("from pkg.m0 import fn_0\ndef fn_$n():\n    return fn_${(n + 1u64) % 5u64}(1)\n")
+        let now = match e.ops[i] {
+            1u64 => std.bytes.of_str("def fn_$n(x):\n    fn_${(n + 2u64) % 5u64}(x)\n    return fn_0()\n"),
+            2u64 => std.bytes.of_str("from pkg.m0 import fn_0\ndef fn_${(n + 3u64) % 5u64}():\n    return fn_${(n + 2u64) % 5u64}(1)\n"),
+            4u64 => { let raw: Vec<u8> = [255u8, 254u8, 0u8, 1u8]; raw }
+            _ => old.clone(),
+        }
+        let was: Option<bsafe.index.FileFacts> = if e.ops[i] == 5u64 { .None } else { facts_of(rel, old) }
+        let is_now: Option<bsafe.index.FileFacts> = if e.ops[i] == 3u64 { .None } else { facts_of(rel, now) }
+        if was is .Some(f) { base.push(f.clone()) }
+        if is_now is .Some(f) { full.push(f.clone()) }
+        if e.ops[i] == 0u64 { continue }
+        match is_now {
+            .Some(f) => if was.is_some() { modified.push(f) } else { added.push(f) },
+            .None => if was.is_some() { deleted.push(rel.clone()) },
+        }
+    }
+    full.sort_by(|a, b| a.file.rel_path.cmp(b.file.rel_path))
+    let ov = bsafe.index.WorktreeOverlay.from_facts("wt", "c1", 1u64, move added, move modified, move deleted)
+    let merged = try bsafe.index.merge_snapshot_and_overlay(bsafe.index.CodeSnapshot.from_facts("c1", "t1", 1u64, move base), move ov)
+    let fresh = try bsafe.index.merge_snapshot_and_overlay(bsafe.index.CodeSnapshot.from_facts("c1", "t1", 1u64, move full), bsafe.index.WorktreeOverlay.empty("wt", "c1"))
+    if merged is .Ok(a) && fresh is .Ok(b) { return bsafe.prop.equal(std.text.join(view_facts(a), "\n"), std.text.join(view_facts(b), "\n")) }
+    .Fail { reason: "no merged view" }
+}
+
+priv fn shrink_edits(e: Edits, k: u64) -> Option<Edits> {
+    if k >= e.names.len() { return .None }
+    let q = e.clone()
+    let _ = try q.names.remove(k)
+    let _ = try q.ops.remove(k)
+    .Some(q)
+}
+
+test "law 2: a commit with an overlay answers like a full index of the worktree" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check("overlay equivalence", 98u64, 120u64, { mut r => gen_edits(mut r) }, { e, k => shrink_edits(e, k) }, { e => overlay_law(e) }))
+}
+
+// ------------------------------------------------------------------------------- 3. pages add up to the whole list
+
+priv fn page_of(kind: u64, loaded: LoadedBidx, limit: u64, cursor: str) -> (Vec<str>, u64, str) needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let out: Vec<str> = []
+    if kind == 0u64 {
+        let rep = run_callers_with_view(CallersOptions { repo: loaded.repo_root.clone(), symbol: "hub", limit, cursor: cursor.clone(), no_refresh: true }, loaded, 0u64)?
+        for c in rep.callers { out.push("${c.file_path}:${c.line} ${c.caller_symbol} ${c.edge_evidence}") }
+        return (out, rep.total, rep.next_cursor ?? "")
+    }
+    if kind == 1u64 {
+        let rep = run_inventory_with_view(InventoryOptions { repo: loaded.repo_root.clone(), kind: INV_ENV, max: limit, cursor: cursor.clone(), no_refresh: true }, loaded, FollowUpCtx {}, 0u64)?
+        for v in rep.env_vars { out.push("${v.name} ${v.file_path}:${v.line}") }
+        return (out, rep.total, rep.next_cursor ?? "")
+    }
+    let rep = run_cross_trace_with_view(CrossTraceOptions { repo: loaded.repo_root.clone(), target: "hub", max_hops: limit, cursor: cursor.clone(), no_refresh: true }, loaded, 0u64)?
+    for h in rep.hops { out.push("${h.direction} ${h.from_path}:${h.from_line} ${h.from_symbol} ${h.to_path}:${h.to_line} ${h.to_symbol} ${h.link_kind}") }
+    (out, rep.total_hops, rep.next_cursor ?? "")
+}
+
+test "law 3: the pages of callers, list and trace hold every item exactly once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-pages-")?
+        defer tmp.close()?
+        let repo = std.sys.Fs.resolve(tmp.path())?
+        let facts: Vec<bsafe.index.FileFacts> = []
+        let hub = "import os\n\ndef hub(x):\n    return x\n"
+        for i in 0u64..5u64 {
+            let text = if i == 0u64 { "$hub" } else {
+                let t = "import os\nfrom m0 import hub\n\n"
+                for k in 0u64..4u64 { t.push("def user_${i}_$k():\n    os.environ['VAR_${i}_$k']\n    return hub($k)\n\n") }
+                t
+            }
+            write_fixture_file("$repo/m$i.py", text)?
+            if facts_of("m$i.py", std.bytes.of_str(text)) is .Some(f) { facts.push(f.clone()) }
+        }
+        let snap = bsafe.index.CodeSnapshot.from_facts("c1", "t1", 1u64, move facts)
+        let view = bsafe.index.merge_snapshot_and_overlay(move snap, bsafe.index.WorktreeOverlay.empty("wt", "c1"))?
+        let loaded = LoadedBidx { view, repo_root: repo.clone(), bidx_dir: "", source: "test" }
+        let whole: Vec<Vec<str>> = []
+        for kind in 0u64..3u64 {
+            let (all, total, rest) = page_of(kind, loaded, 400u64, "")?
+            assert all.len() == total && total >= 16u64 && rest.is_empty()
+            let set: Set<str> = Set.new()
+            for a in all { assert set.insert(a.clone()) }
+            whole.push(all)
+        }
+        for i in 0u64..6u64 {
+            let r = bsafe.prop.Rng.for_run(99u64, i)
+            let kind = i % 3u64
+            let limit = r.range_u64(4u64, 41u64)
+            let got: Vec<str> = []
+            let cursor = ""
+            while true {
+                let (items, total, next) = page_of(kind, loaded, limit, cursor)?
+                assert total == whole[kind].len() && items.len() <= limit
+                for it in items { got.push(it.clone()) }
+                if next.is_empty() { break }
+                assert !items.is_empty()
+                cursor = next
+            }
+            assert got == whole[kind]
+            if !cursor.is_empty() {
+                // A cursor belongs to one question.
+                assert (try page_of((kind + 1u64) % 3u64, loaded, limit, cursor)).is_err()
+                assert (try page_of(kind, loaded, limit, "${cursor}x")).is_err()
+            }
+        }
+        // One byte more in the tree ends every open cursor.
+        let (_, _, open) = page_of(0u64, loaded, 5u64, "")?
+        write_fixture_file("$repo/m0.py", "$hub#")?
+        assert (try page_of(0u64, loaded, 5u64, open)).is_err()
+    }
+}
+
+// -------------------------------------------------------------------- 4. dynamic dispatch and redaction
+
+priv fn gen_word(mut r: bsafe.prop.Rng) -> str {
+    let out = ""
+    let abc = "abcdefghijklmnopqrstuvwxyz"
+    for _ in 0u64..r.range_u64(1u64, 7u64) { let k = r.range_u64(0u64, 26u64); out.push(abc[k..(k + 1u64)]) }
+    out
+}
+
+test "law 4: only the exact word is dynamic dispatch, and redaction is final" {
+    for i in 0u64..600u64 {
+        let r = bsafe.prop.Rng.for_run(100u64, i)
+        let hot = ["eval", "getattr", "exec", "setattr", "__import__"][r.range_u64(0u64, 5u64)].clone()
+        let w = gen_word(mut r)
+        let harmless = match r.range_u64(0u64, 6u64) {
+            0u64 => "x = $w$hot(1)", 1u64 => "x = ${hot}_$w(1)", 2u64 => "x = $w.$hot(1)", 3u64 => "x = 1 # $hot($w)", 4u64 => "x = \"$hot($w)\"", _ => "x = $hot",
+        }
+        assert "$harmless -> ${find_dynamic_dispatch_pattern(harmless)}" == "$harmless -> "
+        assert !find_dynamic_dispatch_pattern("$harmless\ny = $hot($w)\n").is_empty()
+    }
+    for i in 0u64..150u64 {
+        let r = bsafe.prop.Rng.for_run(101u64, i)
+        let body = ""
+        let abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        for _ in 0u64..36u64 { let k = r.range_u64(0u64, 57u64); body.push(abc[k..(k + 1u64)]) }
+        let token = ["ghp_$body", "sk-proj-$body", "AKIA${body[0u64..16u64].upper()}"][r.range_u64(0u64, 3u64)].clone()
+        let (a, b) = (gen_word(mut r), gen_word(mut r))
+        let text = match r.range_u64(0u64, 4u64) {
+            0u64 => "$a = \"$token\"\n$b()", 1u64 => "# $a $token $b", 2u64 => "curl -H 'Authorization: Bearer $token' $b", _ => "{\"$a\": \"$token\", \"k\": \"$b\"}",
+        }
+        let once = safe_redact(text)
+        assert !once.contains(token)
+        assert safe_redact(once) == once
+    }
+}
