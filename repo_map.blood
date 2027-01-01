@@ -3,7 +3,8 @@ namespace bbrain
 // Golden-Boy Polyglot Architecture Map (`bbrain map` / `bbrain onboard` / MCP `bbrain_map`).
 // Computes call-graph centrality hubs, subsystem breakdown, public entrypoints (CLI/routes/UI/tables),
 // SQLite-backed Git churn/risk hotspots, test suites, key invariants from docs/comments,
-// and tailored `Explore deeper:` drill-down commands — 100% Pure Blood 0.0.30, < 100 ms warm.
+// and tailored `Explore deeper:` drill-down commands — 100% Pure Blood 0.0.30. Hub counts come from the scope rules of
+// `callers_engine.blood`, and the test total from the ones of `bbrain list tests`.
 
 pub struct RepoMapOptions {
     pub repo: str,
@@ -104,6 +105,8 @@ pub struct RepoMapReport {
     pub languages: Vec<LangStat> = [],
     pub stack_diagram: str = "",
     pub subsystems: Vec<SubsystemInfo> = [],
+    /// Subsystems beyond `max_items`, largest first.
+    @std.Json(omit_empty) pub omitted_subsystems: Vec<str> = [],
     pub entrypoints: Vec<EntrypointInfo> = [],
     pub central_hubs: Vec<CentralHubInfo> = [],
     pub hotspots: Vec<ChurnHotspotInfo> = [],
@@ -125,6 +128,8 @@ pub struct GraphCentrality {
     pub in_deg: Map<str, u64>,
     pub out_deg: Map<str, u64>,
     pub caller_files: Map<str, Set<str>>,
+    /// Calls from outside tests, torture suites and fixtures.
+    pub prod_in_deg: Map<str, u64> = Map.new(),
 }
 
 /// One definition that a call can reach by its short name.
@@ -298,6 +303,7 @@ pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCent
     }
 
     let in_deg: Map<str, u64> = Map.new()
+    let prod_in_deg: Map<str, u64> = Map.new()
     let out_deg: Map<str, u64> = Map.new()
     let caller_files: Map<str, Set<str>> = Map.new()
     for ce in view.calls() {
@@ -317,13 +323,14 @@ pub fn compute_symbol_centrality(view: bsafe.index.MergedIndexView) -> GraphCent
                 let dup_cnt = match same_qual_files.get_view_str(callee) { .Some(fs) => fs.len(), .None => 0u64 }
                 if dup_cnt >= 2u64 && owner_segment(qualified).is_empty() { continue }
                 in_deg.insert(callee.clone(), (in_deg.get_view_str(callee) ?? 0u64) + 1u64)
+                if !test_files.contains(ce.file_path) { prod_in_deg.insert(callee.clone(), (prod_in_deg.get_view_str(callee) ?? 0u64) + 1u64) }
                 let fset = caller_files.remove(callee) ?? Set.new()
                 fset.insert(ce.file_path.clone())
                 caller_files.insert(callee, move fset)
             }
         }
     }
-    GraphCentrality { in_deg, out_deg, caller_files }
+    GraphCentrality { in_deg, out_deg, caller_files, prod_in_deg }
 }
 
 pub struct FileChurnStat {
@@ -540,6 +547,10 @@ priv fn line_looks_like_invariant(trimmed: str) -> bool {
     if trimmed.len() < 24u64 || trimmed.len() > 220u64 { return false }
     let low = to_lower_ascii(trimmed)
     if low.starts_with("http") || low.starts_with("import ") || low.starts_with("from ") { return false }
+    has_invariant_word(low)
+}
+
+priv fn has_invariant_word(low: str) -> bool {
     low.contains("must ") || low.contains("never ") || low.contains("always ")
         || low.contains("requires ") || low.contains("fail-closed") || low.contains("fail closed")
         || low.contains("read-only") || low.contains("readonly") || low.contains("atomic")
@@ -577,8 +588,91 @@ priv fn is_attached_attr_line(trimmed: str) -> bool {
     trimmed.starts_with("@") || trimmed.starts_with("#[")
 }
 
-/// Extract verified architectural invariants strictly from doc comments directly preceding `start_line`
+/// The longest doc comment that is shown. A longer one ends after its last whole sentence.
+const DOC_SHOWN_BYTES: u64 = 700u64
+
+/// The comment directly above a definition, joined to one text. `first` and `last` are its lines, and `rows` counts
+/// the ones with words in them.
+pub struct AttachedDoc {
+    pub text: str,
+    pub first: u64,
+    pub last: u64,
+    pub rows: u64,
+}
+
+/// The comment lines directly above `start_line`. A blank line or another declaration ends the search, so that the
+/// comment of a sibling never counts. Attributes may stand between the comment and the definition.
+priv fn attached_doc_in(lines: [str], start_line: u64) -> Option<AttachedDoc> {
+    if start_line == 0u64 || start_line > lines.len() { return .None }
+    let rows: Vec<u64> = []
+    let in_block = false
+    let cur = start_line - 1u64
+    while cur > 0u64 {
+        cur -= 1u64
+        let raw = lines[cur].trim()
+        if raw.is_empty() {
+            if in_block { continue }
+            break
+        }
+        if !in_block && is_attached_attr_line(raw) { continue }
+        if !in_block && raw.ends_with("*/") && !raw.starts_with("/*") {
+            // `const A = 1 /* x */` is a declaration, and no end of a comment block.
+            if raw.contains("/*") { break }
+            in_block = true
+            rows.push(cur)
+            continue
+        }
+        if in_block {
+            rows.push(cur)
+            if raw.starts_with("/*") { in_block = false }
+            continue
+        }
+        if !is_code_comment_line(raw) { break }
+        rows.push(cur)
+    }
+    let words: Vec<str> = []
+    let first = 0u64
+    let last = 0u64
+    let k = rows.len()
+    while k > 0u64 {
+        k -= 1u64
+        let clean = strip_comment_prefix(lines[rows[k]])
+        if clean.ends_with("*/") { clean = clean[0u64..(clean.len() - 2u64)].trim() }
+        // A ruler such as `// =====` has no words.
+        let worded = for b in std.bytes.of_str(clean).view_of() { if is_ident_byte(b) && b != '_' || b >= 128u8 { break true } } else { false }
+        if !worded { continue }
+        if first == 0u64 { first = rows[k] + 1u64 }
+        last = rows[k] + 1u64
+        words.push(clean)
+    }
+    if words.is_empty() { return .None }
+    .Some(AttachedDoc { text: std.text.join(words, " "), first, last, rows: words.len() })
+}
+
+/// The whole doc comment directly above the definition at `start_line`, or `.None`.
+pub fn attached_doc(repo_root: str, rel_path: str, start_line: u64) -> Option<AttachedDoc> needs { std.sys.Fs } {
+    let full = std.path.join(repo_root, rel_path)
+    if is_secret_fenced_path(rel_path) || is_secret_fenced_path(full) { return .None }
+    let txt = read_text_bounded(full, 262_144u64) ?? return .None
+    attached_doc_in(txt.lines(), start_line)
+}
+
+/// `text (path:24-27)`, cut after a whole sentence when the comment is very long.
+pub fn doc_entry(doc: AttachedDoc, rel_path: str) -> str {
+    let text = doc.text.clone()
+    if text.len() > DOC_SHOWN_BYTES {
+        let end = text.floor_char_boundary(DOC_SHOWN_BYTES)
+        let cut = end
+        while cut > 1u64 && !(text.byte(cut - 1u64) == ' ' && text.byte(cut - 2u64) == '.') { cut -= 1u64 }
+        text = if cut > 1u64 { text[0u64..(cut - 1u64)].clone() } else { "${text[0u64..end]}…" }
+    }
+    let at = if doc.first == doc.last { "${doc.first}" } else { "${doc.first}-${doc.last}" }
+    "${sanitize_code_snippet(text, DOC_SHOWN_BYTES + 8u64)} ($rel_path:$at)"
+}
+
+/// Extract verified architectural invariants strictly from the doc comment directly preceding `start_line`
 /// (stopping at any blank line or previous declaration) plus comments strictly inside `[start_line..end_line]`.
+/// The doc comment is one entry with all of its lines.
 pub fn extract_symbol_invariants(
     repo_root: str,
     rel_path: str,
@@ -614,46 +708,11 @@ pub fn extract_symbol_invariants(
     let def_idx = start_line - 1u64
     if def_idx >= lines.len() { return out }
 
-    // 1. Doc comments directly preceding `start_line`: stop immediately at any blank line or prior declaration.
-    let pre_indices: Vec<u64> = []
-    let in_block = false
-    let cur = def_idx
-    while cur > 0u64 {
-        cur -= 1u64
-        let raw = lines[cur].trim()
-        if raw.is_empty() {
-            if in_block { continue }
-            break
-        }
-        if !in_block && is_attached_attr_line(raw) {
-            continue
-        }
-        if raw.ends_with("*/") && !raw.starts_with("/*") {
-            in_block = true
-            pre_indices.push(cur)
-            continue
-        }
-        if in_block {
-            pre_indices.push(cur)
-            if raw.starts_with("/*") { in_block = false }
-            continue
-        }
-        if is_code_comment_line(raw) {
-            pre_indices.push(cur)
-            continue
-        }
-        break
-    }
-    let k = pre_indices.len()
-    while k > 0u64 {
-        k -= 1u64
-        if out.len() >= cap { break }
-        let idx = pre_indices[k]
-        let clean = strip_comment_prefix(lines[idx])
-        if line_looks_like_invariant(clean) {
-            let entry = "${sanitize_code_snippet(clean, 140u64)} (${rel_path}:${idx + 1u64})"
-            if !out.contains(entry) { out.push(move entry) }
-        }
+    // 1. The doc comment directly above `start_line`, as a whole: one line of it alone breaks off in mid-sentence.
+    if attached_doc_in(lines, start_line) is .Some(doc) {
+        let low = to_lower_ascii(doc.text)
+        let rule = if doc.rows == 1u64 { line_looks_like_invariant(doc.text) } else { doc.text.len() >= 24u64 && has_invariant_word(low) }
+        if rule { out.push(doc_entry(doc, rel_path)) }
     }
 
     // 2. Comments strictly inside the target symbol's own `[start_line..end_line]` range.
@@ -790,8 +849,9 @@ priv fn build_stack_ascii_diagram(subsystems: Vec<SubsystemInfo>, entrypoints: V
                 }
             }
             if names.is_empty() {
+                // Three `function_app` of three apps say no more than one.
                 for ep in entrypoints {
-                    if ep.layer == lk && names.len() < 3u64 { names.push(ep.name.clone()) }
+                    if ep.layer == lk && names.len() < 3u64 && !names.contains(ep.name) { names.push(ep.name.clone()) }
                 }
             }
         }
@@ -1039,7 +1099,11 @@ priv fn structural_subsystem_score(ss: SubsystemInfo) -> u64 {
         0u64
     }
     let score = raw + bonus
-    if low.starts_with("docs") || low.starts_with("examples") || low.starts_with("demo")
+    // A vendored library is often larger than the program, and explains less of it.
+    let vendored = for dir in ["stdlib", "vendor", "third_party", "third-party", "node_modules"] {
+        if low == dir || low.starts_with("$dir/") || low.contains("/$dir/") || low.ends_with("/$dir") { break true }
+    } else { false }
+    if vendored || low.starts_with("docs") || low.starts_with("examples") || low.starts_with("demo")
         || low.starts_with("bench") || low.starts_with("sandbox")
     {
         score / 4u64
@@ -1091,6 +1155,18 @@ priv fn select_top_subsystems(all_subs: Vec<SubsystemInfo>, max_items: u64) -> V
     picked
 }
 
+/// What `select_top_subsystems` left out, largest first, so that no folder is missing without a word.
+priv fn omitted_subsystem_paths(all_subs: Vec<SubsystemInfo>, shown: Vec<SubsystemInfo>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for ss in shown { seen.insert(ss.path.clone()) }
+    let rest: Vec<(u64, str)> = []
+    for ss in all_subs { if ss.symbols_count > 0u64 && !seen.contains(ss.path) { rest.push((structural_subsystem_score(ss), ss.path.clone())) } }
+    rest.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { std.text.cmp(a.1, b.1) })
+    let out: Vec<str> = []
+    for (_, path) in rest { out.push(path.clone()) }
+    out
+}
+
 priv fn is_low_priority_script_path(rel_path: str) -> bool {
     let low = to_lower_ascii(rel_path.replace("\\", "/"))
     let base = to_lower_ascii(path_basename(low))
@@ -1117,6 +1193,59 @@ priv fn is_frontend_root_entry(rel_path: str) -> bool {
         || low.ends_with("/src/main.tsx") || low.ends_with("/src/main.ts")
         || low.ends_with("/src/main.jsx") || low.ends_with("/src/main.js")
         || low.ends_with("/src/index.tsx")
+}
+
+/// `server/src/index.ts` and `cli/src/index.ts` start a program. `packages/shared/src/index.ts` only hands on a library.
+priv fn is_program_index_entry(rel_path: str) -> bool {
+    if is_low_priority_script_path(rel_path) { return false }
+    let parts = to_lower_ascii(rel_path.replace("\\", "/")).split("/")
+    let n = parts.len()
+    if n < 2u64 { return false }
+    match parts[n - 1u64] { "index.ts" | "index.mts" | "index.js" | "index.mjs" => (), _ => return false }
+    let in_src = parts[n - 2u64] == "src"
+    if in_src && n < 3u64 { return false }
+    match if in_src { parts[n - 3u64].clone() } else { parts[n - 2u64].clone() } {
+        // `packages/adapters/x/src/cli/index.ts` is a part of a library.
+        "server" | "cli" => in_src || n == 2u64 || (n == 3u64 && parts[0u64] == "src"),
+        "api" | "backend" | "gateway" | "daemon" | "worker" | "bot" => in_src,
+        _ => false,
+    }
+}
+
+/// The part of the stack that an entrypoint starts. One of each is shown before a second one of any. Empty for the rest.
+priv fn entrypoint_class(ep: EntrypointInfo) -> str {
+    if is_low_priority_script_path(ep.file_path) { return "" }
+    if ep.kind == "entrypoint" {
+        if ep.layer == LAYER_UI { return "spa" }
+        if is_program_index_entry(ep.file_path) {
+            let parts = to_lower_ascii(ep.file_path).split("/")
+            return if parts.contains("cli") { "cli" } else { "server" }
+        }
+        return ep.name.clone()
+    }
+    if ep.kind == "route" { return "route" }
+    if (ep.kind == "fn" || ep.kind == "method") && is_primary_cli_or_main_path(ep.file_path) { return "main" }
+    ""
+}
+
+/// The first `max_items` entrypoints of `sorted`, in that order, with room for every part of the stack: eight Python
+/// scripts must not hide the one page that a browser loads.
+priv fn select_top_entrypoints(sorted: Vec<EntrypointInfo>, max_items: u64) -> Vec<EntrypointInfo> {
+    if sorted.len() <= max_items { return sorted.clone() }
+    let keep: Set<u64> = Set.new()
+    let classes: Set<str> = Set.new()
+    for i in 0u64..sorted.len() {
+        if keep.len() >= max_items { break }
+        let class = entrypoint_class(sorted[i])
+        if !class.is_empty() && classes.insert(class) { keep.insert(i) }
+    }
+    for i in 0u64..sorted.len() {
+        if keep.len() >= max_items { break }
+        keep.insert(i)
+    }
+    let out: Vec<EntrypointInfo> = []
+    for i in 0u64..sorted.len() { if keep.contains(i) { out.push(sorted[i].clone()) } }
+    out
 }
 
 priv fn is_primary_cli_or_main_path(rel_path: str) -> bool {
@@ -1160,30 +1289,174 @@ priv fn collect_deno_serve_files(view: bsafe.index.MergedIndexView, repo_root: s
         if is_secret_fenced_path(full) { continue }
         if read_text_bounded(full, 65_536u64) is .Some(txt) {
             if txt.contains("Deno.serve") {
-                let ln = 1u64
-                let lines = txt.lines()
-                for i in 0u64..lines.len() {
-                    if lines[i].contains("Deno.serve") { ln = i + 1u64; break }
+                // Only code counts: a comment may tell that another file calls `Deno.serve`.
+                let code = masks_of(txt, txt.lines(), f.lang, rel).code
+                for i in 0u64..code.len() {
+                    if code[i].contains("Deno.serve(") { out.insert(rel, i + 1u64); break }
                 }
-                out.insert(rel, ln)
             }
         }
     }
     out
 }
 
+/// Source bytes that one map may tokenize to check its hubs, and the part of them for a single hub. Bytes and not
+/// milliseconds, so that the same tree always gives the same map.
+const HUB_CHECK_BYTES: u64 = 5_000_000u64
+const HUB_CHECK_SHARE: u64 = 1_000_000u64
+
+/// What the checks of several hubs share.
+priv struct HubCheck {
+    facts: RepoFacts,
+    scans: Map<str, FileScan>,
+    texts: Map<str, str>,
+    left: u64,
+}
+
+/// A builder of test data that lives beside production code: `jobsTestFixtures.ts`, `mock/index.ts`, `_Builder` in
+/// `synth.py`. Only tests are its callers, whatever the call graph says.
+priv fn is_fixture_symbol(s: bsafe.index.SymbolEntry, rel_path: str) -> bool {
+    let parts = to_lower_ascii(rel_path.replace("\\", "/")).split("/")
+    let last = parts.len() - 1u64
+    for i in 0u64..last {
+        match parts[i] { "fixture" | "fixtures" | "__fixtures__" | "mock" | "mocks" | "__mocks__" | "testdata" | "test-utils" | "test_utils" => return true, _ => () }
+    }
+    if parts[last].contains("fixture") || to_lower_ascii(short_symbol_name(s.name)).contains("fixture") { return true }
+    if strip_extension(parts[last]) != "synth" { return false }
+    for part in s.qualified_name.split(".") { if part.starts_with("_") && !part.starts_with("__") { return true } }
+    !s.is_pub
+}
+
+/// `scope` with the definitions of `h` alone. Those of other files count as strangers that may take a call away.
+priv fn hub_scope(view: bsafe.index.MergedIndexView, h: CentralHubInfo) -> TargetScope {
+    let all = resolve_target_scope(view, h.symbol)
+    let out = TargetScope {
+        short: all.short.clone(), is_qualified: all.is_qualified, asked_owner: all.asked_owner.clone(), is_generic: all.is_generic, callable: all.callable,
+        families: Set.new(), defs: [], scopes: [], other_files: Set.new(), locals: Map.new(), free: Map.new(), typed: Map.new(),
+        typed_families: Set.new(), modules: Set.new(), module_tails: Set.new(), has_fixture: false,
+    }
+    for p in all.other_files.items_view() { out.other_files.insert(p.clone()) }
+    for i in 0u64..all.scopes.len() {
+        if all.scopes[i].file != h.file_path || all.defs[i].qualified_name != h.symbol {
+            if all.scopes[i].file != h.file_path { out.other_files.insert(all.scopes[i].file.clone()) }
+            continue
+        }
+        out.families.insert(all.scopes[i].family.clone())
+        out.defs.push(all.defs[i].clone())
+    }
+    let packages: Vec<str> = []
+    for f in view.files() { if path_basename(f.rel_path) == "package.blood" { packages.push(f.rel_path.clone()) } }
+    let dirs = blood_package_dirs(packages)
+    let lang = view_file_lang(view, h.file_path)
+    for s in view.file_symbols(h.file_path) { if s.kind != .Heading && s.qualified_name == h.symbol { out.scopes.push(def_scope_of(view, dirs, s, lang)) } }
+    index_scopes(mut out)
+    out
+}
+
+/// Whether a file can mean the hub at all, from its bytes alone. A method needs the name of its type somewhere, and a
+/// Python function needs the name of its module or an import of its own name. Spares most files the tokenizer.
+priv fn may_name_hub(scope: TargetScope, text: str) -> bool {
+    for d in scope.scopes {
+        if d.owner_kind != .Module {
+            for part in d.owner.split(".") { if !part.is_empty() && text.contains(part) { return true } }
+            continue
+        }
+        if d.family != "python" { return true }
+        if text.contains(path_basename(d.module)) || text.contains("import *") || text.contains("import ${scope.short}")
+            || text.contains(", ${scope.short}") || text.contains("    ${scope.short},") { return true }
+    }
+    false
+}
+
+/// Evidence of a use in code. Strings, command lines and import statements are no calls.
+priv fn is_call_evidence(ev: str) -> bool {
+    ev != EDGE_IMPORT && ev != EDGE_REEXPORT && ev != EDGE_STRING_DISPATCH && ev != EDGE_SUBPROCESS && ev != EDGE_FIXTURE && ev != EDGE_FFI_BINDING
+}
+
+/// The production calls of `h` and the files with them, by the scope rules of `bbrain callers`. `h` comes in with the
+/// counts of the name-based call graph, which stay the upper limit. When the share of this hub is used up, the files
+/// that were read speak for the rest.
+priv fn check_hub(loaded: LoadedBidx, mut hc: HubCheck, h: CentralHubInfo, files: Vec<str>) -> (u64, u64) needs { std.sys.Fs } {
+    let view = loaded.view
+    let scope = hub_scope(view, h)
+    if scope.scopes.is_empty() { return (0u64, 0u64) }
+    let hinted: Map<str, Map<u64, bsafe.index.EdgeKind>> = Map.new()
+    for rel in files { hinted.insert(rel.clone(), Map.new<u64, bsafe.index.EdgeKind>()) }
+    for ce in view.find_callers(scope.short) {
+        if ce.edge_kind == .Sql || ce.edge_kind == .Route { continue }
+        let .Some(lines) = hinted.remove(ce.file_path) else { continue }
+        lines.insert(ce.line, ce.edge_kind)
+        hinted.insert(ce.file_path.clone(), move lines)
+    }
+    let want = LevelWant { target: h.symbol.clone(), depth: 1u64, via: "", lang_filter: "", path_filter: "", scan_all: false, loose_strings: false }
+    let memo = new_memo()
+    let seen: Set<str> = Set.new()
+    let edges: Vec<CallerEdgeInfo> = []
+    let unsure: Vec<CallerEdgeInfo> = []
+    let read_lines = 0u64
+    let read_files = 0u64
+    let rest_lines = 0u64
+    let rest_files = 0u64
+    let share = HUB_CHECK_SHARE
+    for rel in files {
+        let hints = hinted.remove(rel) ?? Map.new<u64, bsafe.index.EdgeKind>()
+        let n = hints.len()
+        if !hc.scans.contains(rel) {
+            if !hc.texts.contains(rel) {
+                let full = std.path.join(loaded.repo_root, rel)
+                let text = if is_secret_fenced_path(full) { "" } else { read_text_bounded(full, bsafe.index.MAX_SCAN_BYTES) ?? "" }
+                hc.texts.insert(rel.clone(), text)
+            }
+            let text = hc.texts.get(rel) ?? ""
+            if rel != h.file_path && !may_name_hub(scope, text) { read_lines += n; read_files += 1u64; continue }
+            if text.len() > hc.left || text.len() > share { rest_lines += n; rest_files += 1u64; continue }
+            hc.left -= text.len()
+            share -= text.len()
+            hc.scans.insert(rel.clone(), scan_text(rel, view_file_lang(view, rel), text))
+        }
+        let .Some(f) = hc.scans.remove(rel) else { continue }
+        scan_file(view, hc.facts, scope, want, f, hints, mut memo, mut seen, mut edges, mut unsure)
+        hc.scans.insert(rel.clone(), move f)
+        read_lines += n
+        read_files += 1u64
+    }
+    let calls = 0u64
+    let from: Set<str> = Set.new()
+    for e in edges {
+        if e.is_test || !is_call_evidence(e.edge_evidence) || (e.file_path == h.file_path && e.line == h.line) { continue }
+        calls += 1u64
+        from.insert(e.file_path.clone())
+    }
+    if rest_lines > 0u64 && read_lines > 0u64 { calls += rest_lines * std.num.min(calls, read_lines) / read_lines }
+    let in_files = from.len()
+    if rest_files > 0u64 && read_files > 0u64 { in_files += rest_files * in_files / read_files }
+    (std.num.min(calls, h.in_degree), std.num.min(in_files, h.callers_files))
+}
+
+priv fn hub_score(h: CentralHubInfo) -> u64 { h.in_degree * 3u64 + h.callers_files * 2u64 + std.num.min(h.out_degree, h.in_degree) }
+
+priv fn cmp_hub(a: CentralHubInfo, b: CentralHubInfo) -> std.Ordering {
+    let (sa, sb) = (hub_score(a), hub_score(b))
+    if sa != sb { return sb.cmp(sa) }
+    if a.in_degree != b.in_degree { return b.in_degree.cmp(a.in_degree) }
+    std.text.cmp(a.symbol, b.symbol)
+}
+
+/// The symbols with the most production calls. The name-based call graph ranks the candidates, and `check_hub` counts
+/// again for each of them. A count can only fall there, so the search ends when no candidate left can enter the list.
 priv fn build_central_hubs(
     loaded: LoadedBidx,
     cent: GraphCentrality,
     focus: str,
     max_items: u64,
-) -> Vec<CentralHubInfo> {
+) -> Vec<CentralHubInfo> needs { std.sys.Fs } {
+    let test_files: Set<str> = Set.new()
+    for f in loaded.view.files() { if f.is_test || is_map_test_or_torture_path(f.rel_path) { test_files.insert(f.rel_path.clone()) } }
     // Count how many distinct live non-test files define each bare symbol name per language family.
     let bare_def_files: Map<str, Set<str>> = Map.new()
     for s in loaded.view.symbols() {
-        if s.kind == .Heading || s.kind == .Route || is_map_test_or_torture_symbol(s, s.file_path) { continue }
-        let lang = view_file_lang(loaded.view, s.file_path)
-        let fam = lang_family_of(lang, s.file_path)
+        if s.kind == .Heading || s.kind == .Route || test_files.contains(s.file_path) { continue }
+        let fam = lang_family_of(view_file_lang(loaded.view, s.file_path), s.file_path)
         if fam.is_empty() || fam == "markdown" { continue }
         let bkey = symbol_key(fam, short_symbol_name(s.name))
         let fset = bare_def_files.remove(bkey) ?? Set.new()
@@ -1191,34 +1464,28 @@ priv fn build_central_hubs(
         bare_def_files.insert(bkey, move fset)
     }
 
-    let scored_hubs: Vec<(u64, CentralHubInfo)> = []
-    let seen_hub: Set<str> = Set.new()
+    let candidates: Vec<CentralHubInfo> = []
+    let seen_key: Set<str> = Set.new()
     for s in loaded.view.symbols() {
-        if s.kind == .Heading || s.kind == .Route || is_map_test_or_torture_symbol(s, s.file_path) { continue }
-        if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
-        let short = short_symbol_name(s.name)
-        if is_generic_hub_name(short) { continue }
+        if s.kind == .Heading || s.kind == .Route || test_files.contains(s.file_path) { continue }
+        // A constant that its file keeps to itself is no hub: another `classes` takes the calls in the other files.
+        if s.kind == .Const && !s.is_pub { continue }
         let lang = view_file_lang(loaded.view, s.file_path)
         let fam = lang_family_of(lang, s.file_path)
         let skey = symbol_key(fam.clone(), s.qualified_name)
-        let in_d = cent.in_deg.get_view_str(skey) ?? 0u64
-        let out_d = cent.out_deg.get_view_str(skey) ?? 0u64
-        if in_d == 0u64 && !s.is_pub { continue }
-        let bare_cnt = match bare_def_files.get_view_str(symbol_key(fam, short)) {
-            .Some(fs) => fs.len(),
-            .None => 1u64,
-        }
+        let in_d = cent.prod_in_deg.get_view_str(skey) ?? 0u64
+        if in_d == 0u64 { continue }
+        if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
+        let short = short_symbol_name(s.name)
+        if is_generic_hub_name(short) || is_map_test_or_torture_symbol(s, s.file_path) || is_fixture_symbol(s, s.file_path) { continue }
         // Drop non-exported local helpers whose bare name is duplicated across >=4 unrelated files.
+        let bare_cnt = match bare_def_files.get_view_str(symbol_key(fam, short)) { .Some(fs) => fs.len(), .None => 1u64 }
         if !s.is_pub && bare_cnt >= 4u64 { continue }
-        let hkey = "${s.file_path}:${s.qualified_name}"
-        if !seen_hub.insert(hkey) { continue }
-        let cf_cnt = match cent.caller_files.get_view_str(skey) {
-            .Some(fs) => fs.len(),
-            .None => 0u64,
-        }
-        let raw_score = in_d * 3u64 + cf_cnt * 2u64 + out_d
-        let div = if bare_cnt >= 3u64 { bare_cnt } else { 1u64 }
-        scored_hubs.push((raw_score / div, CentralHubInfo {
+        // One entry per call-graph key, so a symbol that several files define does not crowd out the rest of the repo.
+        if !seen_key.insert(skey.clone()) { continue }
+        let cf_cnt = 0u64
+        if cent.caller_files.get_view_str(skey) is .Some(fs) { for p in fs.items_view() { if !test_files.contains(p) { cf_cnt += 1u64 } } }
+        candidates.push(CentralHubInfo {
             symbol: s.qualified_name.clone(),
             kind: index_symbol_kind_name(s.kind),
             layer: map_layer_of(s.file_path, lang, false),
@@ -1226,26 +1493,31 @@ priv fn build_central_hubs(
             line: s.start_line,
             end_line: s.end_line,
             in_degree: in_d,
-            out_degree: out_d,
+            out_degree: cent.out_deg.get_view_str(skey) ?? 0u64,
             callers_files: cf_cnt,
-        }))
+        })
     }
-    scored_hubs.sort_by(|a, b| {
-        if a.0 != b.0 { return b.0.cmp(a.0) }
-        if a.1.in_degree != b.1.in_degree { return b.1.in_degree.cmp(a.1.in_degree) }
-        std.text.cmp(a.1.symbol, b.1.symbol)
-    })
-    // One entry per call-graph key, so a symbol that several files define does not crowd out the rest of the repo.
-    let central_hubs: Vec<CentralHubInfo> = []
-    let seen_hub_key: Set<str> = Set.new()
-    for (_, h) in move scored_hubs {
-        if central_hubs.len() >= max_items { break }
-        let fam = lang_family_of(view_file_lang(loaded.view, h.file_path), h.file_path)
-        if seen_hub_key.insert(symbol_key(fam, h.symbol)) {
-            central_hubs.push(move h)
-        }
+    candidates.sort_by(cmp_hub)
+
+    let out: Vec<CentralHubInfo> = []
+    let hc = HubCheck { facts: repo_facts(loaded.view), scans: Map.new(), texts: Map.new(), left: HUB_CHECK_BYTES }
+    let tries = std.num.max(40u64, max_items * 4u64)
+    for i in 0u64..std.num.min(candidates.len(), tries) {
+        let c = candidates[i].clone()
+        if out.len() >= max_items && hub_score(out[max_items - 1u64]) >= hub_score(c) { break }
+        let fam = lang_family_of(view_file_lang(loaded.view, c.file_path), c.file_path)
+        let files: Vec<str> = []
+        if cent.caller_files.get_view_str(symbol_key(fam, c.symbol)) is .Some(fs) { for p in fs.items_view() { if !test_files.contains(p) { files.push(p.clone()) } } }
+        files.sort()
+        let (calls, from) = check_hub(loaded, mut hc, c, files)
+        if calls == 0u64 { continue }
+        c.in_degree = calls
+        c.callers_files = from
+        out.push(move c)
+        out.sort_by(cmp_hub)
     }
-    central_hubs
+    out.truncate(std.num.min(out.len(), max_items))
+    out
 }
 
 priv fn build_churn_hotspots(
@@ -1292,6 +1564,15 @@ priv fn build_churn_hotspots(
     if hotspots_all.len() > max_items { hotspots_all.slice(0u64, max_items) } else { hotspots_all }
 }
 
+/// The tests of one file as `bbrain list tests` counts them, so that both commands give the same total.
+priv fn count_listed_tests(syms: Vec<view bsafe.index.SymbolEntry>, lang: bsafe.index.IndexLang) -> u64 {
+    let names: Set<str> = Set.new()
+    for s in syms {
+        if (s.is_test || s.kind == .Test) && is_plausible_code_test_symbol(s, lang) { names.insert(short_symbol_name(s.qualified_name)) }
+    }
+    names.len()
+}
+
 priv fn run_repo_map_inner(
     opts: RepoMapOptions,
     loaded: LoadedBidx,
@@ -1331,7 +1612,7 @@ priv fn run_repo_map_inner(
         let rel = f.rel_path.clone()
         if !focus.is_empty() && !matches_path_filter(rel, focus) { continue }
         total_files += 1u64
-        let lname = index_lang_name(f.lang)
+        let lname = file_lang_name(f.lang, rel)
         lang_files.insert(lname.clone(), (lang_files.get_view_str(lname) ?? 0u64) + 1u64)
 
         let syms = loaded.view.file_symbols(rel)
@@ -1362,10 +1643,11 @@ priv fn run_repo_map_inner(
         }
 
         if f.is_test || layer == LAYER_TEST {
+            // Recorded timings and other data next to the tests are no tests, and neither is a suite without `test` blocks.
+            if is_non_code_test_artifact_path(rel) { continue }
+            let eff_tests = count_listed_tests(syms, f.lang)
+            if eff_tests == 0u64 && f.lang == .Blood { continue }
             let tdir = subsystem_key(rel, depth)
-            let tcnt: u64 = 0u64
-            for s in syms { if s.is_test || s.kind == .Test { tcnt += 1u64 } }
-            let eff_tests = if tcnt > 0u64 { tcnt } else { 1u64 }
             total_tests += eff_tests
             test_dir_files.insert(tdir.clone(), (test_dir_files.get_view_str(tdir) ?? 0u64) + 1u64)
             test_dir_tests.insert(tdir.clone(), (test_dir_tests.get_view_str(tdir) ?? 0u64) + eff_tests)
@@ -1386,6 +1668,10 @@ priv fn run_repo_map_inner(
                     file_path: rel.clone(),
                     line: 1u64,
                 })
+            }
+        } else if is_program_index_entry(rel) {
+            if seen_ep.insert("$layer:$rel:entrypoint") && entrypoints.len() < 512u64 {
+                entrypoints.push(EntrypointInfo { layer: layer.clone(), kind: "entrypoint", name: rel.clone(), file_path: rel.clone(), line: 1u64 })
             }
         } else if to_lower_ascii(path_basename(rel)) == "function_app.py" {
             let ep_key = "$LAYER_API_ROUTE:$rel:function_app"
@@ -1423,12 +1709,9 @@ priv fn run_repo_map_inner(
         acc.layer_counts.insert(layer.clone(), (acc.layer_counts.get_view_str(layer) ?? 0u64) + 1u64)
         acc.lang_counts.insert(lname.clone(), (acc.lang_counts.get_view_str(lname) ?? 0u64) + 1u64)
 
-        let inline_tests: u64 = 0u64
+        let inline_tests = count_listed_tests(syms, f.lang)
         for s in syms {
-            if s.is_test || s.kind == .Test {
-                inline_tests += 1u64
-                continue
-            }
+            if s.is_test || s.kind == .Test { continue }
             if s.kind == .Heading || s.kind == .Route { continue }
             let short = short_symbol_name(s.name)
             if !is_generic_hub_name(short) && !is_map_test_or_torture_symbol(s, rel) {
@@ -1515,6 +1798,7 @@ priv fn run_repo_map_inner(
         }
     }
     let subsystems = select_top_subsystems(all_subs, max_items)
+    let omitted_subsystems = omitted_subsystem_paths(all_subs, subsystems)
 
     // Populate mounted API route entrypoints from the single authoritative route resolver (`inventory.blood`).
     let has_route_candidates = for s in loaded.view.symbols() {
@@ -1573,7 +1857,7 @@ priv fn run_repo_map_inner(
     test_suites.sort_by(|a, b| b.tests_count.cmp(a.tests_count))
 
     let total_entrypoints = std.num.max(seen_ep.len(), entrypoints.len())
-    if entrypoints.len() > max_items { entrypoints = entrypoints.slice(0u64, max_items) }
+    entrypoints = select_top_entrypoints(entrypoints, max_items)
     let ep_truncated = total_entrypoints > entrypoints.len()
     let stack_diagram = build_stack_ascii_diagram(subsystems, entrypoints, test_suites)
     let latency = round_ms_f64(std.perf.now_ns() - t0)
@@ -1597,6 +1881,7 @@ priv fn run_repo_map_inner(
         languages,
         stack_diagram,
         subsystems,
+        omitted_subsystems,
         entrypoints,
         central_hubs,
         hotspots,
@@ -1676,6 +1961,10 @@ pub fn format_repo_map_text(rep: RepoMapReport, budget_lines: u64) -> str {
         lines.push("## Subsystems")
         for ss in rep.subsystems {
             lines.push("  - [${ss.layer}/${ss.primary_lang}] ${ss.path} (${ss.files_count} files, ${ss.symbols_count} syms) — ${ss.purpose}")
+        }
+        if !rep.omitted_subsystems.is_empty() {
+            let names = std.text.join(rep.omitted_subsystems.slice(0u64, std.num.min(rep.omitted_subsystems.len(), 6u64)), ", ")
+            lines.push("  - ${rep.omitted_subsystems.len()} smaller one(s) not shown: $names${if rep.omitted_subsystems.len() > 6u64 { ", .." } else { "" }} (raise --max or use --focus PATH)")
         }
     }
 

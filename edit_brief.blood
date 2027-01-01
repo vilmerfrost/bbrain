@@ -6,6 +6,13 @@ namespace bbrain
 const EDIT_LIST: u64 = 6
 /// Test files read for static proof. Callers and importers of the symbol come first.
 const EDIT_TEST_FILES: u64 = 40
+/// Steps from the symbol to a test that count as reach, and callers followed on the way. A helper that half the
+/// repository calls has thousands of paths, and a brief needs only a few tests.
+const EDIT_REACH_DEPTH: u64 = 4
+const EDIT_REACH_CALLERS: u64 = 60
+/// Tests listed in all, and indirect ones from one file.
+const EDIT_TESTS: u64 = 24
+const EDIT_TESTS_PER_FILE: u64 = 6
 
 pub struct EditBriefOptions {
     pub repo: str,
@@ -43,7 +50,7 @@ pub struct EditBrief {
     pub dynamic_dispatch: Vec<str> = [],
     /// Test IDs whose passing run executed this exact version.
     pub runtime_tests: Vec<str> = [],
-    /// `file:line` of calls that a test reaches by reading alone.
+    /// `file:line` of calls that a test reaches by reading alone. `file:line via a -> b` when it gets there through `a`.
     pub static_tests: Vec<str> = [],
     pub verify_command: str = "",
     pub warnings: Vec<str> = [],
@@ -77,14 +84,42 @@ priv fn package_dir(root: str, path: str, marker: str) -> str needs { std.sys.Fs
     ""
 }
 
+/// The command that runs these JavaScript tests and no others. `btest run --vitest` picks files by change only, so a
+/// named file goes to the runner of its package.
+priv fn js_test_command(root: str, base: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let by_package: Vec<(str, Vec<str>)> = []
+    for f in files {
+        let dir = package_dir(root, f, "package.json")
+        let rel = if dir.is_empty() { f.clone() } else { f[(dir.len() + 1u64)..f.len()].clone() }
+        let word = shell_word(if rel.starts_with("-") { "./$rel" } else { rel })
+        let at = for i in 0u64..by_package.len() { if by_package[i].0 == dir { break i } } else { by_package.push((dir.clone(), [])); by_package.len() - 1u64 }
+        if by_package[at].1.len() < 8u64 { by_package[at].1.push(word) }
+    }
+    let out: Vec<str> = []
+    for (dir, words) in by_package {
+        let manifest = read_text_bounded(std.path.join(std.path.join(root, dir), "package.json"), 262_144u64) ?? ""
+        let runner = if manifest.contains("\"jest\"") && !manifest.contains("vitest") { "jest" } else { "vitest run" }
+        let run = "npx --no-install $runner ${std.text.join(words, " ")}"
+        let here = base == "."
+        if here && dir.is_empty() { out.push(run); continue }
+        out.push("(cd ${shell_word(if here { dir.clone() } else { strip_trailing_slash(std.path.join(base, dir)) })} && $run)")
+    }
+    out
+}
+
 /// Commands that run `tests`, or the tests next to `subject` when there are none. Every one runs as printed.
 pub fn verify_command_for(root: str, subject: str, tests: Vec<str>, fctx: FollowUpCtx) -> str needs { std.sys.Fs } {
     let at = if fctx.repo_arg.is_empty() { "" } else { " --repo ${shell_word(fctx.repo_arg)}" }
     let base = if fctx.repo_arg.is_empty() { "." } else { root.clone() }
     let files: Vec<str> = if tests.is_empty() { [subject.clone()] } else { tests.clone() }
     let py: Vec<str> = []
+    let js: Vec<str> = []
     let out: Vec<str> = []
     for f in files {
+        // Browser tests have a runner of their own, and a file that is not there cannot run.
+        let low = to_lower_ascii(f)
+        if (low.contains(".test.") || low.contains(".spec.")) && !low.contains("e2e/") && !low.contains("playwright") && is_js_ts_vue_path(f)
+            && !tests.is_empty() && (std.sys.Fs.exists(std.path.join(root, f)) ?? false) { js.push(f.clone()); continue }
         let cmd = match test_suite_of(f) {
             "pytest" => { if !tests.is_empty() && py.len() < 8u64 { py.push(shell_word(if f.starts_with("-") { "./$f" } else { f.clone() })) }; if tests.is_empty() { "btest run --changed-from HEAD --jobs auto --compact$at" } else { "" } }
             "vitest" => "btest run --vitest --changed-from HEAD --compact$at",
@@ -99,6 +134,7 @@ pub fn verify_command_for(root: str, subject: str, tests: Vec<str>, fctx: Follow
         }
         if !cmd.is_empty() && !out.contains(cmd) { out.push(cmd) }
     }
+    for c in js_test_command(root, base, js) { out.push(c.clone()) }
     if py.is_empty() { return std.text.join(out, " && ") }
     let first = "btest pytest ${std.text.join(py, " ")} --compact$at"
     if out.is_empty() { first } else { "$first && ${std.text.join(out, " && ")}" }
@@ -171,12 +207,67 @@ priv fn inline_blood_tests_referencing(root: str, rel_path: str, sym_name: str) 
     out
 }
 
-priv fn collect_surfaces(rep: CrossTraceReport, own: str) -> Vec<str> {
+/// Tests that get to the symbol through other callers, found breadth first from `first`, its direct callers. Each test
+/// counts once, at the line that starts the path. A type has the functions that use it as its callers. A file with a
+/// test that is not listed yet comes before the second test of any file.
+priv fn indirect_tests(root: str, view: bsafe.index.MergedIndexView, subject: str, first: Vec<CallerEdgeInfo>) -> Vec<(str, u64, str)> needs { std.sys.Fs } {
+    let facts = repo_facts(view)
+    let scans: Map<str, FileScan> = Map.new()
+    let asked: Set<str> = Set.new()
+    asked.insert(subject.clone())
+    let seen_tests: Set<str> = Set.new()
+    let per_file: Map<str, u64> = Map.new()
+    // The place in its file, the distance, and the test.
+    let found: Vec<(u64, u64, (str, u64, str))> = []
+    let level: Vec<(str, str)> = []
+    for c in first { if !c.is_test && !is_map_test_or_torture_path(c.file_path) { level.push((c.caller_symbol.clone(), "")) } }
+    let left = EDIT_REACH_CALLERS
+    for depth in 2u64..(EDIT_REACH_DEPTH + 1u64) {
+        let next: Vec<(str, str)> = []
+        for (sym, via) in level {
+            let short = short_symbol_name(sym)
+            if left == 0u64 || found.len() >= EDIT_TESTS * 2u64 { break }
+            if sym.is_empty() || sym == "(top-level)" || short == "main" || !asked.insert(sym.clone()) { continue }
+            left -= 1u64
+            let path = if via.is_empty() { short } else { "$short -> $via" }
+            let want = LevelWant { target: sym.clone(), depth, via: path.clone(), lang_filter: "", path_filter: "", scan_all: false, loose_strings: false }
+            let seen: Set<str> = Set.new()
+            let edges: Vec<CallerEdgeInfo> = []
+            let unsure: Vec<CallerEdgeInfo> = []
+            collect_callers_of(root, view, facts, want, mut scans, mut seen, mut edges, mut unsure)
+            edges.sort_by(cmp_caller_edge)
+            for e in edges {
+                if e.edge_evidence == EDGE_IMPORT || e.edge_evidence == EDGE_REEXPORT { continue }
+                if !e.is_test && !is_map_test_or_torture_path(e.file_path) { next.push((e.caller_symbol.clone(), path.clone())); continue }
+                let n = per_file.get_view_str(e.file_path) ?? 0u64
+                if n >= EDIT_TESTS_PER_FILE || !seen_tests.insert("${e.file_path}:${e.caller_symbol}") { continue }
+                per_file.insert(e.file_path.clone(), n + 1u64)
+                found.push((n, depth, (e.file_path.clone(), e.line, path.clone())))
+            }
+        }
+        if next.is_empty() { break }
+        level = move next
+    }
+    found.sort_by(|a, b| {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1 != b.1 { return a.1.cmp(b.1) }
+        let c = std.text.cmp(a.2.0, b.2.0)
+        if c != .Equal { c } else { a.2.1.cmp(b.2.1) }
+    })
+    let out: Vec<(str, u64, str)> = []
+    for (_, _, t) in found { out.push(t.clone()) }
+    out
+}
+
+/// What the trace passes on the way. It takes a file such as `client.blood` for a page because of its name, and
+/// `map_layer_of` knows better.
+priv fn collect_surfaces(rep: CrossTraceReport, view: bsafe.index.MergedIndexView, own: str) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     for h in rep.hops {
         for (name, layer, path, line) in [(h.from_symbol.clone(), h.from_layer.clone(), h.from_path.clone(), h.from_line), (h.to_symbol.clone(), h.to_layer.clone(), h.to_path.clone(), h.to_line)] {
             if layer == LAYER_SERVICE || layer == LAYER_TEST || layer.is_empty() || short_symbol_name_any(name) == own { continue }
+            if layer == LAYER_UI && map_layer_of(path, view_file_lang(view, path), false) != LAYER_UI { continue }
             if seen.insert("$layer $name") { out.push("$layer $name ($path:$line)") }
         }
     }
@@ -429,7 +520,8 @@ pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock
     for c in calls.callers {
         if c.file_path == d.file_path && c.line == d.start_line { continue }
         let cfam = lang_family_of(view_file_lang(loaded.view, c.file_path), c.file_path)
-        if !target_family.is_empty() && !cfam.is_empty() && cfam != target_family {
+        // A Blood `extern` block that names a C function calls it, whatever the language of the file.
+        if c.edge_evidence != EDGE_FFI_BINDING && !target_family.is_empty() && !cfam.is_empty() && cfam != target_family {
             dropped_cross_lang = true
             continue
         }
@@ -468,9 +560,11 @@ pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock
     }
     if (try run_cross_trace_with_view(CrossTraceOptions {
         repo: root.clone(), db_path: opts.db_path.clone(), target: query_sym.clone(), depth: 3u64, max_hops: 120u64, no_refresh: true, fast_mode: true,
-    }, loaded, t0)) is .Ok(tr) { b.surfaces = collect_surfaces(tr, target.name) }
+    }, loaded, t0)) is .Ok(tr) { b.surfaces = collect_surfaces(tr, loaded.view, target.name) }
 
-    b.must_keep = extract_symbol_invariants(root, d.file_path, d.start_line, d.end_line, 4u64)
+    // A doc comment of several lines is a contract, also without a word such as `must`.
+    if attached_doc(root, d.file_path, d.start_line) is .Some(doc) && doc.rows > 1u64 { b.must_keep.push(doc_entry(doc, d.file_path)) }
+    for rule in extract_symbol_invariants(root, d.file_path, d.start_line, d.end_line, 4u64) { if !b.must_keep.contains(rule) { b.must_keep.push(rule.clone()) } }
     for f in failure_sites(root, d.file_path, d.start_line, d.end_line) { b.must_keep.push(f.clone()) }
     let (as_of_sha, churn) = collect_file_churn_map(opts.db_path, root)
     let norm_def_path = normalize_churn_path(d.file_path, "")
@@ -509,10 +603,18 @@ pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock
         }
     }
     for (rel, line) in caller_test_refs {
-        if b.static_tests.len() >= 24u64 { break }
+        if b.static_tests.len() >= EDIT_TESTS { break }
         let entry = "$rel:$line"
         if seen_static.insert(entry.clone()) {
             b.static_tests.push(entry)
+            if !files.contains(rel) { files.push(rel.clone()) }
+        }
+    }
+    if b.static_tests.len() < EDIT_TESTS {
+        for (rel, line, via) in indirect_tests(root, loaded.view, query_sym, filtered_callers) {
+            if b.static_tests.len() >= EDIT_TESTS { break }
+            if !seen_static.insert("$rel:$line") { continue }
+            b.static_tests.push("$rel:$line via $via")
             if !files.contains(rel) { files.push(rel.clone()) }
         }
     }
@@ -553,7 +655,11 @@ pub fn format_edit_brief(b: EditBrief) -> str {
     out.push(if b.churn_commits == 0u64 { "  churn: no indexed commit names this file" } else { "  churn: ${b.churn_commits} indexed commits, last ${truncate_utf8(b.last_change, 110u64)}" })
     out.push("  ${proof_label(b.proof_tier, b.runtime_witness_stale)}")
     push_list(mut out, "WARNINGS", b.warnings, b.warnings.len(), 5u64)
-    push_list(mut out, "MUST KEEP", b.must_keep, b.must_keep.len(), 8u64)
+    // A rule that breaks off in mid-sentence misleads, so these lines keep their length.
+    if !b.must_keep.is_empty() {
+        out.push("MUST KEEP")
+        for m in b.must_keep.slice(0u64, std.num.min(b.must_keep.len(), 9u64)) { out.push("- $m") }
+    }
     push_list(mut out, "OTHER DEFINITIONS", b.other_definitions, b.other_definitions.len(), 3u64)
     let kinds: Vec<str> = []
     for k in b.caller_kinds { kinds.push("${k.kind} ${k.count}") }
