@@ -324,6 +324,184 @@ fn unmatched_terms(wanted: Vec<str>, pairs: Vec<(str, str)>, text: str) -> Vec<s
     out
 }
 
+// ---- Names in a question: qualified names, split compounds and two-word verbs
+
+/// The last part of a file name or a host, which no symbol is called: `notes.md`, `example.com`.
+priv fn is_plain_extension(s: str) -> bool {
+    match to_lower_ascii(s) {
+        "md" | "mdx" | "txt" | "rst" | "json" | "jsonl" | "toml" | "yaml" | "yml" | "lock" | "cfg" | "ini" | "html" | "css"
+        | "csv" | "db" | "log" | "png" | "svg" | "env" | "com" | "org" | "net" | "io" | "dev" => true,
+        _ => false,
+    }
+}
+
+/// The qualified names of a text as (qualifier, name): `store.connect`, `pkg.mod.sym`, `file-name.sym`, `a.py::sym`.
+/// A file name, a version or a URL is no such name.
+fn qualified_targets(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.split(" ") {
+        let w = trim_question_punct(raw.replace("()", "").replace("`", ""))
+        if w.len() < 4u64 || w.contains("://") || (w.contains("/") && !w.contains("::")) { continue }
+        let (qual, sym) = split_qualified_symbol(w)
+        if qual.is_empty() || sym.len() < 2u64 || !is_plausible_ident_name(sym) || is_plain_extension(sym) { continue }
+        let first = qual.byte(0u64)
+        if !is_ascii_alpha(first) && first != '_' { continue }
+        let plain = for b in std.bytes.of_str(qual).view_of() {
+            if !is_ident_byte(b) && b != '.' && b != '-' && b != '/' && b != ':' { break false }
+        } else { true }
+        if plain && !out.contains((qual.clone(), sym.clone())) { out.push((qual, sym)) }
+    }
+    out
+}
+
+/// Parts of a compound name that say nothing alone: `OpenTelemetry` is not about opening.
+fn is_generic_fragment(tok: str) -> bool {
+    match tok {
+        "open" | "add" | "get" | "set" | "run" | "end" | "new" | "list" | "test" | "check" | "read" | "write" | "send" | "load"
+        | "save" | "close" | "init" | "start" | "stop" => true,
+        _ => false,
+    }
+}
+
+/// The CamelCase names of a text with such a part, as (whole name in lower case, its parts).
+priv fn generic_compounds(text: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let i = 0u64
+    while i < text.len() {
+        if !is_ident_byte(text.byte(i)) { i += 1u64; continue }
+        let start = i
+        while i < text.len() && is_ident_byte(text.byte(i)) { i += 1u64 }
+        let word = text[start..i].clone()
+        let low = to_lower_ascii(word)
+        if word.contains("_") || is_atomic_tech_token(low) { continue }
+        let parts: Vec<str> = []
+        let from = 0u64
+        for k in 1u64..(word.len() + 1u64) {
+            if k < word.len() {
+                let (prev, cur) = (word.byte(k - 1u64), word.byte(k))
+                let next_low = k + 1u64 < word.len() && is_ascii_lower(word.byte(k + 1u64))
+                if !is_ascii_upper(cur) || (is_ascii_upper(prev) && !(next_low && k - from >= 2u64)) { continue }
+            }
+            parts.push(normalize_token(to_lower_ascii_span(word, from, k)))
+            from = k
+        }
+        let (generic, other) = (0u64, 0u64)
+        for p in parts { if is_generic_fragment(p) { generic += 1u64 } else { other += 1u64 } }
+        if generic > 0u64 && other > 0u64 { out.push((low, parts)) }
+    }
+    out
+}
+
+/// The words of `text` that stand outside its compound names.
+priv fn words_beside_compounds(text: str, compounds: Vec<(str, Vec<str>)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(" ") {
+        let low = to_lower_ascii(w)
+        let inside = for (whole, _) in compounds { if low.contains(whole) { break true } } else { false }
+        if !inside { for t in tokenize_index(w) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// `toks` of `text` without the generic parts of its compound names. A word that also stands alone stays, and so does
+/// every token when less than two would be left: one common word would then pass for the whole name.
+fn without_split_fragments(text: str, move toks: Vec<str>) -> Vec<str> {
+    let compounds = generic_compounds(text)
+    if compounds.is_empty() { return toks }
+    let alone = words_beside_compounds(text, compounds)
+    let out: Vec<str> = []
+    for t in toks {
+        let part = is_generic_fragment(t) && !alone.contains(t) && for (_, parts) in compounds { if parts.contains(t) { break true } } else { false }
+        if !part { out.push(t.clone()) }
+    }
+    if out.len() < 2u64 { toks } else { out }
+}
+
+priv fn joined_verb(verb: str, particle: str) -> str {
+    match particle {
+        "back" => match verb { "roll" | "rolls" | "rolled" | "rolling" => "rollback", _ => "" },
+        "up" => match verb { "set" | "sets" | "setting" => "setup", _ => "" },
+        "in" => match verb { "sign" | "signs" | "signed" | "signing" => "signin", "log" | "logs" | "logged" | "logging" => "login", _ => "" },
+        _ => "",
+    }
+}
+
+/// "log in with a key" is a login, and "log in JSON" is not. The word behind the verb tells them apart.
+priv fn ends_verb(next: str) -> bool {
+    match next {
+        "" | "to" | "with" | "via" | "as" | "using" | "from" | "on" | "through" | "again" | "before" | "after" | "when" | "and" | "or"
+        | "page" | "flow" | "form" | "screen" | "user" | "users" | "button" | "token" | "session" => true,
+        _ => false,
+    }
+}
+
+/// Writes two-word verbs as the one word that code uses: "roll back" is `rollback`, "set up" is `setup`, "sign in" is
+/// `signin` and "log in" is `login`. Another wording of one question must not change its answer.
+fn normalize_phrasal_verbs(text: str) -> str {
+    let low = to_lower_ascii(text)
+    if !low.contains(" back") && !low.contains(" up") && !low.contains(" in") { return text.clone() }
+    let words = text.split(" ")
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        if i + 1u64 < words.len() {
+            let lead = 0u64
+            while lead < words[i].len() && !is_ident_byte(words[i].byte(lead)) { lead += 1u64 }
+            let after = words[i + 1u64]
+            let core = 0u64
+            while core < after.len() && is_ident_byte(after.byte(core)) { core += 1u64 }
+            let joined = joined_verb(to_lower_ascii_span(words[i], lead, words[i].len()), to_lower_ascii_span(after, 0u64, core))
+            let next = if core == after.len() && i + 2u64 < words.len() { words[i + 2u64].clone() } else { "" }
+            let fits = match joined {
+                "" => false,
+                "signin" | "login" => ends_verb(to_lower_ascii(trim_question_punct(next))),
+                // "set up to 5 retries" sets a number.
+                "setup" => !(to_lower_ascii(next) == "to" && i + 3u64 < words.len() && !words[i + 3u64].is_empty() && is_ascii_digit(words[i + 3u64].byte(0u64))),
+                _ => true,
+            }
+            if fits {
+                out.push("${words[i][0u64..lead]}$joined${after[core..after.len()]}")
+                i += 2u64
+                continue
+            }
+        }
+        out.push(words[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, " ")
+}
+
+priv fn is_joined_verb(tok: str) -> bool { tok == "rollback" || tok == "setup" || tok == "signin" || tok == "login" }
+
+/// The symbol of a question that only asks for callers: "who calls X?", "callers of X", "where is X called?". Empty for
+/// every other question, and also when more is asked about it.
+fn caller_lookup_target(question: str) -> str {
+    let words: Vec<str> = []
+    for w in question.trim().split(" ") { let t = trim_question_punct(w.replace("()", "")); if !t.is_empty() { words.push(t) } }
+    let low: Vec<str> = []
+    for w in words { low.push(to_lower_ascii(w)) }
+    let n = words.len()
+    let at = 0u64
+    // "show me all the callers of X"
+    while at < n { match low[at] { "show" | "me" | "list" | "find" | "all" | "the" | "please" | "what" | "which" | "who" | "are" | "where" | "is" | "code" | "function" | "functions" | "places" => at += 1u64, _ => break } }
+    if at >= n { return "" }
+    let (target, rest) = match low[at] {
+        "callers" if at + 2u64 < n && (low[at + 1u64] == "of" || low[at + 1u64] == "for") => (at + 2u64, at + 3u64),
+        "calls" | "call" | "calling" | "invokes" | "invoke" if at > 0u64 && at + 1u64 < n => (at + 1u64, at + 2u64),
+        _ => {
+            if at + 1u64 < n && low[0u64] == "where" && (low[at + 1u64] == "called" || low[at + 1u64] == "invoked") { (at, at + 2u64) } else { return "" }
+        }
+    }
+    // "who calls the function X"
+    while target + 1u64 < n && (low[target] == "the" || low[target] == "function" || low[target] == "method") { target += 1u64; rest = target + 1u64 }
+    for k in rest..n {
+        match low[k] { "from" | "in" | "this" | "the" | "repo" | "repository" | "codebase" | "code" | "project" | "here" | "function" | "method" => (), _ => return "" }
+    }
+    let name = words[target].replace("::", ".")
+    for b in std.bytes.of_str(name).view_of() { if !is_ident_byte(b) && b != '.' && b != '-' { return "" } }
+    if looks_like_file_ref(name) || is_stopword(low[target]) { "" } else { name }
+}
+
 fn symptom_before(text: str, symptom: str, context: str) -> bool {
     if (try text.find(symptom)) is .Ok(at) {
         return (try text.find_from(context, at + symptom.len())) is .Ok(_)
@@ -778,6 +956,66 @@ fn is_conflict_of_built_flag(refusal: str, names: Vec<str>, cl: ClauseInput) -> 
     false
 }
 
+/// The words behind a refusal, up to the next punctuation, say under which condition it happens: "refused under every
+/// policy", "refuse hosts that are not pinned yet". Then the feature exists, and only some input of it is turned away.
+/// "Refuse the rest" names nothing either; the word behind it is the next cell of a table.
+priv fn condition_follows(rest: str) -> bool {
+    let n = 0u64
+    for w in rest.split(" ") {
+        if w.is_empty() { continue }
+        match w { "under" | "when" | "if" | "unless" | "while" | "until" | "that" | "which" | "rest" | "others" => return true, _ => () }
+        n += 1u64
+        if n >= 6u64 || w.ends_with(",") || w.ends_with(".") || w.ends_with(";") || w.ends_with(":") { return false }
+    }
+    false
+}
+
+/// "a proxy in that file is refused" speaks about some proxies, and "submodules are refused" about all submodules.
+priv fn is_narrowed_subject(before: str) -> bool {
+    let parts = before.split(",")
+    let subject = "${parts[parts.len() - 1u64]} "
+    subject.contains(" that ") || subject.contains(" which ") || subject.contains(" such ")
+}
+
+/// A sentence of code that says what the project leaves out. A doc comment mostly says which input the function turns
+/// away at runtime ("refuses two edits of the same bytes", "a replayed signature never verifies"), and that is a feature.
+priv fn is_scope_statement(sentence: str) -> bool {
+    let low = to_lower_ascii(sentence)
+    for cue in ["not supported", "unsupported", "not implemented", "does not support", "doesn't support", "out of scope", "not planned",
+        "there is no ", "stay refused", "stays refused"] { if low.contains(cue) { return true } }
+    false
+}
+
+/// Abbreviations of any project. They say where a feature is, not what it is.
+priv fn is_common_acronym(low: str) -> bool {
+    match low { "api" | "cli" | "mcp" | "json" | "http" | "https" | "url" | "ui" | "os" | "ide" | "llm" | "ai" | "pr" | "prs" | "sql" | "ci" => true, _ => false }
+}
+
+/// The names that define a question: `SOCKS5`, `kerberos`, `QUIC`.
+priv fn naming_terms(cl: ClauseInput) -> Vec<str> {
+    let out = defining_terms(cl.tokens)
+    for raw in cl.raw.split(" ") {
+        let w = trim_question_punct(raw)
+        if w.len() < 3u64 || w.contains("_") || w.contains("/") || w.contains("-") { continue }
+        let (upper, digit, lower) = (0u64, 0u64, 0u64)
+        for b in std.bytes.of_str(w).view_of() {
+            if is_ascii_upper(b) { upper += 1u64 } else if is_ascii_digit(b) { digit += 1u64 } else if is_ascii_lower(b) { lower += 1u64 }
+        }
+        let low = to_lower_ascii(w)
+        if upper >= 2u64 && lower == 0u64 && upper + digit == w.len() && !is_common_acronym(low) && !out.contains(low) { out.push(low) }
+    }
+    out
+}
+
+/// A refusal answers "SOCKS5 proxy" only when it speaks about SOCKS5. "Proxies are refused" leaves that question open.
+priv fn refuses_named_thing(sentence: str, names: Vec<str>) -> bool {
+    if names.is_empty() { return true }
+    let low = to_lower_ascii(sentence)
+    let stems = stem_set(sentence)
+    for n in names { if low.contains(n) || stems.contains(light_stem(n)) { return true } }
+    false
+}
+
 fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
     let low = " ${to_lower_ascii(sentence).replace("`", "").replace("*", "")} "
     // A fallback verb or an exit number alone says nothing about which
@@ -827,9 +1065,10 @@ fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
     }
     for cue in [" are refused", " is refused", " stay refused", " stays refused",
         " is unsupported", " are unsupported", " is not supported", " are not supported",
-        " is not implemented", " are not implemented", " cannot run together",
+        " is not implemented", " are not implemented", " is out of scope", " are out of scope", " is not planned", " are not planned", " cannot run together",
         " never enter the cache", " never enters the cache"] {
         if (try low.find(cue)) is .Ok(pos) {
+            if cue.ends_with(" refused") && (is_narrowed_subject(low[0u64..pos]) || condition_follows(low[(pos + cue.len())..low.len()])) { continue }
             if has_feature_word(low[0u64..pos].clone(), targets) { return true }
             if cue.contains("cache") && targets.contains("cache") { return true }
         }
@@ -838,6 +1077,9 @@ fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
         " never runs ", " never run ", " never executes ", " never starts ",
         " refuses ", " refuse ", " forbids ", " disallows ", " excludes ",
         " not indexed: ", " unsupported: ", " not supported: "] {
+        if cue == " refuses " || cue == " refuse " || cue == " forbids " || cue == " disallows " {
+            if (try low.find(cue)) is .Ok(pos) { if condition_follows(low[(pos + cue.len())..low.len()]) { continue } }
+        }
         if negated_object(low, cue, targets, 3u64) { return true }
     }
     negated_object(low, " never ", targets, 1u64)
@@ -882,6 +1124,8 @@ priv fn is_exclusion_evidence_for_clause(item: ScoredItem, cl: ClauseInput) -> (
         }
     }
     let text = if item.kind == "symbol" { without_effect_rows("${item.title}. ${item.summary}") } else { "${item.title}. ${item.summary}" }
+    let from_code = item.kind == "symbol" || item.extra == "doc|module_doc"
+    let names = naming_terms(cl)
     for sentence in split_text_sentences(text) {
         let low = to_lower_ascii(sentence)
         if cl.ask_lifecycle && (low.contains("is retired") || low.contains("retired ") || low.contains("deprecated "))
@@ -896,7 +1140,8 @@ priv fn is_exclusion_evidence_for_clause(item: ScoredItem, cl: ClauseInput) -> (
         // Markdown bullets are flattened in the stored summary. Split them and
         // contrastive boundaries before evaluating either side of the cue.
         for part in sentence.replace(" - ", "\n").replace(" * ", "\n").replace(", but ", "\n").replace(", while ", "\n").lines() {
-            if explicit_refusal(part, targets, cl) {
+            if from_code && !is_scope_statement(part) { continue }
+            if refuses_named_thing(part, names) && explicit_refusal(part, targets, cl) {
                 if bans_shared_actions(part, cl) { return (true, "coordinated refusal: '$part'") }
                 return (true, "explicit refusal: '$part'")
             }

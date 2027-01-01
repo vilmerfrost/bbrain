@@ -265,7 +265,7 @@ struct TermHit { sym: u64, distinct: u64, mask: u64, score: f64 }
 /// The best has the most and the rarest words. A topic such as "CRLF EOF preservation" names no symbol, but its words
 /// meet in the function that does the work.
 fn rank_by_terms(g: CodeGraph, roots: Vec<(str, str)>, opts: BriefOptions) -> Vec<TermHit> needs { std.sys.Fs } {
-    let toks = dedup_strings(tokenize_query(opts.target))
+    let toks = without_split_fragments(opts.target, dedup_strings(tokenize_query(normalize_phrasal_verbs(opts.target))))
     let stems: Vec<str> = []
     for t in toks {
         let s = light_stem(t)
@@ -574,11 +574,67 @@ fn brief_root(opts: BriefOptions, roots: Vec<(str, str)>, repo: str) -> str need
     if !opts.fallback_repo.is_empty() && !idx_root.is_empty() && resolve_repo_identity(opts.fallback_repo).1 == resolve_repo_identity(idx_root).1 { opts.fallback_repo.clone() } else { idx_root }
 }
 
+/// Adds the script that `agent-live.run` names when the table lacks it, with the calls that start in it.
+fn add_named_script(mut db: bsqlite.Database, mut g: CodeGraph, opts: BriefOptions, roots: Vec<(str, str)>, mut b: Brief) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let asked = if opts.target.trim().contains(" ") { Vec<(str, str)>.new() } else { qualified_targets(opts.target) }
+    if asked.len() != 1 { return }
+    for d in find_definitions(g, opts.target) { if definition_has_qualifier(brief_root(opts, roots, g.syms[d].repo), g.syms[d].name, g.syms[d].path, asked[0]) { return } }
+    let meta = load_meta_map(mut db)?
+    let found = scripts_defining(mut db, meta, ProofScope { fallback_repo: opts.fallback_repo.clone(), db_path: opts.db_path.clone(), repo_filter: opts.repo_filter.clone() }, asked[0])?
+    if found.is_empty() { return }
+    let (_, repo, path, _, _) = found[0]
+    let full = std.path.join(brief_root(opts, roots, repo), path)
+    if is_secret_fenced_path(full) { return }
+    let .Some(text) = read_text_bounded(full, 1_048_576) else { return }
+    let first = g.syms.len()
+    let uses: Vec<RawUse> = []
+    add_file(mut g, mut uses, SourceFile { repo_name: repo.clone(), rel_path: path.clone(), source_path: full.clone() }, text, detect_shebang_lang_bytes(std.bytes.of_str(text).view_of()))
+    for i in first..g.syms.len() {
+        g.calls.push([])
+        g.callers.push([])
+        if g.syms[i].kind == "file" || g.syms[i].kind == "test" { continue }
+        let key = g.syms[i].short.clone()
+        let list = g.by_short.remove(key) ?? []
+        list.push(i)
+        g.by_short.insert(key, list)
+    }
+    let seen: Set<(u64, u64)> = Set.new()
+    for u in uses {
+        for to in resolve_use(u, g.syms, g.by_short) {
+            if to == u.from || !seen.insert((u.from, to)) { continue }
+            g.calls[u.from].push(CodeEdge { peer: to, line: u.line, call: u.call })
+            g.callers[to].push(CodeEdge { peer: u.from, line: u.line, call: u.call })
+        }
+    }
+    b.missing.push("$path has no file extension, so this brief only sees the calls inside it; `bbrain callers ${opts.target.trim()}` lists the others")
+}
+
+/// The definitions in `defs` that `qual` names, production code first. `store.connect` is never the `connect` of
+/// another module: when the named place has none, the brief says so and shows where the name does exist.
+fn definitions_in(g: CodeGraph, defs: Vec<u64>, opts: BriefOptions, roots: Vec<(str, str)>, asked: (str, str), mut b: Brief) -> Vec<u64> needs { std.sys.Fs } {
+    let (fit, tests): (Vec<u64>, Vec<u64>) = ([], [])
+    let elsewhere: Vec<str> = []
+    for d in defs {
+        let s = g.syms[d]
+        if !definition_has_qualifier(brief_root(opts, roots, s.repo), s.name, s.path, asked) {
+            if elsewhere.len() < 4 { elsewhere.push("${s.path}:${s.line}") }
+        } else if s.is_test { tests.push(d) } else { fit.push(d) }
+    }
+    for t in tests { fit.push(t) }
+    if fit.is_empty() { b.missing.push("'${asked.0}' defines no '${asked.1}'; that name exists at ${std.text.join(elsewhere, ", ")}") }
+    fit
+}
+
 fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: BriefOptions, roots: Vec<(str, str)>, mut b: Brief) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let named = opts.action == "impact" || opts.action == "trace"
     let defs = find_definitions(g, opts.target)
     // `verify parse_header` asks about the function, not about texts that share a word with it.
     let single = !opts.target.trim().contains(" ") && extract_todo_ids(opts.target).is_empty()
+    let asked = if opts.target.trim().contains(" ") { Vec<(str, str)>.new() } else { qualified_targets(opts.target) }
+    if asked.len() == 1 && !defs.is_empty() {
+        defs = definitions_in(g, defs, opts, roots, asked[0], mut b)
+        if defs.is_empty() { return [] }
+    }
     if named || (single && !defs.is_empty()) {
         if defs.is_empty() {
             let near: Vec<str> = []
@@ -597,7 +653,15 @@ fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: 
     }
     if single && is_code_name(opts.target.trim()) { b.missing.push("nothing is named exactly '${opts.target.trim()}'; this brief shows the nearest matches") }
     let anchors = topic_anchors(mut db, g, rep, opts.target)?
-    if opts.action != "investigate" { return anchors }
+    if opts.action != "investigate" {
+        // `query` found no code with these words. A symbol that shares the other words proves nothing about the request.
+        let unmatched = unmatched_gap_terms(rep.gaps)
+        if rep.status == "GAP" && !unmatched.is_empty() {
+            b.missing.push("no code has [${std.text.join(unmatched, ", ")}], so the nearest symbols are no evidence")
+            return []
+        }
+        return anchors
+    }
     investigate_anchors(g, rep, opts, roots, move anchors)
 }
 
@@ -628,6 +692,73 @@ fn fill_paths(mut b: Brief, g: CodeGraph, up: Vec<Reached>, down: Vec<Reached>) 
         if b.callees.len() < BRIEF_LIST { b.callees.push(place_of(g, r.sym, if r.call { "" } else { "named, not called" }, r.depth, g.syms[r.via].name)) }
     }
     for f in files.items_view() { b.files.push(f.clone()) }
+}
+
+/// The most test files that one brief reads again.
+const TEST_READS: u64 = 24
+
+/// The line where the test `r` runs the call that the graph saw in it, or 0. The graph reads lines, so a call in dead
+/// code, in a skipped test or of a mock counts there. The reader of the verdicts knows better.
+fn test_call_line(g: CodeGraph, root: str, r: Reached) -> u64 needs { std.sys.Fs } {
+    let t = g.syms[r.sym]
+    let v = g.syms[r.via]
+    // A check function of a Blood torture file is no `test` block. It runs when something uses it.
+    if t.path.ends_with(".blood") && t.kind != "test" && t.kind != "file" { return if r.call && !g.callers[r.sym].is_empty() { r.line } else { 0 } }
+    let full = std.path.join(root, t.path)
+    if root.is_empty() || is_secret_fenced_path(full) { return 0 }
+    let .Some(text) = read_text_bounded(full, REACH_FILE_BYTES) else { return 0 }
+    static_reach(text, t.path, reach_target(v.path, v.name)).line
+}
+
+/// The subject at the end of the calls that start in `r`, when each step between them is a call that can run. Two
+/// functions of one name are no step: `B.save` does not call `A.save` because its own name stands there.
+fn subject_of_calls(g: CodeGraph, root: str, up: Vec<Reached>, r: Reached) -> Option<u64> needs { std.sys.Fs } {
+    let at = r.via
+    for _ in 0u64..WALK_DEPTH {
+        let .Some(step) = (for x in up { if x.sym == at { break Option<Reached>.Some(x) } } else { Option<Reached>.None }) else { break }
+        if g.syms[step.sym].short == g.syms[step.via].short || (!step.call && is_callable_kind(g.syms[step.via].kind)) { return .None }
+        at = step.via
+    }
+    let s = g.syms[at]
+    // Nothing reaches a function that only dead code defines.
+    if is_callable_kind(s.kind) { for spot in locate_symbols(root, s.path, s.name, s.line, false) { return if spot.reachable { .Some(at) } else { .None } } }
+    .Some(at)
+}
+
+/// A test module imports a name before it calls it, and the graph keeps the first use. So a Vitest file looked as if it
+/// only named its subject.
+fn confirm_test_calls(g: CodeGraph, root: str, move up: Vec<Reached>) -> Vec<Reached> needs { std.sys.Fs } {
+    let tries = 0u64
+    for i in 0u64..up.len() {
+        let r = up[i]
+        if r.call || tries >= TEST_READS || !g.syms[r.sym].is_test || g.syms[r.sym].kind != "file" { continue }
+        tries += 1
+        let line = test_call_line(g, root, r)
+        if line != 0 { up[i].call = true; up[i].line = line }
+    }
+    up
+}
+
+/// The brief lists the tests whose calls lead to its subject. A verdict that saw none of them, because it follows fewer
+/// steps, must not stand above that list and deny it. A test that only names the subject changes nothing.
+fn believe_reaching_tests(mut b: Brief, g: CodeGraph, status: str, root: str, up: Vec<Reached>) needs { std.sys.Fs } {
+    if b.verdict != VERDICT_PARTIAL_OR_UNPROVEN || b.proof_tier != PROOF_SYMBOL_ONLY || !b.mocked_target_caveat.is_empty() { return }
+    if is_withdrawn_status(status) || status == "IN_FLIGHT" || status == "PARTIAL" { return }
+    let tries = 0u64
+    for r in up {
+        if !r.call || !g.syms[r.sym].is_test { continue }
+        tries += 1
+        if tries > TEST_READS { return }
+        let line = test_call_line(g, root, r)
+        if line == 0 { continue }
+        let .Some(subject) = subject_of_calls(g, root, up, r) else { continue }
+        let s = g.syms[subject]
+        let t = g.syms[r.sym]
+        b.verdict = VERDICT_STATICALLY_REACHED
+        b.proof_tier = PROOF_STATIC
+        b.verdict_evidence = "concrete symbol ${s.name} (${s.path}:${s.line}) reached by test ${t.path}:$line (static call path, ${r.depth} call(s), not run)"
+        return
+    }
 }
 
 fn fill_graph(mut b: Brief, g: CodeGraph, anchors: Vec<u64>, up: Vec<Reached>, down: Vec<Reached>) {
@@ -675,6 +806,7 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
         let roots = repo_roots(mut db, opts.repo_filter)?
         let hit_repo = for list in [rep.already_built.clone(), rep.related.clone()] { if !list.is_empty() { break list[0].repo.clone() } } else { "" }
         let g = load_graph(mut db, roots, hit_repo, opts.cross_language, opts.fallback_repo)?
+        add_named_script(mut db, mut g, opts, roots, mut b)?
         let anchors = pick_targets(mut db, g, rep, opts, roots, mut b)?
         let repo = if anchors.is_empty() { hit_repo } else { g.syms[anchors[0]].repo.clone() }
         let paths: Vec<str> = []
@@ -696,10 +828,11 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
     }
     let (g, anchors, repo, root) = match move made { .Ok(m) => m, .Err(e) => fail BrainError.Db(e) }
     if !anchors.is_empty() { b.lang_family = g.syms[anchors[0]].lang.clone() }
-    let up = walk_graph(g, anchors, true, WALK_DEPTH, WALK_LIMIT)
+    let up = confirm_test_calls(g, root, walk_graph(g, anchors, true, WALK_DEPTH, WALK_LIMIT))
     let down = walk_graph(g, anchors, false, if opts.action == "trace" { WALK_DEPTH } else { 1 }, WALK_LIMIT)
     for a in anchors { b.symbols.push(place_of(g, a, g.syms[a].sig)) }
     fill_paths(mut b, g, up, down)
+    believe_reaching_tests(mut b, g, rep.status, root, up)
     if b.callers_total > b.callers.len() {
         let d = b.callers_total - b.callers.len()
         b.omitted = b.omitted + d
