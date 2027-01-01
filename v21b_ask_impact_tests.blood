@@ -1,0 +1,241 @@
+namespace bbrain
+
+// The 2.1b rules for questions about one name: the named module decides, a refusal at run time excludes no feature,
+// a caller question costs no scan, and no answer says more than its evidence.
+
+priv const LEDGER_PY: str = "def upsert(rows):\n    \"\"\"Write the rows of a ledger.\"\"\"\n    return rows\n\ndef hold(name):\n    \"\"\"Hold one slot of the ledger.\"\"\"\n    return name\n"
+
+priv const SESSIONS_PY: str = "def upsert(rows):\n    \"\"\"Write the rows of a session.\"\"\"\n    return rows\n\ndef ingest(rows):\n    return upsert(rows)\n"
+
+fn v21b_at(base: str) -> (str, str) { ("$base/repo", "$base/idx.db") }
+
+fn v21b_modules(at: (str, str)) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    put_file(at.0, "src/shop/ledger.py", LEDGER_PY)?
+    put_file(at.0, "src/shop/sessions_store.py", SESSIONS_PY)?
+    put_file(at.0, "src/shop/slots.py", "def hold(name):\n    \"\"\"Hold one CPU slot.\"\"\"\n    return name\n\ndef batch():\n    return hold('b')\n")?
+    put_file(at.0, "src/shop/runner.py", "from shop import ledger, slots\n\ndef start():\n    return slots.hold('a')\n\ndef book():\n    return ledger.hold('b')\n")?
+    put_file(at.0, "tests/test_slots.py", "from shop import slots\n\nSOURCE_SQL = slots.hold('sql')\n\ndef test_hold():\n    assert slots.hold('x') == 'x'\n")?
+    let pad = ""
+    for i in 0u64..20u64 { pad.push("# line $i of a script that is longer than one short header\n") }
+    put_file(at.0, "bin/shop-live", "#!/usr/bin/env python3\n${pad}def ship_order(order):\n    return order\n\ndef main():\n    return ship_order(1)\n")?
+    put_file(at.0, "src/shop/orders.py", "def ship_order(job):\n    \"\"\"Ship one order.\"\"\"\n    return job\n")?
+    v21_index(at)?
+}
+
+/// The paths of the built symbols of a query that have the short name `name`.
+fn v21b_paths(rep: QueryReport, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in rep.already_built { if h.kind == "symbol" && short_symbol_name(h.ref_id) == name { out.push(h.path.clone()) } }
+    out
+}
+
+test "v21b a qualifier picks the module in query, investigate, verify and the pack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-qual-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        v21b_modules(at)?
+        for q in ["sessions_store.upsert", "shop.sessions_store.upsert", "src.shop.sessions_store.upsert"] {
+            let rep = v21_query(at, q)?
+            assert "$q ${std.text.join(v21b_paths(rep, "upsert"), ",")}" == "$q src/shop/sessions_store.py"
+            assert !rep.verdict_evidence.contains("ledger.py")
+            for action in ["investigate", "verify"] {
+                let b = brief_on(at, action, q)?
+                assert !b.symbols.is_empty() && "$q ${b.symbols[0].path}" == "$q src/shop/sessions_store.py"
+                assert !b.verdict_evidence.contains("ledger.py")
+                let pack = build_pack(at.0, at.1, brief_pack_plan(b), 800u64)
+                assert !pack.slices.is_empty() && pack.slices[0].file == "src/shop/sessions_store.py"
+            }
+        }
+        // A module without that name does not borrow the definition of another one.
+        let b = brief_on(at, "investigate", "slots.upsert")?
+        assert b.symbols.is_empty() && std.text.join(b.missing, " ").contains("'slots' defines no 'upsert'")
+    }
+}
+
+test "v21b a script without a file extension is a module too" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-script-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        v21b_modules(at)?
+        let rep = v21_query(at, "shop-live.ship_order")?
+        assert std.text.join(v21b_paths(rep, "ship_order"), ",") == "bin/shop-live"
+        for action in ["investigate", "verify"] {
+            let b = brief_on(at, action, "shop-live.ship_order")?
+            assert !b.symbols.is_empty() && b.symbols[0].path == "bin/shop-live"
+        }
+        assert std.text.join(v21b_paths(v21_query(at, "orders.ship_order")?, "ship_order"), ",") == "src/shop/orders.py"
+    }
+}
+
+test "v21b a caller question names its target, and other questions do not" {
+    for (q, want) in [
+        ("who calls slots.hold", "slots.hold"), ("who calls slots.hold?", "slots.hold"), ("callers of slots.hold", "slots.hold"),
+        ("where is slots.hold called?", "slots.hold"), ("who calls `parse_header`?", "parse_header"),
+        ("how does slots.hold work?", ""), ("who wrote the cache?", ""), ("is slots.hold dead code?", ""),
+    ] {
+        let got = caller_lookup_target(q)
+        assert "$q: $got" == "$q: $want"
+    }
+}
+
+test "v21b ask who calls X gives the count and the scope of callers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-callers-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        v21b_modules(at)?
+        for q in ["who calls slots.hold", "callers of slots.hold", "where is slots.hold called?"] {
+            let rep = v21_ask(at, q)?
+            let engine = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "slots.hold", limit: 500u64, no_refresh: true })?
+            assert rep.callers_total == engine.total && engine.total >= 3u64
+            assert rep.intent == "impact_change" && rep.verified_code[0u64].file_path == "src/shop/slots.py"
+            for c in rep.callers { assert c.caller_symbol != "src.shop.runner.book" && !c.file_path.contains("ledger") }
+            // `SOURCE_SQL` is a constant, and no test.
+            for t in rep.related_tests { assert !t.test_name.contains("SOURCE_SQL") }
+            assert std.text.join(rep.follow_ups, "\n").contains("bbrain callers slots.hold")
+        }
+    }
+}
+
+test "v21b a constant in a test file is no related test" {
+    for name in ["SOURCE_SQL", "TARGET_SQL", "tests.test_db.FIXTURE_SQL", "(top-level)"] { assert !is_test_name(name) }
+    for name in ["test_hold", "tests.test_db.Case.test_sql", "testSQL", "loads the page"] { assert is_test_name(name) }
+}
+
+fn v21b_symbol(name: str, summary: str) -> ScoredItem {
+    let it = v21_doc(summary)
+    it.kind = "symbol"
+    it.kind_code = KIND_SYMBOL
+    it.ref_id = name.clone()
+    it.ref_key = to_lower_ascii(name)
+    it.title = "fn $name"
+    it.path = "src/plan.blood"
+    it.status = "symbol"
+    it.extra = "fn"
+    it
+}
+
+test "v21b a refusal at run time excludes no feature" {
+    // Code that refuses bad input is shipped code.
+    assert !excludes(v21b_symbol("settle", "fn settle(spans: Vec<Span>) fails { Refusal } — Orders the spans and refuses two edits of the same bytes."), "plan_edit")
+    assert !excludes(v21b_symbol("settle", "fn settle(spans: Vec<Span>) fails { Refusal } — Orders the spans and refuses two edits of the same bytes."), "settle")
+    assert !excludes(v21b_symbol("build_host_key_message", "pub fn build_host_key_message(t: [u8; 32]) — A signature over another transcript never verifies."), "build_host_key_message")
+    // A policy on a flag, and a sentence that does not say the word of the question.
+    assert !excludes(v21_doc("`--mux-sock` and the MCP socket argument are refused under every policy."), "persistent mux socket")
+    assert !excludes(v21_doc("`--mux-sock` and the MCP socket argument are refused under every policy."), "mux")
+    assert !excludes(v21_doc("A proxy in that file is refused."), "SOCKS5 dynamic proxy")
+    // The option table of a shipped command.
+    assert !excludes(v21_doc("Option Effect `members` Also change calls on objects of unknown type. Refuse the rest `rename` Change every symbol of this name."), "rename symbol across files")
+    // What a document rules out stays ruled out.
+    assert excludes(v21_doc("SOCKS5 proxies are not supported."), "SOCKS5 dynamic proxy")
+    assert excludes(v21_doc("Windows support is out of scope."), "Windows support")
+}
+
+test "v21b a split word and a generic verb prove nothing in dupes and query" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-dupes-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        put_file(at.0, "src/cache.py", "class CacheDb:\n    def open(self, path):\n        \"\"\"Open the cache.\"\"\"\n        return path\n\n    def export_rows(self):\n        \"\"\"Export all rows.\"\"\"\n        return []\n")?
+        put_file(at.0, "tests/test_cache.py", "from src.cache import CacheDb\n\ndef test_open():\n    assert CacheDb().open('x') == 'x'\n")?
+        v21_index(at)?
+        let d = v21_dupes(at, "Add OpenTelemetry OTLP export")?
+        assert "${d.verdict} ${d.verdict_evidence}".starts_with("NOT_FOUND")
+        assert v21_query(at, "OpenTelemetry OTLP export")?.status == "GAP"
+        // The name itself is still found.
+        assert v21_dupes(at, "CacheDb.open")?.verdict == VERDICT_STATICALLY_REACHED
+    }
+}
+
+test "v21b two words of a verb are one word" {
+    for (a, b) in [("roll back bloodtools", "rollback bloodtools"), ("users sign in with a key", "users signin with a key"), ("log in", "login"), ("set up the host", "setup the host")] { assert normalize_phrasal_verbs(a) == b }
+    for same in ["roll the back door", "a log in the folder", "sign the form"] { assert normalize_phrasal_verbs(same) == same }
+}
+
+test "v21b rewording flips no gap, and verify keeps the gap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-gap-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        put_file(at.0, "src/doctor.py", "def run_doctor(tool):\n    \"\"\"Run the doctor of a tool and go back to the shell.\"\"\"\n    return tool\n\ndef ship_order(key):\n    \"\"\"The ship order needs a key.\"\"\"\n    return key\n")?
+        put_file(at.0, "tests/test_doctor.py", "from src.doctor import run_doctor, ship_order\n\ndef test_doctor():\n    assert run_doctor('x') == 'x'\n    assert ship_order(1) == 1\n")?
+        v21_index(at)?
+        for q in ["rollback after failed doctor", "roll back after failed doctor", "ship order requires hardware security confirmation"] {
+            assert "$q ${v21_query(at, q)?.status}" == "$q GAP"
+            let b = brief_on(at, "verify", q)?
+            assert "$q ${b.verdict}" == "$q NOT_FOUND"
+            assert b.symbols.is_empty()
+        }
+    }
+}
+
+fn v21b_step(a: str, b: str, file: str) -> AskFlowStep {
+    AskFlowStep { from_layer: LAYER_SERVICE.clone(), from_symbol: a.clone(), from_loc: "src/$file:1", to_layer: LAYER_SERVICE.clone(), to_symbol: b.clone(), to_loc: "src/$file:9", link_kind: "call" }
+}
+
+test "v21b a flow that misses the question is thin" {
+    let q = "how does the doctor health flow work?"
+    let plan = decompose_question(q)
+    assert is_thin_flow([], q, plan)
+    assert is_thin_flow([v21b_step("Connections", "checkState", "net.py")], q, plan)
+    assert !is_thin_flow([v21b_step("run_doctor", "health_report", "doctor.py")], q, plan)
+    assert is_thin_flow([v21b_step("carried", "moved", "lib.py"), v21b_step("moved", "is_file", "lib.py")], q, plan)
+    let refs: Vec<AskCodeRef> = [AskCodeRef { layer: "service", symbol: "Connections", kind: "class", file_path: "src/net.py", line: 1u64 }]
+    let said = ("high", "VERIFIED_CODE", "Implemented around Connections")
+    for named in [false, true] {
+        let f = AskFacts { status: "ALREADY_BUILT", query_summary: "", unmatched: [], related_only: false, named, used_only: [], boilerplate_flow: false, thin_flow: true }
+        assert calibrate_ask_answer(said.clone(), f, plan, refs).0 == "medium"
+        f.thin_flow = false
+        assert calibrate_ask_answer(said.clone(), f, plan, refs).0 == "high"
+    }
+}
+
+test "v21b the verdict of a brief agrees with its reaching tests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-reach-")?
+        defer tmp.close()?
+        let at = v21b_at(std.sys.Fs.resolve(tmp.path())?)
+        put_file(at.0, "src/wire.py", "MAGIC_WORD = 'WIRE'\n\ndef inner_frame(x):\n    return MAGIC_WORD + x\n\ndef outer_frame(x):\n    return inner_frame(x)\n\ndef dead_inner(x):\n    return x\n\ndef dead_outer(x):\n    return dead_inner(x)\n")?
+        put_file(at.0, "tests/test_wire.py", "from src.wire import outer_frame, dead_outer\n\ndef test_outer():\n    assert outer_frame('a') == 'WIREa'\n    if False:\n        dead_outer('b')\n")?
+        put_file(at.0, "web/useContentRequest.ts", "import { useState } from \"react\";\n\nexport function useContentRequest(id: string) {\n  const [s] = useState(id);\n  return loadContent(s);\n}\n\nexport function loadContent(id: string) {\n  return id;\n}\n\nexport function neverLoaded(id: string) {\n  return id;\n}\n")?
+        put_file(at.0, "web/useContentRequest.test.ts", "import { it, expect } from \"vitest\";\nimport { renderHook } from \"@testing-library/react\";\nimport { useContentRequest, neverLoaded } from \"./useContentRequest\";\n\nit(\"loads\", () => {\n  const { result } = renderHook(() => useContentRequest(\"a\"));\n  expect(result.current).toBe(\"a\");\n});\n\nit.skip(\"never\", () => {\n  neverLoaded(\"a\");\n});\n")?
+        v21_index(at)?
+        for name in ["inner_frame", "outer_frame", "useContentRequest", "loadContent"] {
+            let b = brief_on(at, "investigate", name)?
+            assert "$name ${b.verdict} ${b.tests.is_empty()}" == "$name STATICALLY_REACHED false"
+            let text = format_brief(b)
+            assert !text.contains("no test is proven") && !text.contains("Add a test") && !text.contains("PARTIAL_OR_UNPROVEN")
+        }
+        for name in ["dead_inner", "neverLoaded"] { assert "$name ${brief_on(at, "investigate", name)?.verdict}" == "$name PARTIAL_OR_UNPROVEN" }
+    }
+}
+
+test "v21b the printed commands follow the index, not the folder of the shell" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-cwd-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = v21b_at(base)
+        v21b_modules(at)?
+        // The tests run in another repository than the one of the index.
+        for sub in ["query", "ask"] {
+            let text = dispatch_with_home([sub.clone(), "slots.hold", "--db", at.1.clone(), "--no-refresh"], base)?
+            let seen = 0u64
+            for l in text.lines() {
+                if !l.starts_with("  bbrain ") && !l.starts_with("  bcode ") { continue }
+                seen += 1u64
+                if !l.contains("--repo ${at.0}") { assert "$sub $l" == "--repo ${at.0}" }
+            }
+            assert seen >= 2u64
+        }
+        let ctx = build_follow_up_ctx(at.0, at.0, at.1)
+        assert ctx.repo_arg == at.0 && ctx.db_repos.is_empty()
+    }
+}
+
+test "v21b a backend file with a browser-like name is no page" {
+    for path in ["client.blood", "src/client.py", "web.blood", "cmd/client.go"] { assert "$path ${source_layer(path, bsafe.index.language_of(path), false)}" != "$path ui" }
+    for path in ["web/src/components/Client.tsx", "src/pages/index.tsx"] { assert "$path ${source_layer(path, bsafe.index.language_of(path), false)}" == "$path ui" }
+}

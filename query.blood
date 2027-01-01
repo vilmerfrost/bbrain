@@ -2995,18 +2995,25 @@ struct FitHits {
 fn split_unfit_hits(move scored: Vec<ScoredItem>, cl: ClauseInput) -> FitHits {
     let out = FitHits { fit: [], parked: [], absent: [], prose_only: false }
     let wanted = if cl.is_stack_query || cl.is_binary_choice { Vec<str>.new() } else { defining_terms(cl.tokens) }
+    // `OpenTelemetry` is one name. Code that opens something and code with other telemetry do not have it.
+    let compounds: Vec<str> = []
+    for (whole, _) in generic_compounds(cl.raw) { if whole.len() >= 8u64 { compounds.push(whole.clone()) } }
     let name = if is_single_symbol_query(cl) && cl.exact_symbols.len() == 1u64 && cl.exact_ids.is_empty() { short_symbol_name(cl.exact_symbols[0u64]) } else { "" }
     if !name.contains("_") { name = "" }
-    if scored.is_empty() || (wanted.is_empty() && name.is_empty()) { out.fit = move scored; return out }
+    if scored.is_empty() || (wanted.is_empty() && name.is_empty() && compounds.is_empty()) { out.fit = move scored; return out }
 
     let covers: Vec<bool> = []
     let (in_code, in_prose): (Set<str>, Set<str>) = (Set.new(), Set.new())
     let named = false
     for it in scored {
-        let text = "${it.title} ${it.summary} ${it.ref_id} ${it.path}"
+        let text = "${normalize_phrasal_verbs("${it.title} ${it.summary}")} ${it.ref_id} ${it.path}"
         let words: Set<str> = Set.new()
         add_tokens(mut words, text)
         let any = false
+        if !compounds.is_empty() {
+            let joined = without_joiners(text)
+            for c in compounds { if joined.contains(c) { any = true; in_code.insert(c.clone()) } }
+        }
         for w in wanted {
             if !item_covers_query_token(words, w) { continue }
             any = true
@@ -3023,6 +3030,7 @@ fn split_unfit_hits(move scored: Vec<ScoredItem>, cl: ClauseInput) -> FitHits {
         if !other_side { out.absent.push(w.clone()) }
     }
     if !name.is_empty() && !named { out.absent.push(name.clone()) }
+    for c in compounds { if !in_code.contains(c) { out.absent.push(c.clone()) } }
     out.prose_only = !out.absent.is_empty()
     for w in out.absent { if !in_prose.contains(w) { out.prose_only = false } }
 
@@ -3842,14 +3850,15 @@ fn query_inputs(opts: QueryOptions) -> (Vec<ClauseInput>, str) {
     let clauses: Vec<ClauseInput> = []
     if !opts.have_clauses.is_empty() || !opts.want_clauses.is_empty() {
         for h in opts.have_clauses {
-            clauses.push(make_clause(h))
+            clauses.push(make_clause(normalize_phrasal_verbs(h)))
         }
         for w in opts.want_clauses {
-            clauses.push(make_clause(w))
+            clauses.push(make_clause(normalize_phrasal_verbs(w)))
         }
     } else {
-        clauses = split_clauses(opts.query)
+        clauses = split_clauses(normalize_phrasal_verbs(opts.query))
     }
+    for i in 0u64..clauses.len() { clauses[i].tokens = without_split_fragments(clauses[i].label, clauses[i].tokens.clone()) }
 
     let query_display = if !opts.query.is_empty() {
         opts.query.clone()
@@ -4681,6 +4690,158 @@ priv fn finalize_clause_verdict(
     }
 }
 
+/// The namespace that a Blood file declares, in lower case.
+priv fn blood_namespace_at(root: str, path: str) -> str needs { std.sys.Fs } {
+    let .Some(text) = read_text_bounded(std.path.join(root, path), 1_048_576u64) else { return "" }
+    for l in text.lines() {
+        let t = l.trim()
+        if t.starts_with("namespace ") { return to_lower_ascii_span(t, 10u64, t.len()).replace("{", "").trim() }
+    }
+    ""
+}
+
+/// The qualifier of `asked` (qualifier, name) is the module, the file, the class or the Blood namespace of the definition
+/// `ref_id` in `path`.
+fn definition_has_qualifier(root: str, ref_id: str, path: str, asked: (str, str)) -> bool needs { std.sys.Fs } {
+    let qual = asked.0.clone()
+    if candidate_matches_qualifier(ref_id, path, qual) { return true }
+    // `agent_live.run` is `bin/agent-live`.
+    if (qual.contains("-") || path.contains("-")) && candidate_matches_qualifier(ref_id, path.replace("-", "_"), qual.replace("-", "_")) { return true }
+    if root.is_empty() || !path.ends_with(".blood") { return false }
+    let space = blood_namespace_at(root, path)
+    let low = to_lower_ascii(qual.replace("::", "."))
+    !space.is_empty() && (low == space || (low.starts_with("$space.") && candidate_matches_qualifier(ref_id, path, low[(space.len() + 1u64)..low.len()])))
+}
+
+/// The indexed definitions that `asked` (qualifier, name) can mean, as (id, ref_id, repo, path), production code first.
+priv fn qualified_definitions(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofScope, asked: (str, str)) -> Vec<(i64, str, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let low = to_lower_ascii(asked.1)
+    let keys: Vec<str> = [low.clone()]
+    let segs = split_module_segments_raw(asked.0, false)
+    for i in 0u64..segs.len() {
+        let tail = std.text.join(segs.slice(i, segs.len()), ".")
+        keys.push("$tail.$low")
+        keys.push("${tail.replace(".", "::")}::$low")
+    }
+    let filter_low = to_lower_ascii(at.repo_filter.trim())
+    let roots: Map<str, str> = Map.new()
+    let out: Vec<(i64, str, str, str)> = []
+    let tests: Vec<(i64, str, str, str)> = []
+    for key in dedup_strings(move keys) {
+        let rows = db.query_params("SELECT id, ref_id, repo, path, extra FROM items WHERE ref_key = ? AND kind_code = 6 ORDER BY id LIMIT 1000", [bsqlite.OwnedVal.text(key)])?
+        for r in 0u64..rows.len() {
+            let (ref_id, repo, path) = (cell_text(rows, r, 1u64), cell_text(rows, r, 2u64), cell_text(rows, r, 3u64))
+            if !repo_matches_filter(repo, filter_low) { continue }
+            if !roots.contains(repo) { roots.insert(repo.clone(), find_repo_root_for_name(meta, repo, at.fallback_repo)) }
+            if !definition_has_qualifier(roots.get_view_str(repo) ?? "", ref_id, path, asked) { continue }
+            let is_test = cell_text(rows, r, 4u64).starts_with("test|") || is_test_path(path)
+            let hit = (cell_int(rows, r, 0u64), ref_id, repo, path)
+            if is_test { tests.push(hit) } else { out.push(hit) }
+        }
+    }
+    if out.is_empty() { tests } else { out }
+}
+
+/// Definitions of `asked` (qualifier, name) in scripts without a file extension, as (name, repo, path, line, signature).
+/// The table can lack such a script while the shared `.bidx` view has it, and then `callers` would know a name that
+/// `query` denies.
+fn scripts_defining(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofScope, asked: (str, str)) -> Vec<(str, str, str, i64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<(str, str, str, i64, str)> = []
+    for (repo, _) in repo_roots(mut db, at.repo_filter)? {
+        let root = find_repo_root_for_name(meta, repo, at.fallback_repo)
+        if root.is_empty() { continue }
+        let .Some(v) = load_bidx_view_cached(root, at.db_path) else { continue }
+        for s in v.find_symbols(asked.1) {
+            if s.name != asked.1 || s.is_test || path_basename(s.file_path).contains(".") || is_test_path(s.file_path) || out.len() >= 6u64 { continue }
+            if definition_has_qualifier(root, s.qualified_name, s.file_path, asked) { out.push((s.name.clone(), repo.clone(), s.file_path.clone(), s.start_line.to_i64(), s.signature.clone())) }
+        }
+    }
+    out
+}
+
+/// What `mod.sym` in a clause decides: only definitions of that module count, and another module with the same name
+/// does not stand in for it. Gives the hits, and the names that were found through their Blood namespace.
+priv fn keep_qualified_definitions(
+    mut db: bsqlite.Database, mut st_item: bsqlite.Statement, meta: Map<str, str>, opts: QueryOptions, ov: LoadedOverlay, caller: CallerCheckout,
+    cl: ClauseInput, move scored: Vec<ScoredItem>, mut by_namespace: Vec<str>,
+) -> Vec<ScoredItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let asked = qualified_targets(cl.raw)
+    if asked.is_empty() { return scored }
+    let whole = asked.len() == 1u64 && !trim_question_punct(cl.raw).contains(" ")
+    let root = if opts.fallback_repo.is_empty() { "" } else { git_root(opts.fallback_repo) }
+    let scope = ProofScope { fallback_repo: opts.fallback_repo.clone(), db_path: opts.db_path.clone(), repo_filter: opts.repo_filter.clone() }
+    for pair in asked {
+        let (qual, sym) = pair.clone()
+        let low = to_lower_ascii(sym)
+        let defs = qualified_definitions(mut db, meta, scope, pair)?
+        let direct = false
+        let wanted: Set<str> = Set.new()
+        for (_, ref_id, _, path) in defs {
+            wanted.insert("$path|$ref_id")
+            if candidate_matches_qualifier(ref_id, path, qual) { direct = true }
+        }
+        let kept: Vec<ScoredItem> = []
+        let others: Vec<ScoredItem> = []
+        let top = 24.0
+        let found = !defs.is_empty()
+        for it in move scored {
+            if it.score > top { top = it.score }
+            if it.kind_code != KIND_SYMBOL || to_lower_ascii(short_symbol_name(it.ref_id)) != low { kept.push(move it); continue }
+            // A changed file has its definitions in the overlay, and the table does not know them yet.
+            if wanted.contains("${it.path}|${it.ref_id}") || definition_has_qualifier(root, it.ref_id, it.path, pair) {
+                found = true
+                wanted.insert("${it.path}|${it.ref_id}")
+                it.exact_hit = true
+                it.score = it.score + 20.0
+                kept.push(move it)
+            } else { others.push(move it) }
+        }
+        if !found {
+            for (name, repo, path, line, sig) in scripts_defining(mut db, meta, scope, pair)? {
+                found = true
+                direct = true
+                kept.push(ScoredItem {
+                    id: -900_000_000 - kept.len().to_i64(), kind: "symbol", kind_code: KIND_SYMBOL, ref_id: name.clone(), ref_key: low.clone(), repo: repo.clone(), title: clean_one_line(sig, 120u64),
+                    summary: sig.clone(), path: path.clone(), line, status: "symbol", extra: "fn", score: top + 20.0, semantic_score: 0.0,
+                    shared_concepts: 0u64, concept_cov: 0.0, match_mode: "lexical", matched_terms: cl.tokens.len(), title_or_ref_hits: 1u64, exact_hit: true,
+                })
+            }
+        }
+        // Nothing of that module is known: a longer question keeps its other hits.
+        if !found && !whole { for it in move others { kept.push(move it) } }
+        scored = move kept
+        let added = 0u64
+        for (id, _, _, path) in defs {
+            let here = for it in scored { if it.id == id { break true } } else { false }
+            if here || added >= 6u64 || (ov.active && ov.overridden_paths.contains(path)) { continue }
+            let .Some(row) = fetch_item_by_id(mut db, mut st_item, id, caller)? else { continue }
+            added += 1u64
+            scored.push(ScoredItem {
+                id: row.id, kind: row.kind, kind_code: row.kind_code, ref_id: row.ref_id, ref_key: row.ref_key, repo: row.repo, title: row.title,
+                summary: row.summary, path: row.path, line: row.line, status: row.status, extra: row.extra, score: top + 20.0, semantic_score: 0.0,
+                shared_concepts: 0u64, concept_cov: 0.0, match_mode: "lexical", matched_terms: cl.tokens.len(), title_or_ref_hits: 1u64, exact_hit: true,
+            })
+        }
+        if found && !direct && !qual.contains("-") { by_namespace.push("$qual.$sym") }
+    }
+    scored.sort_by(|a, b| cmp_f64_desc(a.score, b.score))
+    scored
+}
+
+/// The index splits "roll back" into two words, and the question has `rollback`. A hit that says it in two words has the
+/// word too.
+fn count_split_verbs(mut scored: Vec<ScoredItem>, tokens: Vec<str>) {
+    for verb in tokens {
+        if !is_joined_verb(verb) { continue }
+        for i in 0u64..scored.len() {
+            let text = "${scored[i].title} ${scored[i].summary}"
+            if tokenize_index("$text ${scored[i].ref_id} ${scored[i].path}").contains(verb) || !tokenize_index(normalize_phrasal_verbs(text)).contains(verb) { continue }
+            scored[i].matched_terms = scored[i].matched_terms + 1u64
+            scored[i].score = scored[i].score + 3.0
+        }
+    }
+}
+
 priv fn evaluate_query_clause(
     mut db: bsqlite.Database,
     mut ss: SignalStmts,
@@ -5197,6 +5358,7 @@ priv fn run_query_once(
         clause0_docs: [],
     }
     let repo_names = parse_repo_names_from_bounds(repo_bounds)
+    let by_namespace: Vec<str> = []
 
     let run_res = try {
         let cidx: u64 = 0u64
@@ -5239,6 +5401,8 @@ priv fn run_query_once(
                 cl.intent,
                 cl.is_stack_query,
             )
+            scored = keep_qualified_definitions(mut db, mut st_item, meta_map, opts, ov, caller, cl, move scored, mut by_namespace)?
+            count_split_verbs(mut scored, cl.tokens)
             let missing_toks = missing_toks_raw
             if ov.active && missing_toks > 0u64 {
                 let ov_covered: Set<str> = Set.new()
@@ -5305,7 +5469,10 @@ priv fn run_query_once(
     let (status, summary) = summarize_clauses(buckets.clause_results, .None)
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
     let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, query_display, status, already_built, in_flight, related, warnings, opts.repo_filter, opts.db_path)
+    // The hits hold only the definition that the namespace names, so its short name is enough for the proof.
+    let proof_query = query_display.clone()
+    for q in by_namespace { proof_query = proof_query.replace("::", ".").replace(q.replace("::", "."), short_symbol_name(q)) }
+    let pv = evaluate_query_proof_verdict(mut db, opts.fallback_repo, proof_query, status, already_built, in_flight, related, warnings, opts.repo_filter, opts.db_path)
     if pv.runtime_witness is .Some(w) {
         summary = summarize_clauses(buckets.clause_results, pv.runtime_witness).1
         note_run(mut buckets.clause_results, w)
@@ -5569,6 +5736,20 @@ fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
     if denom == 0u64 { 0.0 } else { shared.to_f64() / denom.to_f64() }
 }
 
+/// The distinctive terms of a title. A compound name such as `OpenTelemetry` counts as a whole: neither `open` nor
+/// `telemetry` makes a duplicate of it.
+fn title_terms(title: str, tokens: Vec<str>) -> Vec<str> {
+    let out = distinctive_terms(tokens)
+    let compounds = generic_compounds(title)
+    if compounds.is_empty() { return out }
+    let alone = words_beside_compounds(title, compounds)
+    for (whole, parts) in compounds {
+        out.retain(|t| alone.contains(t) || !parts.contains(t))
+        if !out.contains(whole) { out.push(whole.clone()) }
+    }
+    out
+}
+
 /// The words that make a title a feature: its technologies, or else every word that is not in any request.
 fn distinctive_terms(tokens: Vec<str>) -> Vec<str> {
     let named = defining_terms(tokens)
@@ -5583,7 +5764,8 @@ fn has_distinctive_term(text: str, terms: Vec<str>) -> bool {
     if terms.is_empty() { return true }
     let words: Set<str> = Set.new()
     add_tokens(mut words, text)
-    for t in terms { if item_covers_query_token(words, t) { return true } }
+    let joined = without_joiners(text)
+    for t in terms { if item_covers_query_token(words, t) || (t.len() >= 8u64 && joined.contains(t)) { return true } }
     false
 }
 
@@ -5691,7 +5873,7 @@ priv fn run_dupes_once(
         }
     }
 
-    let q_toks = dedup_strings(tokenize_query(opts.title))
+    let q_toks = without_split_fragments(opts.title, dedup_strings(tokenize_query(normalize_phrasal_verbs(opts.title))))
     let exact_ids = extract_todo_ids(opts.title)
     let exact_syms = extract_symbol_hints(opts.title)
 
@@ -5805,7 +5987,7 @@ priv fn run_dupes_once(
     }
 
     let q_len = q_toks.len()
-    let terms = distinctive_terms(q_toks)
+    let terms = title_terms(opts.title, q_toks)
     let by_ref: Map<str, DupeHit> = Map.new()
     let has_ref_conflict = false
 
