@@ -254,6 +254,104 @@ fn topic_anchors(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, targe
     out
 }
 
+/// Source bytes that one ranking may read.
+const RANK_MAX_BYTES: u64 = 25_165_824
+
+/// A symbol with the number of topic words that it has.
+@derive(Copy)
+struct TermHit { sym: u64, distinct: u64, mask: u64, score: f64 }
+
+/// The functions and types that have at least two words of a topic in their name, file or body, in any inflection.
+/// The best has the most and the rarest words. A topic such as "CRLF EOF preservation" names no symbol, but its words
+/// meet in the function that does the work.
+fn rank_by_terms(g: CodeGraph, roots: Vec<(str, str)>, opts: BriefOptions) -> Vec<TermHit> needs { std.sys.Fs } {
+    let toks = dedup_strings(tokenize_query(opts.target))
+    let stems: Vec<str> = []
+    for t in toks {
+        let s = light_stem(t)
+        if t.len() < 3 || is_generic_request_word(t) || is_gap_exempt_word(t) || is_query_scaffold_word(t) || stems.contains(s) || stems.len() >= 16 { continue }
+        stems.push(s)
+    }
+    let hits: Vec<TermHit> = []
+    if stems.len() < 2 { return hits }
+    let wanted = defining_terms(toks)
+    let pairs = extract_disjunctive_pairs(opts.target)
+    let home: Map<str, str> = Map.new()
+    for (name, _) in roots { home.insert(name.clone(), brief_root(opts, roots, name)) }
+
+    let in_files: Vec<u64> = Vec.filled(stems.len(), 0u64)
+    let (repo, path, read) = ("", "", 0u64)
+    let lines: Vec<str> = []
+    for i in 0u64..g.syms.len() {
+        let s = g.syms[i]
+        if s.kind == "file" || s.is_test { continue }
+        if s.path != path || s.repo != repo {
+            repo = s.repo.clone()
+            path = s.path.clone()
+            lines = []
+            let full = std.path.join(home.get(repo) ?? "", path)
+            if read < RANK_MAX_BYTES && !is_secret_fenced_path(full) {
+                if read_text_bounded(full, 1_048_576) is .Some(text) {
+                    read += text.len()
+                    let low = to_lower_ascii(text)
+                    let found = 0u64
+                    for k in 0u64..stems.len() { if low.contains(stems[k]) { in_files[k] = in_files[k] + 1; found += 1 } }
+                    if found > 0 { for l in low.lines() { lines.push(l.clone()) } }
+                }
+            }
+        }
+        if lines.is_empty() || s.line == 0 || s.line > lines.len() { continue }
+        let body = std.text.join(lines.slice(s.line - 1, std.num.min(std.num.max(s.end, s.line), lines.len())), "\n")
+        let text = "${s.name} ${s.path} $body"
+        let near = 0u64
+        let text_low = to_lower_ascii(text)
+        for st in stems { if text_low.contains(st) { near += 1 } }
+        if near < 2 { continue }
+        let words = stem_set(text)
+        let (distinct, mask) = (0u64, 0u64)
+        for k in 0u64..stems.len() { if words.contains(stems[k]) { distinct += 1; mask = mask | (1u64 << k) } }
+        if distinct < 2 || !unmatched_terms(wanted, pairs, text).is_empty() { continue }
+        // A long body has every word somewhere.
+        let size = (s.end - std.num.min(s.end, s.line)).to_f64()
+        let weight = (if anchor_class(s.path, AnchorScope {}) == 0 { 1.0 } else { 0.1 }) / (1.0 + size / 150.0)
+        hits.push(TermHit { sym: i, distinct, mask, score: weight })
+    }
+    for h in 0u64..hits.len() {
+        let sum = 0.0
+        let name_stems = stem_set("${g.syms[hits[h].sym].name} ${g.syms[hits[h].sym].path}")
+        for k in 0u64..stems.len() {
+            if hits[h].mask & (1u64 << k) == 0 { continue }
+            let rare = std.f64.ln(1.0 + g.files.to_f64() / (in_files[k] + 1).to_f64())
+            sum += rare * (if name_stems.contains(stems[k]) { 2.0 } else { 1.0 })
+        }
+        hits[h].score = hits[h].score * sum * hits[h].distinct.to_f64()
+    }
+    hits.sort_by(|a, b| if a.score != b.score { cmp_f64_desc(a.score, b.score) } else { a.sym.cmp(b.sym) })
+    hits
+}
+
+/// The subjects of a topic. Code with more of its words comes before a hit that shares one of them, and code without a
+/// word that defines the topic is no subject at all.
+fn investigate_anchors(g: CodeGraph, rep: QueryReport, opts: BriefOptions, roots: Vec<(str, str)>, move anchors: Vec<u64>) -> Vec<u64> needs { std.sys.Fs } {
+    // A subject whose name speaks about the topic stays. One that only sits in a file of a matching commit does not.
+    if rep.status == "ALREADY_BUILT" && !anchors.is_empty() {
+        let name = stem_set(g.syms[anchors[0]].name)
+        for t in tokenize_query(opts.target) { if name.contains(light_stem(t)) { return anchors } }
+    }
+    let unmatched = unmatched_gap_terms(rep.gaps)
+    if rep.status == "GAP" && !defining_terms(unmatched).is_empty() { anchors = [] }
+    let ranked = rank_by_terms(g, roots, opts)
+    let have = 1u64
+    if !anchors.is_empty() { for h in ranked { if h.sym == anchors[0] { have = h.distinct } } }
+    let out: Vec<u64> = []
+    for h in ranked {
+        if out.len() >= 4 { break }
+        if h.distinct > have || anchors.contains(h.sym) { out.push(h.sym) }
+    }
+    for a in anchors { if out.len() < 6 && !out.contains(a) { out.push(a) } }
+    out
+}
+
 /// Other functions that look like the first anchor: shared words in the name, or the same functions called.
 fn similar_to(g: CodeGraph, anchors: Vec<u64>) -> Vec<Place> {
     if anchors.is_empty() || !is_callable_kind(g.syms[anchors[0]].kind) { return [] }
@@ -431,10 +529,21 @@ fn judge_tier(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>) -> (s
 fn missing_hints(b: Brief, rep: QueryReport, g: CodeGraph, anchors: Vec<u64>, up: Vec<Reached>) -> Vec<str> {
     let out: Vec<str> = []
     for gap in rep.gaps { out.push("not found: \"${gap.clause}\" (${gap.reason})") }
-    let tested: Set<u64> = Set.new()
+    let (tested, untested): (Vec<str>, Vec<u64>) = ([], [])
+    for t in b.tests { if !tested.contains(t.via) { tested.push(t.via.clone()) } }
     for a in anchors {
-        for r in walk_graph(g, [a], true, WALK_DEPTH, WALK_LIMIT) { if g.syms[r.sym].is_test { tested.insert(a); break } }
-        if !tested.contains(a) && is_callable_kind(g.syms[a].kind) { out.push("no test reaches ${g.syms[a].name} within $WALK_DEPTH calls") }
+        let met = walk_graph(g, [a], true, WALK_DEPTH, WALK_LIMIT)
+        let reached = for r in met { if g.syms[r.sym].is_test { break true } } else { false }
+        // A walk that stopped at its limit proves no absence.
+        if reached { tested.push(g.syms[a].name.clone()) } else if met.len() < WALK_LIMIT { untested.push(a) }
+    }
+    let proven = b.proof_tier == PROOF_STATIC || b.proof_tier == PROOF_RUNTIME
+    for a in untested {
+        let s = g.syms[a]
+        // The list above may show a test for this name. Then this line must not deny it.
+        if !is_callable_kind(s.kind) || tested.contains(s.name) || (proven && b.verdict_evidence.contains(" ${s.name} (")) { continue }
+        let which = if b.tests.is_empty() { "" } else { " (${s.path}:${s.line})" }
+        out.push("no test reaches ${s.name}$which within $WALK_DEPTH calls${if b.tests.is_empty() { "" } else { "; the listed tests reach other subjects" }}")
     }
     let above: Vec<u64> = []
     for r in up { if !g.syms[r.sym].is_test { above.push(r.sym) } }
@@ -487,7 +596,9 @@ fn pick_targets(mut db: bsqlite.Database, g: CodeGraph, rep: QueryReport, opts: 
         return [defs[0]]
     }
     if single && is_code_name(opts.target.trim()) { b.missing.push("nothing is named exactly '${opts.target.trim()}'; this brief shows the nearest matches") }
-    topic_anchors(mut db, g, rep, opts.target)?
+    let anchors = topic_anchors(mut db, g, rep, opts.target)?
+    if opts.action != "investigate" { return anchors }
+    investigate_anchors(g, rep, opts, roots, move anchors)
 }
 
 fn fill_paths(mut b: Brief, g: CodeGraph, up: Vec<Reached>, down: Vec<Reached>) {
@@ -578,7 +689,7 @@ pub fn draft_brief(opts: BriefOptions) -> Draft needs { std.sys.Clock, std.sys.F
             let meta = load_meta_map(mut db)?
             apply_verdict(mut b, prove_concrete(mut db, meta, ProofScope { fallback_repo: opts.fallback_repo.clone(), db_path: opts.db_path.clone(), repo_filter: opts.repo_filter.clone(), question: opts.target.clone() }, concrete))
             // The summary must not deny a run that the verdict reports.
-            if !rep.clauses.is_empty() { b.query_summary = summarize_clauses(rep.clauses, b.runtime_witness).1 }
+            if !rep.clauses.is_empty() { b.query_summary = with_unmatched(summarize_clauses(rep.clauses, b.runtime_witness).1, rep.gaps) }
         }
         let root = brief_root(opts, roots, repo)
         (g, anchors, repo, root)

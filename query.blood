@@ -2128,6 +2128,19 @@ priv fn query_term_plan(
                     if !syn_terms_to_scan.contains(syn) { syn_terms_to_scan.push(syn.clone()) }
                 }
             }
+            if !syn_found {
+                // `preservation` is `preserve` in the code. One spelling is enough: each scanned one counts as a match.
+                let best = ("", 0u64)
+                for v in stem_variants(tok) {
+                    if tokens.contains(v) { continue }
+                    let vdf = lookup_df(mut db, mut st_df, v)?
+                    if vdf > best.1 { best = (v.clone(), vdf) }
+                }
+                if best.1 > 0u64 {
+                    syn_found = true
+                    if !syn_terms_to_scan.contains(best.0) { syn_terms_to_scan.push(best.0.clone()) }
+                }
+            }
             if syn_found {
                 present_toks.insert(tok.clone())
             } else {
@@ -2953,7 +2966,106 @@ fn item_covers_query_token(t_set: Set<str>, qt: str) -> bool {
     for syn in query_synonym_boosts(qt) {
         if t_set.contains(syn) { return true }
     }
+    for v in stem_variants(qt) { if t_set.contains(v) { return true } }
     false
+}
+
+/// Prose: it can announce a feature that no code has.
+fn is_prose_item(item: ScoredItem) -> bool {
+    if item.kind_code != KIND_SPEC { return false }
+    let p = to_lower_ascii(item.path)
+    for ext in [".md", ".mdx", ".txt", ".rst", ".adoc"] { if p.ends_with(ext) { return true } }
+    false
+}
+
+fn without_joiners(s: str) -> str { to_lower_ascii(s).replace("_", "").replace("-", "") }
+
+/// The hits that can answer a clause, and the ones that miss what defines it.
+struct FitHits {
+    fit: Vec<ScoredItem>,
+    parked: Vec<ScoredItem>,
+    /// The defining words that no code or record has.
+    absent: Vec<str>,
+    /// Only documents have those words.
+    prose_only: bool,
+}
+
+/// "Redis cache" is not built by a cache without Redis, and `docker_ready` is not found by a symbol with another name.
+/// Such hits stay related: they prove nothing.
+fn split_unfit_hits(move scored: Vec<ScoredItem>, cl: ClauseInput) -> FitHits {
+    let out = FitHits { fit: [], parked: [], absent: [], prose_only: false }
+    let wanted = if cl.is_stack_query || cl.is_binary_choice { Vec<str>.new() } else { defining_terms(cl.tokens) }
+    let name = if is_single_symbol_query(cl) && cl.exact_symbols.len() == 1u64 && cl.exact_ids.is_empty() { short_symbol_name(cl.exact_symbols[0u64]) } else { "" }
+    if !name.contains("_") { name = "" }
+    if scored.is_empty() || (wanted.is_empty() && name.is_empty()) { out.fit = move scored; return out }
+
+    let covers: Vec<bool> = []
+    let (in_code, in_prose): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    let named = false
+    for it in scored {
+        let text = "${it.title} ${it.summary} ${it.ref_id} ${it.path}"
+        let words: Set<str> = Set.new()
+        add_tokens(mut words, text)
+        let any = false
+        for w in wanted {
+            if !item_covers_query_token(words, w) { continue }
+            any = true
+            if is_prose_item(it) { in_prose.insert(w.clone()) } else { in_code.insert(w.clone()) }
+        }
+        if !name.is_empty() && without_joiners(text).contains(without_joiners(name)) { any = true; named = true }
+        covers.push(any)
+    }
+    for w in wanted {
+        if in_code.contains(w) { continue }
+        let other_side = for p in cl.disjunctive_pairs {
+            if (p.0 == w && in_code.contains(p.1)) || (p.1 == w && in_code.contains(p.0)) { break true }
+        } else { false }
+        if !other_side { out.absent.push(w.clone()) }
+    }
+    if !name.is_empty() && !named { out.absent.push(name.clone()) }
+    out.prose_only = !out.absent.is_empty()
+    for w in out.absent { if !in_prose.contains(w) { out.prose_only = false } }
+
+    let i = 0u64
+    for it in move scored {
+        let covered = covers[i] && out.absent.is_empty()
+        i = i + 1u64
+        let record = it.kind_code == KIND_DECISION || it.kind_code == KIND_TODO_DROPPED
+        if covered || it.exact_hit || record || is_exclusion_evidence_for_clause(it, cl).0 { out.fit.push(move it) } else { out.parked.push(move it) }
+    }
+    out
+}
+
+/// Says in the gap which defining words nothing has, so that the related hits below it are not read as an answer.
+fn note_absent_terms(mut b: QueryBuckets, label: str, absent: Vec<str>, prose_only: bool) {
+    if absent.is_empty() { return }
+    for i in 0u64..b.gaps.len() {
+        if b.gaps[i].clause != label { continue }
+        let list = std.text.join(absent, ", ")
+        b.gaps[i].reason = if prose_only { "only documents mention [$list], no code has it" } else { "no code or record has [$list]; the related items are about something else" }
+        for w in absent { if !b.gaps[i].missing_terms.contains(w) { b.gaps[i].missing_terms.push(w.clone()) } }
+        b.gaps[i].shared_terms.retain(|s| !absent.contains(s))
+    }
+}
+
+/// The words of the gaps that no hit has, for the first line of an answer.
+fn unmatched_gap_terms(gaps: Vec<GapItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in gaps {
+        for t in g.missing_terms {
+            if is_generic_request_word(t) || is_gap_exempt_word(t) || is_query_scaffold_word(t) || out.contains(t) { continue }
+            // `docker_ready` already says `docker`.
+            let part = for w in g.missing_terms { if w != t && w.contains("_") && w.split("_").contains(t) { break true } } else { false }
+            if !part { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+/// A summary that names the words nothing has.
+fn with_unmatched(summary: str, gaps: Vec<GapItem>) -> str {
+    let terms = unmatched_gap_terms(gaps)
+    if terms.is_empty() { summary.clone() } else { "$summary; unmatched terms: [${std.text.join(terms, ", ")}]" }
 }
 
 /// Bucket 4 greedy set-cover union coverage over the top 10 production/doc items in the same repo:
@@ -4166,6 +4278,8 @@ priv fn record_gap_clause(
         if !gap_shared.is_empty() && !gap_missing.is_empty() {
             let scope_lbl = if partial_hits.len() == 1u64 { best.ref_id.clone() } else { "related items (top: ${best.ref_id})" }
             gap_reason = "partial overlap with $scope_lbl on [$sh_str]; missing sub-feature terms: $ms_str"
+        } else if !gap_shared.is_empty() {
+            gap_reason = "related items have [$sh_str] one by one, and none of them together (top: ${best.ref_id})"
         }
         let has_rel_sym = for ph in partial_hits {
             if ph.kind_code == KIND_SYMBOL { break true }
@@ -4585,6 +4699,8 @@ priv fn evaluate_query_clause(
     rescue_lifecycle_retire_commits(mut db, mut ss, mut st_ref, mut st_item, repo_scope, caller, cl, mut scored)?
     scored.retain(|it| it.kind_code != KIND_COMMIT || it.status != "retired"
         || retirement_in_scope(cl, "${it.title} ${it.summary} ${it.path}"))
+    let split = split_unfit_hits(move scored, cl)
+    scored = move split.fit
 
     let q_len = cl.tokens.len()
     let has_strong_lex_cand = for it in scored {
@@ -4671,6 +4787,7 @@ priv fn evaluate_query_clause(
     let top_is_prod = false
     let partial_hits: Vec<ScoredItem> = []
     let single_term_docs: Vec<ScoredItem> = []
+    for it in move split.parked { if is_partial_overlap_hit(it, q_len) || it.score >= 5.0 { partial_hits.push(move it) } }
 
     if cl.has_anaphora && !b.clause0_docs.is_empty() {
         for c0doc in b.clause0_docs {
@@ -4709,6 +4826,9 @@ priv fn evaluate_query_clause(
         if !was_in { st.clause_only_built_ids.push(cid_b) }
     }
 
+    let code_names: Vec<str> = []
+    for it in scored { if it.kind_code == KIND_SYMBOL && !it.extra.starts_with("test|") { code_names.push(to_lower_ascii(short_symbol_name(it.ref_id))) } }
+
     for item in move scored {
         if clause_idx == 0u64 && item.kind_code == KIND_SPEC && !item.extra.starts_with("test|") && b.clause0_docs.len() < 3u64 {
             b.clause0_docs.push(item.clone())
@@ -4725,6 +4845,7 @@ priv fn evaluate_query_clause(
         }
 
         let (is_excl, excl_why) = is_exclusion_evidence_for_clause(item, cl)
+        if is_excl && is_conflict_of_built_flag(excl_why, code_names, cl) { is_excl = false; excl_why = "" }
         if !is_excl && !excl_why.is_empty() && (strong || item.score >= 4.0) {
             b.warn_map.insert(item.id, RankedWarning {
                 score: item.score,
@@ -4933,6 +5054,7 @@ priv fn evaluate_query_clause(
     }
 
     finalize_clause_verdict(mut db, caller, cl, st, move partial_hits, move single_term_docs, sigs, mut b)?
+    note_absent_terms(mut b, cl.label, split.absent, split.prose_only)
 }
 
 pub fn run_query(opts: QueryOptions) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
@@ -5188,6 +5310,7 @@ priv fn run_query_once(
         summary = summarize_clauses(buckets.clause_results, pv.runtime_witness).1
         note_run(mut buckets.clause_results, w)
     }
+    summary = with_unmatched(summary, buckets.gaps)
     let omissions: Vec<str> = []
     let omitted: u64 = warnings_omitted
     if total_built_cand > already_built.len() {
@@ -5446,6 +5569,45 @@ fn title_token_overlap(q_toks: Vec<str>, title: str) -> f64 {
     if denom == 0u64 { 0.0 } else { shared.to_f64() / denom.to_f64() }
 }
 
+/// The words that make a title a feature: its technologies, or else every word that is not in any request.
+fn distinctive_terms(tokens: Vec<str>) -> Vec<str> {
+    let named = defining_terms(tokens)
+    if !named.is_empty() { return named }
+    let out: Vec<str> = []
+    for t in tokens { if !is_generic_request_word(t) { out.push(t.clone()) } }
+    out
+}
+
+/// `text` has one of `terms`, in any inflection or synonym. Without terms there is nothing to ask for.
+fn has_distinctive_term(text: str, terms: Vec<str>) -> bool {
+    if terms.is_empty() { return true }
+    let words: Set<str> = Set.new()
+    add_tokens(mut words, text)
+    for t in terms { if item_covers_query_token(words, t) { return true } }
+    false
+}
+
+/// The name and place in "concrete symbol NAME (path:line) …".
+fn evidence_symbol(evidence: str) -> str {
+    let .Ok(at) = (try evidence.find("symbol ")) else { return "" }
+    let rest = evidence[(at + 7u64)..evidence.len()].clone()
+    match try rest.find(")") { .Ok(end) => rest[0u64..end].clone(), .Err(_) => rest }
+}
+
+/// The verdict for a title, without the symbols that share only words like "add" or "language" with it.
+fn dupes_verdict(mut db: bsqlite.Database, opts: DupeOptions, matches: Vec<DupeHit>, conflict: bool, terms: Vec<str>) -> ProofVerdict needs { std.sys.Clock, std.sys.Fs } {
+    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, matches, conflict, opts.repo_filter, opts.db_path)
+    let sym = evidence_symbol(pv.evidence)
+    if sym.is_empty() || pv.verdict == VERDICT_NOT_FOUND || pv.verdict == VERDICT_CONTRADICTORY || has_distinctive_term(sym, terms) { return pv }
+    let again = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, std.text.join(terms, " "), matches, conflict, opts.repo_filter, opts.db_path)
+    if has_distinctive_term(evidence_symbol(again.evidence), terms) { return again }
+    ProofVerdict {
+        verdict: VERDICT_NOT_FOUND,
+        evidence: "no symbol has the defining words [${std.text.join(terms, ", ")}]",
+        dynamic_dispatch_caveat: "", proof_tier: PROOF_NONE,
+    }
+}
+
 pub fn run_dupes(opts: DupeOptions) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
     run_dupes_with_drift(opts, { mut db, ov_repo, m, ov => db_disk_drifted_fast_with_meta(mut db, ov_repo, m, ov) })?
 }
@@ -5643,6 +5805,7 @@ priv fn run_dupes_once(
     }
 
     let q_len = q_toks.len()
+    let terms = distinctive_terms(q_toks)
     let by_ref: Map<str, DupeHit> = Map.new()
     let has_ref_conflict = false
 
@@ -5667,6 +5830,8 @@ priv fn run_dupes_once(
                 || (overlap >= 0.40 && adj >= 2.4)
         }
         if !passes { continue }
+        // "Add SOCKS5 proxy" is not a duplicate of `StdoutBytes.add`.
+        if !item.exact_hit && item.matched_terms > 0u64 && !has_distinctive_term("${item.title} ${item.summary} ${item.ref_id} ${item.path}", terms) { continue }
 
         let relation = if item.exact_hit || overlap >= 0.60 || (distinct_terms.is_empty() && shared_terms.len() >= 2u64) {
             "likely_duplicate"
@@ -5781,7 +5946,7 @@ priv fn run_dupes_once(
 
     let age_s = index_age(cstats.indexed_at_s, opts.now_s)
     let prov = collect_index_provenance_with_meta(mut db, meta_map, opts.fallback_repo, opts.repo_filter, as_of_sha, age_s, ov)
-    let pv = evaluate_dupes_proof_verdict(mut db, opts.fallback_repo, opts.title, capped, has_ref_conflict, opts.repo_filter, opts.db_path)
+    let pv = dupes_verdict(mut db, opts, capped, has_ref_conflict, terms)
     let omissions: Vec<str> = []
     let omitted: u64 = 0u64
     if matches.len() > capped.len() {

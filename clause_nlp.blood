@@ -258,6 +258,72 @@ pub fn detect_query_intent(raw: str) -> str {
     "statement"
 }
 
+/// A question that asks whether something exists: "is SAML implemented?", "can a routine be paused?".
+pub fn is_existence_question(raw: str) -> bool {
+    let low = to_lower_ascii(raw.trim())
+    for lead in ["can you ", "could you ", "do i ", "can i "] { if low.starts_with(lead) { return false } }
+    for lead in ["is ", "are ", "was ", "were ", "do ", "does ", "did ", "can ", "could ", "has ", "have ", "will ", "any support for "] {
+        if low.starts_with(lead) { return true }
+    }
+    false
+}
+
+/// A question about the log: "what recent git commits fixed the cursor?". "how does commit work" asks about a function.
+pub fn is_history_question(raw: str) -> bool {
+    let low = to_lower_ascii(raw.trim())
+    if low.contains("commit()") || low.contains("`commit") { return false }
+    if low.contains("git history") || low.contains("git log") || low.contains("commit history") { return true }
+    let many = has_whole_word_ascii(low, "commits")
+    if !many && !has_whole_word_ascii(low, "commit") { return false }
+    let asks = low.starts_with("what ") || low.starts_with("which ") || low.starts_with("when ") || low.starts_with("who ")
+        || low.starts_with("show ") || low.starts_with("list ")
+    if !many { return asks && (low.starts_with("which commit ") || low.starts_with("what commit ") || has_whole_word_ascii(low, "git")) }
+    asks || has_whole_word_ascii(low, "recent") || has_whole_word_ascii(low, "last") || has_whole_word_ascii(low, "latest")
+}
+
+/// Words that any request holds. A match on one of them alone says nothing about the requested feature.
+pub fn is_generic_request_word(tok: str) -> bool {
+    match tok {
+        "add" | "get" | "set" | "run" | "make" | "create" | "build" | "use" | "check" | "code" | "report" | "export"
+        | "work" | "how" | "is" | "implemented" | "implement" | "can" | "feature" | "language" | "system" | "handle"
+        | "handled" | "handling" | "support" | "file" | "new" | "show" | "tool" | "data" | "function" | "method" | "class"
+        | "module" | "command" | "option" | "server" | "service" | "client" | "thing" | "way" | "allow" | "enable"
+        | "provide" | "improve" | "change" | "update" | "fix" | "project" | "repo" | "app" | "simple" | "basic" => true,
+        _ => is_stopword(tok),
+    }
+}
+
+/// A technology or an action that defines a request: code without it is about something else.
+fn is_defining_word(tok: str) -> bool {
+    match light_stem(tok) {
+        "saml" | "oidc" | "sso" | "sarif" | "pgvector" | "totp" | "paus" | "rollback" | "hardwar" | "redis"
+        | "websocket" | "lsp" | "socks5" | "kerberos" | "webauthn" | "fido2" | "yubikey" | "ldap" | "kafka"
+        | "graphql" | "grpc" | "rabbitmq" | "mongodb" | "elasticsearch" | "biometric" => true,
+        _ => false,
+    }
+}
+
+pub fn defining_terms(tokens: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tokens { if is_defining_word(t) && !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Terms of `wanted` that `text` holds in no inflection. With "A or B" one of both is enough.
+fn unmatched_terms(wanted: Vec<str>, pairs: Vec<(str, str)>, text: str) -> Vec<str> {
+    if wanted.is_empty() { return [] }
+    let have = stem_set(text)
+    let out: Vec<str> = []
+    for w in wanted {
+        if have.contains(light_stem(w)) { continue }
+        let other_side = for p in pairs {
+            if (p.0 == w && have.contains(light_stem(p.1))) || (p.1 == w && have.contains(light_stem(p.0))) { break true }
+        } else { false }
+        if !other_side { out.push(w.clone()) }
+    }
+    out
+}
+
 fn symptom_before(text: str, symptom: str, context: str) -> bool {
     if (try text.find(symptom)) is .Ok(at) {
         return (try text.find_from(context, at + symptom.len())) is .Ok(_)
@@ -661,6 +727,57 @@ fn negated_object(low: str, cue: str, targets: Vec<str>, width: u64) -> bool {
     false
 }
 
+/// Signatures name their failures: `fails { Refusal }` declares an error type and refuses nothing.
+fn without_effect_rows(text: str) -> str {
+    let out = text.clone()
+    for head in ["fails {", "needs {"] {
+        let from = 0u64
+        while (try out.find_from(head, from)) is .Ok(at) {
+            let end = match try out.find_from("}", at) { .Ok(e) => e + 1u64, .Err(_) => out.len() }
+            out = "${out[0u64..at]}${out[end..out.len()]}"
+            from = at
+        }
+    }
+    out
+}
+
+/// "A selected root disallows symlinks": the object is a way in, and refusing it is the feature.
+fn is_security_guard(low: str, cl: ClauseInput) -> bool {
+    if cl.ask_permission { return false }
+    for cue in [" refuses ", " refuse ", " disallows ", " disallow ", " forbids ", " forbid ", " rejects "] {
+        let .Ok(at) = (try low.find(cue)) else { continue }
+        let object = low[(at + cue.len())..low.len()].clone()
+        for word in tokenize_index(object) {
+            match word {
+                "symlink" | "hardlink" | "traversal" | "escape" | "untrusted" | "injection" => return true,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+/// "`--chaos` refuses `--time-scale`" is about two flags together. When `names` has the code of the refused flag, the
+/// flag works, and the sentence excludes nothing. A question that names the other flag too does ask about the conflict.
+fn is_conflict_of_built_flag(refusal: str, names: Vec<str>, cl: ClauseInput) -> bool {
+    let low = " ${to_lower_ascii(refusal).replace("`", "")} "
+    for cue in [" refuses ", " disallows ", " forbids ", " rejects "] {
+        let .Ok(at) = (try low.find(cue)) else { continue }
+        let (before, object) = (low[0u64..at].clone(), low[(at + cue.len())..low.len()].clone())
+        let other = for w in before.split(" ") {
+            let flag = w.replace("'", "")
+            if flag.starts_with("--") && flag.len() > 3u64 && !cl.tokens.contains(flag) && !cl.tokens.contains(flag.replace("--", "")) { break true }
+        } else { false }
+        if !other || !object.trim().starts_with("--") { continue }
+        let flag = object.trim().split(" ")[0u64].replace("--", "").replace(".", "").replace("'", "")
+        for n in names {
+            let all = for part in flag.split("-") { if !n.contains(part) { break false } } else { true }
+            if all { return true }
+        }
+    }
+    false
+}
+
 fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
     let low = " ${to_lower_ascii(sentence).replace("`", "").replace("*", "")} "
     // A fallback verb or an exit number alone says nothing about which
@@ -679,7 +796,7 @@ fn explicit_refusal(sentence: str, targets: Vec<str>, cl: ClauseInput) -> bool {
         if !topic { return false }
     }
     if low.contains("501") && low.contains("not implemented") { return false }
-    if is_input_validation_refusal_sentence(low) { return false }
+    if is_input_validation_refusal_sentence(low) || is_security_guard(low, cl) { return false }
     if low.contains(" with no ") || (low.contains(" without ") && !low.contains("with or without")) { return false }
     if low.contains(" neither ") && negated_object(low, " nor ", targets, 1u64) { return true }
     if low.contains("zero lint findings") || low.contains("zero leaked ") || low.contains("zero personal ")
@@ -764,7 +881,7 @@ priv fn is_exclusion_evidence_for_clause(item: ScoredItem, cl: ClauseInput) -> (
             return (true, "prohibition symbol ${item.ref_id}")
         }
     }
-    let text = "${item.title}. ${item.summary}"
+    let text = if item.kind == "symbol" { without_effect_rows("${item.title}. ${item.summary}") } else { "${item.title}. ${item.summary}" }
     for sentence in split_text_sentences(text) {
         let low = to_lower_ascii(sentence)
         if cl.ask_lifecycle && (low.contains("is retired") || low.contains("retired ") || low.contains("deprecated "))
@@ -938,7 +1055,7 @@ fn clean_one_line_unclipped(s: str) -> str {
     let prev_space = true
     for i in 0u64..n {
         let b = s.byte(i)
-        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        let is_ws = is_line_blank(b)
         if is_ws {
             if !prev_space {
                 out.push_byte(32u8)

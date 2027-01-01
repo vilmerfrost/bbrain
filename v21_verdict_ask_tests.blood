@@ -1,0 +1,401 @@
+namespace bbrain
+
+// The 2.1 rules for honest answers: valid JSON, no claim without the words that define a question, the right anchor,
+// no refusal where the text refuses nothing, and packs for topics of several words.
+
+priv const SHOP_PY: str = "import os\n\ndef cache_get(key):\n    \"\"\"Read one entry of the page cache.\"\"\"\n    return os.environ.get(key)\n\ndef cache_put(key, value):\n    \"\"\"Write one entry of the page cache.\"\"\"\n    docker_ready()\n    return cache_get(key)\n\ndef search_orders(text):\n    \"\"\"Search the orders by text.\"\"\"\n    return [text]\n\ndef start_runner(job):\n    \"\"\"Start the runner for one job.\"\"\"\n    return cache_get(job)\n"
+
+fn v21_query(at: (str, str), q: str) -> QueryReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } { ask_query(at.0, at.1, q)? }
+
+fn v21_ask(at: (str, str), q: str) -> AskReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    run_ask(AskOptions { repo: at.0.clone(), db_path: at.1.clone(), question: q.clone(), fallback_repo: at.0.clone(), no_refresh: true })?
+}
+
+fn v21_dupes(at: (str, str), title: str) -> DupeReport needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    run_dupes(DupeOptions { db_path: at.1.clone(), title: title.clone(), excludes: [], max_results: 5u64, fallback_repo: at.0.clone(), no_refresh: true })?
+}
+
+fn v21_index(at: (str, str)) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    index_fixture(at.0, at.1)?
+    sync_bidx_for_repo(at.0, at.1, 1_700_000_000u64)
+}
+
+fn v21_doc(body: str) -> ScoredItem {
+    ScoredItem {
+        id: 1, kind: "spec", kind_code: KIND_SPEC, ref_id: "README.md:1", ref_key: "readme.md:1",
+        repo: "sample", title: "Overview", summary: body.clone(), path: "README.md", line: 1,
+        status: "doc", extra: "doc|spec", score: 20.0, semantic_score: 0.0, shared_concepts: 0,
+        concept_cov: 0.0, match_mode: "lexical", matched_terms: 1, title_or_ref_hits: 0, exact_hit: false,
+    }
+}
+
+fn v21_loop_hint(name: str) -> str { "potential_n_plus_1: DB/API helper '$name' called inside loop" }
+
+/// Runs Git in a fixture, with an author of its own.
+fn v21_git(repo: str, args: Vec<str>) needs { std.sys.Process } {
+    let all: Vec<str> = ["git", "-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    let _ = git_text(all)
+}
+
+fn excludes(item: ScoredItem, q: str) -> bool { is_exclusion_evidence_for_clause(item, make_clause(q)).0 }
+
+/// JSON that any strict reader takes: it parses, it is UTF-8, and no control byte stands in it unescaped.
+fn is_strict_json(s: str) -> bool {
+    let b = std.bytes.of_str(s).view_of()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 && c != '\n' { return false }
+        let more = if c < 128u8 { 0u64 } else if c >= 194u8 && c < 224u8 { 1u64 } else if c >= 224u8 && c < 240u8 { 2u64 } else if c >= 240u8 && c < 245u8 { 3u64 } else { return false }
+        for k in 1u64..(more + 1u64) { if i + k >= b.len() || b[i + k] < 128u8 || b[i + k] > 191u8 { return false } }
+        i = i + more + 1u64
+    }
+    (try std.json.decode<std.json.Value>(s)).is_ok()
+}
+
+test "v21 one-line text has no control byte and ends between two characters" {
+    let long = "a\u{1}b\tc\u{7}\u{1b}[31m → — … "
+    for _ in 0u64..5u64 { long = "$long$long" }
+    for max in 0u64..120u64 {
+        for cut in [clean_one_line(long, max), truncate_utf8(long, max), make_query_snippet(long, ["b"], max)] {
+            // Three more bytes at most: the mark of a cut.
+            assert cut.len() <= max + 9u64
+            assert is_strict_json(std.json.encode<str>(cut))
+        }
+        for b in std.bytes.of_str(clean_one_line(long, max)).view_of() { assert b >= 32u8 && b != 127u8 }
+    }
+    for b in std.bytes.of_str(clean_one_line_unclipped(long)).view_of() { assert b >= 32u8 && b != 127u8 }
+}
+
+test "v21 ask, query and investigate print strict JSON for arrows, dashes and control bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-json-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        // Each comment shifts the arrows by one byte, so some cut meets every byte of a character.
+        let src = ""
+        for i in 0u64..12u64 {
+            let pad = ""
+            for _ in 0u64..i { pad.push("x") }
+            src.push("# $pad route → handler — store … \u{1}\u{b}\u{1b}[0m → → → → → → → → → → → → → → → → → → → → → → → → → → → → → → → → → → →\ndef arrow_route_$i(a=\"$pad→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→→\"):\n    \"\"\"$pad Arrow route → handler — store … → → → → → → → → → → → → → → → → → → → → → → → → →\"\"\"\n    return a\n\n")
+        }
+        put_file(at.0, "src/arrows.py", src)?
+        put_file(at.0, "README.md", "# Arrow → route — guide …\n\nThe arrow route \u{7}goes → to the handler — always … → → → → → → → → → → → → → → → → → → → → → → → →.\n")?
+        put_file(at.0, "tests/test_arrows.py", "from src.arrows import arrow_route_1\n\ndef test_arrow_route():\n    assert arrow_route_1(\"→\u{1}\") == \"→\u{1}\"\n")?
+        v21_index(at)?
+        for q in ["how does arrow_route_1 work?", "arrow route → handler — store …", "is arrow → routing implemented?", "what \u{1}\u{1b} arrow\troute?"] {
+            for sub in ["ask", "query", "investigate"] {
+                let args: Vec<str> = [sub.clone(), q.clone(), "--json", "--no-refresh", "--repo", at.0.clone(), "--db", at.1.clone()]
+                let plain = dispatch_with_home(args, base)?
+                if !is_strict_json(plain) { assert plain == "strict JSON from $sub for $q" }
+                if sub == "query" { continue }
+                args.push("--pack")
+                assert is_strict_json(dispatch_with_home(args, base)?)
+            }
+        }
+    }
+}
+
+test "v21 a stem joins the forms of a word and nothing else" {
+    for (a, b) in [
+        ("preservation", "preserve"), ("preserving", "preserve"), ("routing", "route"), ("routes", "route"), ("symlinks", "symlink"),
+        ("paused", "pause"), ("pausing", "pause"), ("rotation", "rotate"), ("migrating", "migration"), ("stopped", "stop"), ("handled", "handle"),
+    ] {
+        if light_stem(a) != light_stem(b) { assert "$a ${light_stem(a)}" == "$b ${light_stem(b)}" }
+    }
+    for (a, b) in [("mode", "model"), ("status", "state"), ("class", "clash"), ("process", "proceed"), ("string", "strip"), ("parse", "part")] { assert light_stem(a) != light_stem(b) }
+    assert light_stem("parse_header") == "parse_header" && light_stem("") == ""
+    assert stem_variants("preservation").contains("preserve") && stem_variants("is").is_empty()
+}
+
+test "v21 a yes/no question asks for existence, and a question about commits asks the log" {
+    for (q, intent) in [
+        ("is SAML or OIDC implemented?", "existence_check"), ("can a routine be paused?", "existence_check"),
+        ("do we use pgvector search?", "existence_check"), ("is rollback already built?", "existence_check"),
+        ("how does the cache work?", "how_it_works"), ("can you explain the cache?", "how_it_works"),
+        ("what recent git commits fixed the cache?", "history"), ("which commits touched the runner?", "history"),
+        ("how does commit work?", "how_it_works"), ("is it safe to delete cache_get?", "delete_safety"),
+        ("where is the cache?", "locate"), ("which routes are missing auth?", "inventory"),
+    ] {
+        let got = decompose_question(q).intent
+        assert "$q: $got" == "$q: $intent"
+    }
+}
+
+test "v21 no answer claims a feature whose defining word is nowhere in the code" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-gap-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/shop.py", SHOP_PY)?
+        put_file(at.0, "src/report.py", "def export_report(rows):\n    \"\"\"Export the report of a check.\"\"\"\n    return rows\n\ndef key_fingerprint(key):\n    \"\"\"Security fingerprint of a login key.\"\"\"\n    return key\n")?
+        // Plans are no code.
+        put_file(at.0, "PLAN.md", "# Security key support\n\nHardware security key support for the login key fingerprint.\n")?
+        v21_index(at)?
+        for (q, word) in [
+            ("is SAML or OIDC implemented?", "saml"), ("is SARIF report export implemented?", "sarif"), ("do we use pgvector search?", "pgvector"),
+            ("can a runner job be paused?", "paused"), ("Redis cache", "redis"), ("how does the Redis page cache work?", "redis"),
+            ("hardware security key support", "hardware"), ("how does the hardware security key login work?", "hardware"),
+        ] {
+            let r = v21_query(at, q)?
+            if r.status != "GAP" || !r.summary.contains("unmatched terms: [") || !r.summary.contains(word) { assert "$q: ${r.status} ${r.summary}" == "a gap that names $word" }
+            assert r.already_built.is_empty() && r.verdict == VERDICT_NOT_FOUND
+            let a = v21_ask(at, q)?
+            let tier_ok = a.evidence_tier == "NOT_FOUND" || a.evidence_tier == "RELATED_ONLY"
+            if a.confidence != "low" || !tier_ok || a.summary.contains("Implemented") || !a.unmatched_terms.contains(word) {
+                assert "$q: ${a.confidence} ${a.evidence_tier} ${a.summary}" == "a low answer that names $word"
+            }
+            assert to_lower_ascii(a.summary).contains("unmatched terms: [") && a.ascii_flow.is_empty()
+            for c in a.verified_code { assert c.source == "RELATED_ONLY" }
+            // The first lines of the text form say it too.
+            assert format_ask_brief(a, 8u64).contains(word)
+        }
+        // `export_report` shares two words with the question. It is shown, and marked as something else.
+        let near = v21_ask(at, "is SARIF report export implemented?")?
+        assert near.evidence_tier == "RELATED_ONLY" && near.summary.starts_with("GAP (confidence: low), unmatched terms: [sarif]")
+        assert near.verified_code[0u64].symbol.ends_with("export_report") && near.callers.is_empty() && format_ask_brief(near).contains("not an answer [RELATED_ONLY]")
+        // The same words without the missing one do find the code.
+        let here = v21_query(at, "page cache")?
+        assert here.status != "GAP" && !here.summary.contains("unmatched")
+        let a = v21_ask(at, "how does cache_put work?")?
+        assert a.confidence != "low" && a.unmatched_terms.is_empty()
+        // `A or B` is answered by one of them.
+        put_file(at.0, "src/sso.py", "def saml_login(token):\n    \"\"\"SAML login.\"\"\"\n    return token\n")?
+        v21_index(at)?
+        assert v21_query(at, "is SAML or OIDC implemented?")?.status != "GAP"
+        assert v21_ask(at, "is SAML or OIDC implemented?")?.confidence != "low"
+    }
+}
+
+test "v21 ask finds a name that the code uses, and query agrees about a name that it does not have" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-name-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/shop.py", SHOP_PY)?
+        put_file(at.0, "src/ready.py", "def server_ready(port):\n    \"\"\"The server is ready.\"\"\"\n    return port\n")?
+        v21_index(at)?
+        // `cache_put` calls it, and nothing here defines it.
+        let a = v21_ask(at, "how does docker_ready work?")?
+        if a.evidence_tier == "NOT_FOUND" || !a.summary.contains("'docker_ready' at src/shop.py:9") { assert "${a.evidence_tier} ${a.summary}" == "the call in src/shop.py" }
+        assert a.confidence == "medium" && !a.summary.contains("Implemented") && a.verified_code[0u64].kind == "reference"
+        for g in a.gaps { assert !g.contains("NOT FOUND") }
+        // Nothing has this one. A symbol that shares a word with it is no answer.
+        assert v21_ask(at, "how does docker_ready_gate work?")?.evidence_tier == "NOT_FOUND"
+        let q = v21_query(at, "podman_ready")?
+        assert q.status == "GAP" && q.already_built.is_empty()
+        assert v21_query(at, "server_ready")?.status != "GAP"
+        // With a definition the answer is the definition.
+        put_file(at.0, "src/docker.py", "def docker_ready():\n    return True\n")?
+        v21_index(at)?
+        let d = v21_ask(at, "how does docker_ready work?")?
+        assert d.verified_code[0u64].file_path == "src/docker.py" && d.summary.contains("docker_ready") && !d.summary.contains("not defined here")
+    }
+}
+
+test "v21 dupes need a word that makes the feature" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-dupes-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/mask.py", "def language(path):\n    \"\"\"The language of a file.\"\"\"\n    return path\n\nclass StdoutBytes:\n    def add(self, chunk):\n        \"\"\"Add a chunk.\"\"\"\n        return chunk\n\ndef retry_budget(n):\n    \"\"\"Retry budget of a request.\"\"\"\n    return n\n")?
+        put_file(at.0, "tests/test_mask.py", "from src.mask import language, StdoutBytes, retry_budget\n\ndef test_language():\n    assert language(1) == 1\n    assert StdoutBytes().add(1) == 1\n    assert retry_budget(1) == 1\n")?
+        put_file(at.0, "README.md", "# Mask\n\n## Add a language\n\nAdd the language of a file to the server. The language server reads one file and adds a language to the code.\n\n## Add a proxy chunk\n\nAdd a chunk to the output. Add one more chunk.\n\n## Retry budget\n\nEach request has a retry budget. Add to the budget with one call.\n")?
+        v21_index(at)?
+        for title in ["add websocket LSP language server", "Add SOCKS5 proxy", "add Kerberos support for the language server"] {
+            let d = v21_dupes(at, title)?
+            if d.verdict != VERDICT_NOT_FOUND || !d.matches.is_empty() { assert "$title: ${d.verdict} ${d.verdict_evidence}" == "no duplicate" }
+        }
+        let real = v21_dupes(at, "add retry budget")?
+        assert real.verdict == VERDICT_STATICALLY_REACHED && real.verdict_evidence.contains("retry_budget") && real.matches[0u64].title == "Retry budget"
+    }
+    assert distinctive_terms(["add", "language", "file"]).is_empty() && distinctive_terms(["add", "websocket", "proxy"]) == ["websocket"]
+    assert has_distinctive_term("fn language", []) && !has_distinctive_term("fn language", ["websocket"])
+}
+
+test "v21 an error type, a guard and a conflict of two flags exclude nothing" {
+    let settle = v21_doc("")
+    settle.kind = "symbol"
+    settle.kind_code = KIND_SYMBOL
+    settle.title = "fn settle(spans: Vec<Span>) -> Plan fails { Refusal }"
+    settle.ref_id = "settle"
+    settle.path = "src/plan.blood"
+    settle.extra = "priv|fn"
+    assert !excludes(settle, "does it settle refusal spans?") && !excludes(settle, "settle")
+    assert without_effect_rows("fn a() needs { Fs } fails { Refusal } end") == "fn a()   end" && without_effect_rows("fails { open") == ""
+    let guard = v21_doc("A selected root disallows symlinks.")
+    for q in ["symlink roots", "selected root symlinks", "does it support symlinks?"] { assert !excludes(guard, q) }
+    // Who asks for permission does get the rule, and a plain refusal stays one.
+    assert excludes(guard, "can a root allow symlinks?") || !make_clause("can a root allow symlinks?").ask_permission
+    assert excludes(v21_doc("It refuses submodules."), "does it support submodules?")
+
+    let why = "explicit refusal: '`--chaos` refuses `--time-scale` with exit 2.'"
+    let asked = make_clause("time scale")
+    assert is_conflict_of_built_flag(why, ["parse_time_scale"], asked)
+    assert !is_conflict_of_built_flag(why, ["parse_chaos"], asked) && !is_conflict_of_built_flag(why, [], asked)
+    assert !is_conflict_of_built_flag("explicit refusal: 'It refuses --time-scale.'", ["parse_time_scale"], asked)
+}
+
+test "v21 query: a built flag and a guarded feature are not EXCLUDED, a real refusal is" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-refuse-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/scale.py", "def parse_time_scale(args):\n    \"\"\"Parse the time scale.\"\"\"\n    return args\n\ndef selected_root(path):\n    \"\"\"A selected root without a symlink.\"\"\"\n    return path\n")?
+        put_file(at.0, "README.md", "# Time scale\n\n`--chaos` refuses `--time-scale` with exit 2.\n\n# Roots\n\nA selected root disallows symlinks.\n\n# Limits\n\nIt never runs repository hooks.\n")?
+        v21_index(at)?
+        for q in ["time scale", "--time-scale", "selected root symlinks"] {
+            let r = v21_query(at, q)?
+            if r.status == "EXCLUDED" || r.status == "GAP" { assert "$q: ${r.status} ${r.summary}" == "found" }
+            let b = brief_on(at, "investigate", q)?
+            for c in b.contradictions { if c.note.contains("excluded") { assert "$q: ${c.name} ${c.note}" == "nothing against it" } }
+        }
+        assert v21_query(at, "does it run repository hooks?")?.status == "EXCLUDED"
+    }
+}
+
+test "v21 a command about a word with a leading dash puts it behind --" {
+    assert word_cmd("bbrain ask", "--time-scale", " --repo r") == "bbrain ask --repo r -- --time-scale"
+    assert word_cmd("bbrain ask", "time scale", " --repo r") == "bbrain ask 'time scale' --repo r"
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-dash-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/scale.py", "def parse_time_scale(args):\n    \"\"\"Parse --time-scale.\"\"\"\n    return args\n")?
+        v21_index(at)?
+        let text = dispatch_with_home(["query", "--repo", at.0.clone(), "--db", at.1.clone(), "--no-refresh", "--", "--time-scale"], base)?
+        assert text.contains(" -- --time-scale\n") && !text.contains("bbrain ask --time-scale")
+        // The printed form runs.
+        assert dispatch_with_home(["ask", "--repo", at.0.clone(), "--db", at.1.clone(), "--no-refresh", "--", "--time-scale"], base)?.contains("parse_time_scale")
+    }
+}
+
+test "v21 a topic of several words gets a pack from the code that has them together" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-topic-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/write.py", "def finish(data, was):\n    # Preserve CRLF line ends and the last byte before EOF.\n    eof = was.endswith(b\"\\r\\n\")\n    return data if eof else data.rstrip()\n")?
+        put_file(at.0, "src/noise.py", "def eof_marker():\n    return \"EOF\"\n\ndef other():\n    return 1\n")?
+        put_file(at.0, "stdlib/lines.py", "def crlf(data):\n    # preserve CRLF EOF\n    return data\n")?
+        put_file(at.0, "tests/test_write.py", "from src.write import finish\n\ndef test_finish():\n    assert finish(b\"a\", b\"b\") == b\"a\"\n")?
+        v21_index(at)?
+        let b = brief_on(at, "investigate", "CRLF EOF preservation")?
+        if b.symbols.is_empty() || b.symbols[0u64].name != "finish" { assert "${b.tier} ${std.json.encode<Vec<Place>>(b.symbols)}" == "finish first" }
+        let p = build_pack(at.0, at.1, brief_pack_plan(b), PACK_DEFAULT_TOKENS)
+        assert !p.slices.is_empty() && p.slices[0u64].file == "src/write.py" && p.slices[0u64].text.contains("def finish")
+        // A test reaches the subject, so no line may say the opposite.
+        assert !b.tests.is_empty()
+        for m in b.missing { assert !m.starts_with("no test reaches finish") }
+        // A topic whose defining word is absent gets no code of something else.
+        assert brief_on(at, "investigate", "websocket CRLF EOF")?.symbols.is_empty()
+    }
+}
+
+test "v21 production code leads before bundled code and tests" {
+    assert anchor_class("src/app.py", AnchorScope {}) == 0u64 && anchor_class("stdlib/unittest/main.py", AnchorScope {}) == 1u64
+    assert anchor_class("src/torture_v130.blood", AnchorScope {}) == 2u64 && anchor_class("a_tests.blood", AnchorScope {}) == 2u64
+    assert anchor_class("stdlib/a.py", AnchorScope { vendored: true }) == 0u64 && anchor_class("torture.blood", AnchorScope { tests: true }) == 0u64
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-anchor-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "stdlib/unittest/runner.py", "class TestRunner:\n    def run_unittest_runner(self):\n        \"\"\"Run the unittest runner.\"\"\"\n        return 1\n\ndef unittest_runner():\n    \"\"\"The unittest runner.\"\"\"\n    return 1\n")?
+        put_file(at.0, "src/torture_runner.blood", "namespace app\n\n/// The unittest runner under load.\npub fn unittest_runner_load() -> u64 { 1u64 }\n")?
+        put_file(at.0, "src/worker.py", "def run_worker(job):\n    \"\"\"The runner of one job.\"\"\"\n    return job\n\ndef job_runner(job):\n    return run_worker(job)\n")?
+        v21_index(at)?
+        let a = v21_ask(at, "how does the unittest runner work?")?
+        if a.verified_code.is_empty() || a.verified_code[0u64].file_path != "src/worker.py" { assert a.summary == "src/worker.py first" }
+        let s = v21_ask(at, "how does the stdlib unittest runner work?")?
+        assert s.verified_code[0u64].file_path.starts_with("stdlib/")
+    }
+}
+
+test "v21 a flow that only starts the program lowers the confidence" {
+    let step = AskFlowStep { from_layer: "service", from_symbol: "(top-level)", from_loc: "a.py:1", to_layer: "service", to_symbol: "usage", to_loc: "a.py:9", link_kind: "call" }
+    assert is_boilerplate_flow([step.clone()]) && !is_boilerplate_flow([step.clone(), step.clone()]) && !is_boilerplate_flow([])
+    let real = step.clone()
+    real.to_symbol = "charge"
+    assert !is_boilerplate_flow([real])
+    let refs: Vec<AskCodeRef> = [AskCodeRef { layer: "service", symbol: "usage", kind: "fn", file_path: "src/a.py", line: 9u64 }]
+    let plan = decompose_question("how does the program start?")
+    let f = AskFacts { status: "ALREADY_BUILT", query_summary: "", unmatched: [], related_only: false, named: false, used_only: [], boilerplate_flow: true }
+    let said = ("high", "VERIFIED_CODE", "Implemented around usage")
+    assert calibrate_ask_answer(said.clone(), f, plan, refs).0 == "medium"
+    f.named = true
+    assert calibrate_ask_answer(said.clone(), f, plan, refs).0 == "high"
+    // `query` found a gap or a withdrawn feature: `ask` does not say "Implemented".
+    f.named = false
+    f.boilerplate_flow = false
+    for status in ["GAP", "REVERTED", "EXCLUDED", "FLAG_OFF"] {
+        f.status = status.clone()
+        let (conf, _, lead) = calibrate_ask_answer(said.clone(), f, plan, refs)
+        assert conf == "medium" && !lead.contains("Implemented")
+    }
+}
+
+test "v21 redaction gives a key name back and keeps every secret" {
+    let raw = "    hooks.run([(\"session\", session), (\"exitstatus\", code)])"
+    assert restore_plain_names(raw, "hooks.run([(\"<redacted>\", session), (\"<redacted>\", code)])") == "hooks.run([(\"session\", session), (\"exitstatus\", code)])"
+    for (line, shown) in [
+        ("call(\"hunter2-long\", x)", "call(\"<redacted>\", x)"),
+        // A plain word as a value may be a password.
+        ("password = \"session\"", "password = \"<redacted>\""),
+        ("f((\"token\", \"session\"))", "f((\"token\", \"<redacted>\"))"),
+        ("f((\"session\", \"s3cr3t-value\"))", "f((\"session\", \"<redacted>\"))"),
+        // Lines that do not run in step stay as they are.
+        ("f(\"a\", (\"session\", x))", "f(\"b\", (\"<redacted>\", x))"),
+        ("f((\"session\", x))", "<redacted>"),
+    ] { assert restore_plain_names(line, shown) == shown }
+}
+
+test "v21 a helper that only compares strings is no database call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-loop-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/words.py", "def is_command_query(word):\n    return word.startswith(\"run\")\n\ndef fetch_user_query(db, user):\n    return db.execute(\"SELECT * FROM users WHERE id = ?\", user)\n\ndef load_user_query(db, user):\n    return fetch_user_query(db, user)\n\ndef handle(db, words):\n    for w in words:\n        if is_command_query(w):\n            load_user_query(db, w)\n")?
+        v21_index(at)?
+        let lb = load_bidx_view_opts(at.0, at.1, true)?
+        assert is_false_loop_hazard(lb.repo_root, lb.view, v21_loop_hint("is_command_query"))
+        // One that runs SQL itself, one that calls it, and one that nobody knows stay hazards.
+        for name in ["fetch_user_query", "load_user_query", "remote_query"] { assert !is_false_loop_hazard(lb.repo_root, lb.view, v21_loop_hint(name)) }
+        assert !is_false_loop_hazard(lb.repo_root, lb.view, "potential_n_plus_1: SQL read inside loop")
+        for g in v21_ask(at, "how does handle work?")?.gotchas { assert !g.contains("is_command_query") }
+    }
+}
+
+test "v21 a question about commits lists commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-log-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let at = ("$base/repo", "$base/idx.db")
+        put_file(at.0, "src/commit.py", "def commit(data):\n    \"\"\"Commit the data.\"\"\"\n    return data\n")?
+        v21_git(at.0, ["init", "-q"])
+        v21_git(at.0, ["add", "-A"])
+        v21_git(at.0, ["commit", "-q", "-m", "feat: add commit"])
+        put_file(at.0, "src/cursor.py", "def cursor(n):\n    return n\n")?
+        v21_git(at.0, ["add", "-A"])
+        v21_git(at.0, ["commit", "-q", "-m", "fix: cursors stop at the last page"])
+        v21_index(at)?
+        let a = v21_ask(at, "what recent git commits fixed the cursor?")?
+        if a.git_history.len() != 1u64 { assert "${a.intent} ${a.evidence_tier} ${a.summary}" == "one commit" }
+        assert a.intent == "history" && a.evidence_tier == "GIT_HISTORY" && a.git_history[0u64].subject.contains("cursors stop") && a.verified_code.is_empty()
+        let all = v21_ask(at, "what were the last commits?")?
+        assert all.git_history.len() == 2u64 && all.git_history[0u64].subject.starts_with("fix:")
+        let none = v21_ask(at, "which commits touched kerberos?")?
+        assert none.evidence_tier == "NOT_FOUND" && none.confidence == "low"
+        assert v21_ask(at, "how does commit work?")?.verified_code[0u64].symbol == "commit"
+    }
+}
