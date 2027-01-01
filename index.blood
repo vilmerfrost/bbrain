@@ -2838,6 +2838,210 @@ priv fn py_string_lines(text: str, count: u64) -> Vec<bool> {
     out
 }
 
+/// A method of the object that a TypeScript or JavaScript factory returns:
+/// `checkout` in `export function issueService(db) { return { checkout: async (id) => .. } }`.
+pub struct FactoryMethod {
+    pub factory: str,
+    pub name: str,
+    /// First and last line, from 1.
+    pub line: u64,
+    pub end_line: u64,
+    pub signature: str,
+    pub is_pub: bool,
+}
+
+/// The tokens of one script with the bounds checks that its readers need.
+priv struct JsToks { src: [u8], toks: Vec<bsafe.index.LexToken> }
+
+priv fn js_mark(c: JsToks, i: u64, ch: u8) -> bool { i < c.toks.len() && c.toks[i].kind == .Mark && c.toks[i].ch == ch }
+priv fn js_is_word(c: JsToks, i: u64) -> bool { i < c.toks.len() && c.toks[i].kind == .Word }
+priv fn js_word(c: JsToks, i: u64) -> str {
+    if i >= c.toks.len() { return "" }
+    std.text.from_utf8_lossy(c.src[c.toks[i].inner_start..c.toks[i].inner_end])
+}
+priv fn js_arrow_at(c: JsToks, i: u64) -> bool { js_mark(c, i, '=') && js_mark(c, i + 1u64, '>') && c.toks[i].end == c.toks[i + 1u64].start }
+
+/// The token after `i`, or after the bracket that closes the one at `i`. Always more than `i`.
+priv fn js_over(c: JsToks, i: u64) -> u64 {
+    if i >= c.toks.len() { return c.toks.len() }
+    std.num.min(std.num.max(c.toks[i].mate, i), c.toks.len() - 1u64) + 1u64
+}
+
+/// The `{` of a function body from the token after its parameters, past a return type such as `: Promise<{ a: string }>`.
+/// An arrow body without braces gives its first token.
+priv fn js_fn_body(c: JsToks, after: u64, arrow: bool) -> Option<u64> {
+    let k = after
+    let limit = std.num.min(after + 120u64, c.toks.len())
+    while k < limit {
+        if js_arrow_at(c, k) {
+            if arrow && (k == after || js_mark(c, after, ':')) {
+                // The `=>` of a function type in the return type is followed by more type, and the real one by the body.
+                return if k + 2u64 < c.toks.len() { .Some(k + 2u64) } else { .None }
+            }
+            k += 2u64
+            continue
+        }
+        if js_mark(c, k, ';') || c.toks[k].mate < k { return .None }
+        if js_mark(c, k, '{') && !arrow {
+            let typed = k > after && (js_mark(c, k - 1u64, ':') || js_mark(c, k - 1u64, '|') || js_mark(c, k - 1u64, '&') || js_mark(c, k - 1u64, '<')
+                || js_mark(c, k - 1u64, ',') || (js_mark(c, k - 1u64, '>') && k >= 2u64 && js_arrow_at(c, k - 2u64)))
+            if !typed { return .Some(k) }
+        }
+        if k == after && !js_mark(c, k, ':') { return .None }
+        k = js_over(c, k)
+    }
+    .None
+}
+
+/// What follows the type parameters at `i`, or `i` when none begin there.
+priv fn js_over_types(c: JsToks, i: u64) -> u64 {
+    if !js_mark(c, i, '<') { return i }
+    let depth: u64 = 0u64
+    let k = i
+    let limit = std.num.min(i + 200u64, c.toks.len())
+    while k < limit {
+        if js_arrow_at(c, k) { k += 2u64; continue }
+        if js_mark(c, k, ';') { return i }
+        if js_mark(c, k, '<') { depth += 1u64 }
+        if js_mark(c, k, '>') { depth -= 1u64; if depth == 0u64 { return k + 1u64 } }
+        k = js_over(c, k)
+    }
+    i
+}
+
+/// Whether the value at `i` is a function: `(a) => ..`, `async a => ..`, `<T>(a: T) => ..` or `function (a) { .. }`.
+priv fn js_value_is_fn(c: JsToks, i: u64) -> bool {
+    let k = if js_word(c, i) == "async" && js_is_word(c, i) { i + 1u64 } else { i }
+    if js_is_word(c, k) && js_word(c, k) == "function" { return true }
+    k = js_over_types(c, k)
+    if js_mark(c, k, '(') { return js_fn_body(c, js_over(c, k), true).is_some() }
+    js_is_word(c, k) && js_arrow_at(c, k + 1u64)
+}
+
+/// The `{` of the object that the function body at `body` returns, straight or through `const api = { .. }; return api`.
+priv fn js_returned_object(c: JsToks, body: u64) -> Option<u64> {
+    if !js_mark(c, body, '{') {
+        // `() => ({ .. })`
+        return if js_mark(c, body, '(') && js_mark(c, body + 1u64, '{') { .Some(body + 1u64) } else { .None }
+    }
+    let end = std.num.min(c.toks[body].mate, c.toks.len())
+    let objects: Map<str, u64> = Map.new()
+    let found: Option<u64> = .None
+    let k = body + 1u64
+    while k < end {
+        if js_is_word(c, k) && (js_word(c, k) == "const" || js_word(c, k) == "let") && js_is_word(c, k + 1u64) {
+            let v = k + 2u64
+            while v < end && v < k + 40u64 && !js_mark(c, v, '=') && !js_mark(c, v, ';') { v = js_over(c, v) }
+            if js_mark(c, v, '=') && js_mark(c, v + 1u64, '{') { objects.insert(js_word(c, k + 1u64), v + 1u64) }
+        }
+        if js_is_word(c, k) && js_word(c, k) == "return" {
+            if js_mark(c, k + 1u64, '{') { found = .Some(k + 1u64) }
+            else if js_is_word(c, k + 1u64) && !js_mark(c, k + 2u64, '.') && !js_mark(c, k + 2u64, '(') {
+                if objects.lookup(js_word(c, k + 1u64)) is .Some(o) { found = .Some(o) }
+            }
+        }
+        k = js_over(c, k)
+    }
+    found
+}
+
+priv fn push_factory_methods(c: JsToks, factory: str, is_pub: bool, open: u64, mut out: Vec<FactoryMethod>) {
+    let close = std.num.min(c.toks[open].mate, c.toks.len())
+    let k = open + 1u64
+    while k < close {
+        // One entry reaches to the next comma of this object.
+        let end = k
+        while end < close && !js_mark(c, end, ',') { end = js_over(c, end) }
+        let name = k
+        while js_is_word(c, name) && (js_is_word(c, name + 1u64) || js_mark(c, name + 1u64, '*')) && name + 1u64 < end {
+            let w = js_word(c, name)
+            if w != "async" && w != "get" && w != "set" { break }
+            name += if js_mark(c, name + 1u64, '*') { 2u64 } else { 1u64 }
+        }
+        let named = js_is_word(c, name) || (name < end && c.toks[name].kind == .Text)
+        let after = js_over_types(c, name + 1u64)
+        let is_method = named && js_mark(c, after, '(') && js_fn_body(c, js_over(c, after), false).is_some()
+        let is_value = named && js_mark(c, name + 1u64, ':') && js_value_is_fn(c, name + 2u64)
+        let word = js_word(c, name)
+        let clean = !word.is_empty() && for b in std.bytes.of_str(word) { if !is_ident_byte(b) && b != '$' { break false } } else { true }
+        if (is_method || is_value) && clean && end > k {
+            let line_end = std.bytes.find_byte(c.src, c.toks[k].start, c.src.len(), '\n')
+            out.push(FactoryMethod {
+                factory: factory.clone(), name: word, line: c.toks[name].line, end_line: c.toks[end - 1u64].last_line,
+                signature: std.text.from_utf8_lossy(c.src[c.toks[k].start..line_end]).trim(), is_pub,
+            })
+        }
+        k = end + 1u64
+    }
+}
+
+/// The methods of every object that a top-level factory function of this script returns.
+pub fn extract_ts_factory_methods(text: str) -> Vec<FactoryMethod> {
+    let out: Vec<FactoryMethod> = []
+    if !text.contains("return") && !text.contains("=>") { return out }
+    let bytes = std.bytes.of_str(text)
+    let c = JsToks { src: bytes.view_of(), toks: bsafe.index.lex_tokens(bytes.view_of(), .JsTs) }
+    let n = c.toks.len()
+    for i in 0u64..n {
+        if c.toks[i].up != n || !js_is_word(c, i) { continue }
+        let w = js_word(c, i)
+        let is_decl = w == "const" || w == "let" || w == "var"
+        if (w != "function" && !is_decl) || !js_is_word(c, i + 1u64) { continue }
+        let params = if is_decl {
+            let v = i + 2u64
+            while v < n && v < i + 60u64 && !js_mark(c, v, ';') && (!js_mark(c, v, '=') || js_arrow_at(c, v)) { v = if js_arrow_at(c, v) { v + 2u64 } else { js_over(c, v) } }
+            if !js_mark(c, v, '=') { continue }
+            v += 1u64
+            if js_is_word(c, v) && js_word(c, v) == "async" { v += 1u64 }
+            js_over_types(c, v)
+        } else {
+            js_over_types(c, i + 2u64)
+        }
+        if !js_mark(c, params, '(') { continue }
+        let .Some(body) = js_fn_body(c, js_over(c, params), is_decl) else { continue }
+        let .Some(open) = js_returned_object(c, body) else { continue }
+        let from = i
+        while from > 0u64 && js_is_word(c, from - 1u64) && !c.toks[from].first { from -= 1u64 }
+        let is_pub = for k in from..i { if js_word(c, k) == "export" { break true } } else { false }
+        push_factory_methods(c, js_word(c, i + 1u64), is_pub, open, mut out)
+    }
+    out
+}
+
+/// Scripts whose factories are read. Vue files hold markup around the script, which the script tokenizer misreads.
+pub fn is_factory_script_path(rel_path: str) -> bool {
+    match bsafe.index.language_of(rel_path) {
+        .TypeScript | .JavaScript => true,
+        .Blood | .Python | .Vue | .Sql | .Shell | .Markdown | .Other => false,
+    }
+}
+
+priv fn push_factory_items(src: SourceFile, text: str, is_test: bool, mut out: Vec<PendingItem>) {
+    if !is_factory_script_path(src.rel_path) { return }
+    let stem = strip_extension(path_basename(src.rel_path))
+    for m in extract_ts_factory_methods(text) {
+        let full = "${m.factory}.${m.name}"
+        let sig = sanitize_code_snippet(m.signature, 220u64)
+        out.push(PendingItem {
+            kind: "symbol",
+            kind_code: KIND_SYMBOL,
+            ref_id: full.clone(),
+            ref_key: to_lower_ascii(m.name),
+            repo: src.repo_name.clone(),
+            title: "function $full",
+            summary: clean_one_line(sig, 480u64),
+            path: src.rel_path.clone(),
+            line: m.line.to_i64(),
+            status: "symbol",
+            source_path: src.source_path.clone(),
+            extra: if is_test { "test|function" } else if m.is_pub { "pub|function" } else { "function" },
+            title_text: "$full ${m.name}",
+            ref_text: if is_test { full.clone() } else { "$full ${m.name}" },
+            body_text: "$sig ${src.rel_path} $stem",
+        })
+    }
+}
+
 pub fn parse_code_symbols(
     src: SourceFile,
     text: str,
@@ -3117,6 +3321,7 @@ pub fn parse_code_symbols(
         }
     }
 
+    push_factory_items(src, text, is_test, mut out)
     if include_extras {
         if extract_module_doc_item(src, lines, is_py, is_sh) is .Some(mdoc) {
             out.push(move mdoc)

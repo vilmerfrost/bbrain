@@ -20,6 +20,8 @@ pub struct CodeSym {
     pub end: u64,
     pub is_test: bool,
     pub is_public: bool,
+    /// Folder of the nearest `package.blood`, for Blood files. A name without `pub` ends there.
+    pub pkg: str = "",
 }
 
 @derive(Copy)
@@ -95,6 +97,14 @@ struct MaskFrame {
     raw: bool,
     interpolates: bool,
     depth: u64 = 0,
+    /// How many `#` close a raw string.
+    hashes: u64 = 0,
+}
+
+/// Whether the quote before `from` ends a raw string that opened with this many `#`.
+fn closes_raw(text: str, from: u64, hashes: u64) -> bool {
+    for k in 0u64..hashes { if at(text, from + k) != '#' { return false } }
+    true
 }
 
 /// The text with comments and string contents replaced by spaces. Length and line breaks stay, so positions and
@@ -109,9 +119,9 @@ fn mask_code(text: str, lang: Lang) -> str {
         let b = text.byte(i)
         let top: Option<MaskFrame> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) }
         if top is .Some(f) && f.quote != 0 {
-            let close = b == f.quote && if f.raw { at(text, i + 1) == '#' } else if f.triple { at(text, i + 1) == b && at(text, i + 2) == b } else { true }
+            let close = b == f.quote && if f.raw { closes_raw(text, i + 1, f.hashes) } else if f.triple { at(text, i + 1) == b && at(text, i + 2) == b } else { true }
             if close {
-                let width: u64 = if f.raw { 2 } else if f.triple { 3 } else { 1 }
+                let width: u64 = if f.raw { 1 + f.hashes } else if f.triple { 3 } else { 1 }
                 for _ in 0..width { out.push_byte(' ') }
                 i += width
                 let _ = stack.pop() ?? f
@@ -134,6 +144,14 @@ fn mask_code(text: str, lang: Lang) -> str {
                 out.push_str("  ")
                 i += 2
                 stack.push(MaskFrame { quote: 0, triple: false, raw: false, interpolates: false })
+                continue
+            }
+            // `"$NAME"` names a constant or a local just like `"${NAME}"`. `$$` is a dollar sign.
+            if f.interpolates && f.quote == '"' && b == '$' {
+                out.push_byte(' ')
+                i += 1
+                if at(text, i) == '$' { out.push_byte(' '); i += 1; continue }
+                if is_ident_byte(at(text, i)) && !is_ascii_digit(at(text, i)) { while is_ident_byte(at(text, i)) { out.push_byte(text.byte(i)); i += 1 } }
                 continue
             }
             out.push_byte(' ')
@@ -161,11 +179,15 @@ fn mask_code(text: str, lang: Lang) -> str {
             }
             continue
         }
-        if (lang is .Blood || lang is .Rust) && b == 'r' && at(text, i + 1) == '#' && at(text, i + 2) == '"' {
-            out.push_str("   ")
-            i += 3
-            stack.push(MaskFrame { quote: '"', triple: false, raw: true, interpolates: false })
-            continue
+        if (lang is .Blood || lang is .Rust) && b == 'r' && (i == 0 || !is_ident_byte(at(text, i - 1))) {
+            let hashes = 0u64
+            while at(text, i + 1 + hashes) == '#' { hashes += 1 }
+            if at(text, i + 1 + hashes) == '"' {
+                for _ in 0..(2 + hashes) { out.push_byte(' ') }
+                i += 2 + hashes
+                stack.push(MaskFrame { quote: '"', triple: false, raw: true, interpolates: false, hashes })
+                continue
+            }
         }
         let quoted = b == '"' || (b == '`' && (lang is .Script || lang is .Go)) || (b == '\'' && (hash || lang is .Script))
         if quoted {
@@ -290,6 +312,13 @@ fn symbols_of(src: SourceFile, text: str, masked: Vec<str>, lang: Lang, shebang:
     if lang is .Blood { for t in move blood_test_blocks(text.lines(), src) { out.push(move t) } }
     out.sort_by(|a, b| if a.line < b.line { std.Ordering.Less } else if a.line > b.line { std.Ordering.Greater } else { std.Ordering.Equal })
     for i in 0u64..out.len() { out[i].end = body_end(masked, out[i].line, lang) }
+    if lang is .Script && is_factory_script_path(src.rel_path) {
+        // `checkout: (id) => load(id),` has no brace that would end it.
+        for m in extract_ts_factory_methods(text) {
+            let full = "${m.factory}.${m.name}"
+            for i in 0u64..out.len() { if out[i].line == m.line && out[i].name == full { out[i].end = m.end_line } }
+        }
+    }
     let base = path_basename(src.rel_path)
     let all: Vec<CodeSym> = [CodeSym { name: "($base)", short: "($base)", kind: "file", sig: "top level of ${src.rel_path}", repo: src.repo_name.clone(),
         path: src.rel_path.clone(), lang: lang_name, line: 1, end: masked.len(), is_test: test_file, is_public: false }]
@@ -308,7 +337,8 @@ fn enclosing(syms: Vec<CodeSym>, first: u64, line: u64) -> u64 {
 }
 
 /// An identifier in a body, before it is matched with a definition.
-struct RawUse { from: u64, name: str, owner: str, dotted: bool, line: u64, call: bool, file: u64 }
+/// `ffi`: the name of the C function in a Blood binding such as `fn free(p: u64) = "c_free"`.
+struct RawUse { from: u64, name: str, owner: str, dotted: bool, line: u64, call: bool, file: u64, ffi: bool = false }
 
 fn is_keyword(w: str) -> bool {
     match w {
@@ -334,7 +364,8 @@ fn uses_in_line(l: str, line: u64, from: u64, file: u64, lang: Lang, mut out: Ve
         let dotted = start > 0 && (l.byte(start - 1) == '.' || (start > 1 && l.byte(start - 1) == ':' && l.byte(start - 2) == ':') || (start > 1 && l.byte(start - 1) == '>' && l.byte(start - 2) == '-'))
         let owner = if dotted { prev_word.clone() } else { "" }
         prev_word = word.clone()
-        if word.len() < 2 || is_keyword(word) { continue }
+        // `Refusal.new(..)` calls a function, and `new Refusal(..)` does not.
+        if word.len() < 2 || (is_keyword(word) && !dotted) { continue }
         let j = i
         while j < n && l.byte(j) == ' ' { j += 1 }
         let next = at(l, j)
@@ -419,6 +450,37 @@ fn is_common_method(name: str) -> bool {
     }
 }
 
+/// `Reader` in `Reader.parse`, and nothing in `parse`.
+fn owner_of_symbol(name: str) -> str {
+    if name.contains(" ") { return "" }
+    let parts = name.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 2].clone() }
+}
+
+/// `Reader` is a type. `LOCK` is a value that has one.
+fn has_lower_letter(name: str) -> bool {
+    for b in std.bytes.of_str(name).view_of() { if b >= 'a' && b <= 'z' { return true } }
+    false
+}
+
+/// Folder of the nearest `package.blood` above `rel`, from folders that are sorted with the deepest first. Empty at the root.
+pub fn blood_package_of(rel: str, package_dirs: Vec<str>) -> str {
+    for d in package_dirs { if !d.is_empty() && rel.starts_with("$d/") { return d.clone() } }
+    ""
+}
+
+/// The folders that hold a `package.blood`, the deepest first.
+pub fn blood_package_dirs(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if path_basename(p) != "package.blood" { continue }
+        let dir = if p.len() > 13 { p[0..(p.len() - 14)].clone() } else { "" }
+        if !out.contains(dir) { out.push(dir) }
+    }
+    out.sort_by(|a, b| if a.len() != b.len() { b.len().cmp(a.len()) } else { std.text.cmp(a, b) })
+    out
+}
+
 /// Definitions that a use can mean. Scoped to the caller's language family unless `cross_language` is true.
 fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>, cross_language: bool = false) -> Vec<u64> {
     let all = match by_short.get_view(u.name) { .Some(v) => v, .None => return [] }
@@ -428,14 +490,25 @@ fn resolve_use(u: RawUse, syms: Vec<CodeSym>, by_short: Map<str, Vec<u64>>, cros
     let owned: Vec<u64> = []
     let free: Vec<u64> = []
     let blood = here.ends_with(".blood")
+    if u.ffi {
+        for c in all { if syms[c].lang == "c" && syms[c].repo == repo { owned.push(c) } }
+        return if owned.len() <= 3 { owned } else { [] }
+    }
+    // `self.close()` in `Reader.read` means `Reader.close` before any other `close`.
+    let holder = if u.dotted && (u.owner == "self" || u.owner == "cls" || u.owner == "this") { owner_of_symbol(syms[u.from].name) } else { u.owner.clone() }
+    // `Map.lookup` names the type it means. Another type with a `lookup`, or a free function, is something else.
+    let typed = u.dotted && !holder.is_empty() && is_ascii_upper(holder.byte(0)) && has_lower_letter(holder)
     for c in all {
         let s = syms[c]
         if c == u.from && !u.call { continue }
         // Language-scoped trace by default: Python stays in Python, Blood in Blood, TS/JS/Vue in Script, Shell in Shell.
         if !cross_language && !src_lang.is_empty() && !s.lang.is_empty() && s.lang != src_lang { continue }
-        if u.dotted && !u.owner.is_empty() && s.name == "${u.owner}.${u.name}" { return [c] }
+        // Another Blood package never sees what is `priv`, and the rest only by a qualified name.
+        if blood && s.repo == repo && s.pkg != syms[u.from].pkg && (!u.dotted || s.sig.starts_with("priv ")) { continue }
+        if u.dotted && !holder.is_empty() && s.name == "$holder.${u.name}" { return [c] }
         let stem = strip_extension(path_basename(s.path))
-        if u.dotted && (u.owner == stem || u.owner == s.repo) { return [c] }
+        if u.dotted && (u.owner == stem || u.owner == s.repo) && !s.name.contains(".") { return [c] }
+        if typed && owner_of_symbol(s.name) != holder { continue }
         // Another repository is reached by a qualified name, as above, or by a rare imported one.
         if s.repo != repo && (blood || u.dotted || !u.name.contains("_")) { continue }
         if u.dotted && is_common_method(u.name) { continue }
@@ -456,12 +529,14 @@ pub fn empty_graph() -> CodeGraph {
     CodeGraph { syms: [], by_short: Map.new(), calls: [], callers: [], failures: [], prints: [], files: 0, bytes: 0, truncated: false }
 }
 
-fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str, shebang: str) {
+fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str, shebang: str, pkg: str = "") {
     let lang = lang_of(src.rel_path, shebang)
     let raw = text.lines()
     let masked = mask_code(text, lang).lines()
     let first = g.syms.len()
+    let binds_c = lang is .Blood && text.contains("extern service")
     for s in move symbols_of(src, text, masked, lang, shebang) {
+        s.pkg = pkg.clone()
         let body = std.text.join(raw.slice(s.line - 1, std.num.min(s.end, raw.len())), "\n")
         g.prints.push(std.hash.fnv1a(std.bytes.of_str(body).view_of()))
         g.syms.push(move s)
@@ -470,6 +545,9 @@ fn add_file(mut g: CodeGraph, mut uses: Vec<RawUse>, src: SourceFile, text: str,
         if masked[i].trim().is_empty() || masked[i].len() > 4096 { continue }
         let line = i + 1
         let own = enclosing(g.syms, first, line)
+        if binds_c && own != first && ffi_symbol_on_line(raw[i]) is .Some(c_name) {
+            uses.push(RawUse { from: own, name: c_name, owner: "", dotted: false, line, call: true, file: g.files, ffi: true })
+        }
         if own != first && g.syms[own].line == line && !g.syms[own].is_test && g.syms[own].end != line { continue }
         uses_in_line(masked[i], line, own, g.files, lang, mut uses)
         let kind = failure_kind(masked[i], lang)
@@ -513,6 +591,9 @@ fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str,
             if (name == first_repo) != wanted { continue }
             let use_fallback = !fb_common.is_empty() && resolve_repo_identity(root).1 == fb_common
             let rows = db.query_params("SELECT path FROM sources WHERE root = ? AND kind = 'code' ORDER BY path", [bsqlite.OwnedVal.text("repo:$root")])?
+            let rels: Vec<str> = []
+            for i in 0u64..rows.len() { rels.push(rel_path_of(root, if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" })) }
+            let package_dirs = blood_package_dirs(rels)
             for i in 0u64..rows.len() {
                 let indexed_path = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
                 let rel = rel_path_of(root, indexed_path)
@@ -522,7 +603,8 @@ fn load_graph(mut db: bsqlite.Database, roots: Vec<(str, str)>, first_repo: str,
                 if (!is_code_file(base) && shebang.is_empty()) || is_secret_fenced_path(path) { continue }
                 if g.files >= GRAPH_MAX_FILES || g.bytes >= GRAPH_MAX_BYTES { g.truncated = true; break }
                 if read_text_bounded(path, 1_048_576) is .Some(text) {
-                    add_file(mut g, mut uses, SourceFile { repo_name: name.clone(), rel_path: rel, source_path: path.clone() }, text, shebang)
+                    let pkg = if rel.ends_with(".blood") { blood_package_of(rel, package_dirs) } else { "" }
+                    add_file(mut g, mut uses, SourceFile { repo_name: name.clone(), rel_path: rel, source_path: path.clone() }, text, shebang, pkg)
                 }
             }
         }

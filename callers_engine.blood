@@ -17,6 +17,8 @@ pub const EDGE_IMPORT: str = "import"
 pub const EDGE_REEXPORT: str = "reexport"
 pub const EDGE_ALIASED_CALL: str = "aliased_call"
 pub const EDGE_TEMPLATE_BINDING: str = "template_binding"
+/// A Blood `extern service` method that binds a C function: `fn free(p: u64) = "c_free"`.
+pub const EDGE_FFI_BINDING: str = "ffi_binding"
 
 pub const DELETE_SAFE: str = "SAFE_TO_DELETE"
 pub const DELETE_HAS_CALLERS: str = "HAS_CALLERS"
@@ -25,6 +27,8 @@ pub const DELETE_TEST_ONLY: str = "TEST_ONLY_REFS"
 pub const DELETE_NOT_FOUND: str = "NOT_FOUND"
 pub const DELETE_STALE: str = "STALE_INDEX"
 pub const DELETE_TRUNCATED: str = "TRUNCATED_INDEX"
+pub const DELETE_EXPORTED: str = "EXPORTED_NO_LOCAL_CALLERS"
+pub const DELETE_ENTRYPOINT: str = "ENTRYPOINT"
 
 @derive(std.Json, std.Show)
 pub struct CallerEdgeInfo {
@@ -137,6 +141,11 @@ pub fn index_lang_name(lang: bsafe.index.IndexLang) -> str {
     }
 }
 
+/// The language shown for a file. `bsafe.index` has no C of its own, so C and C++ files come from it as `other`.
+pub fn file_lang_name(lang: bsafe.index.IndexLang, rel_path: str) -> str {
+    if lang == .Other && is_c_source_path(rel_path) { "c" } else { index_lang_name(lang) }
+}
+
 pub fn index_symbol_kind_name(kind: bsafe.index.SymbolKind) -> str {
     match kind {
         .Fn => "fn",
@@ -165,6 +174,7 @@ pub fn normalize_lang_filter(raw: str) -> str {
         "sql" => "sql",
         "sh" | "bash" | "zsh" | "shell" => "shell",
         "md" | "markdown" => "markdown",
+        "c" | "h" | "cc" | "cpp" | "c++" | "hpp" => "c",
         other => other,
     }
 }
@@ -265,93 +275,6 @@ pub fn symbol_matches_qualified(s: bsafe.index.SymbolEntry, target_sym: str) -> 
     false
 }
 
-priv struct TargetScope {
-    raw_target: str,
-    short: str,
-    is_qualified: bool,
-    owner_type: str,
-    module_hint: str,
-    def_files: Set<str>,
-    def_families: Set<str>,
-    is_private: bool,
-    is_generic: bool,
-    defs: Vec<SymbolDefInfo>,
-}
-
-priv fn resolve_target_scope(view: bsafe.index.MergedIndexView, raw_sym: str) -> TargetScope {
-    let short = short_symbol_name(raw_sym)
-    let is_qualified = raw_sym.contains(".") && !raw_sym.contains(" ") && !raw_sym.contains("/")
-    let owner_type = ""
-    let module_hint = ""
-    if is_qualified {
-        let parts = raw_sym.split(".")
-        if parts.len() >= 2u64 {
-            let prev = parts[parts.len() - 2u64].clone()
-            if !prev.is_empty() {
-                let b0 = prev.byte(0u64)
-                if b0 >= 'A' && b0 <= 'Z' {
-                    owner_type = prev
-                    if parts.len() >= 3u64 { module_hint = parts[parts.len() - 3u64].clone() }
-                } else {
-                    module_hint = prev
-                }
-            }
-        }
-    }
-    let def_files: Set<str> = Set.new()
-    let def_families: Set<str> = Set.new()
-    let defs: Vec<SymbolDefInfo> = []
-    let candidates = view.find_symbols(short)
-    for s in candidates {
-        if s.kind == .Heading { continue }
-        let matched = if is_qualified {
-            symbol_matches_qualified(s, raw_sym)
-        } else {
-            s.name == short || s.qualified_name == raw_sym
-        }
-        if !matched { continue }
-        let flang = view_file_lang(view, s.file_path)
-        if flang == .Markdown { continue }
-        def_files.insert(s.file_path.clone())
-        def_families.insert(lang_family_of(flang, s.file_path))
-        if owner_type.is_empty() && s.qualified_name.contains(".") {
-            let qparts = s.qualified_name.split(".")
-            if qparts.len() >= 2u64 {
-                let qp = qparts[qparts.len() - 2u64]
-                if !qp.is_empty() && qp.byte(0u64) >= 'A' && qp.byte(0u64) <= 'Z' {
-                    owner_type = qp.clone()
-                }
-            }
-        }
-        if module_hint.is_empty() {
-            module_hint = strip_extension(path_basename(s.file_path))
-        }
-        defs.push(SymbolDefInfo {
-            name: s.name.clone(),
-            qualified_name: s.qualified_name.clone(),
-            kind: index_symbol_kind_name(s.kind),
-            file_path: s.file_path.clone(),
-            start_line: s.start_line,
-            end_line: s.end_line,
-            lang: index_lang_name(flang),
-            is_pub: s.is_pub,
-            is_test: s.is_test || s.kind == .Test,
-        })
-    }
-    TargetScope {
-        raw_target: raw_sym.clone(),
-        short: short.clone(),
-        is_qualified,
-        owner_type,
-        module_hint,
-        def_files,
-        def_families,
-        is_private: short.starts_with("_"),
-        is_generic: is_builtin_or_generic_method(short),
-        defs,
-    }
-}
-
 pub fn receiver_before_ident(line: str, pos: u64) -> str {
     let end = pos
     if end > 0u64 && line.byte(end - 1u64) == '.' {
@@ -384,133 +307,6 @@ pub fn is_stdlib_receiver_name(recv: str) -> bool {
         | "Match" | "Pattern" | "Queue" | "Event" | "Lock" | "RLock" | "Semaphore" => true,
         _ => false,
     }
-}
-
-priv fn file_mentions_scope_hint(lines: [str], scope: TargetScope, rel_path: str) -> bool {
-    if scope.def_files.contains(rel_path) { return true }
-    let want_owner = scope.owner_type.clone()
-    let want_mod = scope.module_hint.clone()
-    // When target is a method on a specific type (`CacheDb.lookup`), require the caller file
-    // to mention `CacheDb` itself — NEVER accept unrelated files just because they mention `"graph"`!
-    if !want_owner.is_empty() {
-        for l in lines {
-            if l.contains(want_owner) && find_ident_pos(l, want_owner, 0u64).is_some() {
-                return true
-            }
-        }
-        return false
-    }
-    for l in lines {
-        if !want_mod.is_empty() && want_mod.len() >= 3u64 && l.contains(want_mod) && find_ident_pos(l, want_mod, 0u64).is_some() {
-            return true
-        }
-    }
-    false
-}
-
-priv fn enclosing_span_mentions_owner(
-    view: bsafe.index.MergedIndexView,
-    rel_path: str,
-    line_1: u64,
-    lines: [str],
-    owner_type: str,
-    caller_name: str,
-) -> bool {
-    if caller_name.contains("$owner_type.") || caller_name == owner_type { return true }
-    let start_1: u64 = 1u64
-    let end_1: u64 = lines.len()
-    let best_span: u64 = std.u64.MAX
-    for s in view.file_symbols(rel_path) {
-        if s.kind == .Heading { continue }
-        if s.start_line <= line_1 && line_1 <= s.end_line {
-            let sp = s.end_line - s.start_line
-            if sp <= best_span {
-                best_span = sp
-                start_1 = s.start_line
-                end_1 = s.end_line
-            }
-        }
-    }
-    let lo = if start_1 >= 1u64 { start_1 - 1u64 } else { 0u64 }
-    let hi = std.num.min(end_1, lines.len())
-    for idx in lo..hi {
-        let l = lines[idx]
-        if l.contains(owner_type) && find_ident_pos(l, owner_type, 0u64).is_some() {
-            return true
-        }
-    }
-    false
-}
-
-priv fn callsite_matches_target_scope(
-    view: bsafe.index.MergedIndexView,
-    scope: TargetScope,
-    rel_path: str,
-    file_lang: bsafe.index.IndexLang,
-    line_1: u64,
-    caller_name: str,
-    line: str,
-    lines: [str],
-    ev: str,
-) -> bool {
-    if !scope.def_families.is_empty() {
-        let cfam = lang_family_of(file_lang, rel_path)
-        if !scope.def_families.contains(cfam) {
-            if !(cfam == "shell" && ev == EDGE_SUBPROCESS) {
-                return false
-            }
-        }
-    }
-    let same_file = scope.def_files.contains(rel_path)
-    let found_pos = find_ident_pos(line, scope.short, 0u64)
-    let recv = match found_pos {
-        .Some(p) => receiver_before_ident(line, p),
-        .None => "",
-    }
-    if !recv.is_empty() {
-        if is_stdlib_receiver_name(recv) && recv != scope.owner_type && recv != scope.module_hint {
-            return false
-        }
-        let r0 = recv.byte(0u64)
-        if r0 >= 'A' && r0 <= 'Z' {
-            if !scope.owner_type.is_empty() && recv != scope.owner_type {
-                return false
-            }
-            if scope.owner_type.is_empty() && recv != scope.module_hint {
-                return false
-            }
-        }
-        if !scope.owner_type.is_empty() && recv != scope.owner_type {
-            if scope.is_generic {
-                if !enclosing_span_mentions_owner(view, rel_path, line_1, lines, scope.owner_type, caller_name) {
-                    return false
-                }
-                let recv_low = to_lower_ascii(recv)
-                if recv_low.ends_with("_map") || recv_low == "map" || recv_low == "kv" || recv_low == "timings"
-                    || recv_low == "identifiers" || recv_low == "used_syms" || recv_low == "by_mod" {
-                    return false
-                }
-            } else if !same_file && !file_mentions_scope_hint(lines, scope, rel_path) {
-                return false
-            }
-        }
-        if !same_file && scope.is_generic && recv != scope.owner_type && recv != scope.module_hint {
-            if !file_mentions_scope_hint(lines, scope, rel_path) {
-                return false
-            }
-        }
-    } else if !same_file && !scope.def_files.is_empty() {
-        if scope.is_qualified && !scope.owner_type.is_empty() && !file_mentions_scope_hint(lines, scope, rel_path) {
-            return false
-        }
-        if scope.is_private && !file_mentions_scope_hint(lines, scope, rel_path) {
-            return false
-        }
-        if scope.is_generic && !file_mentions_scope_hint(lines, scope, rel_path) {
-            return false
-        }
-    }
-    true
 }
 
 priv fn is_import_only_line(trimmed: str) -> bool {
@@ -564,7 +360,9 @@ priv fn is_in_multiline_import_block(lines: [str], idx: u64, lang: bsafe.index.I
                 return (false, false)
             }
             if t.starts_with("import ") && t.contains("{") { return (true, false) }
-            if t.starts_with("export ") && t.contains("{") { return (true, true) }
+            if t.starts_with("export {") || t.starts_with("export type {") { return (true, true) }
+            // `export function routes() {` opens a body, and its lines import nothing.
+            if t.starts_with("export ") { return (false, false) }
         } else {
             return (false, false)
         }
@@ -648,25 +446,6 @@ priv fn detect_symbol_import_on_line(
     (false, false, .None)
 }
 
-priv fn is_def_line_for(trimmed: str, sym: str) -> bool {
-    let prefixes: Vec<str> = [
-        "def $sym(", "async def $sym(", "class $sym(", "class $sym:",
-        "fn $sym(", "pub fn $sym(", "priv fn $sym(", "fn $sym<", "pub fn $sym<",
-        "function $sym(", "export function $sym(", "export async function $sym(", "async function $sym(",
-        "const $sym =", "export const $sym =", "const $sym:", "export const $sym:",
-        "pub const $sym:", "struct $sym ", "pub struct $sym ", "enum $sym ", "pub enum $sym ",
-        "$sym() {", "function $sym {",
-    ]
-    for pref in prefixes {
-        if trimmed.starts_with(pref) { return true }
-    }
-    if (trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn "))
-        && (trimmed.contains(".$sym(") || trimmed.contains(".$sym<")) {
-        return true
-    }
-    false
-}
-
 priv fn find_ident_pos(line: str, word: str, from: u64) -> Option<u64> {
     let pos = from
     while (try line.find_from(word, pos)) is .Ok(at) {
@@ -693,194 +472,13 @@ priv fn is_in_quotes(line: str, pos: u64) -> bool {
     in_sq || in_dq
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 enum TokenPosContext {
     Code,
     TemplateExpr,
     TemplateText,
     PassiveString,
     Comment,
-}
-
-@derive(Copy)
-struct PyStrFrame {
-    quote: u8,
-    triple: bool,
-    is_f: bool,
-    brace_depth: u64,
-    paren_depth: u64,
-    bracket_depth: u64,
-    in_format_spec: bool,
-}
-
-priv fn is_py_str_prefix_byte(b: u8) -> bool {
-    b == 'f' || b == 'F' || b == 'r' || b == 'R' || b == 'u' || b == 'U' || b == 'b' || b == 'B'
-}
-
-priv fn is_py_fstring_prefix_before(line: str, quote_pos: u64) -> bool {
-    if quote_pos == 0u64 { return false }
-    let start = quote_pos
-    let has_f = false
-    let count: u64 = 0u64
-    while start > 0u64 && count < 2u64 && is_py_str_prefix_byte(line.byte(start - 1u64)) {
-        start -= 1u64
-        count += 1u64
-        let c = line.byte(start)
-        if c == 'f' || c == 'F' { has_f = true }
-    }
-    if !has_f { return false }
-    start == 0u64 || !is_ident_byte(line.byte(start - 1u64))
-}
-
-priv fn line_ends_with_continuation_backslash(line: str) -> bool {
-    let i = line.len()
-    let count: u64 = 0u64
-    while i > 0u64 && line.byte(i - 1u64) == '\\' {
-        count += 1u64
-        i -= 1u64
-    }
-    (count % 2u64) == 1u64
-}
-
-priv fn advance_py_str_stack(line: str, lim: u64, mut stack: Vec<PyStrFrame>) -> bool {
-    let i: u64 = 0u64
-    let stop = std.num.min(lim, line.len())
-    while i < stop {
-        let b = line.byte(i)
-        if !stack.is_empty() {
-            let top_idx = stack.len() - 1u64
-            let top = stack[top_idx]
-            if top.brace_depth == 0u64 {
-                if b == '\\' {
-                    i += 2u64
-                    continue
-                }
-                if b == top.quote {
-                    if top.triple {
-                        if i + 2u64 < line.len() && line.byte(i + 1u64) == top.quote && line.byte(i + 2u64) == top.quote {
-                            stack.truncate(top_idx)
-                            i += 3u64
-                            continue
-                        }
-                    } else {
-                        stack.truncate(top_idx)
-                        i += 1u64
-                        continue
-                    }
-                }
-                if top.is_f {
-                    if b == '{' {
-                        if i + 1u64 < line.len() && line.byte(i + 1u64) == '{' {
-                            i += 2u64
-                            continue
-                        }
-                        stack[top_idx].brace_depth = 1u64
-                        stack[top_idx].paren_depth = 0u64
-                        stack[top_idx].bracket_depth = 0u64
-                        stack[top_idx].in_format_spec = false
-                        i += 1u64
-                        continue
-                    }
-                    if b == '}' && i + 1u64 < line.len() && line.byte(i + 1u64) == '}' {
-                        i += 2u64
-                        continue
-                    }
-                }
-                i += 1u64
-                continue
-            }
-            // Inside an f-string `:format_spec` (e.g. `{n:#x}`, `{n:#010b}`, `{n:'^10}`, `{n:{width_fn()}x}`):
-            // `#`, `'`, `"` are format-spec characters, NOT comments or string delimiters;
-            // `{` opens a nested replacement expression and `}` closes the outer `{...}`.
-            if top.brace_depth == 1u64 && top.in_format_spec {
-                if b == '}' {
-                    stack[top_idx].brace_depth = 0u64
-                    stack[top_idx].paren_depth = 0u64
-                    stack[top_idx].bracket_depth = 0u64
-                    stack[top_idx].in_format_spec = false
-                } else if b == '{' {
-                    stack[top_idx].brace_depth = 2u64
-                }
-                i += 1u64
-                continue
-            }
-        }
-
-        if b == '#' {
-            return true
-        }
-        if b == '\'' || b == '"' {
-            let is_f = is_py_fstring_prefix_before(line, i)
-            let triple = i + 2u64 < line.len() && line.byte(i + 1u64) == b && line.byte(i + 2u64) == b
-            stack.push(PyStrFrame {
-                quote: b,
-                triple,
-                is_f,
-                brace_depth: 0u64,
-                paren_depth: 0u64,
-                bracket_depth: 0u64,
-                in_format_spec: false,
-            })
-            i += if triple { 3u64 } else { 1u64 }
-            continue
-        }
-        if !stack.is_empty() {
-            let top_idx = stack.len() - 1u64
-            if b == '(' {
-                stack[top_idx].paren_depth += 1u64
-            } else if b == ')' && stack[top_idx].paren_depth > 0u64 {
-                stack[top_idx].paren_depth -= 1u64
-            } else if b == '[' {
-                stack[top_idx].bracket_depth += 1u64
-            } else if b == ']' && stack[top_idx].bracket_depth > 0u64 {
-                stack[top_idx].bracket_depth -= 1u64
-            } else if b == '{' {
-                stack[top_idx].brace_depth += 1u64
-            } else if b == '}' && stack[top_idx].brace_depth > 0u64 {
-                stack[top_idx].brace_depth -= 1u64
-                if stack[top_idx].brace_depth == 0u64 {
-                    stack[top_idx].paren_depth = 0u64
-                    stack[top_idx].bracket_depth = 0u64
-                    stack[top_idx].in_format_spec = false
-                }
-            } else if b == ':' && stack[top_idx].brace_depth == 1u64
-                && stack[top_idx].paren_depth == 0u64 && stack[top_idx].bracket_depth == 0u64 {
-                stack[top_idx].in_format_spec = true
-            }
-        }
-        i += 1u64
-    }
-    false
-}
-
-/// Classify whether `pos` in a Python line is executable code (including single- and multi-line
-/// `{ ... }` inside `f"..."` / `f'...'` / `f"""..."""` / `f'''...'''` / `rf"""..."""` / `fr"""..."""`),
-/// a passive string/docstring/format-spec literal, or a comment.
-priv fn python_token_context(line: str, lines: [str], line_idx: u64, pos: u64) -> TokenPosContext {
-    let stack: Vec<PyStrFrame> = []
-    if line_idx < lines.len() {
-        for k in 0u64..line_idx {
-            let prev = lines[k]
-            let _ = advance_py_str_stack(prev, prev.len(), mut stack)
-            if !line_ends_with_continuation_backslash(prev) {
-                while !stack.is_empty() {
-                    let top_idx = stack.len() - 1u64
-                    if stack[top_idx].triple || stack[top_idx].brace_depth > 0u64 { break }
-                    stack.truncate(top_idx)
-                }
-            }
-        }
-    }
-    if advance_py_str_stack(line, pos, mut stack) {
-        return .Comment
-    }
-    if !stack.is_empty() {
-        let top = stack[stack.len() - 1u64]
-        if top.brace_depth == 0u64 || (top.brace_depth == 1u64 && top.in_format_spec) {
-            return .PassiveString
-        }
-    }
-    .Code
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -1313,125 +911,6 @@ priv fn line_is_writer(line: str, pos: u64, sym_len: u64, trimmed: str) -> bool 
     false
 }
 
-/// Classify a single source line referencing `target_sym` into an explicit F43 edge-evidence label.
-priv fn classify_line_evidence(
-    line: str,
-    lines: [str],
-    line_idx: u64,
-    target_sym: str,
-    lang: bsafe.index.IndexLang,
-    caller_sym: str,
-    is_test: bool,
-    target_is_callable: bool,
-    in_finally: bool,
-    hint_edge: Option<bsafe.index.EdgeKind>,
-) -> Option<str> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() || is_import_only_line(trimmed) || is_def_line_for(trimmed, target_sym) {
-        return .None
-    }
-    // Never classify comment-only lines (especially `#` shell comments as `[subprocess]`!)
-    if (lang == .Shell || lang == .Python) && trimmed.starts_with("#") {
-        return .None
-    }
-    if lang != .Shell && lang != .Python && (trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*")) {
-        return .None
-    }
-    let low = to_lower_ascii(trimmed)
-
-    // 1. Fixture injection in test signatures / markers
-    if line_mentions_fixture(trimmed, target_sym, is_test) { return .Some(EDGE_FIXTURE) }
-
-    // 2. Cleanup hooks (`atexit`, `finally:`, `tearDown`, `defer`, `errdefer`)
-    if line_mentions_cleanup(trimmed, caller_sym, in_finally) { return .Some(EDGE_CLEANUP) }
-
-    // 3. Exception raise/catch/fail
-    if line_mentions_exception(trimmed, target_sym) { return .Some(EDGE_EXCEPTION) }
-
-    // 4. Subprocess / CLI invocation (strictly excluding commented tokens!)
-    if line_mentions_subprocess(low, lang) {
-        let sp_from: u64 = 0u64
-        while find_ident_pos(line, target_sym, sp_from) is .Some(sp_pos) {
-            sp_from = sp_pos + target_sym.len()
-            if !is_comment_before(line, sp_pos, lang) {
-                return .Some(EDGE_SUBPROCESS)
-            }
-        }
-        if lang == .Shell { return .None }
-    }
-
-    // 5. Inspect exact token position on line
-    let search_from: u64 = 0u64
-    while find_ident_pos(line, target_sym, search_from) is .Some(pos) {
-        search_from = pos + target_sym.len()
-        let ctx = match lang {
-            .Python => python_token_context(line, lines, line_idx, pos),
-            .Vue => vue_token_context(line, lines, line_idx, pos),
-            _ => if is_comment_before(line, pos, lang) {
-                TokenPosContext.Comment
-            } else if is_in_quotes(line, pos) {
-                TokenPosContext.PassiveString
-            } else {
-                TokenPosContext.Code
-            },
-        }
-        match ctx {
-            .Comment | .TemplateText => continue,
-            .TemplateExpr => return .Some(EDGE_TEMPLATE_BINDING),
-            .PassiveString => {
-                if hint_edge is .Some(.StringDispatch)
-                    || low.contains("getattr(") || low.contains("hasattr(") || low.contains("globals()")
-                    || low.contains("locals()") || low.contains("dispatch") || low.contains("emit(")
-                    || low.contains("registry") || low.contains("handler") || low.contains("importlib")
-                    || low.contains(".on(") || low.contains("eval(") || low.contains("[") {
-                    return .Some(EDGE_STRING_DISPATCH)
-                }
-                continue
-            }
-            .Code => (),
-        }
-        let after = pos + target_sym.len()
-        while after < line.len() && line.byte(after) == ' ' { after += 1u64 }
-        let next = if after < line.len() { line.byte(after) } else { 0u8 }
-        let dotted = pos > 0u64 && (line.byte(pos - 1u64) == '.' || (pos > 1u64 && line.byte(pos - 1u64) == ':' && line.byte(pos - 2u64) == ':'))
-
-        if line_is_writer(line, pos, target_sym.len(), trimmed) {
-            return .Some(EDGE_WRITER)
-        }
-        if next == '(' || (next == '<' && line[after..line.len()].contains(">(")) {
-            if dotted || (hint_edge is .Some(.Method)) { return .Some(EDGE_METHOD) }
-            return .Some(EDGE_DIRECT)
-        }
-        // Uncalled identifier reference: callback/decorator/dict value vs field/const read
-        if target_is_callable || trimmed.starts_with("@") {
-            return .Some(EDGE_WRAPPER_AS_VALUE)
-        }
-        return .Some(EDGE_READER)
-    }
-
-    match hint_edge {
-        .Some(.StringDispatch) => .Some(EDGE_STRING_DISPATCH),
-        .Some(.Method) => .Some(EDGE_METHOD),
-        .Some(.Direct) => .Some(EDGE_DIRECT),
-        _ => .None,
-    }
-}
-
-priv fn load_file_lines_cached(repo_root: str, rel_path: str, mut cache: Map<str, Vec<str>>) -> Vec<str> needs { std.sys.Fs } {
-    if cache.get_view_str(rel_path) is .Some(lines) {
-        let copy: Vec<str> = []
-        for l in lines { copy.push(l.clone()) }
-        return copy
-    }
-    let full = std.path.join(repo_root, rel_path)
-    let lines: Vec<str> = match read_text_bounded(full, 1_048_576u64) {
-        .Some(txt) => txt.lines(),
-        .None => [],
-    }
-    cache.insert(rel_path.clone(), lines.clone())
-    lines
-}
-
 priv fn is_in_finally_block(lines: Vec<str>, line_1: u64, lang: bsafe.index.IndexLang) -> bool {
     if line_1 <= 1u64 || line_1 > lines.len() { return false }
     let idx = line_1 - 1u64
@@ -1455,128 +934,1639 @@ priv fn is_in_finally_block(lines: Vec<str>, line_1: u64, lang: bsafe.index.Inde
     false
 }
 
-priv fn target_is_callable_in_view(view: bsafe.index.MergedIndexView, symbol: str) -> bool {
-    let short = short_symbol_name(symbol)
-    let defs = view.find_symbols(short)
-    if defs.is_empty() { return false }
-    for d in defs {
-        if d.name == short || d.qualified_name == symbol {
-            match d.kind {
-                .Fn | .Method | .Class | .Test | .Route => return true,
-                .Const | .Struct | .Enum | .Trait | .Table | .Heading | .Other => (),
+// ---- Which definition a name in the source means
+//
+// Every file is read once through the tokenizer of its language into two masks with the length of the file: `code` keeps what
+// runs (with the inside of `${..}` and `{..}` in templates), `text` keeps string literals. Comments are in neither. A name in
+// `code` is then held against each definition: its language, its Blood package and namespace, its import and its receiver.
+
+/// What the whole repository says: the Blood packages, and the path parts that tell a local import from an external one.
+priv struct RepoFacts {
+    package_dirs: Vec<str>,
+    segments: Set<str>,
+    /// The path of every source file without its extension, and every tail of it.
+    modules: Set<str>,
+}
+
+priv fn push_path_tails(mut out: Set<str>, path: str) {
+    if !out.insert(path.clone()) { return }
+    for i in 0u64..path.len() { if path.byte(i) == '/' { out.insert(path[(i + 1u64)..path.len()].clone()) } }
+}
+
+priv fn repo_facts(view: bsafe.index.MergedIndexView) -> RepoFacts {
+    let paths: Vec<str> = []
+    let segments: Set<str> = Set.new()
+    let modules: Set<str> = Set.new()
+    for f in view.files() {
+        if f.lang == .Python || f.lang == .TypeScript || f.lang == .JavaScript { push_path_tails(mut modules, module_path_of(f.rel_path)) }
+        if path_basename(f.rel_path) == "package.blood" { paths.push(f.rel_path.clone()) }
+        for part in strip_extension(f.rel_path).split("/") { if !segments.contains(part) { segments.insert(part.clone()) } }
+    }
+    RepoFacts { package_dirs: blood_package_dirs(paths), segments, modules }
+}
+
+@derive(Copy, Eq)
+priv enum OwnerKind { Module, Type, Func }
+
+/// One definition of the wanted name with everything that decides who can mean it.
+priv struct DefScope {
+    file: str,
+    line: u64,
+    end_line: u64,
+    kind: str,
+    family: str,
+    package: str,
+    /// The Blood namespace, or the path without extension elsewhere.
+    module: str,
+    /// What the definition sits in: nothing but its module, a type, or a function that returns it.
+    owner_kind: OwnerKind,
+    owner: str,
+    owner_path: str,
+    owner_start: u64,
+    owner_end: u64,
+    is_pub: bool,
+    is_priv: bool,
+    is_test: bool,
+    is_static: bool,
+    is_fixture: bool,
+}
+
+priv struct TargetScope {
+    short: str,
+    is_qualified: bool,
+    /// The part before the name in `Refusal.new`, as it was asked for.
+    asked_owner: str,
+    is_generic: bool,
+    callable: bool,
+    families: Set<str>,
+    defs: Vec<SymbolDefInfo>,
+    scopes: Vec<DefScope>,
+    /// Files with another definition of the same name.
+    other_files: Set<str>,
+    /// Indexes into `scopes`: by file, by family for the top level of a module, and by `family:Owner` for methods.
+    locals: Map<str, Vec<u64>>,
+    free: Map<str, Vec<u64>>,
+    typed: Map<str, Vec<u64>>,
+    typed_families: Set<str>,
+    /// The modules that define the name, and every tail of their paths.
+    modules: Set<str>,
+    module_tails: Set<str>,
+    has_fixture: bool,
+}
+
+/// `src/core` for `src/core.py`, `src/core/__init__.py` and `src/core/index.ts`.
+priv fn module_path_of(rel: str) -> str {
+    let p = strip_extension(rel)
+    for tail in ["/__init__", "/index", "/mod"] { if p.len() > tail.len() && p.ends_with(tail) { return p[0u64..(p.len() - tail.len())].clone() } }
+    p
+}
+
+priv fn is_type_name(name: str) -> bool { !name.is_empty() && is_ascii_upper(name.byte(0u64)) }
+
+/// `MAX_ITEMS` and `DB` are values, `Map` and `T` are types.
+priv fn is_constant_name(name: str) -> bool { name.len() > 1u64 && is_type_name(name) && !has_lower_letter(name) }
+
+priv fn join_parts(parts: Vec<str>, from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..to { out.push(parts[i].clone()) }
+    std.text.join(out, ".")
+}
+
+priv fn def_scope_of(view: bsafe.index.MergedIndexView, package_dirs: Vec<str>, s: bsafe.index.SymbolEntry, lang: bsafe.index.IndexLang) -> DefScope {
+    let family = lang_family_of(lang, s.file_path)
+    let out = DefScope {
+        file: s.file_path.clone(), line: s.start_line, end_line: s.end_line, kind: index_symbol_kind_name(s.kind), family: family.clone(),
+        package: if lang == .Blood { blood_package_of(s.file_path, package_dirs) } else { "" },
+        module: module_path_of(s.file_path), owner_kind: .Module, owner: "", owner_path: "", owner_start: 0u64, owner_end: 0u64,
+        is_pub: s.is_pub, is_priv: s.signature.starts_with("priv "), is_test: s.is_test || s.kind == .Test,
+        is_static: s.signature.starts_with("static "), is_fixture: false,
+    }
+    if s.qualified_name.contains(" ") || !s.qualified_name.contains(".") {
+        if lang == .Blood { out.module = "" }
+        return out
+    }
+    let parts = s.qualified_name.split(".")
+    let last = parts.len() - 1u64
+    out.owner_path = join_parts(parts, 0u64, last)
+    if lang == .Blood {
+        // Namespaces are in lower case and types are not: `shop.cart` and `BextHost.Live` in `shop.cart.BextHost.Live.free`.
+        let first = last
+        while first > 0u64 && is_type_name(parts[first - 1u64]) { first -= 1u64 }
+        out.module = join_parts(parts, 0u64, first)
+        if first < last { out.owner_kind = .Type; out.owner = join_parts(parts, first, last) }
+        return out
+    }
+    for o in view.file_symbols(s.file_path) {
+        if o.qualified_name != out.owner_path || o.start_line > s.start_line || o.end_line < s.end_line { continue }
+        match o.kind {
+            .Class | .Trait | .Struct | .Enum => {
+                // A Vue file is a class of its own name, and its functions are plain functions.
+                if lang == .Vue && o.start_line == 1u64 && !out.owner_path.contains(".") { continue }
+                out.owner_kind = .Type
             }
+            .Fn | .Method | .Test => out.owner_kind = .Func,
+            .Const | .Route | .Table | .Heading | .Other => continue,
+        }
+        out.owner = parts[last - 1u64].clone()
+        out.owner_start = o.start_line
+        out.owner_end = o.end_line
+    }
+    out
+}
+
+priv fn push_index(mut m: Map<str, Vec<u64>>, key: str, i: u64) {
+    let list = m.remove(key) ?? []
+    list.push(i)
+    m.insert(key.clone(), move list)
+}
+
+priv fn indexes_of(m: Map<str, Vec<u64>>, key: str) -> Vec<u64> { match m.get_view_str(key) { .Some(list) => list.to_owned(), .None => [] } }
+
+/// Sorts the definitions by file, by owner and by module, so that no use has to walk over all of them.
+priv fn index_scopes(mut out: TargetScope) {
+    let modules: Vec<str> = []
+    for i in 0u64..out.scopes.len() {
+        let d = out.scopes[i].clone()
+        modules.push(d.module.clone())
+        push_index(mut out.locals, d.file, i)
+        if d.owner_kind == .Module { push_index(mut out.free, d.family, i); continue }
+        out.typed_families.insert(d.family.clone())
+        for part in d.owner.split(".") { push_index(mut out.typed, "${d.family}:$part", i) }
+    }
+    for p in out.other_files.items_view() { modules.push(module_path_of(p)) }
+    for m in modules {
+        if out.modules.insert(m.clone()) { push_path_tails(mut out.module_tails, m) }
+    }
+}
+
+/// Every definition that `raw_sym` can name. A bare name takes all of them, and `Refusal.new` only the ones of `Refusal`.
+priv fn resolve_target_scope(view: bsafe.index.MergedIndexView, raw_sym: str) -> TargetScope {
+    let short = short_symbol_name(raw_sym)
+    let is_qualified = raw_sym.contains(".") && !raw_sym.contains(" ") && !raw_sym.contains("/")
+    let asked = raw_sym.split(".")
+    let out = TargetScope {
+        short: short.clone(), is_qualified, asked_owner: if is_qualified && asked.len() >= 2u64 { asked[asked.len() - 2u64].clone() } else { "" },
+        is_generic: is_builtin_or_generic_method(short), callable: false, families: Set.new(), defs: [], scopes: [], other_files: Set.new(),
+        locals: Map.new(), free: Map.new(), typed: Map.new(), typed_families: Set.new(), modules: Set.new(), module_tails: Set.new(), has_fixture: false,
+    }
+    if short.is_empty() { return out }
+    let paths: Vec<str> = []
+    for f in view.files() { if path_basename(f.rel_path) == "package.blood" { paths.push(f.rel_path.clone()) } }
+    let package_dirs = blood_package_dirs(paths)
+    let same_name: Vec<bsafe.index.SymbolEntry> = []
+    for s in view.find_symbols(short) { if s.kind != .Heading && (s.name == short || s.qualified_name == raw_sym) { same_name.push(s.to_owned()) } }
+
+    // `pp.load_profile` may use the name that an import gives to the module.
+    let direct = for s in same_name { if !is_qualified || symbol_matches_qualified(s, raw_sym) { break true } } else { false }
+    let alias_modules: Vec<str> = []
+    if is_qualified && !direct {
+        for imp in view.imports() { if imp.alias == out.asked_owner && !alias_modules.contains(imp.target) { alias_modules.push(imp.target.clone()) } }
+    }
+    for s in same_name {
+        let flang = view_file_lang(view, s.file_path)
+        if flang == .Markdown { continue }
+        let mod_dots = module_path_of(s.file_path).replace("/", ".")
+        let through_alias = for m in alias_modules { let t = m.replace("/", "."); if mod_dots == t || mod_dots.ends_with(".$t") { break true } } else { false }
+        if is_qualified && !symbol_matches_qualified(s, raw_sym) && !through_alias {
+            out.other_files.insert(s.file_path.clone())
+            continue
+        }
+        out.families.insert(lang_family_of(flang, s.file_path))
+        match s.kind { .Fn | .Method | .Class | .Test | .Route => out.callable = true, .Const | .Struct | .Enum | .Trait | .Table | .Heading | .Other => () }
+        out.scopes.push(def_scope_of(view, package_dirs, s, flang))
+        out.defs.push(SymbolDefInfo {
+            name: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: index_symbol_kind_name(s.kind),
+            file_path: s.file_path.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            lang: file_lang_name(flang, s.file_path),
+            is_pub: s.is_pub,
+            is_test: s.is_test || s.kind == .Test,
+        })
+    }
+    index_scopes(mut out)
+    out
+}
+
+// ---- Masks
+
+priv struct Masks { code: Vec<str>, text: Vec<str> }
+
+/// One name that an import statement brings into a file: `from a.b import c as d` is `d`, `a.b` and `c`.
+priv struct ImportBind { local: str, module: str, member: str, line: u64, last_line: u64 }
+
+priv struct FileScan {
+    rel: str,
+    lang: bsafe.index.IndexLang,
+    family: str,
+    is_test: bool,
+    raw: Vec<str>,
+    code: Vec<str>,
+    text: Vec<str>,
+    binds: Vec<ImportBind>,
+    has_star: bool,
+    /// Blood namespaces with the index of the line that opens each of them.
+    spaces: Vec<(u64, str)>,
+}
+
+/// Copies what runs inside a shell string: the code of `$(..)`.
+priv fn copy_shell_code(src: [u8], from: u64, to: u64, mut code: Vec<u8>) {
+    let i = from
+    while i < to {
+        let b = src[i]
+        if b == '\\' { i += 2u64; continue }
+        if b == '$' && i + 1u64 < to && src[i + 1u64] == '(' {
+            let depth: u64 = 0u64
+            i += 1u64
+            while i < to {
+                if src[i] == '(' { depth += 1u64 }
+                if src[i] == ')' { depth -= 1u64 }
+                code[i] = src[i]
+                i += 1u64
+                if depth == 0u64 { break }
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn lexed_masks(src: [u8], lang: bsafe.index.LexLang) -> Masks {
+    let code = Vec.filled<u8>(src.len(), 32u8)
+    let text = Vec.filled<u8>(src.len(), 32u8)
+    for i in 0u64..src.len() { if src[i] == '\n' { code[i] = '\n'; text[i] = '\n' } }
+    for t in bsafe.index.lex_tokens(src, lang) {
+        match t.kind {
+            .Word | .Mark => for i in t.start..t.end { code[i] = src[i] },
+            .Text => {
+                for i in t.start..t.end { text[i] = src[i] }
+                if lang == .Shell && src[t.start] == '"' { copy_shell_code(src, t.inner_start, t.inner_end, mut code) }
+            }
+            .Number => {
+                let b = src[t.start]
+                if is_ascii_digit(b) { for i in t.start..t.end { code[i] = src[i] } }
+                // `<Checkout` in JSX uses a component. `<main` is markup, and `</Checkout>` only closes one.
+                if b == '<' && t.end > t.start + 1u64 && is_ascii_upper(src[t.start + 1u64]) {
+                    let i = t.start + 1u64
+                    while i < t.end && (is_ident_byte(src[i]) || src[i] == '.') { code[i] = src[i]; i += 1u64 }
+                }
+            }
+        }
+    }
+    Masks { code: (std.text.from_utf8(code) ?? "").lines(), text: (std.text.from_utf8(text) ?? "").lines() }
+}
+
+/// SQL without its comments. Quoted names stay, because a table may be written as `"orders"`.
+priv fn sql_code(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let block = false
+    for l in raw {
+        let keep = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < l.len() {
+            let two = i + 1u64 < l.len()
+            if block { if two && l.byte(i) == '*' && l.byte(i + 1u64) == '/' { block = false; keep.push_byte(' '); i += 1u64 }; keep.push_byte(' '); i += 1u64; continue }
+            if two && l.byte(i) == '-' && l.byte(i + 1u64) == '-' { break }
+            if two && l.byte(i) == '/' && l.byte(i + 1u64) == '*' { block = true; continue }
+            keep.push_byte(l.byte(i))
+            i += 1u64
+        }
+        out.push(keep.to_str() ?? l.clone())
+    }
+    out
+}
+
+priv fn masks_of(txt: str, raw: Vec<str>, lang: bsafe.index.IndexLang, rel: str) -> Masks {
+    let bytes = std.bytes.of_str(txt)
+    let empty: Vec<str> = []
+    match lang {
+        // This mask knows the `"""` blocks of Blood, which the tokenizer does not.
+        .Blood => Masks { code: mask_code(txt, .Blood).lines(), text: empty },
+        .Python => lexed_masks(bytes.view_of(), .Python),
+        .TypeScript | .JavaScript => lexed_masks(bytes.view_of(), .JsTs),
+        .Shell => lexed_masks(bytes.view_of(), .Shell),
+        .Vue => {
+            // Only the scripts. `vue_token_context` reads the template.
+            let src = bytes.view_of()
+            let only = Vec.filled<u8>(src.len(), 32u8)
+            for i in 0u64..src.len() { if src[i] == '\n' { only[i] = '\n' } }
+            let at: u64 = 0u64
+            while at < src.len() {
+                let open = std.bytes.find(src, at, src.len(), "<script")
+                if open >= src.len() { break }
+                let from = std.num.min(std.bytes.find_byte(src, open, src.len(), '>') + 1u64, src.len())
+                let to = std.bytes.find(src, from, src.len(), "</script")
+                for i in from..to { only[i] = src[i] }
+                at = to + 1u64
+            }
+            lexed_masks(only.view_of(), .JsTs)
+        }
+        .Sql => Masks { code: sql_code(raw), text: empty },
+        .Markdown => Masks { code: raw.clone(), text: empty },
+        .Other => Masks { code: mask_code(txt, if is_c_source_path(rel) { .C } else { lang_of(rel, "") }).lines(), text: empty },
+    }
+}
+
+/// The text between the quotes that open at or after `from`, or "".
+priv fn quoted_text(line: str, from: u64) -> str {
+    for i in from..line.len() {
+        let q = line.byte(i)
+        if q != '"' && q != '\'' && q != '`' { continue }
+        let end = i + 1u64
+        while end < line.len() && line.byte(end) != q { end += 1u64 }
+        return if end < line.len() { line[(i + 1u64)..end].clone() } else { "" }
+    }
+    ""
+}
+
+priv fn push_python_binds(code: Vec<str>, i: u64, mut out: Vec<ImportBind>, mut star: bool) {
+    let t = code[i].trim()
+    if t.starts_with("import ") {
+        for piece in t[7u64..t.len()].clone().split(",") {
+            let words = piece.trim().split(" as ")
+            let module = words[0u64].trim()
+            if module.is_empty() { continue }
+            out.push(ImportBind { local: if words.len() > 1u64 { words[1u64].trim() } else { module.clone() }, module, member: "", line: i + 1u64, last_line: i + 1u64 })
+        }
+        return
+    }
+    if !t.starts_with("from ") { return }
+    let at = t.find(" import") ?? return
+    // `from import x` is broken code, and there is a lot of it in parser tests.
+    if at < 5u64 { return }
+    let module = t[5u64..at].trim()
+    let names = t[(at + 7u64)..t.len()].clone()
+    let last = i
+    while names.contains("(") && !names.contains(")") && last + 1u64 < code.len() && last < i + 200u64 { last += 1u64; names = "$names ${code[last].trim()}" }
+    while names.trim().ends_with("\\") && last + 1u64 < code.len() { last += 1u64; names = "${names.replace("\\", " ")} ${code[last].trim()}" }
+    for piece in names.replace("(", " ").replace(")", " ").replace(";", " ").split(",") {
+        let words = piece.trim().split(" as ")
+        let member = words[0u64].trim()
+        if member.is_empty() { continue }
+        if member == "*" { star = true; continue }
+        out.push(ImportBind { local: if words.len() > 1u64 { words[1u64].trim() } else { member.clone() }, module: module.clone(), member, line: i + 1u64, last_line: last + 1u64 })
+    }
+}
+
+/// `a, b as c` between the braces of an import, or `a, b: c` between the ones of `const { .. } = require("m")`.
+priv fn push_js_names(names: str, module: str, line: u64, last_line: u64, mut out: Vec<ImportBind>) {
+    for piece in names.split(",") {
+        let p = piece.trim()
+        if p.starts_with("type ") { p = p[5u64..p.len()].trim() }
+        let words = p.replace(": ", " as ").replace(":", " as ").split(" as ")
+        let member = words[0u64].trim()
+        if member.is_empty() { continue }
+        out.push(ImportBind { local: if words.len() > 1u64 { words[1u64].trim() } else { member.clone() }, module: module.clone(), member, line, last_line })
+    }
+}
+
+priv fn push_js_binds(raw: Vec<str>, code: Vec<str>, i: u64, mut out: Vec<ImportBind>) {
+    let t = code[i].trim()
+    let is_import = t.starts_with("import ") || t.starts_with("import{") || t.starts_with("export {") || t.starts_with("export *")
+    let is_require = (t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var ")) && (t.contains("require(") || t.contains("import("))
+    if !is_import && !is_require { return }
+    let last = i
+    let stmt = code[i].clone()
+    while stmt.contains("{") && !stmt.contains("}") && last + 1u64 < code.len() && last < i + 200u64 { last += 1u64; stmt = "$stmt ${code[last]}" }
+    // A string is blank in `code`, so the module comes from the line as it was written.
+    let close = raw[last]
+    let from = if find_ident_pos(close, "from", 0u64) is .Some(p) { p } else if (try close.find("require(")) is .Ok(p) { p } else if (try close.find("import(")) is .Ok(p) { p } else { 0u64 }
+    let module = quoted_text(close, from)
+    if module.is_empty() { return }
+    let line = i + 1u64
+    let head = stmt.trim()
+    let braces = if (try head.find("{")) is .Ok(open) { let end = head.find("}") ?? head.len(); if end > open { head[(open + 1u64)..end].clone() } else { "" } } else { "" }
+    if !braces.is_empty() { push_js_names(braces, module, line, last + 1u64, mut out) }
+    let skip: u64 = if is_import { 7u64 } else { (head.find(" ") ?? 0u64) + 1u64 }
+    if head.starts_with("export") || skip >= head.len() { return }
+    let rest = head[skip..head.len()].trim()
+    if rest.starts_with("type ") { rest = rest[5u64..rest.len()].trim() }
+    if rest.starts_with("* as ") { rest = rest[5u64..rest.len()].trim() }
+    let end: u64 = 0u64
+    while end < rest.len() && (is_ident_byte(rest.byte(end)) || rest.byte(end) == '$') { end += 1u64 }
+    if end == 0u64 { return }
+    let star = head.contains("* as ") || is_require
+    out.push(ImportBind { local: rest[0u64..end].clone(), module, member: if star { "" } else { "default" }, line, last_line: last + 1u64 })
+}
+
+priv fn load_scan(repo_root: str, view: bsafe.index.MergedIndexView, rel: str) -> Option<FileScan> needs { std.sys.Fs } {
+    let txt = read_text_bounded(std.path.join(repo_root, rel), bsafe.index.MAX_SCAN_BYTES) ?? return .None
+    .Some(scan_text(rel, view_file_lang(view, rel), txt))
+}
+
+priv fn scan_text(rel: str, lang: bsafe.index.IndexLang, txt: str) -> FileScan {
+    let raw = txt.lines()
+    let m = masks_of(txt, raw, lang, rel)
+    while m.code.len() < raw.len() { m.code.push("") }
+    while m.text.len() < raw.len() { m.text.push("") }
+    let f = FileScan {
+        rel: rel.clone(), lang, family: lang_family_of(lang, rel), is_test: bsafe.index.is_test_path(rel), raw, code: move m.code, text: move m.text,
+        binds: [], has_star: false, spaces: [],
+    }
+    for i in 0u64..f.raw.len() {
+        match lang {
+            .Blood => if f.code[i].starts_with("namespace ") { f.spaces.push((i, f.code[i][10u64..f.code[i].len()].trim())) },
+            .Python => push_python_binds(f.code, i, mut f.binds, mut f.has_star),
+            .TypeScript | .JavaScript | .Vue => push_js_binds(f.raw, f.code, i, mut f.binds),
+            .Sql | .Shell | .Markdown | .Other => (),
+        }
+    }
+    f
+}
+
+// ---- Receivers
+
+/// `None`: a bare name. `Name`: `a.b` in `a.b.name`. `Call`: `make` in `make(x).name`. `Literal`: a string or a list.
+@derive(Copy, Eq)
+priv enum RecvForm { None, Name, Call, Literal, Unknown }
+
+/// The dotted name that ends at `end` of a line: `self.db` or `pkg.Reader`.
+priv fn chain_before(line: str, end: u64) -> str {
+    let from = end
+    while from > 0u64 {
+        let b = line.byte(from - 1u64)
+        if is_ident_byte(b) || b == '$' { from -= 1u64; continue }
+        // `a?.b` and `a!.b` read like `a.b`.
+        if (b == '.' || ((b == '?' || b == '!') && from < end && line.byte(from) == '.')) && from >= 2u64 { from -= 1u64; continue }
+        if b == ':' && from >= 2u64 && line.byte(from - 2u64) == ':' { from -= 2u64; continue }
+        break
+    }
+    let out = line[from..end].clone().replace("::", ".").replace("?.", ".").replace("!.", ".")
+    if out.starts_with(".") { "?$out" } else { out }
+}
+
+/// The index of the bracket that closes at `close`, on the same line.
+priv fn open_bracket_before(line: str, close: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = close + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let b = line.byte(i)
+        if b == ')' || b == ']' { depth += 1u64 }
+        if b == '(' || b == '[' { depth -= 1u64; if depth == 0u64 { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn receiver_ending_at(code: str, raw: str, end: u64) -> (RecvForm, str) {
+    let e = end
+    while e > 0u64 && (code.byte(e - 1u64) == '?' || code.byte(e - 1u64) == '!') { e -= 1u64 }
+    if e == 0u64 { return (.Unknown, "") }
+    let b = code.byte(e - 1u64)
+    if is_ident_byte(b) || b == '$' { return (.Name, chain_before(code, e)) }
+    if b == ')' {
+        let open = open_bracket_before(code, e - 1u64) ?? return (.Unknown, "")
+        let name = chain_before(code, open)
+        return if name.is_empty() { (.Unknown, "") } else { (.Call, name) }
+    }
+    let r = if e <= raw.len() { raw.byte(e - 1u64) } else { ' ' }
+    if b == ' ' && (r == '"' || r == '\'' || r == '`') { return (.Literal, "") }
+    (.Unknown, "")
+}
+
+/// What stands before the dot in front of the name at `pos`, also when the chain goes on from the line above.
+priv fn receiver_at(f: FileScan, idx: u64, pos: u64) -> (RecvForm, str) {
+    let code = f.code[idx]
+    let p = pos
+    if p > 0u64 && code.byte(p - 1u64) == '#' { p -= 1u64 }
+    if p > 0u64 && code.byte(p - 1u64) == '.' { p -= 1u64 }
+    else if p > 1u64 && ((code.byte(p - 1u64) == ':' && code.byte(p - 2u64) == ':') || (code.byte(p - 1u64) == '>' && code.byte(p - 2u64) == '-')) { p -= 2u64 }
+    else { return (.None, "") }
+    // `...name` spreads a plain name.
+    if p > 1u64 && code.byte(p - 1u64) == '.' && code.byte(p - 2u64) == '.' { return (.None, "") }
+    if !code[0u64..p].trim().is_empty() { return receiver_ending_at(code, f.raw[idx], p) }
+    if p <= f.raw[idx].len() && !f.raw[idx][0u64..f.raw[idx].floor_char_boundary(p)].trim().is_empty() { return (.Literal, "") }
+    let j = idx
+    while j > 0u64 && idx - j < 12u64 {
+        j -= 1u64
+        let above = f.code[j]
+        let end = above.len()
+        while end > 0u64 && above.byte(end - 1u64) <= ' ' { end -= 1u64 }
+        if end == 0u64 { continue }
+        // `.Some(x) =>` under another arm begins a pattern.
+        return if f.lang == .Blood && (above.byte(end - 1u64) == ',' || above.byte(end - 1u64) == '{') { (.Unknown, "") } else { receiver_ending_at(above, f.raw[j], end) }
+    }
+    (.Unknown, "")
+}
+
+// ---- Types of receivers
+
+/// The type that `text` begins with. `Optional[Reader]`, `&mut Reader` and `Promise<Reader>` are all `Reader`.
+priv fn type_head(text: str) -> str {
+    let t = text.trim()
+    let i: u64 = 0u64
+    while i < t.len() && (t.byte(i) == '"' || t.byte(i) == '\'' || t.byte(i) == '&' || t.byte(i) == '*' || t.byte(i) == ' ') { i += 1u64 }
+    let from = i
+    while i < t.len() && (is_ident_byte(t.byte(i)) || t.byte(i) == '.') { i += 1u64 }
+    let word = short_symbol_name(t[from..i].clone())
+    match word {
+        "mut" | "move" | "view" | "readonly" | "const" | "ref" | "typing" => return type_head(t[i..t.len()].clone()),
+        "Option" | "Optional" | "Result" | "Promise" | "Awaitable" | "Annotated" | "Readonly" | "Partial" | "Box" | "Arc" | "Rc" | "Type" | "type"
+        | "Final" | "ClassVar" | "Shared" => if i < t.len() && (t.byte(i) == '<' || t.byte(i) == '[') { return type_head(t[(i + 1u64)..t.len()].clone()) },
+        _ => (),
+    }
+    word
+}
+
+/// The declared result of a function, from its signature in the index.
+priv fn result_type(signature: str) -> str {
+    if (try signature.find("-> ")) is .Ok(at) { return type_head(signature[(at + 3u64)..signature.len()].clone()) }
+    // TypeScript: `function make(db: Db): Reader`.
+    let end = signature.len()
+    while end > 0u64 && signature.byte(end - 1u64) != ')' { end -= 1u64 }
+    let tail = signature[end..signature.len()].trim()
+    if end > 0u64 && tail.starts_with(":") { type_head(tail[1u64..tail.len()].clone()) } else { "" }
+}
+
+/// Marks the name of a function whose result type is not written down, as `()issueService`.
+const CALL_MARK: str = "()"
+
+/// The type of an expression such as `Reader(x)`, `new Reader(x)`, `Reader.open(x)?`, `open_reader(x)` or `[]`.
+priv fn value_type(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, from: u64) -> str {
+    let code = f.code[idx]
+    let i = from
+    while i < code.len() && code.byte(i) == ' ' { i += 1u64 }
+    if i < f.raw[idx].len() && from <= f.raw[idx].len() {
+        let r = f.raw[idx][f.raw[idx].floor_char_boundary(from)..f.raw[idx].len()].trim()
+        if r.starts_with("\"") || r.starts_with("'") || r.starts_with("`") || r.starts_with("f\"") || r.starts_with("r\"") || r.starts_with("b\"") { return "str" }
+    }
+    if i >= code.len() { return "" }
+    for lead in ["await ", "new ", "move ", "mut ", "try ", "yield "] { if code[i..code.len()].starts_with(lead) { return value_type(view, f, idx, i + lead.len()) } }
+    let b = code.byte(i)
+    if b == '[' { return "list" }
+    if b == '{' { return "dict" }
+    if is_ascii_digit(b) { return "int" }
+    let start = i
+    while i < code.len() && (is_ident_byte(code.byte(i)) || code.byte(i) == '.' || code.byte(i) == '$') { i += 1u64 }
+    if i == start || i >= code.len() { return "" }
+    let parts = code[start..i].clone().split(".")
+    let last = parts[parts.len() - 1u64].clone()
+    let prev = if parts.len() > 1u64 { parts[parts.len() - 2u64].clone() } else { "" }
+    while i < code.len() && code.byte(i) == ' ' { i += 1u64 }
+    let next = if i < code.len() { code.byte(i) } else { ' ' }
+    if next != '(' && next != '<' && !(next == '{' && f.lang == .Blood) { return "" }
+    if is_type_name(last) && !is_constant_name(last) { return if is_type_name(prev) { prev } else { last } }
+    if next == '{' { return "" }
+    // One result type for every function of that name, or none.
+    let found = ""
+    let count: u64 = 0u64
+    for s in view.find_symbols(last) {
+        if s.name != last || !(s.kind == .Fn || s.kind == .Method) { continue }
+        if is_type_name(prev) && !s.qualified_name.ends_with("$prev.$last") { continue }
+        if prev.is_empty() && s.kind == .Method { continue }
+        let r = result_type(s.signature)
+        if count > 0u64 && r != found { return "" }
+        found = r
+        count += 1u64
+    }
+    if !found.is_empty() { return if found == "Self" && !prev.is_empty() { prev } else { found } }
+    if is_type_name(prev) && !is_constant_name(prev) { return prev }
+    if parts.len() == 1u64 && (last == "dict" || last == "list" || last == "set" || last == "str" || last == "int" || last == "tuple" || last == "bytes") { return last }
+    "$CALL_MARK$last"
+}
+
+/// The type that line `idx` gives to `name`, as an annotation or through its value. `member` looks for `self.name` and for fields.
+priv fn binding_type(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, name: str, member: bool) -> Option<str> {
+    let code = f.code[idx]
+    let at: u64 = 0u64
+    while find_ident_pos(code, name, at) is .Some(pos) {
+        at = pos + name.len()
+        let dotted = pos > 0u64 && code.byte(pos - 1u64) == '.'
+        if member {
+            let owner = if dotted { chain_before(code, pos - 1u64) } else { "" }
+            if dotted && owner != "self" && owner != "this" && owner != "cls" { continue }
+        } else if dotted { continue }
+        let i = at
+        while i < code.len() && (code.byte(i) == ' ' || code.byte(i) == '?' || code.byte(i) == '!') { i += 1u64 }
+        if i >= code.len() { continue }
+        let next = if i + 1u64 < code.len() { code.byte(i + 1u64) } else { ' ' }
+        if code.byte(i) == ':' && next != ':' && next != '=' {
+            let raw = f.raw[idx]
+            let t = if i + 1u64 <= raw.len() { type_head(raw[(i + 1u64)..raw.len()].clone()) } else { "" }
+            // `{ db: other }` is a value. A type begins with a capital, or is one of the built-in ones.
+            if is_type_name(t) && !is_constant_name(t) { return .Some(t) }
+            match t { "str" | "u8" | "u32" | "u64" | "i64" | "f64" | "int" | "float" | "bool" | "bytes" | "dict" | "list" | "set" | "tuple" | "string" | "number" | "boolean" => return .Some("str"), _ => () }
+            let eq = code.find_from("= ", i) ?? continue
+            let v = value_type(view, f, idx, eq + 2u64)
+            if !v.is_empty() && !dotted { return .Some(v) }
+            continue
+        }
+        if code.byte(i) == '=' && next != '=' && next != '>' {
+            let v = value_type(view, f, idx, i + 1u64)
+            return if v.is_empty() { .None } else { .Some(v) }
+        }
+        // `with Reader(path) as name:`
+        let before = code[0u64..pos].trim()
+        if f.lang == .Python && before.ends_with(" as") && (try before.find("with ")) is .Ok(w) {
+            let v = value_type(view, f, idx, (code.find("with ") ?? w) + 5u64)
+            return if v.is_empty() { .None } else { .Some(v) }
+        }
+    }
+    .None
+}
+
+/// First and last line index of the innermost function around a line.
+priv fn function_span(view: bsafe.index.MergedIndexView, rel: str, idx: u64) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    let best: u64 = std.u64.MAX
+    for s in view.file_symbols(rel) {
+        match s.kind { .Fn | .Method | .Test => (), .Class | .Struct | .Enum | .Trait | .Const | .Route | .Table | .Heading | .Other => continue }
+        if s.start_line > idx + 1u64 || s.end_line < idx + 1u64 || s.end_line - s.start_line >= best { continue }
+        best = s.end_line - s.start_line
+        out = .Some((s.start_line - 1u64, s.end_line - 1u64))
+    }
+    out
+}
+
+/// What a search has worked out already. The first two hold for the repository, and the rest for one file.
+priv struct Memo {
+    bases: Map<str, Vec<str>>,
+    owner_ups: Map<str, Set<str>>,
+    /// The lines that give a name a type, in order.
+    types: Map<str, Vec<(u64, str)>>,
+    bound: Map<str, bool>,
+    fits: Map<str, Fit>,
+}
+
+priv fn new_memo() -> Memo { Memo { bases: Map.new(), owner_ups: Map.new(), types: Map.new(), bound: Map.new(), fits: Map.new() } }
+
+priv fn forget_file(mut memo: Memo) {
+    memo.types = Map.new()
+    memo.bound = Map.new()
+    memo.fits = Map.new()
+}
+
+/// Every line that gives `name` a type. `member` looks for `self.name` and for fields.
+priv fn typed_lines(view: bsafe.index.MergedIndexView, f: FileScan, name: str, member: bool, mut memo: Memo) -> Vec<(u64, str)> {
+    let key = if member { ".$name" } else { name.clone() }
+    if memo.types.get_view_str(key) is .Some(known) { return known.to_owned() }
+    let out: Vec<(u64, str)> = []
+    for j in 0u64..f.code.len() {
+        if !f.code[j].contains(name) { continue }
+        if binding_type(view, f, j, name, member) is .Some(t) { out.push((j, t)); if member { break } }
+    }
+    memo.types.insert(key, out.clone())
+    out
+}
+
+/// The type of the receiver `chain` at a line, or "" when the source does not say.
+priv fn receiver_type(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, chain: str, mut memo: Memo) -> str {
+    let parts = chain.split(".")
+    if parts.len() > 2u64 { return "" }
+    let name = parts[parts.len() - 1u64].clone()
+    if parts.len() == 2u64 {
+        if parts[0u64] != "self" && parts[0u64] != "this" && parts[0u64] != "cls" { return "" }
+        for (_, t) in typed_lines(view, f, name, true, mut memo) { return t.clone() }
+        return ""
+    }
+    let lines = typed_lines(view, f, name, false, mut memo)
+    // The last one above in the same function, or the first at the top level.
+    if function_span(view, f.rel, idx) is .Some((lo, _)) {
+        let near = ""
+        for (j, t) in lines { if j >= lo && j <= idx { near = t.clone() } }
+        if !near.is_empty() { return near }
+    }
+    for (j, t) in lines { if indent_of(f.code[j]) == 0u64 && !f.code[j].starts_with("def ") && !f.code[j].contains("fn ") && !f.code[j].contains("function ") { return t.clone() } }
+    ""
+}
+
+/// The names after `class A(` or `class A extends`, without `A` itself.
+priv fn base_names(signature: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = (signature.find(name) ?? return out) + name.len()
+    while i < signature.len() {
+        if !is_ident_byte(signature.byte(i)) { i += 1u64; continue }
+        let from = i
+        while i < signature.len() && is_ident_byte(signature.byte(i)) { i += 1u64 }
+        let w = signature[from..i].clone()
+        if is_type_name(w) && !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+/// The bases of a class, and theirs, up to four steps.
+priv fn ancestors_of(view: bsafe.index.MergedIndexView, name: str, mut memo: Memo) -> Vec<str> {
+    let out: Vec<str> = []
+    let step: Vec<str> = [name.clone()]
+    for _ in 0u64..4u64 {
+        let next: Vec<str> = []
+        for child in step {
+            if !memo.bases.contains(child) {
+                let found: Vec<str> = []
+                for s in view.find_symbols(child) {
+                    if s.name != child || !(s.kind == .Class || s.kind == .Trait) { continue }
+                    for b in base_names(s.signature, child) { if b != child && !found.contains(b) { found.push(b.clone()) } }
+                }
+                memo.bases.insert(child.clone(), move found)
+            }
+            if memo.bases.get_view_str(child) is .Some(bases) { for b in bases { if b != name && !out.contains(b) { out.push(b.clone()); next.push(b.clone()) } } }
+        }
+        if next.is_empty() { break }
+        step = move next
+    }
+    out
+}
+
+/// Whether a class has a base that may call this method: one from outside the repository, or one that has the method too.
+priv fn overrides_base_method(view: bsafe.index.MergedIndexView, owner: str, method: str) -> bool {
+    for s in view.find_symbols(owner) {
+        if s.name != owner || s.kind != .Class { continue }
+        for b in base_names(s.signature, owner) {
+            if b == "Generic" || b == "ABC" || b == "Exception" || b == "Protocol" { continue }
+            let known = false
+            for c in view.find_symbols(b) {
+                if c.name != b || !(c.kind == .Class || c.kind == .Trait) { continue }
+                known = true
+                if c.kind == .Trait || overrides_base_method(view, b, method) { return true }
+                for m in view.file_symbols(c.file_path) { if m.qualified_name == "${c.qualified_name}.$method" { return true } }
+            }
+            if !known { return true }
         }
     }
     false
 }
 
-priv fn record_alias_for_file(mut aliases_by_file: Map<str, Vec<str>>, rel: str, alias: str) {
-    if alias.is_empty() || alias == "*" { return }
-    let list = aliases_by_file.remove(rel) ?? []
-    if !list.contains(alias) { list.push(alias.clone()) }
-    aliases_by_file.insert(rel.clone(), move list)
+// ---- Matching
+
+@derive(Copy, Eq)
+priv enum Fit { No, Maybe, Yes }
+
+@derive(Copy, Eq)
+priv enum ModuleFit { Same, Other, Unknown }
+
+/// One use of the wanted name in code.
+priv struct Occurrence { idx: u64, pos: u64, form: RecvForm, chain: str, last: str, call: bool, type_name: str, self_type: str }
+
+/// The path that an import means, and whether it is relative and so exact.
+priv fn import_path(rel: str, module: str, family: str) -> (str, bool) {
+    let dir = if rel.contains("/") { rel[0u64..(rel.len() - path_basename(rel).len() - 1u64)].clone() } else { "" }
+    if family == "python" {
+        let dots: u64 = 0u64
+        while dots < module.len() && module.byte(dots) == '.' { dots += 1u64 }
+        let rest = module[dots..module.len()].clone().replace(".", "/")
+        if dots == 0u64 { return (rest, false) }
+        for _ in 1u64..dots { dir = if dir.contains("/") { dir[0u64..(dir.len() - path_basename(dir).len() - 1u64)].clone() } else { "" } }
+        return (if dir.is_empty() { rest } else if rest.is_empty() { dir } else { "$dir/$rest" }, true)
+    }
+    let plain = match bsafe.index.language_of(module) { .TypeScript | .JavaScript | .Vue => strip_extension(module), _ => module.clone() }
+    if plain.starts_with(".") { return (module_path_of("${std.path.normalize(std.path.join(dir, plain))}.ts"), true) }
+    for lead in ["@/", "~/", "~~/", "#/", "$$lib/", "src/"] { if plain.starts_with(lead) { return (module_path_of("${plain[lead.len()..plain.len()]}.ts"), false) } }
+    (module_path_of("$plain.ts"), false)
 }
 
-priv fn collect_import_and_alias_edges(
-    repo_root: str,
-    view: bsafe.index.MergedIndexView,
-    target_sym: str,
-    short: str,
-    callable: bool,
+/// One import against the definitions: its path, and what it is for every definition outside that path.
+priv struct ModuleRef { path: str, exact: bool, otherwise: ModuleFit }
+
+priv fn module_ref(facts: RepoFacts, scope: TargetScope, f: FileScan, module: str) -> ModuleRef {
+    let (path, exact) = import_path(f.rel, module, f.family)
+    let otherwise = ModuleFit.Unknown
+    if !path.is_empty() {
+        // Another file with this name is the one that the import means.
+        if if exact { scope.modules.contains(path) } else { scope.module_tails.contains(path) } { otherwise = .Other }
+        let head = path.split("/")[0u64].clone()
+        let aliased = head.starts_with("@") || module.starts_with("~") || module.starts_with("#") || module.starts_with("@/")
+        if !exact && !aliased && !facts.segments.contains(head) { otherwise = .Other }
+    }
+    ModuleRef { path, exact, otherwise }
+}
+
+priv fn module_fit(r: ModuleRef, d: DefScope) -> ModuleFit {
+    // A package or a barrel file hands on what its folder holds.
+    if d.module == r.path || d.module.starts_with("${r.path}/") { return .Same }
+    if !r.exact && !r.path.is_empty() && (d.module.ends_with("/${r.path}") || r.path.ends_with("/${d.module}") || d.module.contains("/${r.path}/")) { return .Same }
+    r.otherwise
+}
+
+/// The namespace that holds line `idx` of a Blood file.
+priv fn namespace_at(f: FileScan, idx: u64) -> str {
+    let out = ""
+    for (from, name) in f.spaces { if from <= idx { out = name.clone() } }
+    out
+}
+
+priv fn word_before(line: str, pos: u64) -> str {
+    let end = pos
+    while end > 0u64 && line.byte(end - 1u64) == ' ' { end -= 1u64 }
+    let from = end
+    while from > 0u64 && is_ident_byte(line.byte(from - 1u64)) { from -= 1u64 }
+    line[from..end].clone()
+}
+
+priv fn byte_before(line: str, pos: u64) -> u8 {
+    let p = pos
+    while p > 0u64 && line.byte(p - 1u64) <= ' ' { p -= 1u64 }
+    if p == 0u64 { 0u8 } else { line.byte(p - 1u64) }
+}
+
+priv fn byte_after(line: str, pos: u64) -> (u8, u8) {
+    let p = pos
+    while p < line.len() && line.byte(p) <= ' ' { p += 1u64 }
+    (if p < line.len() { line.byte(p) } else { 0u8 }, if p + 1u64 < line.len() { line.byte(p + 1u64) } else { 0u8 })
+}
+
+/// Whether the name at `pos` declares something instead of using it: a definition, a prototype, a key or a parameter label.
+priv fn is_declaration_at(f: FileScan, idx: u64, pos: u64, len: u64, def_lines: Set<u64>) -> bool {
+    let l = f.code[idx]
+    let from = pos
+    while from > 0u64 && (is_ident_byte(l.byte(from - 1u64)) || l.byte(from - 1u64) == '.') { from -= 1u64 }
+    let word = word_before(l, from)
+    let (next, after) = byte_after(l, pos + len)
+    let prev = byte_before(l, pos)
+    match f.family {
+        "blood" => match word {
+            "fn" | "struct" | "enum" | "trait" | "service" | "layer" | "const" | "type" | "namespace" => return true,
+            // `receipt: str` names a parameter or a field. `cond ? a : b` does not exist here.
+            _ => return next == ':' && after != ':' && (prev == '(' || prev == ',' || prev == '{' || prev == 0u8 || word == "mut" || word == "move"),
+        },
+        "python" => match word {
+            "def" | "class" => return true,
+            // `send(receipt=1)` names a parameter of `send`.
+            _ => { let before = byte_before_in(f, idx, pos); return next == '=' && after != '=' && (before == '(' || before == ',') }
+        },
+        "js" => {
+            match word { "function" | "class" | "interface" | "type" | "enum" | "namespace" => return true, "const" | "let" | "var" => return true, _ => () }
+            if prev == '*' && l[0u64..pos].contains("function") { return true }
+            if next == ':' && (prev == '{' || prev == ',' || prev == '(' || prev == 0u8) { return true }
+            if def_lines.contains(idx + 1u64) && from == pos && (find_ident_pos(l, l[pos..(pos + len)].clone(), 0u64) ?? pos) == pos { return true }
+            // `checkout(id) {` in an object or a class is a method, and not a call.
+            if next == '(' && from == pos && (prev == 0u8 || prev == '{' || prev == ',' || is_js_modifier(word)) {
+                let open = l.find_from("(", pos) ?? return false
+                let depth: u64 = 0u64
+                for k in open..l.len() {
+                    if l.byte(k) == '(' { depth += 1u64 }
+                    if l.byte(k) == ')' { depth -= 1u64; if depth == 0u64 { return byte_after(l, k + 1u64).0 == '{' } }
+                }
+            }
+            false
+        }
+        "c" => {
+            if next != '(' { return word == "define" || word == "struct" && next == '{' }
+            if pos == 0u64 { return true }
+            if prev == '*' { return l.byte(0u64) > ' ' && !l[0u64..pos].contains("=") && !l[0u64..pos].contains("(") && !l[0u64..pos].contains("return") }
+            from == pos && is_ident_byte(prev) && !is_c_keyword(word)
+        }
+        "shell" => word == "function" || (next == '(' && after == ')'),
+        "sql" => def_lines.contains(idx + 1u64),
+        _ => false,
+    }
+}
+
+priv fn is_js_modifier(w: str) -> bool {
+    match w { "async" | "get" | "set" | "static" | "public" | "private" | "protected" | "readonly" | "override" | "abstract" => true, _ => false }
+}
+
+/// The byte before `pos`, also over the end of the line above.
+priv fn byte_before_in(f: FileScan, idx: u64, pos: u64) -> u8 {
+    let here = byte_before(f.code[idx], pos)
+    if here != 0u8 { return here }
+    let j = idx
+    while j > 0u64 && idx - j < 12u64 {
+        j -= 1u64
+        let above = byte_before(f.code[j], f.code[j].len())
+        if above != 0u8 { return above }
+    }
+    0u8
+}
+
+/// Whether the function whose header is at line `lo` takes a parameter of this name. `x=Depends(load)` uses `load`, and only `x` is one.
+priv fn has_parameter(f: FileScan, lo: u64, hi: u64, name: str) -> bool {
+    let round: u64 = 0u64
+    let square: u64 = 0u64
+    let j = lo
+    // A Python span begins with the decorators.
+    if f.family == "python" { while j < hi && !f.code[j].trim().starts_with("def ") && !f.code[j].trim().starts_with("async def ") { j += 1u64 } }
+    for k in j..std.num.min(std.num.min(hi + 1u64, j + 40u64), f.code.len()) {
+        let l = f.code[k]
+        let i: u64 = 0u64
+        while i < l.len() {
+            let b = l.byte(i)
+            if b == '(' { round += 1u64 }
+            if b == '[' { square += 1u64 }
+            if b == ']' && square > 0u64 { square -= 1u64 }
+            if b == ')' && round > 0u64 { round -= 1u64; if round == 0u64 { return false } }
+            if round != 1u64 || square != 0u64 || !is_ident_byte(b) { i += 1u64; continue }
+            let from = i
+            while i < l.len() && is_ident_byte(l.byte(i)) { i += 1u64 }
+            if i - from != name.len() || l[from..i] != name { continue }
+            let prev = byte_before_in(f, k, from)
+            let word = word_before(l, from)
+            let next = byte_after(l, i).0
+            if (prev == '(' || prev == ',' || prev == '*' || prev == '{' || word == "mut" || word == "move")
+                && (next == ',' || next == ')' || next == ':' || next == '=' || next == '?' || next == '}' || next == 0u8) { return true }
+        }
+    }
+    false
+}
+
+/// `const { load } = await import("./m")` inside a function is an import, and no variable that hides one.
+priv fn is_bound_by_import(f: FileScan, line: u64, name: str) -> bool {
+    for b in f.binds { if b.local == name && line >= b.line && line <= b.last_line { return true } }
+    false
+}
+
+/// `for a, name in rows`, `a, name = load()` and `let (a, name) = load()` take a value apart.
+priv fn is_tuple_target(line: str, name_at: u64, name_end: u64) -> bool {
+    // The statement may stand behind the brace of a body on one line.
+    let from = name_at
+    while from > 0u64 && line.byte(from - 1u64) != '{' && line.byte(from - 1u64) != ';' { from -= 1u64 }
+    let l = line[from..line.len()].clone()
+    let pos = name_at - from
+    let end = name_end - from
+    let head = l[0u64..pos].trim()
+    let rest = l[end..l.len()].clone()
+    for lead in ["for ", "async for "] { if head.starts_with(lead) && !head.contains(" in ") && rest.contains(" in ") { return true } }
+    let stop = l.find(" = ") ?? return false
+    if end > stop || !l[0u64..stop].contains(",") { return false }
+    let targets = l[0u64..stop].trim()
+    if targets.starts_with("let ") { targets = targets[4u64..targets.len()].trim() }
+    for b in std.bytes.of_str(targets).view_of() { if !is_ident_byte(b) && b != ',' && b != ' ' && b != '(' && b != ')' && b != '*' && b != '_' { return false } }
+    true
+}
+
+/// A name that a Blood pattern or closure binds: `.Some((size, name)) =>`, `x is .Some(name)`, `let .Some(name) =` and `|name|`.
+priv fn is_blood_pattern_at(l: str, pos: u64, end: u64) -> bool {
+    let prev = byte_before(l, pos)
+    let next = byte_after(l, end).0
+    if (prev == '|' && (next == '|' || next == ',' || next == ':')) || (prev == ',' && next == '|') { return true }
+    if (prev != '(' && prev != ',' && prev != '{') || (next != ')' && next != ',' && next != '}') { return false }
+    let head = l[0u64..pos].trim()
+    let arm = l[end..l.len()].contains("=>") && !head.contains("=>")
+    // `f(x) is .Some(name)` binds only behind the `is`.
+    let tested = match try head.find(" is .") { .Ok(p) => !head[p..head.len()].contains("&&") && !head[p..head.len()].contains("{ "), .Err(_) => false }
+    arm || tested || (head.starts_with("let .") && !head.contains(" = "))
+}
+
+/// Whether the function around line `idx` has a parameter or a variable of this name, which hides the definition outside.
+priv fn is_bound_locally(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, name: str, def_lines: Set<u64>, mut memo: Memo) -> bool {
+    let (lo, hi) = function_span(view, f.rel, idx) ?? return false
+    let key = "$lo:$hi:$name"
+    let bound = match memo.bound.get_view_str(key) {
+        .Some(known) => known,
+        .None => {
+            let fresh = hides_name(f, lo, hi, name, def_lines)
+            memo.bound.insert(key, fresh)
+            fresh
+        }
+    }
+    if bound || f.family == "python" { return bound }
+    // `name => ..` binds for its own line only.
+    let at: u64 = 0u64
+    while find_ident_pos(f.code[idx], name, at) is .Some(pos) { at = pos + name.len(); if byte_after(f.code[idx], at) == ('=', '>') { return true } }
+    false
+}
+
+priv fn hides_name(f: FileScan, lo: u64, hi: u64, name: str, def_lines: Set<u64>) -> bool {
+    let found = has_parameter(f, lo, hi, name)
+    for j in lo..std.num.min(hi + 1u64, f.code.len()) {
+        let l = f.code[j]
+        let at: u64 = 0u64
+        while find_ident_pos(l, name, at) is .Some(pos) {
+            at = pos + name.len()
+            if def_lines.contains(j + 1u64) || (pos > 0u64 && l.byte(pos - 1u64) == '.') || is_bound_by_import(f, j + 1u64, name) { continue }
+            let (next, after) = byte_after(l, at)
+            let word = word_before(l, pos)
+            if f.family == "python" {
+                if word == "global" || word == "nonlocal" { return false }
+                if word == "for" || (word == "as" && !l.contains("import")) || is_tuple_target(l, pos, at) { found = true }
+                if byte_before(l, pos) != 0u8 || !((next == '=' && after != '=') || next == ':') { continue }
+                // `send(` above and `load=load,` here name a parameter of `send`.
+                let above = byte_before_in(f, j, pos)
+                if above != '(' && above != ',' { found = true }
+            } else {
+                if word == "const" || word == "let" || word == "var" { found = true }
+                if f.family == "js" && (next == ',' || next == '}') && l.contains("} = ") {
+                    let t = l.trim()
+                    if t.starts_with("const {") || t.starts_with("let {") || t.starts_with("var {") { found = true }
+                }
+                if f.family == "blood" && (word == "for" || is_tuple_target(l, pos, at) || is_blood_pattern_at(l, pos, at)) { found = true }
+            }
+        }
+    }
+    found
+}
+
+/// `const { checkout } = issueService(db)` takes a method out of its object. Gives the type of what stands behind `=`.
+priv fn destructured_from(view: bsafe.index.MergedIndexView, f: FileScan, name: str) -> Option<str> {
+    for j in 0u64..f.code.len() {
+        let l = f.code[j]
+        if !l.contains(name) || !l.contains("}") { continue }
+        let pos = find_ident_pos(l, name, 0u64) ?? continue
+        let open = l.find("{") ?? continue
+        let close = l.find_from("}", open) ?? continue
+        if pos < open || pos > close { continue }
+        let word = word_before(l, open)
+        if word != "const" && word != "let" && word != "var" { continue }
+        let eq = l.find_from("=", close) ?? continue
+        return .Some(value_type(view, f, j, eq + 1u64))
+    }
+    .None
+}
+
+/// Whether a wanted method sits in a type, or a factory, of this name.
+priv fn is_owner(scope: TargetScope, family: str, name: str) -> bool { scope.typed.contains("$family:$name") }
+
+/// Whether `t` is an owner, inherits from one or is a base of one.
+priv fn is_kin_of_owner(view: bsafe.index.MergedIndexView, scope: TargetScope, family: str, t: str, mut memo: Memo) -> bool {
+    if is_owner(scope, family, t) { return true }
+    for up in ancestors_of(view, t, mut memo) { if is_owner(scope, family, up) { return true } }
+    if !memo.owner_ups.contains(family) {
+        let ups: Set<str> = Set.new()
+        let head = "$family:"
+        for k in scope.typed.keys_view() {
+            if !k.starts_with(head) { continue }
+            for up in ancestors_of(view, k[head.len()..k.len()].clone(), mut memo) { ups.insert(up.clone()) }
+        }
+        memo.owner_ups.insert(family.clone(), move ups)
+    }
+    match memo.owner_ups.get_view_str(family) { .Some(ups) => ups.contains(t), .None => false }
+}
+
+/// A receiver of a known type against the types that own the wanted method.
+priv fn fit_type(view: bsafe.index.MergedIndexView, scope: TargetScope, family: str, t: str, mut memo: Memo) -> Fit {
+    if t.starts_with(CALL_MARK) { return if is_owner(scope, family, t[CALL_MARK.len()..t.len()].clone()) { .Yes } else { .Maybe } }
+    if is_kin_of_owner(view, scope, family, t, mut memo) { return .Yes }
+    // An interface, an alias or a type parameter may stand for the owner.
+    if t.len() == 1u64 { return .Maybe }
+    for s in view.find_symbols(t) { if s.name == t && (s.kind == .Trait || s.kind == .Other) { return .Maybe } }
+    .No
+}
+
+/// Whether the lines from `lo` to `hi` name a type that owns the wanted method.
+priv fn lines_name_owner(scope: TargetScope, f: FileScan, lo: u64, hi: u64) -> bool {
+    for j in lo..std.num.min(hi + 1u64, f.code.len()) {
+        let l = f.code[j]
+        let i: u64 = 0u64
+        while i < l.len() {
+            if !is_ident_byte(l.byte(i)) { i += 1u64; continue }
+            let from = i
+            while i < l.len() && is_ident_byte(l.byte(i)) { i += 1u64 }
+            if is_owner(scope, f.family, l[from..i].clone()) { return true }
+        }
+    }
+    false
+}
+
+/// A name without a receiver against every definition.
+priv fn fit_bare(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, o: Occurrence, def_lines: Set<u64>, mut memo: Memo) -> Fit {
+    if scope.has_fixture && f.is_test && f.family == "python" { return .Yes }
+    let bound = !(f.family == "blood" && o.call) && is_bound_locally(view, f, o.idx, scope.short, def_lines, mut memo)
+    let line = o.idx + 1u64
+    let here = false
+    for i in indexes_of(scope.locals, f.rel) {
+        let d = scope.scopes[i]
+        if d.owner_kind == .Module {
+            here = true
+            if !bound { return .Yes }
+            continue
+        }
+        if f.family == "blood" || line < d.owner_start || line > d.owner_end { continue }
+        // A nested function is known by its plain name where it was made, and a method in the body of its class.
+        if d.owner_kind == .Func && d.kind != "method" { return .Yes }
+        if f.family == "python" && enclosing_bidx_symbol(view, f.rel, line) == d.owner_path { return .Yes }
+    }
+    if f.family == "js" && scope.typed_families.contains("js") {
+        if destructured_from(view, f, scope.short) is .Some(t) {
+            let fit = if t.is_empty() { Fit.Maybe } else { fit_type(view, scope, "js", t, mut memo) }
+            if fit != .No { return fit }
+        }
+    }
+    let free = indexes_of(scope.free, f.family)
+    if here || free.is_empty() { return .No }
+    match f.family {
+        // A bare name stays in its namespace and package. Everything else is written `other.name`.
+        "blood" => {
+            if bound { return .No }
+            let space = namespace_at(f, o.idx)
+            let pkg = blood_package_of(f.rel, facts.package_dirs)
+            for i in free { if scope.scopes[i].module == space && scope.scopes[i].package == pkg { return .Yes } }
+            .No
+        }
+        "c" => { for i in free { if !scope.scopes[i].is_static || scope.scopes[i].file.ends_with(".h") { return .Yes } }; .No }
+        "shell" => if scope.is_generic { .No } else { .Yes },
+        "python" | "js" => {
+            if bound { return .No }
+            let refs: Vec<ModuleRef> = []
+            let taken = false
+            for b in f.binds {
+                if b.local != scope.short { continue }
+                taken = true
+                // `import other as hold` and `import { x as hold }` give the name to something else.
+                if b.member == scope.short || (f.family == "js" && (b.member.is_empty() || b.member == "default")) { refs.push(module_ref(facts, scope, f, b.module)) }
+            }
+            if taken { return if imports_reach(scope, f, refs) { .Yes } else { .No } }
+            if scope.other_files.contains(f.rel) { return .No }
+            if f.has_star || f.lang == .Vue || f.binds.is_empty() { return .Yes }
+            if o.call && !scope.is_generic { .Maybe } else { .No }
+        }
+        _ => .Yes,
+    }
+}
+
+/// `Refusal.new` in Blood, where a package that has a type of this name means its own.
+priv fn fit_blood_owner(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, owner: str) -> Fit {
+    let here = blood_package_of(f.rel, facts.package_dirs)
+    let open = false
+    for i in indexes_of(scope.typed, "blood:$owner") {
+        if scope.scopes[i].package == here { return .Yes }
+        if !scope.scopes[i].is_priv { open = true }
+    }
+    if !open { return .No }
+    for p in scope.other_files.items_view() {
+        if blood_package_of(p, facts.package_dirs) != here { continue }
+        for s in view.file_symbols(p) { if s.name == scope.short && s.qualified_name.ends_with("$owner.${scope.short}") { return .No } }
+    }
+    .Yes
+}
+
+/// A receiver whose type the source does not say, as in `names[k].local()`. A rare name needs its owner somewhere in the file,
+/// and a common one like `get` needs it in the same function.
+priv fn fit_untyped(view: bsafe.index.MergedIndexView, scope: TargetScope, f: FileScan, idx: u64) -> Fit {
+    if !scope.is_generic {
+        for i in indexes_of(scope.locals, f.rel) { if scope.scopes[i].owner_kind != .Module { return .Yes } }
+        return if lines_name_owner(scope, f, 0u64, f.code.len()) { .Yes } else { .Maybe }
+    }
+    let (lo, hi) = function_span(view, f.rel, idx) ?? (0u64, f.code.len())
+    if lines_name_owner(scope, f, lo, hi) { .Yes } else { .Maybe }
+}
+
+/// `receiver.name` against the methods of types, and of the objects that functions return.
+priv fn fit_member(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, o: Occurrence, mut memo: Memo) -> Fit {
+    let family = f.family
+    if o.form == .Call {
+        // `Reader(x).parse()`, `issueService(db).checkout()` and `Reader.open(x)?.parse()`.
+        let fit = if o.type_name.is_empty() { Fit.Maybe } else { fit_type(view, scope, family, o.type_name, mut memo) }
+        // Another factory of TypeScript has methods of its own. Elsewhere a result without a type is just unknown.
+        return if fit == .Maybe && family != "js" { fit_untyped(view, scope, f, o.idx) } else { fit }
+    }
+    if o.form != .Name { return fit_untyped(view, scope, f, o.idx) }
+    let local = for i in indexes_of(scope.locals, f.rel) { if scope.scopes[i].owner_kind != .Module { break true } } else { false }
+    if o.chain == "self" || o.chain == "this" || o.chain == "cls" {
+        if family == "blood" { return if is_owner(scope, family, short_symbol_name(o.self_type)) { .Yes } else { .No } }
+        if o.self_type.is_empty() { return if local { .Maybe } else { .No } }
+        return if is_kin_of_owner(view, scope, family, o.self_type, mut memo) { .Yes } else { .No }
+    }
+    if is_owner(scope, family, o.last) {
+        if family == "blood" { return fit_blood_owner(view, facts, scope, f, o.last) }
+        let refs: Vec<ModuleRef> = []
+        for b in f.binds { if b.local == o.last { refs.push(module_ref(facts, scope, f, b.module)) } }
+        for i in indexes_of(scope.typed, "$family:${o.last}") {
+            let other = for r in refs { if module_fit(r, scope.scopes[i]) == .Other { break true } } else { false }
+            if !other { return .Yes }
+        }
+        return .No
+    }
+    for b in f.binds {
+        if b.local != o.last { continue }
+        // `import { Refusal as R }` and `R.new()`.
+        if is_owner(scope, family, b.member) { return .Yes }
+        // `os.close()` calls the module, and never a method of a type.
+        if b.member.is_empty() { return .No }
+    }
+    if is_type_name(o.last) && !is_constant_name(o.last) { return fit_type(view, scope, family, o.last, mut memo) }
+    if !o.type_name.is_empty() { return fit_type(view, scope, family, o.type_name, mut memo) }
+    if is_stdlib_receiver_name(o.last) { return .No }
+    let low = to_lower_ascii(o.last)
+    if scope.is_generic && (low.ends_with("map") || low == "kv" || low == "timings" || low == "identifiers" || low == "used_syms" || low == "by_mod") { return .No }
+    fit_untyped(view, scope, f, o.idx)
+}
+
+/// `receiver.name` against the functions, types and constants at the top level of modules.
+priv fn fit_module_member(facts: RepoFacts, scope: TargetScope, f: FileScan, o: Occurrence) -> Fit {
+    let free = indexes_of(scope.free, f.family)
+    if free.is_empty() { return .No }
+    if f.family == "blood" {
+        if o.form != .Name { return .No }
+        let here = blood_package_of(f.rel, facts.package_dirs)
+        for i in free {
+            let d = scope.scopes[i]
+            if d.module.is_empty() || (d.is_priv && d.package != here) { continue }
+            if d.module == o.chain || d.module.ends_with(".${o.chain}") || o.chain.ends_with(".${d.module}") { return .Yes }
+        }
+        return .No
+    }
+    if f.family == "c" { return if is_cpp_file(f.rel) && o.form == .Name { .Yes } else { .No } }
+    if f.family != "python" && f.family != "js" { return .Yes }
+    if o.form != .Name || o.chain == "self" || o.chain == "cls" || o.chain == "this" { return .No }
+
+    // What the imports make of the receiver. `module` ends the search: `os.close()` is never something else.
+    let head = o.chain.split(".")[0u64].clone()
+    let refs: Vec<ModuleRef> = []
+    let module = for b in f.binds {
+        let whole = b.local == o.chain || o.chain.starts_with("${b.local}.")
+        if !whole && b.local != head && !b.local.starts_with("$head.") { continue }
+        let rest = if o.chain.len() > b.local.len() && whole { o.chain[b.local.len()..o.chain.len()].clone() } else { "" }
+        let sep = if f.family == "python" { "." } else { "/" }
+        let path = if b.member.is_empty() || b.member == "default" { "${b.module}$rest" } else if b.module.ends_with(sep) { "${b.module}${b.member}$rest" } else { "${b.module}$sep${b.member}$rest" }
+        refs.push(module_ref(facts, scope, f, path))
+        if b.member.is_empty() { break true }
+    } else { false }
+    let known: Vec<ModuleRef> = []
+    for b in f.binds { if b.member == scope.short { known.push(module_ref(facts, scope, f, b.module)) } }
+    let global = o.chain == "window" || o.chain == "globalThis" || o.chain == "exports" || o.chain == "module.exports"
+    let typed = scope.is_generic || is_type_name(o.last) || !o.type_name.is_empty() || is_stdlib_receiver_name(o.last)
+    for i in free {
+        let d = scope.scopes[i]
+        let named = o.last == path_basename(d.module)
+        // A module of this repository that does not define the name itself can only hand it on: `utils.parsedate`.
+        for r in refs { match module_fit(r, d) { .Same => return .Yes, .Other => (), .Unknown => if named || (!scope.is_generic && facts.modules.contains(r.path)) { return .Yes } } }
+        if module { continue }
+        if named || global { return .Yes }
+        if typed { continue }
+        // A receiver that nothing tells about, in a file that knows the definition.
+        if d.file == f.rel { if o.call || d.kind == "const" { return .Yes }; continue }
+        for r in known { if module_fit(r, d) != .Other { return .Yes } }
+    }
+    .No
+}
+
+/// Whether a bare name in this file can mean `owner.name` although nothing defines it, as after a deletion: the file is the
+/// module itself, or it imports the name from there.
+priv fn is_home_of(f: FileScan, idx: u64, scope: TargetScope) -> bool {
+    if short_symbol_name(namespace_at(f, idx)) == scope.asked_owner || path_basename(module_path_of(f.rel)) == scope.asked_owner { return true }
+    for b in f.binds { if b.member == scope.short && path_basename(b.module.replace(".", "/")) == scope.asked_owner { return true } }
+    false
+}
+
+/// The best fit of one occurrence over every definition that is asked for.
+priv fn fit_occurrence(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, f: FileScan, o: Occurrence, def_lines: Set<u64>, mut memo: Memo) -> Fit {
+    if o.form == .Literal { return if scope.scopes.is_empty() && !scope.is_qualified { .Yes } else { .No } }
+    if scope.scopes.is_empty() {
+        // Nothing here defines it. `Path.mkdir` still means the `mkdir` of `Path` and no other, and `app.load` the `load` of a module.
+        if scope.is_qualified && (o.last == scope.asked_owner || o.type_name == scope.asked_owner) { return .Yes }
+        if o.form != .None { return if scope.is_qualified { .No } else { .Yes } }
+        if is_bound_locally(view, f, o.idx, scope.short, def_lines, mut memo) { return .No }
+        return if !scope.is_qualified || is_home_of(f, o.idx, scope) { .Yes } else { .No }
+    }
+    if o.form == .None { return fit_bare(view, facts, scope, f, o, def_lines, mut memo) }
+    // The same receiver in the same function always means the same.
+    let (lo, _) = function_span(view, f.rel, o.idx) ?? (std.u64.MAX, 0u64)
+    let key = "$lo:${o.form == .Call}:${o.form == .Name}:${o.call}:${o.chain}:${o.type_name}:${o.self_type}"
+    if memo.fits.get_view_str(key) is .Some(known) { return known.to_owned() }
+    let fit = fit_module_member(facts, scope, f, o)
+    if fit != .Yes && scope.typed_families.contains(f.family) {
+        let member = fit_member(view, facts, scope, f, o, mut memo)
+        if member != .No { fit = member }
+    }
+    memo.fits.insert(key, fit)
+    fit
+}
+
+priv fn self_type_at(view: bsafe.index.MergedIndexView, f: FileScan, line: u64, enclosing: str) -> str {
+    if f.family == "blood" {
+        let owner = owner_of_symbol(enclosing)
+        return if is_type_name(owner) { owner } else { "" }
+    }
+    let best = ""
+    let span: u64 = std.u64.MAX
+    for s in view.file_symbols(f.rel) {
+        if !(s.kind == .Class || s.kind == .Trait || s.kind == .Enum) || s.start_line > line || s.end_line < line || s.end_line - s.start_line > span { continue }
+        if f.lang == .Vue && s.start_line == 1u64 { continue }
+        span = s.end_line - s.start_line
+        best = s.name.clone()
+    }
+    if best.is_empty() { owner_of_symbol(enclosing) } else { best }
+}
+
+// ---- Evidence
+
+/// The string literal around `pos`, when it opens and closes on this line.
+priv fn literal_around(text: str, pos: u64) -> str {
+    let from = pos
+    while from > 0u64 {
+        let b = text.byte(from - 1u64)
+        if b == '"' || b == '\'' || b == '`' { break }
+        from -= 1u64
+    }
+    if from == 0u64 { return "" }
+    let q = text.byte(from - 1u64)
+    let to = pos
+    while to < text.len() && text.byte(to) != q { to += 1u64 }
+    if to >= text.len() { "" } else { text[from..to].clone() }
+}
+
+/// `"receipt"`, `"app.receipt"` and `"app:receipt"` name a symbol. `"the receipt is not JSON"` is prose.
+priv fn literal_names_symbol(lit: str, short: str) -> bool {
+    if lit == short { return true }
+    for b in std.bytes.of_str(lit).view_of() { if !is_ident_byte(b) && b != '.' && b != ':' && b != '/' && b != '-' { return false } }
+    if !lit.ends_with(short) || lit.len() <= short.len() { return false }
+    let sep = lit.byte(lit.len() - short.len() - 1u64)
+    sep == '.' || sep == ':' || sep == '/'
+}
+
+/// Whether a shell command in a string runs the symbol: `"cd x && process_event --run"`.
+priv fn literal_runs_symbol(lit: str, short: str) -> bool {
+    for part in lit.replace("&&", ";").replace("|", ";").replace("(", ";").split(";") {
+        let words = part.trim().split(" ")
+        if literal_names_symbol(words[0u64], short) && words[0u64] != "" { return true }
+    }
+    false
+}
+
+priv fn evidence_at(f: FileScan, idx: u64, pos: u64, len: u64, caller: str, callable: bool) -> str {
+    let line = f.code[idx]
+    let trimmed = line.trim()
+    let name = line[pos..(pos + len)].clone()
+    if line_mentions_cleanup(trimmed, caller, is_in_finally_block(f.code, idx + 1u64, f.lang)) { return EDGE_CLEANUP }
+    if line_mentions_exception(trimmed, name) { return EDGE_EXCEPTION }
+    if line_mentions_subprocess(to_lower_ascii(f.raw[idx].trim()), f.lang) { return EDGE_SUBPROCESS }
+    if line_is_writer(line, pos, len, trimmed) { return EDGE_WRITER }
+    let after = pos + len
+    while after < line.len() && line.byte(after) == ' ' { after += 1u64 }
+    let next = if after < line.len() { line.byte(after) } else { 0u8 }
+    if next == '(' || (next == '<' && line[after..line.len()].contains(">(")) {
+        return if pos > 0u64 && (line.byte(pos - 1u64) == '.' || line.byte(pos - 1u64) == ':' || line.byte(pos - 1u64) == '>') { EDGE_METHOD } else { EDGE_DIRECT }
+    }
+    if callable || trimmed.starts_with("@") { EDGE_WRAPPER_AS_VALUE } else { EDGE_READER }
+}
+
+/// Whether a literal goes into a call, a list or a table. `kind = "receipt"` and `return "receipt"` only hold a text.
+priv fn literal_is_handed_on(code: str, pos: u64) -> bool {
+    let before = byte_before(code, pos)
+    before == '(' || before == '[' || before == ',' || before == '{' || before == ':'
+}
+
+/// The evidence when the symbol stands in a string literal on this line. Blood has no call by name, so its strings never count.
+priv fn string_evidence(f: FileScan, idx: u64, short: str, hint: Option<bsafe.index.EdgeKind>, loose: bool) -> Option<str> {
+    if f.family == "blood" || f.family == "c" || !f.text[idx].contains(short) { return .None }
+    let text = f.text[idx]
+    let low = to_lower_ascii(f.code[idx])
+    let runs = line_mentions_subprocess(to_lower_ascii(f.raw[idx].trim()), f.lang)
+    let at: u64 = 0u64
+    while find_ident_pos(text, short, at) is .Some(pos) {
+        at = pos + short.len()
+        let lit = literal_around(text, pos)
+        if lit.is_empty() { continue }
+        if runs && f.lang != .Shell && literal_runs_symbol(lit, short) { return .Some(EDGE_SUBPROCESS) }
+        if !literal_names_symbol(lit, short) { continue }
+        let called = text.len() > at + 1u64 && f.code[idx].len() > at + 1u64 && byte_after(f.code[idx], at + 1u64).0 == ']' && f.code[idx][at..f.code[idx].len()].contains("](")
+        if hint is .Some(.StringDispatch) || hint is .Some(.Queue) || called
+            || low.contains("getattr(") || low.contains("hasattr(") || low.contains("setattr(") || low.contains("globals()") || low.contains("locals()")
+            || low.contains("dispatch") || low.contains("emit(") || low.contains("registry") || low.contains("handler") || low.contains("importlib")
+            || low.contains(".on(") || low.contains("eval(") || (loose && f.lang != .Shell && literal_is_handed_on(f.code[idx], pos)) { return .Some(EDGE_STRING_DISPATCH) }
+    }
+    .None
+}
+
+/// A shell line that reaches into another language: `python -c "from app import receipt"` or `-m app:receipt`.
+priv fn shell_reaches_symbol(f: FileScan, idx: u64, short: str) -> bool {
+    let raw = f.raw[idx]
+    if f.code[idx].trim().is_empty() || !raw.contains(short) || is_comment_before(raw, find_ident_pos(raw, short, 0u64) ?? return false, .Shell) { return false }
+    let low = to_lower_ascii(raw)
+    let runs = low.contains("python") || low.contains("uv run") || low.contains("node ") || low.contains("bun ") || low.contains("tsx ")
+    let at: u64 = 0u64
+    while find_ident_pos(raw, short, at) is .Some(pos) {
+        at = pos + short.len()
+        if runs && (raw.contains(" -c") || raw.contains(" -e") || raw.contains(" -m")) && (raw.contains("import") || (pos > 0u64 && (raw.byte(pos - 1u64) == ':' || raw.byte(pos - 1u64) == '.'))) { return true }
+    }
+    false
+}
+
+// ---- Collecting
+
+/// What one level of a search asks for.
+priv struct LevelWant {
+    target: str,
     depth: u64,
     via: str,
     lang_filter: str,
     path_filter: str,
-    mut aliases_by_file: Map<str, Vec<str>>,
-    mut line_cache: Map<str, Vec<str>>,
-    mut seen_edges: Set<str>,
-    mut out: Vec<CallerEdgeInfo>,
-) needs { std.sys.Fs } {
-    // 1. Inspect `bsafe.index` ImportEdge entries matching `short`
-    for imp in view.imports() {
-        if !(imp.target == short || imp.target.ends_with(".$short")) { continue }
-        let rel = imp.file_path.clone()
-        let file_lang = view_file_lang(view, rel)
-        if file_lang == .Markdown || file_lang == .Other { continue }
-        let lang_str = index_lang_name(file_lang)
-        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
-        if !matches_path_filter(rel, path_filter) { continue }
-        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
-        let ln = imp.line
-        let raw_line = if ln >= 1u64 && ln <= lines.len() { lines[ln - 1u64].clone() } else { imp.target.clone() }
-        let trimmed = raw_line.trim()
-        // In Python, bare `import pkg.mod` imports a module rather than a symbol inside it.
-        if file_lang == .Python && trimmed.starts_with("import ") { continue }
-        if !imp.alias.is_empty() && imp.alias != "*" && imp.alias != short {
-            record_alias_for_file(mut aliases_by_file, rel, imp.alias)
-        }
-        let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
-        let is_test = bsafe.index.is_test_path(rel) || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
-        let ev = if is_reexport_path(rel) || trimmed.starts_with("export ") || trimmed.starts_with("pub use ") {
-            EDGE_REEXPORT
-        } else {
-            EDGE_IMPORT
-        }
-        let key = "$rel:$ln:$caller_name:$short"
-        if seen_edges.insert(key) {
-            out.push(CallerEdgeInfo {
-                caller_symbol: caller_name,
-                callee_symbol: target_sym.clone(),
-                file_path: rel,
-                line: ln,
-                lang: lang_str,
-                depth,
-                via: via.clone(),
-                edge_evidence: ev,
-                is_test,
-                snippet: sanitize_code_snippet(trimmed, 160u64),
-            })
-        }
-    }
+    /// Read every file of the language, and not only the files with an indexed call.
+    scan_all: bool,
+    /// Count every string that is exactly the name. For deletions, which must not miss a call by name.
+    loose_strings: bool,
+}
 
-    // 2. Track calls/references through every recorded local alias (`from ... import sym as alias; alias()`)
-    for rel in aliases_by_file.keys_view() {
-        let alias_list = aliases_by_file.get_view_str(rel) ?? []
-        if alias_list.is_empty() { continue }
-        let file_lang = view_file_lang(view, rel)
-        let lang_str = index_lang_name(file_lang)
-        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
-        let file_is_test = bsafe.index.is_test_path(rel)
-        for alias in alias_list {
-            for idx in 0u64..lines.len() {
-                let raw_line = lines[idx]
-                if !raw_line.contains(alias) { continue }
-                let trimmed = raw_line.trim()
-                if is_import_only_line(trimmed) { continue }
-                let (in_ml, _) = is_in_multiline_import_block(lines.view_of(), idx, file_lang)
-                if in_ml { continue }
-                let ln = idx + 1u64
-                let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
-                let is_test = file_is_test || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
-                let in_fin = is_in_finally_block(lines, ln, file_lang)
-                if classify_line_evidence(raw_line, lines.view_of(), idx, alias, file_lang, caller_name, is_test, callable, in_fin, .None) is .Some(ev) {
-                    let final_ev = if ev == EDGE_STRING_DISPATCH { EDGE_STRING_DISPATCH } else { EDGE_ALIASED_CALL }
-                    let key = "$rel:$ln:$caller_name:$short:$alias"
-                    if !seen_edges.insert(key) { continue }
-                    let alias_via = if via.is_empty() { "alias:$alias" } else { "$via,alias:$alias" }
-                    out.push(CallerEdgeInfo {
-                        caller_symbol: caller_name,
-                        callee_symbol: target_sym.clone(),
-                        file_path: rel.clone(),
-                        line: ln,
-                        lang: lang_str.clone(),
-                        depth,
-                        via: alias_via,
-                        edge_evidence: final_ev,
-                        is_test,
-                        snippet: sanitize_code_snippet(trimmed, 160u64),
-                    })
-                }
+priv struct LineHit { line: u64, evidence: str, via: str, key_tail: str }
+
+priv fn push_edge(view: bsafe.index.MergedIndexView, want: LevelWant, f: FileScan, hit: LineHit, short: str, mut seen: Set<str>, mut out: Vec<CallerEdgeInfo>) {
+    let (caller, sym_is_test) = enclosing_bidx_symbol_info(view, f.rel, hit.line)
+    if !seen.insert("${f.rel}:${hit.line}:$caller:$short${hit.key_tail}") { return }
+    out.push(CallerEdgeInfo {
+        caller_symbol: caller.clone(),
+        callee_symbol: want.target.clone(),
+        file_path: f.rel.clone(),
+        line: hit.line,
+        lang: file_lang_name(f.lang, f.rel),
+        depth: want.depth,
+        via: hit.via.clone(),
+        edge_evidence: hit.evidence.clone(),
+        is_test: f.is_test || sym_is_test || to_lower_ascii(caller).starts_with("test_"),
+        snippet: sanitize_code_line_in_context(f.raw.view_of(), hit.line - 1u64, 160u64),
+    })
+}
+
+priv fn occurrence_at(view: bsafe.index.MergedIndexView, f: FileScan, idx: u64, pos: u64, len: u64, enclosing: str, mut memo: Memo) -> Occurrence {
+    let (form, chain) = receiver_at(f, idx, pos)
+    let last = short_symbol_name(chain)
+    let next = byte_after(f.code[idx], pos + len).0
+    let type_name = match form {
+        .Name => if chain == "self" || chain == "this" || chain == "cls" { "" } else { receiver_type(view, f, idx, chain, mut memo) },
+        .Call => {
+            // `super().save()` means the class around it, through its bases.
+            if chain == "super" { self_type_at(view, f, idx + 1u64, enclosing) } else {
+                let line = f.code[idx]
+                let at = line.find("$chain(") ?? line.len()
+                if at < line.len() { value_type(view, f, idx, at) } else if idx > 0u64 && is_type_name(last) { last.clone() } else { "$CALL_MARK$last" }
             }
+        }
+        .None | .Literal | .Unknown => "",
+    }
+    Occurrence { idx, pos, form, chain, last, call: next == '(' || next == '<', type_name, self_type: self_type_at(view, f, idx + 1u64, enclosing) }
+}
+
+/// Lines where this file defines the name, so that no definition counts as its own caller.
+priv fn definition_lines(view: bsafe.index.MergedIndexView, f: FileScan, short: str) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for s in view.file_symbols(f.rel) {
+        if s.name != short || s.kind == .Heading { continue }
+        // A Python definition begins at its first decorator.
+        let j = s.start_line
+        while f.lang == .Python && j < s.end_line && j < f.code.len() && find_ident_pos(f.code[j - 1u64], short, 0u64).is_none() { j += 1u64 }
+        out.insert(j)
+    }
+    out
+}
+
+/// Whether one of these imports can bring in a definition of the wanted name from the top level of its module.
+priv fn imports_reach(scope: TargetScope, f: FileScan, refs: Vec<ModuleRef>) -> bool {
+    for i in indexes_of(scope.free, f.family) { for r in refs { if module_fit(r, scope.scopes[i]) != .Other { return true } } }
+    false
+}
+
+priv fn scan_import_line(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, want: LevelWant, f: FileScan, idx: u64, mut seen: Set<str>, mut out: Vec<CallerEdgeInfo>) -> bool {
+    if find_ident_pos(f.code[idx], scope.short, 0u64).is_none() { return false }
+    let (is_import, is_reexport, _) = detect_symbol_import_on_line(f.raw[idx], f.rel, scope.short, f.lang, f.code.view_of(), idx)
+    if !is_import { return false }
+    if !scope.scopes.is_empty() {
+        let refs: Vec<ModuleRef> = []
+        for b in f.binds {
+            if (b.member != scope.short && b.local != scope.short) || idx + 1u64 < b.line || idx + 1u64 > b.last_line { continue }
+            refs.push(module_ref(facts, scope, f, b.module))
+        }
+        if if refs.is_empty() { indexes_of(scope.free, f.family).is_empty() } else { !imports_reach(scope, f, refs) } { return true }
+    } else if scope.is_qualified && is_type_name(scope.asked_owner) { return true }
+    push_edge(view, want, f, LineHit { line: idx + 1u64, evidence: if is_reexport { EDGE_REEXPORT } else { EDGE_IMPORT }, via: want.via.clone(), key_tail: "" }, scope.short, mut seen, mut out)
+    true
+}
+
+/// Uses of a name that an import gave to the symbol: `from a import load as ld` and `ld()`.
+priv fn scan_aliases(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, want: LevelWant, f: FileScan, mut memo: Memo, mut seen: Set<str>, mut out: Vec<CallerEdgeInfo>) {
+    for b in f.binds {
+        if b.member != scope.short || b.local == scope.short || b.local.is_empty() { continue }
+        if if scope.scopes.is_empty() { scope.is_qualified } else { !imports_reach(scope, f, [module_ref(facts, scope, f, b.module)]) } { continue }
+        let via = if want.via.is_empty() { "alias:${b.local}" } else { "${want.via},alias:${b.local}" }
+        let none: Set<u64> = Set.new()
+        for idx in 0u64..f.code.len() {
+            if idx + 1u64 >= b.line && idx + 1u64 <= b.last_line || !f.raw[idx].contains(b.local) { continue }
+            let hit = false
+            let at: u64 = 0u64
+            while find_ident_pos(f.code[idx], b.local, at) is .Some(pos) {
+                at = pos + b.local.len()
+                if receiver_at(f, idx, pos).0 == .None && !is_declaration_at(f, idx, pos, b.local.len(), none) && !is_bound_locally(view, f, idx, b.local, none, mut memo) { hit = true }
+            }
+            if !hit && f.lang == .Vue { hit = vue_template_use(f, idx, b.local) }
+            if hit { push_edge(view, want, f, LineHit { line: idx + 1u64, evidence: EDGE_ALIASED_CALL, via: via.clone(), key_tail: ":${b.local}" }, scope.short, mut seen, mut out) }
         }
     }
 }
 
+priv fn vue_template_use(f: FileScan, idx: u64, name: str) -> bool {
+    let at: u64 = 0u64
+    while find_ident_pos(f.raw[idx], name, at) is .Some(pos) {
+        at = pos + name.len()
+        if pos > 0u64 && f.raw[idx].byte(pos - 1u64) == '.' { continue }
+        if vue_token_context(f.raw[idx], f.raw.view_of(), idx, pos) == .TemplateExpr { return true }
+    }
+    false
+}
+
+/// Whether the plain name in the template of this Vue file can be one of the definitions.
+priv fn vue_knows(facts: RepoFacts, scope: TargetScope, f: FileScan) -> bool {
+    if scope.scopes.is_empty() { return true }
+    for i in indexes_of(scope.locals, f.rel) { if scope.scopes[i].owner_kind != .Type { return true } }
+    let refs: Vec<ModuleRef> = []
+    for b in f.binds { if b.local == scope.short { refs.push(module_ref(facts, scope, f, b.module)) } }
+    if refs.is_empty() { !indexes_of(scope.free, "js").is_empty() } else { imports_reach(scope, f, refs) }
+}
+
+/// `-h`, `--dry-run`, `$h` and `${h}` are no commands.
+priv fn is_shell_flag_or_variable(l: str, pos: u64, end: u64) -> bool {
+    let prev = if pos > 0u64 { l.byte(pos - 1u64) } else { ' ' }
+    prev == '-' || prev == '$' || (prev == '{' && pos > 1u64 && l.byte(pos - 2u64) == '$') || (end < l.len() && (l.byte(end) == '-' || l.byte(end) == '='))
+}
+
+/// The evidence of one line, and whether it is certain. `.None` when nothing on it means the symbol.
+priv fn scan_line(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, want: LevelWant, f: FileScan, idx: u64, hint: Option<bsafe.index.EdgeKind>,
+    def_lines: Set<u64>, mut memo: Memo) -> Option<(str, bool)> {
+    let short = scope.short
+    let (caller, sym_is_test) = enclosing_bidx_symbol_info(view, f.rel, idx + 1u64)
+    if f.family == "python" && (scope.has_fixture || scope.scopes.is_empty()) && line_mentions_fixture(f.raw[idx].trim(), short, f.is_test || sym_is_test) { return .Some((EDGE_FIXTURE, true)) }
+
+    let maybe: Option<str> = .None
+    let at: u64 = 0u64
+    while find_ident_pos(f.code[idx], short, at) is .Some(pos) {
+        at = pos + short.len()
+        if is_declaration_at(f, idx, pos, short.len(), def_lines) || (f.lang == .Shell && is_shell_flag_or_variable(f.code[idx], pos, at)) { continue }
+        let o = occurrence_at(view, f, idx, pos, short.len(), caller, mut memo)
+        let fit = fit_occurrence(view, facts, scope, f, o, def_lines, mut memo)
+        if fit == .No { continue }
+        let ev = evidence_at(f, idx, pos, short.len(), caller, scope.callable)
+        if fit == .Yes { return .Some((ev, true)) }
+        if maybe.is_none() { maybe = .Some(ev) }
+    }
+    if f.lang == .Vue && vue_template_use(f, idx, short) && vue_knows(facts, scope, f) { return .Some((EDGE_TEMPLATE_BINDING, true)) }
+    if string_evidence(f, idx, short, hint, want.loose_strings) is .Some(ev) { return .Some((ev, true)) }
+    match maybe { .Some(ev) => .Some((ev, false)), .None => .None }
+}
+
+/// Marks the Python definitions under `@pytest.fixture`, which a test takes as a parameter.
+priv fn mark_fixtures(repo_root: str, mut scope: TargetScope) needs { std.sys.Fs } {
+    let known = ""
+    let lines: Vec<str> = []
+    for i in 0u64..scope.scopes.len() {
+        if scope.scopes[i].family != "python" { continue }
+        if scope.scopes[i].file != known {
+            known = scope.scopes[i].file.clone()
+            let txt = read_text_bounded(std.path.join(repo_root, known), bsafe.index.MAX_SCAN_BYTES) ?? ""
+            lines = if txt.contains("fixture") { txt.lines() } else { [] }
+        }
+        for j in (scope.scopes[i].line - 1u64)..std.num.min(scope.scopes[i].line + 8u64, lines.len()) {
+            let t = lines[j].trim()
+            if t.starts_with("@") && t.contains("fixture") { scope.scopes[i].is_fixture = true; scope.has_fixture = true }
+            if t.starts_with("def ") || t.starts_with("async def ") { break }
+        }
+    }
+}
+
+priv fn scan_file(view: bsafe.index.MergedIndexView, facts: RepoFacts, scope: TargetScope, want: LevelWant, f: FileScan, hints: Map<u64, bsafe.index.EdgeKind>,
+    mut memo: Memo, mut seen: Set<str>, mut out: Vec<CallerEdgeInfo>, mut unresolved: Vec<CallerEdgeInfo>) {
+    let own = scope.families.is_empty() || scope.families.contains(f.family)
+    let def_lines = definition_lines(view, f, scope.short)
+    forget_file(mut memo)
+    for idx in 0u64..f.raw.len() {
+        let line = idx + 1u64
+        if !f.raw[idx].contains(scope.short) || (!want.scan_all && !hints.contains(line)) { continue }
+        if !own {
+            // Other languages reach a symbol only through a C binding or a command line.
+            let ev = if f.family == "blood" && scope.families.contains("c") && (ffi_symbol_on_line(f.raw[idx]) ?? "") == scope.short && !f.code[idx].trim().is_empty() { EDGE_FFI_BINDING }
+                else if f.family == "shell" && shell_reaches_symbol(f, idx, scope.short) { EDGE_SUBPROCESS } else { "" }
+            if !ev.is_empty() { push_edge(view, want, f, LineHit { line, evidence: ev, via: want.via.clone(), key_tail: "" }, scope.short, mut seen, mut out) }
+            continue
+        }
+        if scan_import_line(view, facts, scope, want, f, idx, mut seen, mut out) { continue }
+        let found = scan_line(view, facts, scope, want, f, idx, hints.lookup(line), def_lines, mut memo)
+        if found is .Some((ev, sure)) {
+            let hit = LineHit { line, evidence: ev, via: want.via.clone(), key_tail: "" }
+            if sure { push_edge(view, want, f, hit, scope.short, mut seen, mut out) } else {
+                let apart: Set<str> = Set.new()
+                push_edge(view, want, f, hit, scope.short, mut apart, mut unresolved)
+            }
+        }
+    }
+    if want.scan_all && own { scan_aliases(view, facts, scope, want, f, mut memo, mut seen, mut out) }
+}
+
+/// Every place that means `want.target`, one level up. What only may mean it goes to `unresolved`.
+priv fn collect_callers_of(repo_root: str, view: bsafe.index.MergedIndexView, facts: RepoFacts, want: LevelWant, mut scans: Map<str, FileScan>, mut seen: Set<str>,
+    mut out: Vec<CallerEdgeInfo>, mut unresolved: Vec<CallerEdgeInfo>) needs { std.sys.Fs } {
+    let scope = resolve_target_scope(view, want.target)
+    if scope.short.is_empty() { return }
+    mark_fixtures(repo_root, mut scope)
+    let memo = new_memo()
+
+    // The call graph of the index names the files and says which strings are calls.
+    let hinted: Map<str, Map<u64, bsafe.index.EdgeKind>> = Map.new()
+    for ce in view.find_callers(scope.short) {
+        if ce.edge_kind == .Sql || ce.edge_kind == .Route { continue }
+        let lines = hinted.remove(ce.file_path) ?? Map.new<u64, bsafe.index.EdgeKind>()
+        lines.insert(ce.line, ce.edge_kind)
+        hinted.insert(ce.file_path.clone(), move lines)
+    }
+    for entry in view.files() {
+        let rel = entry.rel_path
+        if entry.lang == .Markdown || (entry.lang == .Other && !is_c_source_path(rel)) { continue }
+        if !want.scan_all && !hinted.contains(rel) { continue }
+        let family = lang_family_of(entry.lang, rel)
+        if !scope.families.is_empty() && !scope.families.contains(family) && family != "shell" && !(family == "blood" && scope.families.contains("c")) { continue }
+        if !want.lang_filter.is_empty() && file_lang_name(entry.lang, rel) != want.lang_filter { continue }
+        if !matches_path_filter(rel, want.path_filter) { continue }
+        let f = match scans.remove(rel) {
+            .Some(known) => known,
+            .None => {
+                let txt = read_text_bounded(std.path.join(repo_root, rel), bsafe.index.MAX_SCAN_BYTES) ?? continue
+                // Most files never name the symbol, and a search for its bytes is cheap.
+                if !txt.contains(scope.short) { continue }
+                scan_text(rel, entry.lang, txt)
+            }
+        }
+        scan_file(view, facts, scope, want, f, hinted.remove(rel) ?? Map.new<u64, bsafe.index.EdgeKind>(), mut memo, mut seen, mut out, mut unresolved)
+        if scans.len() < 400u64 { scans.insert(rel.clone(), move f) }
+    }
+}
+
+/// One level of callers without the uncertain ones, for callers that hold a view and no loaded snapshot.
 priv fn collect_level_callers(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -1586,159 +2576,22 @@ priv fn collect_level_callers(
     lang_filter: str,
     path_filter: str,
     scan_all_files: bool,
-    mut line_cache: Map<str, Vec<str>>,
+    mut _line_cache: Map<str, Vec<str>>,
     mut seen_edges: Set<str>,
     mut out: Vec<CallerEdgeInfo>,
 ) needs { std.sys.Fs } {
-    let scope = resolve_target_scope(view, target_sym)
-    let short = scope.short.clone()
-    if short.is_empty() { return }
-    let callable = target_is_callable_in_view(view, target_sym)
-
-    // Pass 1: O(log N) lookup in `bsafe.index` call graph (strictly language-family & receiver-scoped!)
-    let bidx_edges = view.find_callers(short)
-    let indexed_lines: Set<str> = Set.new()
-    for ce in bidx_edges {
-        let rel = ce.file_path.clone()
-        let file_lang = view_file_lang(view, rel)
-        if file_lang == .Markdown { continue }
-        let lang_str = index_lang_name(file_lang)
-        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
-        if !matches_path_filter(rel, path_filter) { continue }
-        let lines = load_file_lines_cached(repo_root, rel, mut line_cache)
-        let ln = ce.line
-        let line_idx = if ln >= 1u64 && ln <= lines.len() { ln - 1u64 } else { lines.len() }
-        let raw_line = if line_idx < lines.len() { lines[line_idx].clone() } else { ce.callee_name.clone() }
-        let (enc_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
-        let caller_name = if ce.caller_sym.is_empty() { enc_name } else { ce.caller_sym.clone() }
-        let is_test = bsafe.index.is_test_path(rel) || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
-        let in_fin = is_in_finally_block(lines, ln, file_lang)
-        let ev = classify_line_evidence(raw_line, lines.view_of(), line_idx, short, file_lang, caller_name, is_test, callable, in_fin, .Some(ce.edge_kind))
-            ?? match ce.edge_kind {
-                .Method => EDGE_METHOD,
-                .StringDispatch => EDGE_STRING_DISPATCH,
-                _ => EDGE_DIRECT,
-            }
-        if is_def_line_for(raw_line.trim(), short) { continue }
-        if !callsite_matches_target_scope(view, scope, rel, file_lang, ln, caller_name, raw_line, lines.view_of(), ev) { continue }
-        indexed_lines.insert("$rel:$ln")
-        let key = "$rel:$ln:$caller_name:$short"
-        if !seen_edges.insert(key) { continue }
-        out.push(CallerEdgeInfo {
-            caller_symbol: caller_name,
-            callee_symbol: target_sym.clone(),
-            file_path: rel,
-            line: ln,
-            lang: lang_str,
-            depth,
-            via: via.clone(),
-            edge_evidence: ev,
-            is_test,
-            snippet: if line_idx < lines.len() {
-                sanitize_code_line_in_context(lines.view_of(), line_idx, 160u64)
-            } else {
-                sanitize_code_snippet(raw_line.trim(), 160u64)
-            },
-        })
+    let want = LevelWant {
+        target: target_sym.clone(), depth, via: via.clone(), lang_filter: lang_filter.clone(), path_filter: path_filter.clone(),
+        scan_all: scan_all_files, loose_strings: false,
     }
-
-    // Pass 2: Supplement non-call references (wrapper_as_value, fixture, exception, cleanup, writer, reader, subprocess, string_dispatch)
-    // plus source import / re-export / aliased-import detection.
-    if !scan_all_files { return }
-    let aliases_by_file: Map<str, Vec<str>> = Map.new()
-    let files = view.files()
-    for f in files {
-        let rel = f.rel_path.clone()
-        let file_lang = f.lang
-        if file_lang == .Markdown || (file_lang == .Other && !is_c_source_path(rel)) { continue }
-        if !scope.def_families.is_empty() {
-            let cfam = lang_family_of(file_lang, rel)
-            if !scope.def_families.contains(cfam) && cfam != "shell" { continue }
-        }
-        let lang_str = index_lang_name(file_lang)
-        if !lang_filter.is_empty() && lang_str != lang_filter { continue }
-        if !matches_path_filter(rel, path_filter) { continue }
-        let full = std.path.join(repo_root, rel)
-        let txt = match read_text_bounded(full, 1_048_576u64) {
-            .Some(t) => t,
-            .None => continue,
-        }
-        // Fast byte pre-filter skips non-matching files in microseconds!
-        if !txt.contains(short) { continue }
-        let lines = txt.lines()
-        line_cache.insert(rel.clone(), lines.clone())
-        let file_is_test = f.is_test
-        for idx in 0u64..lines.len() {
-            let ln = idx + 1u64
-            let raw_line = lines[idx]
-            if !raw_line.contains(short) { continue }
-            let (caller_name, sym_is_test) = enclosing_bidx_symbol_info(view, rel, ln)
-            let is_test = file_is_test || sym_is_test || to_lower_ascii(caller_name).starts_with("test_")
-            let (is_imp, is_reexp, opt_alias) = detect_symbol_import_on_line(raw_line, rel, short, file_lang, lines.view_of(), idx)
-            if is_imp {
-                if !scope.def_families.is_empty() && !scope.def_families.contains(lang_family_of(file_lang, rel)) { continue }
-                if opt_alias is .Some(al) {
-                    record_alias_for_file(mut aliases_by_file, rel, al)
-                }
-                let imp_ev = if is_reexp { EDGE_REEXPORT } else { EDGE_IMPORT }
-                let key = "$rel:$ln:$caller_name:$short"
-                if seen_edges.insert(key) {
-                    out.push(CallerEdgeInfo {
-                        caller_symbol: caller_name.clone(),
-                        callee_symbol: target_sym.clone(),
-                        file_path: rel.clone(),
-                        line: ln,
-                        lang: lang_str.clone(),
-                        depth,
-                        via: via.clone(),
-                        edge_evidence: imp_ev,
-                        is_test,
-                        snippet: sanitize_code_line_in_context(lines.view_of(), idx, 160u64),
-                    })
-                }
-                continue
-            }
-            if indexed_lines.contains("$rel:$ln") { continue }
-            let in_fin = is_in_finally_block(lines, ln, file_lang)
-            let ev_opt = classify_line_evidence(raw_line, lines.view_of(), idx, short, file_lang, caller_name, is_test, callable, in_fin, .None)
-            if ev_opt is .Some(ev) {
-                if !callsite_matches_target_scope(view, scope, rel, file_lang, ln, caller_name, raw_line, lines.view_of(), ev) { continue }
-                let key = "$rel:$ln:$caller_name:$short"
-                if !seen_edges.insert(key) { continue }
-                out.push(CallerEdgeInfo {
-                    caller_symbol: caller_name,
-                    callee_symbol: target_sym.clone(),
-                    file_path: rel.clone(),
-                    line: ln,
-                    lang: lang_str.clone(),
-                    depth,
-                    via: via.clone(),
-                    edge_evidence: ev,
-                    is_test,
-                    snippet: sanitize_code_line_in_context(lines.view_of(), idx, 160u64),
-                })
-            }
-        }
-    }
-
-    collect_import_and_alias_edges(
-        repo_root,
-        view,
-        target_sym,
-        short,
-        callable,
-        depth,
-        via,
-        lang_filter,
-        path_filter,
-        mut aliases_by_file,
-        mut line_cache,
-        mut seen_edges,
-        mut out,
-    )
+    let scans: Map<str, FileScan> = Map.new()
+    let unresolved: Vec<CallerEdgeInfo> = []
+    collect_callers_of(repo_root, view, repo_facts(view), want, mut scans, mut seen_edges, mut out, mut unresolved)
 }
 
+/// Production callers stand before every test caller, so that the first page shows what a change breaks.
 priv fn cmp_caller_edge(a: CallerEdgeInfo, b: CallerEdgeInfo) -> std.Ordering {
+    if a.is_test != b.is_test { return if b.is_test { .Less } else { .Greater } }
     if a.depth != b.depth { return a.depth.cmp(b.depth) }
     let c = std.text.cmp(a.file_path, b.file_path)
     if c != .Equal { return c }
@@ -1805,29 +2658,24 @@ pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) 
     }
 
     let all_edges: Vec<CallerEdgeInfo> = []
+    let unresolved: Vec<CallerEdgeInfo> = []
     let seen_edges: Set<str> = Set.new()
     let visited_syms: Set<str> = Set.new()
-    let line_cache: Map<str, Vec<str>> = Map.new()
+    let scans: Map<str, FileScan> = Map.new()
+    let facts = repo_facts(loaded.view)
 
-    visited_syms.insert(short_symbol_name(sym))
+    visited_syms.insert(sym.clone())
+    for d in resolve_target_scope(loaded.view, sym).defs { visited_syms.insert(d.qualified_name.clone()) }
     let frontier: Vec<(str, str)> = [(sym.clone(), "")]
     for d in 1u64..(opts.depth + 1u64) {
         let level_start = all_edges.len()
         let do_disk_scan = d == 1u64 && !(opts.fast_mode && loaded.view.files().len() > 300u64)
         for (target, via) in frontier {
-            collect_level_callers(
-                loaded.repo_root,
-                loaded.view,
-                target,
-                d,
-                via,
-                lang_f,
-                path_f,
-                do_disk_scan,
-                mut line_cache,
-                mut seen_edges,
-                mut all_edges,
-            )
+            let want = LevelWant {
+                target: target.clone(), depth: d, via: via.clone(), lang_filter: lang_f.clone(), path_filter: path_f.clone(),
+                scan_all: do_disk_scan, loose_strings: false,
+            }
+            collect_callers_of(loaded.repo_root, loaded.view, facts, want, mut scans, mut seen_edges, mut all_edges, mut unresolved)
         }
         if d >= opts.depth { break }
         let next_frontier: Vec<(str, str)> = []
@@ -1835,14 +2683,15 @@ pub fn run_callers_with_view(opts: CallersOptions, loaded: LoadedBidx, t0: u64) 
             let cs = all_edges[idx].caller_symbol.clone()
             if cs == "(top-level)" || cs.is_empty() { continue }
             let short_cs = short_symbol_name(cs)
-            if visited_syms.insert(short_cs.clone()) {
+            if visited_syms.insert(cs.clone()) {
                 // Depth-2 `via` names the actual depth-1 intermediary symbol (never repeating the root target!).
                 let next_via = if all_edges[idx].via.is_empty() {
                     short_cs.clone()
                 } else {
                     "$short_cs -> ${all_edges[idx].via}"
                 }
-                next_frontier.push((short_cs, next_via))
+                // The qualified name keeps `Reader.run` apart from every other `run`.
+                next_frontier.push((cs, next_via))
             }
         }
         if next_frontier.is_empty() { break }
@@ -1910,13 +2759,135 @@ priv fn check_symbol_exported_in_files(repo_root: str, defs: Vec<SymbolDefInfo>,
     for d in defs {
         if d.is_pub { return true }
         let full = std.path.join(repo_root, d.file_path)
-        if read_text_bounded(full, 524_288u64) is .Some(txt) {
-            if txt.contains("__all__") && (txt.contains("\"$sym\"") || txt.contains("'$sym'")) { return true }
-            if txt.contains("export {") && txt.contains(sym) { return true }
-            if txt.contains("export default $sym") { return true }
+        if read_text_bounded(full, 524_288u64) is .Some(txt) { if text_exports_symbol(txt, sym) { return true } }
+    }
+    false
+}
+
+/// `__all__ = ["sym"]`, `export { sym }` and `export default sym`.
+priv fn text_exports_symbol(txt: str, sym: str) -> bool {
+    if txt.contains("__all__") && (txt.contains("\"$sym\"") || txt.contains("'$sym'")) { return true }
+    if txt.contains("export default $sym") { return true }
+    if txt.contains("export {") {
+        let open = false
+        for l in txt.lines() {
+            if l.trim().starts_with("export {") { open = true }
+            if open && find_ident_pos(l, sym, 0u64).is_some() { return true }
+            if l.contains("}") { open = false }
         }
     }
     false
+}
+
+/// Why a symbol without callers may still be in use. Empty texts mean that nothing of that kind was found.
+priv struct DeletionGuards { entrypoint: str = "", dispatch: str = "", exported: bool = false }
+
+/// The words of the block header around line `idx`: `layer CountStdout(total: u64): std.sys.Stdio`. Empty at the top level.
+priv fn enclosing_block_header(code: Vec<str>, idx: u64) -> str {
+    let depth: u64 = 0u64
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        let l = code[j]
+        let p = l.len()
+        while p > 0u64 {
+            p -= 1u64
+            let b = l.byte(p)
+            if b == '}' { depth += 1u64 }
+            if b != '{' { continue }
+            if depth > 0u64 { depth -= 1u64; continue }
+            let head = l[0u64..p].trim()
+            let k = j
+            while k > 0u64 && j - k < 8u64 && blood_block_word(head).is_empty() {
+                k -= 1u64
+                head = "${code[k].trim()} $head"
+            }
+            return head
+        }
+    }
+    ""
+}
+
+/// `service`, `layer`, `trait`, `impl` or `host` when the header of a Blood block begins with it, behind its modifiers.
+priv fn blood_block_word(head: str) -> str {
+    for w in head.split(" ") {
+        match w {
+            "" | "pub" | "priv" | "linear" | "extern" | "shareable" | "default" => continue,
+            "service" | "layer" | "trait" | "impl" | "host" => return w.clone(),
+            _ => return "",
+        }
+    }
+    ""
+}
+
+priv fn blood_dispatch_guard(code: Vec<str>, d: DefScope) -> str {
+    if d.line == 0u64 || d.line > code.len() { return "" }
+    let head = enclosing_block_header(code, d.line - 1u64)
+    let shown = truncate_utf8(head, 90u64).trim()
+    match blood_block_word(head) {
+        "service" | "host" => if head.contains("extern ") { "it binds a C function in `$shown`" } else { "it is a method of the capability `$shown`" },
+        "layer" => "it implements a capability in `$shown` and runs through `provide`",
+        "trait" | "impl" => "it belongs to `$shown` and is called through the trait",
+        _ => "",
+    }
+}
+
+/// `@router.post("/x")` and `@app.task` hand the function to a framework. `@property` and `@lru_cache` do not.
+priv fn python_registration(code: Vec<str>, d: DefScope) -> str {
+    for i in (d.line - 1u64)..std.num.min(d.line + 12u64, code.len()) {
+        let t = code[i].trim()
+        if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ") { return "" }
+        if !t.starts_with("@") { continue }
+        let end: u64 = 1u64
+        while end < t.len() && (is_ident_byte(t.byte(end)) || t.byte(end) == '.') { end += 1u64 }
+        let name = t[1u64..end].clone()
+        match short_symbol_name(name) {
+            "staticmethod" | "classmethod" | "property" | "setter" | "getter" | "deleter" | "cached_property" | "lru_cache" | "cache" | "wraps" | "override"
+            | "overload" | "contextmanager" | "asynccontextmanager" | "dataclass" | "total_ordering" | "final" | "abstractmethod" | "deprecated" | "no_type_check" => (),
+            _ => return "the decorator `@$name` registers it",
+        }
+    }
+    ""
+}
+
+priv fn deletion_guards(loaded: LoadedBidx, scope: TargetScope) -> DeletionGuards needs { std.sys.Fs } {
+    let out = DeletionGuards {}
+    for d in scope.scopes {
+        if d.is_test { continue }
+        if scope.short == "main" && d.owner_kind != .Type { out.entrypoint = "'main' in ${d.file} is a program entrypoint" }
+        let f = load_scan(loaded.repo_root, loaded.view, d.file) ?? continue
+        match d.family {
+            "blood" => {
+                if d.is_pub { out.exported = true }
+                let why = blood_dispatch_guard(f.code, d)
+                if !why.is_empty() { out.dispatch = why }
+                let k = d.line - 1u64
+                while k > 0u64 && f.code[k - 1u64].trim().starts_with("@") {
+                    k -= 1u64
+                    if f.code[k].contains("@export") || f.code[k].contains("@c_fn") { out.dispatch = "`${f.raw[k].trim()}` hands it to C code" }
+                }
+            }
+            "js" => {
+                // A method is as public as the class or the factory around it.
+                let txt = std.text.join(f.raw, "\n")
+                let owner_pub = for s in loaded.view.file_symbols(d.file) { if s.qualified_name == d.owner_path && s.is_pub { break true } } else { false }
+                if d.owner_kind == .Module && (d.is_pub || text_exports_symbol(txt, scope.short)) && f.lang != .Vue { out.exported = true }
+                if d.owner_kind != .Module && d.is_pub && (owner_pub || text_exports_symbol(txt, d.owner)) { out.exported = true }
+            }
+            "c" => if d.is_pub && d.kind == "fn" { out.exported = true },
+            "python" => {
+                if d.owner_kind == .Module && text_exports_symbol(std.text.join(f.raw, "\n"), scope.short) { out.exported = true }
+                if scope.short.len() > 4u64 && scope.short.starts_with("__") && scope.short.ends_with("__") { out.dispatch = "Python calls '${scope.short}' by itself" }
+                let why = python_registration(f.code, d)
+                if !why.is_empty() { out.dispatch = why }
+            }
+            _ => (),
+        }
+        if out.dispatch.is_empty() && d.owner_kind == .Type && overrides_base_method(loaded.view, d.owner, scope.short) {
+            out.dispatch = "'${d.owner}' has a base class or interface that may call it"
+        }
+    }
+    out
 }
 
 /// F43: Safe deletion analysis over an already-loaded `.bidx` view.
@@ -1952,10 +2923,14 @@ pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) ->
     let defs = scope.defs.clone()
 
     let all_edges: Vec<CallerEdgeInfo> = []
+    let unresolved: Vec<CallerEdgeInfo> = []
     let seen_edges: Set<str> = Set.new()
-    let line_cache: Map<str, Vec<str>> = Map.new()
-    collect_level_callers(loaded.repo_root, loaded.view, sym, 1u64, "", "", "", true, mut line_cache, mut seen_edges, mut all_edges)
+    let scans: Map<str, FileScan> = Map.new()
+    let want = LevelWant { target: sym.clone(), depth: 1u64, via: "", lang_filter: "", path_filter: "", scan_all: true, loose_strings: true }
+    collect_callers_of(loaded.repo_root, loaded.view, repo_facts(loaded.view), want, mut scans, mut seen_edges, mut all_edges, mut unresolved)
     all_edges.sort_by(cmp_caller_edge)
+    unresolved.sort_by(cmp_caller_edge)
+    unresolved.truncate(std.num.min(unresolved.len(), 50u64))
 
     let prod: Vec<CallerEdgeInfo> = []
     let test_only: Vec<CallerEdgeInfo> = []
@@ -1972,7 +2947,10 @@ pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) ->
         }
     }
 
-    let is_exported = has_reexport || check_symbol_exported_in_files(loaded.repo_root, defs, short)
+    // A name like `run` has hundreds of definitions. With a caller in hand, nothing in their files can change the verdict.
+    let settled = !prod.is_empty() && defs.len() > 20u64
+    let guards = if settled { DeletionGuards {} } else { deletion_guards(loaded, scope) }
+    let is_exported = has_reexport || guards.exported || if settled { for d in defs { if d.is_pub { break true } } else { false } } else { check_symbol_exported_in_files(loaded.repo_root, defs, short) }
     let export_note = if is_exported { "symbol is public/exported; confirm no external package depends on it" } else { "" }
 
     let (verdict, reason) = if !prod.is_empty() {
@@ -1986,10 +2964,19 @@ pub fn run_can_delete_with_view(loaded: LoadedBidx, raw_symbol: str, t0: u64) ->
         } else {
             (DELETE_NOT_FOUND, "symbol '$sym' was not found in this repository; refusing to approve deletion of an unknown symbol")
         }
+    } else if !guards.entrypoint.is_empty() {
+        (DELETE_ENTRYPOINT, "${guards.entrypoint}; nothing in the repository has to name it")
+    } else if !guards.dispatch.is_empty() {
+        (DELETE_DYNAMIC_RISK, "${guards.dispatch}; its callers need not name it")
     } else if !dynamic_hits.is_empty() {
         (DELETE_DYNAMIC_RISK, "${dynamic_hits.len()} string/dynamic dispatch reference(s) to '$sym' found")
     } else if !test_only.is_empty() {
         (DELETE_TEST_ONLY, "0 production callers; ${test_only.len()} test-only reference(s) remain")
+    } else if guards.exported {
+        (DELETE_EXPORTED, "0 callers in this repository, but '$sym' is exported: another package may use it")
+    } else if !unresolved.is_empty() {
+        dynamic_hits = move unresolved
+        (DELETE_DYNAMIC_RISK, "${dynamic_hits.len()} call(s) of '$short' on a receiver whose type is unknown; check them before deleting")
     } else {
         (DELETE_SAFE, "0 callers, 0 dynamic dispatch hits, and 0 test references found for '$sym'")
     }

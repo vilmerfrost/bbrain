@@ -66,10 +66,36 @@ pub fn bidx_dir_for(repo: str, db_path: str) -> str needs { std.sys.Fs } {
     std.path.join(std.path.join(repo, ".blood-index"), "v1")
 }
 
+/// Media, fonts, archives and built binaries. They hold no facts, and a folder of recordings must not count as changed code.
+pub fn is_media_or_binary_path(rel_path: str) -> bool {
+    let base = to_lower_ascii(path_basename(rel_path))
+    for ext in [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".icns", ".psd",
+        ".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg",
+        ".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".tar", ".dmg",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".wasm", ".class", ".jar", ".pyc",
+    ] {
+        if base.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// A file without code inside a folder of recordings, such as `videos/take-1/timeline.json`. Code there stays indexable.
+priv fn is_media_folder_data(rel_path: str) -> bool {
+    if bsafe.index.language_of(rel_path) != .Other || is_c_source_path(rel_path) { return false }
+    let parts = rel_path.split("/")
+    for i in 0u64..(parts.len() - 1u64) {
+        match to_lower_ascii(parts[i]) { "videos" | "recordings" | "screenshots" | "screen-recordings" => return true, _ => () }
+    }
+    false
+}
+
 /// True when `rel_path` is indexable by `bsafe.index`, is a C/C++ source file, or is a
 /// non-secret extensionless file candidate (shebang verified against file content).
+/// Media and other binary files are never indexable, so `impact --base` and the untracked overlay skip them.
 pub fn bbrain_is_indexable_path(rel_path: str) -> bool {
-    if is_secret_fenced_path(rel_path) { return false }
+    if is_secret_fenced_path(rel_path) || is_media_or_binary_path(rel_path) || is_media_folder_data(rel_path) { return false }
     if bsafe.index.is_indexable(rel_path) || is_c_source_path(rel_path) { return true }
     let base = path_basename(rel_path)
     if base.is_empty() || base.contains(".") { return false }
@@ -109,12 +135,126 @@ priv fn rewrite_file_facts_path(move ff: bsafe.index.FileFacts, rel_path: str, i
     ff
 }
 
+/// The C symbol that a line of a Blood `extern service` binds: `bp_mem_free` in `fn mem_free(addr: u64) = "bp_mem_free"`.
+pub fn ffi_symbol_on_line(line: str) -> Option<str> {
+    let at = line.find("= \"") ?? return .None
+    let head = line[0u64..at].trim()
+    if head.starts_with("let ") || head.starts_with("const ") || head.starts_with("//") { return .None }
+    let from = at + 3u64
+    let end = line.find_from("\"", from) ?? return .None
+    let tail = line[(end + 1u64)..line.len()].trim()
+    if end == from || !(tail.is_empty() || tail.starts_with("//")) { return .None }
+    for k in from..end { if !is_ident_byte(line.byte(k)) { return .None } }
+    .Some(line[from..end].clone())
+}
+
+/// A call edge from each method of an `extern service` to the C function that it binds.
+priv fn push_ffi_edges(txt: str, mut ff: bsafe.index.FileFacts) {
+    if !txt.contains("extern") || !txt.contains("= \"") { return }
+    let services: Vec<str> = []
+    for s in ff.symbols { if s.kind == .Trait && s.signature.contains("extern") { services.push("${s.qualified_name}.") } }
+    if services.is_empty() { return }
+    let lines = txt.lines()
+    for i in 0u64..lines.len() {
+        let .Some(c_name) = ffi_symbol_on_line(lines[i]) else { continue }
+        let ln = i + 1u64
+        for s in ff.symbols {
+            if s.start_line > ln || s.end_line < ln || !(s.kind == .Method || s.kind == .Fn) { continue }
+            let bound = for sv in services { if s.qualified_name.starts_with(sv) { break true } } else { false }
+            if !bound { continue }
+            ff.calls.push(bsafe.index.CallEdge { file_path: ff.file.rel_path.clone(), caller_sym: s.qualified_name.clone(), callee_name: c_name.clone(), line: ln, edge_kind: .Direct })
+            break
+        }
+    }
+}
+
+/// Adds the methods of factory objects (`issueService.checkout`), and gives the calls inside them their real caller.
+priv fn push_factory_facts(rel_path: str, txt: str, mut ff: bsafe.index.FileFacts) {
+    if !is_factory_script_path(rel_path) { return }
+    let methods = extract_ts_factory_methods(txt)
+    if methods.is_empty() { return }
+    let calls: Vec<bsafe.index.CallEdge> = []
+    for c in move std.mem.take(mut ff.calls) {
+        let named = false
+        for m in methods {
+            if c.line < m.line || c.line > m.end_line { continue }
+            // `saveVote(id): Promise<void> {` reads like a call of its own name.
+            if c.line == m.line && c.callee_name == m.name { named = true }
+            if c.caller_sym == m.factory { c.caller_sym = "${m.factory}.${m.name}" }
+        }
+        if !named { calls.push(move c) }
+    }
+    ff.calls = move calls
+    for m in methods {
+        let full = "${m.factory}.${m.name}"
+        let known = for s in ff.symbols { if s.qualified_name == full && s.start_line == m.line { break true } } else { false }
+        if known { continue }
+        ff.symbols.push(bsafe.index.SymbolEntry {
+            name: m.name.clone(), qualified_name: full, kind: .Method, file_path: rel_path.clone(),
+            start_line: m.line, end_line: m.end_line, signature: sanitize_code_snippet(m.signature, 180u64), is_pub: m.is_pub, is_test: ff.file.is_test,
+        })
+    }
+}
+
+priv fn is_c_keyword(w: str) -> bool {
+    match w {
+        "if" | "for" | "while" | "switch" | "return" | "sizeof" | "do" | "else" | "case" | "goto" | "defined" | "typeof" | "alignof" | "_Alignof"
+        | "__attribute__" | "__declspec" | "static_assert" | "_Static_assert" | "catch" | "new" | "delete" => true,
+        _ => false,
+    }
+}
+
+/// Whether the declaration that begins on line `idx` ends in `;` before any body: a prototype, also over several lines.
+priv fn is_c_prototype(code: Vec<str>, idx: u64) -> bool {
+    let depth: u64 = 0u64
+    for j in idx..std.num.min(idx + 40u64, code.len()) {
+        for b in std.bytes.of_str(code[j]).view_of() {
+            if b == '(' { depth += 1u64 }
+            else if b == ')' && depth > 0u64 { depth -= 1u64 }
+            else if depth == 0u64 && b == '{' { return false }
+            else if depth == 0u64 && b == ';' { return true }
+        }
+    }
+    false
+}
+
+priv fn c_call_edges(rel_path: str, code: Vec<str>, syms: Vec<bsafe.index.SymbolEntry>) -> Vec<bsafe.index.CallEdge> {
+    let out: Vec<bsafe.index.CallEdge> = []
+    for s in syms {
+        if s.kind != .Fn { continue }
+        let body = false
+        for idx in (s.start_line - 1u64)..std.num.min(s.end_line, code.len()) {
+            let l = code[idx]
+            let from: u64 = if body { 0u64 } else {
+                let .Ok(open) = try l.find("{") else { continue }
+                body = true
+                open
+            }
+            let i = from
+            while i < l.len() {
+                if !is_ident_byte(l.byte(i)) { i += 1u64; continue }
+                let start = i
+                while i < l.len() && is_ident_byte(l.byte(i)) { i += 1u64 }
+                let j = i
+                while j < l.len() && l.byte(j) == ' ' { j += 1u64 }
+                if j >= l.len() || l.byte(j) != '(' || is_ascii_digit(l.byte(start)) { continue }
+                let w = l[start..i].clone()
+                if is_c_keyword(w) { continue }
+                out.push(bsafe.index.CallEdge { file_path: rel_path.clone(), caller_sym: s.qualified_name.clone(), callee_name: w, line: idx + 1u64, edge_kind: .Direct })
+            }
+        }
+    }
+    out
+}
+
 priv fn extract_c_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_ns: i64) -> Option<bsafe.index.FileFacts> {
     let binary = std.bytes.find_byte(content, 0u64, std.num.min(content.len(), 8192u64), 0u8) < std.num.min(content.len(), 8192u64)
     if binary || content.len() > bsafe.index.MAX_SCAN_BYTES { return .None }
     let sum = std.crypto.sha256(content)
     let txt = std.text.from_utf8_lossy(content)
-    let lines = txt.lines()
+    let raw_lines = txt.lines()
+    // Comments and strings hold no declarations, calls or braces.
+    let lines = mask_code(txt, .C).lines()
     let is_test = bsafe.index.is_test_path(rel_path)
     let is_cpp = is_cpp_file(rel_path)
     let file = bsafe.index.FileEntry {
@@ -132,6 +272,8 @@ priv fn extract_c_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtim
         let raw_line = lines[idx]
         let trimmed = raw_line.trim()
         if extract_c_cpp_symbol(raw_line, trimmed, is_cpp) is .Some((skind, name)) {
+            let is_type = skind == "struct" || skind == "union" || skind == "enum" || skind == "class" || skind == "namespace"
+            if !is_type && is_c_prototype(lines, idx) { idx += 1u64; continue }
             let start_ln = idx + 1u64
             // Find matching closing brace for function/type body end_line
             let end_ln = start_ln
@@ -164,14 +306,15 @@ priv fn extract_c_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtim
                 file_path: rel_path.clone(),
                 start_line: start_ln,
                 end_line: end_ln,
-                signature: sanitize_code_snippet(trimmed, 180u64),
+                signature: sanitize_code_snippet(if idx < raw_lines.len() { raw_lines[idx].trim() } else { trimmed }, 180u64),
                 is_pub,
                 is_test,
             })
         }
         idx += 1u64
     }
-    .Some(bsafe.index.FileFacts { file, symbols: syms, imports: [], calls: [] })
+    let calls = c_call_edges(rel_path, lines, syms)
+    .Some(bsafe.index.FileFacts { file, symbols: syms, imports: [], calls })
 }
 
 /// Unified `.bidx` fact extractor for `bbrain`:
@@ -221,6 +364,8 @@ pub fn bbrain_extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, 
         }
         ff.symbols = move clean_syms
     }
+    if ff.file.lang == .Blood && !ff.symbols.is_empty() { push_ffi_edges(std.text.from_utf8_lossy(content), mut ff) }
+    if is_factory_script_path(rel_path) && !ff.symbols.is_empty() { push_factory_facts(rel_path, std.text.from_utf8_lossy(content), mut ff) }
     .Some(move ff)
 }
 
@@ -484,10 +629,16 @@ priv fn bidx_repo_id_path(dir: str) -> str {
     std.path.join(dir, ".repo_id")
 }
 
+/// Revision of the facts that only `.bidx` holds: C calls, FFI bindings and factory methods. Raise it when `bbrain_extract_file_facts`
+/// reads more, so that older snapshots are built again.
+priv const BIDX_FACTS_REV: str = "2"
+
+priv fn bidx_rev_stamp() -> str { "$EXTRACT_REV.$BIDX_FACTS_REV" }
+
 priv fn bidx_extract_rev_current(dir: str) -> bool needs { std.sys.Fs } {
     let txt_opt: Option<str> = try std.sys.Fs.read_text(bidx_extract_rev_path(dir))
     match txt_opt {
-        .Some(txt) => txt.trim() == EXTRACT_REV,
+        .Some(txt) => txt.trim() == bidx_rev_stamp(),
         .None => false,
     }
 }
@@ -501,7 +652,7 @@ priv fn bidx_repo_id_matches(dir: str, expected_repo_id: str) -> bool needs { st
 }
 
 priv fn write_bidx_meta_quiet(dir: str, repo_id: str) needs { std.sys.Fs } {
-    match try std.sys.write_text(bidx_extract_rev_path(dir), "$EXTRACT_REV\n") {
+    match try std.sys.write_text(bidx_extract_rev_path(dir), "${bidx_rev_stamp()}\n") {
         .Ok(_) | .Err(_) => (),
     }
     match try std.sys.write_text(bidx_repo_id_path(dir), "$repo_id\n") {

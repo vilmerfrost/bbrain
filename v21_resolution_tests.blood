@@ -1,0 +1,380 @@
+namespace bbrain
+
+/// A committed repository with these files. Gives its path and the path for its index.
+fn v21_repo(root: str, name: str, files: Vec<(str, str)>) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let repo = fixture_repo(root, name)?
+    for (rel, _) in files {
+        let dir = rel[0u64..(rel.len() - path_basename(rel).len())].clone()
+        if !dir.is_empty() { make_fixture_dir(std.path.join(repo, strip_trailing_slash(dir)))? }
+    }
+    commit_fixture(repo, files.view_of(), [], "feat: fixture")?
+    (repo, std.path.join(root, "$name.db"))
+}
+
+/// Every caller as `file:line evidence`, in the order of the report.
+fn v21_uses(at: (str, str), symbol: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let rep = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: symbol.clone() })?
+    let out: Vec<str> = []
+    for c in rep.callers { out.push("${c.file_path}:${c.line} ${c.edge_evidence}") }
+    std.text.join(out, "; ")
+}
+
+fn v21_verdict(at: (str, str), symbol: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let rep = run_can_delete(at.0, at.1, symbol)?
+    assert rep.safe_to_delete == (rep.verdict == DELETE_SAFE)
+    rep.verdict
+}
+
+fn v21_scan(rel: str, text: str) -> FileScan { scan_text(rel, bsafe.index.language_of(rel), text) }
+
+const V21_PKG: str = "package shop\nversion \"0.1.0\"\nblood \"0.0.30\"\n"
+
+test "masks keep code and drop comments, prose and markup" {
+    let b = v21_scan("a.blood", "namespace a\n// hold() here\nlet x = \"hold $$keep $${run(1)} $$$$paid\" // hold\nlet r = r#\"raw $$none\"#\n")
+    assert b.code[1].trim().is_empty() && !b.code[2].contains("hold")
+    assert b.code[2].contains("keep") && b.code[2].contains("run(1)") && !b.code[2].contains("paid")
+    assert !b.code[3].contains("none")
+    assert b.spaces.len() == 1u64 && b.spaces[0].1 == "a"
+
+    let p = v21_scan("a.py", "def f():\n    \"\"\"receipt() in a docstring\"\"\"\n    return f\"{receipt(1)} receipt\"  # receipt\n")
+    assert !p.code[1].contains("receipt") && p.code[2].contains("receipt(1)")
+    assert find_ident_pos(p.code[2], "receipt", 24u64).is_none()
+
+    let t = v21_scan("a.tsx", "// main\nconst a = <main>text</main>\nconst b = <Checkout id=\"main\" />\nconst c = `$${main(1)} main`\n")
+    assert !t.code[0].contains("main") && !t.code[1].contains("main")
+    assert t.code[2].contains("Checkout") && !t.code[2].contains("main") && t.code[3].contains("main(1)")
+
+    let s = v21_scan("a.sql", "-- orders\nselect * from orders; /* orders */\n")
+    assert s.code[0].trim().is_empty() && s.code[1].contains("from orders") && !s.code[1].contains("*/")
+    for f in [b, p, t, s] { assert f.code.len() >= f.raw.len() && f.text.len() >= f.raw.len() }
+}
+
+test "a name that a pattern, a tuple or a closure binds is no use of the function" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-bound-")?
+        defer { let _ = try tmp.close() }
+        // The block string holds quotes that do not pair. The calls behind it still count.
+        let at = v21_repo(tmp.path(), "bound", [
+            ("package.blood", V21_PKG),
+            ("lib.blood", "namespace shop\n\nfn ch(n: u64) -> u64 { n }\nfn arm(x: Option<(u64, u64)>) -> u64 {\n    match x {\n        .Some((size, ch)) => size + ch,\n        .None => 0u64,\n    }\n}\nfn tested(x: Option<u64>) -> u64 { if x is .Some(ch) { return ch }; 0u64 }\nfn apart() -> u64 { let (a, ch) = pair(); a + ch }\nfn block() -> str {\n    let t = \"\"\"\nit's \"one quote and ch(1)\n\"\"\"\n    \"$${ch(2u64)}$$t\"\n}\nfn raw() -> str { r##\"ch(3) \"# ch(4)\"## }\nfn by_value() -> u64 { run(ch) }\n"),
+            ("app.py", "def size():\n    return 1\n\ndef pairs(rows):\n    for a, size in rows:\n        print(size)\n\ndef split():\n    a, size = 1, 2\n    return size\n\ndef real():\n    return size()\n"),
+        ])?
+        assert v21_uses(at, "shop.ch")? == "lib.blood:16 direct; lib.blood:19 wrapper_as_value"
+        assert v21_uses(at, "size")? == "app.py:13 direct"
+    }
+}
+
+test "broken and cut source never stops the scanner" {
+    let samples: Vec<(str, str)> = [
+        ("a.py", "from import x\nfrom . import\nfrom .. import (x,\nimport\nimport x as\n@x.fixture\nasync def x(x, *x, y=x(x)): return f\"{x!r} é {x\" + 'x\nfor é, x in x: x = x\nx, y = x\nget(x).x()[\"x\"](x)\n"),
+        ("a.ts", "import { x\nimport x\nexport { x as\nconst { x } = require(\nimport * as\nx?.x!.x<T>(x)\n`é $${x} $${`x`\n} = x\n</x><X.x\nconst x = async (x) => x as x ? /x[/]x/ : x\n"),
+        ("a.vue", "<script>\nimport x from\n</script\n<template><é @click=\"x(\" :x='x'>{{ x </template>\n<script setup"),
+        ("a.blood", "namespace\nnamespace x\nfn x() { let (x, y) = x; x is .Some((x, é)) => |x| \"$$x $${x\" r##\"x\"# \"\"\"x\nx.x::x(x) -> x?\nfn x() = \"x\"\n"),
+        ("a.c", "#define x(x) x\nstatic x *x(int x);\nx->x::x(x) { /* x\nx \"x\n"),
+        ("a.sh", "x() { x; }\nfunction x\necho \"$$(x $$(x\" | x # é x\npython -c 'from x import x'\n"),
+        ("a.sql", "select x from \"x\" -- x\n/* x\n"),
+    ]
+    let uses: u64 = 0u64
+    for (rel, text) in samples {
+        for cut in 0u64..(text.len() + 1u64) {
+            if text.floor_char_boundary(cut) != cut { continue }
+            let f = v21_scan(rel, text[0u64..cut].clone())
+            assert f.code.len() >= f.raw.len() && f.text.len() >= f.raw.len()
+            let none: Set<u64> = Set.new()
+            for idx in 0u64..f.raw.len() {
+                let _ = string_evidence(f, idx, "x", .None, true)
+                let _ = shell_reaches_symbol(f, idx, "x")
+                let _ = ffi_symbol_on_line(f.raw[idx])
+                let at: u64 = 0u64
+                while find_ident_pos(f.code[idx], "x", at) is .Some(pos) {
+                    at = pos + 1u64
+                    uses += 1u64
+                    let _ = receiver_at(f, idx, pos)
+                    let _ = is_declaration_at(f, idx, pos, 1u64, none)
+                    let _ = is_tuple_target(f.code[idx], pos, at)
+                    let _ = is_blood_pattern_at(f.code[idx], pos, at)
+                    let _ = has_parameter(f, idx, f.code.len(), "x")
+                    let _ = evidence_at(f, idx, pos, 1u64, "x", true)
+                    let _ = type_head(f.code[idx][pos..f.code[idx].len()].clone())
+                }
+            }
+        }
+    }
+    assert uses > 1000u64
+}
+
+test "imports keep their module, name and alias" {
+    let p = v21_scan("a.py", "import pp\nimport a.b as ab\nfrom .core import (\n    load,  # load\n    save as store,\n)\nfrom x import *\n")
+    let seen: Vec<str> = []
+    for b in p.binds { seen.push("${b.local}<${b.module}:${b.member}") }
+    assert seen == ["pp<pp:", "ab<a.b:", "load<.core:load", "store<.core:save"]
+    assert p.has_star && p.binds[2].line == 3u64 && p.binds[2].last_line == 6u64
+
+    let t = v21_scan("a.ts", "import def, { some as other } from './lib'\nimport * as api from \"./api\"\nconst { load } = require('./load')\nexport { x } from './x'\n")
+    let seen: Vec<str> = []
+    for b in t.binds { seen.push("${b.local}<${b.module}:${b.member}") }
+    assert seen == ["other<./lib:some", "def<./lib:default", "api<./api:", "load<./load:load", "x<./x:x"]
+}
+
+test "comments, prose and help text are never Blood callers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-prose-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "prose", [
+            ("package.blood", V21_PKG),
+            ("cpu_slots.blood", "namespace cpu_slots\n\npub fn hold(n: u64) -> u64 { n }\n\n// hold(1) in a comment\npub fn note() -> str { \"a placeholder: hold on, cpu_slots.hold is prose\" }\n"),
+            ("receipt.blood", "namespace bprep\n\npub fn receipt(n: u64) -> u64 { n }\n"),
+            ("main.blood", "namespace shop\n\nfn main() {\n    let a = cpu_slots.hold(2u64)\n    let help = \"--json one JSON receipt, and hold\"\n    let hold = a\n    let b = hold + 1u64 // cpu_slots.hold(3)\n}\n"),
+            ("page.html", "<main>hold receipt</main>\n"),
+        ])?
+        assert v21_uses(at, "cpu_slots.hold")? == "main.blood:4 method"
+        assert v21_uses(at, "hold")? == "main.blood:4 method"
+        assert v21_uses(at, "bprep.receipt")?.is_empty() && v21_uses(at, "receipt")?.is_empty()
+        assert v21_uses(at, "main")?.is_empty()
+        assert v21_verdict(at, "main")? == DELETE_ENTRYPOINT
+        assert v21_verdict(at, "bprep.receipt")? == DELETE_EXPORTED
+        assert v21_verdict(at, "cpu_slots.hold")? == DELETE_HAS_CALLERS
+    }
+}
+
+test "Blood packages, namespaces and priv bound every name" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-pkg-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "pkg", [
+            ("one/package.blood", "package one\nversion \"0.1.0\"\nblood \"0.0.30\"\n"),
+            ("one/a.blood", "namespace core\n\npriv fn pick(n: u64) -> u64 { n }\npub fn share(n: u64) -> u64 { pick(n) }\n"),
+            ("one/b.blood", "namespace core\n\nfn use_it() -> u64 { pick(1u64) }\n"),
+            ("one/c.blood", "namespace other\n\nfn no_use() -> u64 { pick(1u64) }\nfn by_name() -> u64 { core.share(1u64) }\n"),
+            ("two/package.blood", "package two\nversion \"0.1.0\"\nblood \"0.0.30\"\n"),
+            ("two/a.blood", "namespace core\n\nfn same_name() -> u64 { pick(1u64) + share(2u64) }\n"),
+            ("two/d.blood", "namespace app\n\nfn far() -> u64 { core.pick(1u64) + core.share(2u64) }\n"),
+        ])?
+        assert v21_uses(at, "core.pick")? == "one/a.blood:4 direct; one/b.blood:3 direct"
+        // `priv` ends at the package. A public name goes further, but only with its namespace.
+        assert v21_uses(at, "share")? == "one/c.blood:4 method; two/d.blood:3 method"
+        assert blood_package_of("one/a.blood", blood_package_dirs(["one/package.blood", "two/package.blood"])) != blood_package_of("two/a.blood", blood_package_dirs(["one/package.blood", "two/package.blood"]))
+    }
+}
+
+test "a method belongs to its receiver" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-recv-")?
+        defer { let _ = try tmp.close() }
+        let blood = v21_repo(tmp.path(), "recv_blood", [
+            ("package.blood", V21_PKG),
+            ("types.blood", "namespace shop\n\npub struct Refusal { pub why: str }\nfn Refusal.new(why: str) -> Refusal { Refusal { why: why.clone() } }\n\npub struct PathTree { pub n: u64 }\nfn PathTree.new() -> PathTree { PathTree { n: 0u64 } }\n\npub struct CacheDb { pub n: u64 }\nfn CacheDb.lookup(self, key: str) -> u64 { self.n }\n"),
+            ("use.blood", "namespace shop\n\nfn refuse() -> Refusal { Refusal.new(\"no\") }\nfn plant() -> PathTree { PathTree.new() }\nfn read(db: CacheDb) -> u64 {\n    let m: Map<str, u64> = Map.new()\n    let a = m.lookup(\"CacheDb\") ?? 0u64\n    a + db.lookup(\"k\")\n}\n"),
+        ])?
+        assert v21_uses(blood, "Refusal.new")? == "use.blood:3 method"
+        assert v21_uses(blood, "PathTree.new")? == "use.blood:4 method"
+        assert v21_uses(blood, "CacheDb.lookup")? == "use.blood:8 method"
+
+        let py = v21_repo(tmp.path(), "recv_py", [
+            ("app/installer.py", "from pathlib import Path\n\nclass Installer:\n    def mkdir(self, name):\n        return name\n\n    def run(self, root: Path):\n        root.mkdir()\n        Path(\"x\").mkdir()\n        return self.mkdir(\"a\")\n"),
+            ("app/other.py", "import os\nfrom pathlib import Path\nfrom app.installer import Installer\n\ndef build(base: Path):\n    base.mkdir()\n    os.mkdir(\"x\")\n    inst = Installer()\n    inst.mkdir(\"b\")\n"),
+            ("app/pp.py", "def load_profile(name):\n    return name\n"),
+            ("app/cli.py", "from app import pp\n\ndef show(load_profile):\n    return load_profile\n\ndef start():\n    return pp.load_profile(\"x\")\n"),
+        ])?
+        assert v21_uses(py, "Installer.mkdir")? == "app/installer.py:10 method; app/other.py:9 method"
+        assert v21_uses(py, "mkdir")? == "app/installer.py:10 method; app/other.py:9 method"
+        assert v21_uses(py, "pp.load_profile")? == "app/cli.py:7 method"
+
+        let ts = v21_repo(tmp.path(), "recv_ts", [
+            ("src/list.ts", "const some = (n: number) => n > 1\n\nexport function check(items: number[]) {\n  return items.some((i) => i > 2) || [1].some((i) => i) || some(3)\n}\n"),
+            ("src/more.ts", "export const any = (items: number[]) => items.some((i) => i > 2)\n"),
+        ])?
+        assert v21_uses(ts, "some")? == "src/list.ts:4 direct"
+    }
+}
+
+test "the same name in two languages stays apart" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-lang-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "langs", [
+            ("py/health.py", "def probe(url):\n    return url\n\ndef check():\n    return probe(\"a\")\n"),
+            ("web/health.ts", "export function probe(url: string) { return url }\nexport const check = () => probe('a')\n"),
+            ("web/View.vue", "<script setup lang=\"ts\">\nimport { probe } from './health'\nfunction refresh() { return probe('b') }\n</script>\n<template><button @click=\"refresh()\">refresh</button></template>\n"),
+        ])?
+        assert v21_uses(at, "py.health.probe")? == "py/health.py:5 direct"
+        let web = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "web.health.probe" })?
+        for c in web.callers { assert !c.file_path.ends_with(".py") }
+        assert web.total >= 3u64
+        // No definition line is a caller of its own, in any language.
+        for c in run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "probe" })?.callers {
+            assert !(c.file_path == "py/health.py" && c.line == 1u64) && !(c.file_path == "web/health.ts" && c.line == 1u64)
+        }
+        assert v21_uses(at, "refresh")? == "web/View.vue:5 template_binding"
+    }
+}
+
+test "a default value and a decorator argument use a function, a parameter hides one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-param-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "params", [
+            ("api.py", "def auth():\n    return True\n\n@router.get(\"/x\", dependencies=[Depends(auth)])\ndef a(x=Depends(auth)):\n    return x\n\ndef hidden(auth):\n    return auth\n\ndef label():\n    return send(\n        auth=1,\n    )\n"),
+        ])?
+        assert v21_uses(at, "auth")? == "api.py:4 wrapper_as_value; api.py:5 wrapper_as_value"
+    }
+}
+
+test "a name without a definition takes no variable, flag or module alias" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-nodef-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "nodef", [
+            ("slots.py", "def hold(n):\n    return n\n"),
+            ("use.py", "import slots\nimport other_epochs as hold\n\ndef run():\n    receipt = load()\n    print(receipt)\n    return slots.hold(1) + hold.lease(2)\n"),
+            ("gone.py", "from bprep import receipt\n\ndef late():\n    return receipt()\n"),
+            ("run.sh", "tool -hold --hold=1 $$hold\n"),
+        ])?
+        assert v21_uses(at, "slots.hold")? == "use.py:7 method"
+        // `bprep.receipt` was deleted. The file that imports it still breaks, and the variable has nothing to do with it.
+        assert v21_uses(at, "bprep.receipt")? == "gone.py:1 import; gone.py:4 direct"
+    }
+}
+
+test "an indexed receiver and a module that hands a name on still reach the definition" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-reach-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "reach", [
+            ("package.blood", V21_PKG),
+            ("lib.blood", "namespace shop\n\nstruct Bound { n: u64 }\nfn Bound.local_name(self) -> u64 { self.n }\nfn all(list: Vec<Bound>) -> u64 { list[0u64].local_name() }\n"),
+            ("mail/_parse.py", "def parsedate(text):\n    return text\n"),
+            ("mail/utils.py", "from mail._parse import parsedate\n"),
+            ("mail/other.py", "def unrelated():\n    return 1\n"),
+            ("app.py", "import os\nfrom mail import utils\n\ndef run():\n    os.parsedate(1)\n    return utils.parsedate(1)\n"),
+        ])?
+        assert v21_uses(at, "Bound.local_name")? == "lib.blood:5 method"
+        assert v21_uses(at, "parsedate")? == "app.py:6 method; mail/utils.py:1 import"
+    }
+}
+
+test "a search over many definitions stays fast" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-many-")?
+        defer { let _ = try tmp.close() }
+        // 400 classes with the same method and 400 uses of it. Walking every definition for each use took minutes.
+        let files: Vec<(str, str)> = []
+        for i in 0u64..40u64 {
+            let body = std.bytes.Bytes.new()
+            for k in 0u64..10u64 { body.push_str("class C${i}x$k(Base):\n    def run(self):\n        return self.run()\n\n") }
+            files.push(("m$i.py", body.to_str() ?? ""))
+        }
+        let at = v21_repo(tmp.path(), "many", files)?
+        let t0 = std.perf.now_ns()
+        let rep = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "run", limit: 500u64 })?
+        assert rep.total == 400u64
+        assert round_ms_f64(std.perf.now_ns() - t0) < 20000.0
+    }
+}
+
+test "production callers stand before tests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-order-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "order", [
+            ("package.blood", V21_PKG),
+            ("a_lib.blood", "namespace shop\n\nfn total(n: u64) -> u64 { n }\n\ntest \"adds\" {\n    assert total(1u64) == 1u64\n}\n"),
+            ("z_use.blood", "namespace shop\n\nfn bill() -> u64 { total(2u64) }\n"),
+        ])?
+        let rep = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "total" })?
+        assert rep.total == 2u64 && rep.callers[0].file_path == "z_use.blood" && !rep.callers[0].is_test && rep.callers[1].is_test
+        // The first page holds production code also when it is only one line long.
+        let first = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "total", limit: 1u64 })?
+        assert first.callers.len() == 1u64 && first.callers[0].file_path == "z_use.blood"
+    }
+}
+
+test "capabilities, layers, C bindings and exports are never safe to delete" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-delete-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "delete", [
+            ("package.blood", V21_PKG),
+            ("host.blood", "namespace shop\n\npub extern service BextHost {\n    fn mem_free(p: u64) -> u32 = \"bext_mem_free\"\n    fn mem_unused(p: u64) -> u32 = \"bext_mem_unused\"\n}\n\nservice FcntlHost {\n    fn is_darwin() -> bool\n}\n\nlayer CountStdout(total: u64): std.sys.Stdio {\n    fn write_out(text: str) { total += 1u64 }\n}\n\nfn release() needs { BextHost } { let _ = BextHost.mem_free(1u64) }\n\nconst USED_TEXT: str = \"a\"\nconst DEAD_TEXT: str = \"b\"\npriv fn show() -> str { \"x $$USED_TEXT $${USED_TEXT} DEAD_TEXT\" }\npriv fn dead() -> u64 { 1u64 }\npub fn open_api() -> u64 { 2u64 }\n"),
+            ("native/shim.h", "unsigned bext_mem_free(unsigned long p);\n"),
+            ("native/shim.c", "#include \"shim.h\"\n\nstatic int helper(int a) {\n    return a;\n}\n\nunsigned bext_mem_free(unsigned long p) {\n    /* bext_mem_free */\n    return helper((int)p);\n}\n\nunsigned bext_mem_unused(unsigned long p) {\n    return 0;\n}\n"),
+        ])?
+        assert v21_verdict(at, "BextHost.mem_free")? == DELETE_HAS_CALLERS
+        // A bare name takes every method of that name, and nobody calls these in the repository.
+        for name in ["mem_unused", "BextHost.mem_unused", "is_darwin", "FcntlHost.is_darwin", "write_out", "CountStdout.write_out"] { assert v21_verdict(at, name)? == DELETE_DYNAMIC_RISK }
+        assert v21_verdict(at, "open_api")? == DELETE_EXPORTED
+        assert v21_verdict(at, "dead")? == DELETE_SAFE
+        assert v21_verdict(at, "USED_TEXT")? == DELETE_HAS_CALLERS
+        assert v21_verdict(at, "DEAD_TEXT")? == DELETE_SAFE
+
+        // The binding is the only caller of the C function. Its own definition, prototype and comment are none.
+        let free = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "bext_mem_free" })?
+        assert free.total == 1u64 && free.callers[0].edge_evidence == EDGE_FFI_BINDING && free.callers[0].file_path == "host.blood"
+        assert free.callers[0].caller_symbol.ends_with("BextHost.mem_free")
+        assert v21_verdict(at, "bext_mem_free")? == DELETE_HAS_CALLERS && v21_verdict(at, "bext_mem_unused")? == DELETE_HAS_CALLERS
+        let c = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "helper", lang_filter: "c" })?
+        assert c.total == 1u64 && c.callers[0].lang == "c" && c.callers[0].line == 9u64
+    }
+}
+
+test "methods of an object that a factory returns are symbols" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-factory-")?
+        defer { let _ = try tmp.close() }
+        let service = "export function issueService(db: Db) {\n  return {\n    async checkout(id: string) {\n      return db.get(id)\n    },\n    release: (id: string) => db.drop(id),\n    idle() {\n      return 1\n    },\n  }\n}\n"
+        let at = v21_repo(tmp.path(), "factory", [
+            ("src/issues.ts", service.clone()),
+            ("src/routes.ts", "import { issueService } from './issues'\n\nexport function routes(db: Db) {\n  const svc = issueService(db)\n  svc.checkout('1')\n  return issueService(db).release('2')\n}\n"),
+            ("src/cart.ts", "class Cart { checkout() { return 1 } }\nexport const pay = (cart: Cart) => cart.checkout()\n"),
+        ])?
+        let names: Vec<str> = []
+        for m in extract_ts_factory_methods(service) { names.push("${m.factory}.${m.name}:${m.line}-${m.end_line}") }
+        assert names == ["issueService.checkout:3-5", "issueService.release:6-6", "issueService.idle:7-9"]
+        assert v21_uses(at, "issueService.checkout")? == "src/routes.ts:5 method"
+        assert v21_uses(at, "issueService.release")? == "src/routes.ts:6 method"
+        assert v21_uses(at, "Cart.checkout")? == "src/cart.ts:2 method"
+        assert v21_uses(at, "checkout")? == "src/cart.ts:2 method; src/routes.ts:5 method"
+        assert v21_verdict(at, "issueService.checkout")? == DELETE_HAS_CALLERS
+        // Nobody calls `idle`, but the factory is exported and so is its object.
+        assert v21_verdict(at, "issueService.idle")? == DELETE_EXPORTED
+        let brief = run_edit_brief(EditBriefOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: "issueService.checkout" })?
+        assert std.json.encode(brief).contains("src/issues.ts")
+    }
+}
+
+test "the graph of investigate keeps the same rules" {
+    let host = "namespace shop\npub extern service BextHost {\n    fn mem_free(p: u64) -> u32 = \"bext_mem_free\"\n}\npub struct Refusal { pub why: str }\nfn Refusal.new(why: str) -> Refusal { Refusal { why: why.clone() } }\npub struct PathTree { pub n: u64 }\nfn PathTree.new() -> PathTree { PathTree { n: 0u64 } }\nfn refuse() -> Refusal { Refusal.new(\"no\") }\nconst HELPER: str = \"x\"\nfn show() -> str { \"$$HELPER\" }\n"
+    let shim = "unsigned bext_mem_free(unsigned long p) {\n    return 0;\n}\n"
+    let g = graph_of([(fixture_source("host.blood"), host), (fixture_source("shim.c"), shim)])
+    let c_def = find_definitions(g, "bext_mem_free")[0]
+    assert g.callers[c_def].len() == 1u64
+    assert g.callers[find_definitions(g, "Refusal.new")[0]].len() == 1u64
+    assert g.callers[find_definitions(g, "PathTree.new")[0]].is_empty()
+}
+
+test "media and binary files stay out of the index" {
+    for path in ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.mp4", "g.mov", "h.webm", "i.wav", "j.mp3", "k.pdf", "l.zip", "m.ico", "n.woff", "o.woff2", "p.ttf", "videos/take.json", "web/recordings/run.txt"] {
+        assert !bbrain_is_indexable_path(path)
+    }
+    for path in ["src/a.ts", "videos/render.ts", "docs/pdf.md", "src/png.py", "native/shim.c"] { assert bbrain_is_indexable_path(path) }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-media-")?
+        defer { let _ = try tmp.close() }
+        // Once without Git, and once as untracked files over a commit.
+        let plain = std.path.join(tmp.path(), "plain")
+        let at = v21_repo(tmp.path(), "git", [("app.py", "def one():\n    return 1\n")])?
+        for root in [plain.clone(), at.0.clone()] {
+            make_fixture_dir(std.path.join(root, "videos"))?
+            write_fixture_file(std.path.join(root, "app.py"), "def one():\n    return 1\n\ndef two():\n    return one()\n")?
+            write_fixture_file(std.path.join(root, "videos/notes.json"), "{\"one\": \"one()\"}\n")?
+            write_fixture_file(std.path.join(root, "cover.png"), "one() one() one()\n")?
+        }
+        for (root, db) in [(plain.clone(), std.path.join(tmp.path(), "plain.db")), at] {
+            let loaded = load_bidx_view_opts(root, db, false)?
+            let names: Vec<str> = []
+            for f in loaded.view.files() { names.push(f.rel_path.clone()) }
+            assert names == ["app.py"]
+            assert v21_uses((root.clone(), db.clone()), "one")? == "app.py:5 direct"
+        }
+    }
+}
