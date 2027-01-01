@@ -175,16 +175,59 @@ priv fn open_sites(sites: Vec<DefSite>, name: str, asked: Option<u64>) -> Vec<u6
     if asked is .Some(i) && out.contains(i) { [i] } else { [out[0u64]] }
 }
 
+/// Strip a leading module-path prefix from `want` when it matches `path`'s dotted module path or stem.
+/// Example: `sessions_ingest.upsert` or `src.sessions_ingest.upsert` for `src/sessions_ingest.py` -> `upsert`.
+/// Never strips an unrelated module prefix (e.g. `lessons.upsert` for `src/sessions_ingest.py` stays `lessons.upsert`).
+priv fn strip_matching_module_prefix(want: str, path: str) -> str {
+    if !want.contains(".") || path.is_empty() { return want.clone() }
+    let clean = strip_extension(path.replace("\\", "/"))
+    if clean.starts_with("./") { clean = clean[2u64..clean.len()].clone() }
+    if clean.ends_with("/__init__") && clean.len() > 9u64 {
+        clean = clean[0u64..(clean.len() - 9u64)].clone()
+    } else if clean.ends_with("/index") && clean.len() > 6u64 {
+        clean = clean[0u64..(clean.len() - 6u64)].clone()
+    }
+    let parts = clean.split("/")
+    // Check suffixes of the dotted module path from longest to shortest (e.g. `pkg.sessions_ingest`, then `sessions_ingest`).
+    for start in 0u64..parts.len() {
+        let segs: Vec<str> = []
+        for j in start..parts.len() { if !parts[j].is_empty() { segs.push(parts[j].clone()) } }
+        if segs.is_empty() { continue }
+        let prefix = "${std.text.join(segs, ".")}."
+        if want.starts_with(prefix) && want.len() > prefix.len() {
+            return want[prefix.len()..want.len()].clone()
+        }
+    }
+    want.clone()
+}
+
 /// Finds `ref_id` of an index in the live text. `exact`: the definition at `line` and no other. Otherwise a nested, dead
 /// or replaced function gives way to the ones that a caller of this name may get. Never empty.
 pub fn spots_in_text(text: str, path: str, ref_id: str, line: u64, exact: bool) -> Vec<SymbolSpot> {
-    let want = plain_symbol(ref_id)
-    let short = short_symbol_name_any(want)
+    let trimmed_ref = ref_id.trim().replace("::", ".")
+    let raw_want = plain_symbol(trimmed_ref)
+    let short = short_symbol_name_any(raw_want)
     if !(reach_lang_of(path) == .Some(.Python)) {
         // `btest` records Python. Another tool may write the plain name, and then the line must be the same too.
+        let want = strip_matching_module_prefix(raw_want, path)
         return [SymbolSpot { line, keys: [WitnessKey { symbol: want, first: line, last: line, single: true }] }]
     }
     let sites = python_def_sites(text, short)
+    let has_exact_ref = for s in sites { if s.qualname == trimmed_ref { break true } } else { false }
+    if !has_exact_ref && trimmed_ref.contains(".") && !trimmed_ref.contains("<locals>") {
+        let stripped = strip_matching_module_prefix(trimmed_ref, path)
+        if stripped == trimmed_ref {
+            // `trimmed_ref` has a dotted qualifier that did NOT match `path`'s module path.
+            // If its leading segment is lowercase (e.g. `lessons.upsert` queried against `sessions_ingest.py`),
+            // it names a different module's symbol — never claim it is reachable here!
+            let lead = trimmed_ref.split(".")[0u64]
+            if !lead.is_empty() && !starts_with_upper_ascii(lead) {
+                return [SymbolSpot { line, reachable: false }]
+            }
+        }
+    }
+    let has_exact_qual = for s in sites { if s.qualname == raw_want { break true } } else { false }
+    let want = if has_exact_qual { raw_want } else { strip_matching_module_prefix(raw_want, path) }
     let at = if line == 0u64 { live_site(sites, want) } else { site_at(sites, line, short) }
     if exact && at is .Some(i) { return [spot_of(sites, i)] }
     let known = false

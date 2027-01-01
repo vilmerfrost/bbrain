@@ -1,0 +1,411 @@
+namespace bbrain
+
+// v2.1 Lane 3 unit tests: `brief-edit` accuracy overhaul (`edit_brief.blood`, `def_site.blood`)
+// and `map`/`onboard` accuracy overhaul (`repo_map.blood`).
+
+priv fn init_git_repo_v21(repo: str) needs { std.sys.Fs, std.sys.Process } fails { BrainError } {
+    make_fixture_dir(repo)?
+    run_git_cmd(repo, ["init", "-q", "-b", "main"])?
+    run_git_cmd(repo, ["config", "user.email", "t@example.invalid"])?
+    run_git_cmd(repo, ["config", "user.name", "Lane3Test"])?
+}
+
+priv fn git_commit_v21(repo: str, msg: str) needs { std.sys.Process } fails { BrainError } {
+    run_git_cmd(repo, ["add", "."])?
+    run_git_cmd(repo, ["commit", "-q", "-m", msg.clone()])?
+}
+
+test "v21 brief-edit: accurate git churn even with long commit bodies and normalized paths" {
+    provide { std.sys.Host } {
+        assert normalize_churn_path("./src/known_hosts.blood", "") == "src/known_hosts.blood"
+        assert normalize_churn_path("sub/src/budgets.py", "sub") == "src/budgets.py"
+        assert normalize_churn_path("\"./a/b.ts\"", "") == "a/b.ts"
+
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-churn-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        init_git_repo_v21(repo)?
+
+        // Long commit body (>450 bytes) pushes `| files: ...` past SQLite summary truncation.
+        let long_body = ""
+        for i in 0u64..14u64 { long_body.push("Detailed context line $i explaining why this change is safe and atomic. ") }
+        for k in 0u64..5u64 {
+            put_file(repo, "src/known_hosts.blood", "namespace app\npub fn verify_known_host(v: u64) -> u64 { v + ${k}u64 }\n")?
+            put_file(repo, "src/aaa_other_$k.blood", "namespace app\npub fn helper_$k() -> u64 { ${k}u64 }\n")?
+            git_commit_v21(repo, "fix: known host check $k\n\n$long_body")?
+        }
+        index_fixture(repo, db)?
+
+        let rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "verify_known_host" })?
+        assert rep.churn_commits == 5u64
+        assert !rep.last_change.is_empty()
+        let txt = format_edit_brief(rep)
+        assert txt.contains("churn: 5 indexed commits")
+        assert !txt.contains("no indexed commit names this file")
+    }
+}
+
+test "v21 brief-edit: static, inline Blood, torture, and Vitest test coverage without false 0 tests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-tests-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+
+        put_file(repo, "shim_explain.blood", """
+namespace tool
+
+pub struct BundleManifest {
+    pub name: str,
+}
+
+pub fn is_missing(path: str) -> bool {
+    path.is_empty()
+}
+
+pub fn dial_host(host: str) -> bool {
+    !host.is_empty()
+}
+
+test "inline covers is_missing and BundleManifest" {
+    let m = BundleManifest { name: "demo" }
+    assert !is_missing(m.name)
+}
+""")?
+        put_file(repo, "torture_dial.blood", """
+namespace tool
+
+pub fn check_dial_torture() -> bool {
+    dial_host("example.invalid")
+}
+""")?
+        put_file(repo, "src/PullToRefresh.tsx", """
+export function PullToRefresh(props: { onRefresh: () => void }) {
+  return props.onRefresh()
+}
+""")?
+        put_file(repo, "src/PullToRefresh.test.tsx", """
+import { PullToRefresh } from './PullToRefresh'
+
+describe('PullToRefresh', () => {
+  it('invokes handler', () => {
+    PullToRefresh({ onRefresh: () => {} })
+  })
+})
+""")?
+        index_fixture(repo, db)?
+
+        for (sym, want_file) in [
+            ("is_missing", "shim_explain.blood:"),
+            ("BundleManifest", "shim_explain.blood:"),
+            ("dial_host", "torture_dial.blood:"),
+            ("PullToRefresh", "src/PullToRefresh.test.tsx:"),
+        ] {
+            let rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: sym.clone() })?
+            assert rep.proof_tier == PROOF_STATIC
+            let found = for st in rep.static_tests { if st.starts_with(want_file) { break true } } else { false }
+            assert found
+            let txt = format_edit_brief(rep)
+            assert txt.contains("TESTS THAT CALL IT, NOT RUN")
+            assert txt.contains(want_file)
+            assert !txt.contains("no test proven to reach it")
+            assert !txt.contains("add a test before merging")
+        }
+    }
+}
+
+test "v21 brief-edit: strict MUST KEEP bounds, no self-caller, and no propagate-param on non-functions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-bounds-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+
+        put_file(repo, "src/formatters.ts", """
+// Cash formatting must always preserve two decimal places for ledger safety.
+export function cash(v: number): string {
+  return v.toFixed(2)
+}
+
+export function num(v: number): string {
+  return String(v)
+}
+
+// Next sibling invariant must never leak upward into num.
+export function pct(v: number): string {
+  return `$${v}%`
+}
+""")?
+        put_file(repo, "src/sync.blood", """
+namespace sync
+
+// Previous helper must never attach to world_shared.
+pub fn unrelated_helper() -> u64 { 1u64 }
+
+// World shared state must always be locked atomically before mutation.
+// Readers must never observe a torn generation counter.
+pub fn world_shared(x: u64) -> u64 {
+    x + 1u64
+}
+""")?
+        put_file(repo, "src/useContentRequest.ts", """
+export function useContentRequest(id: string) {
+  return { id }
+}
+""")?
+        for i in 0u64..4u64 {
+            put_file(repo, "src/view_$i.ts", "import { useContentRequest } from './useContentRequest'\nexport function render_$i() { return useContentRequest('a') }\n")?
+        }
+        put_file(repo, "src/manifest.blood", """
+namespace app
+
+pub struct BundleManifest {
+    pub version: str,
+}
+
+pub enum DispatchMode { Fast, Safe }
+""")?
+        for i in 0u64..4u64 {
+            put_file(repo, "src/use_m_$i.blood", "namespace app\npub fn mk_$i() -> BundleManifest { BundleManifest { version: \"1\" } }\n")?
+        }
+        index_fixture(repo, db)?
+
+        // `num` must NOT steal `cash`'s or `pct`'s MUST KEEP comments!
+        let num_rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "num" })?
+        assert num_rep.must_keep.is_empty()
+
+        // `world_shared` MUST include its directly preceding doc comments, NOT `unrelated_helper`'s.
+        let ws_rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "world_shared" })?
+        let has_locked = for m in ws_rep.must_keep { if m.contains("locked atomically") { break true } } else { false }
+        let leaked_prev = for m in ws_rep.must_keep { if m.contains("Previous helper") { break true } } else { false }
+        assert has_locked && !leaked_prev
+
+        // `useContentRequest` must NEVER list its own definition `(src/useContentRequest.ts, start_line)` as a caller.
+        let cr_rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "useContentRequest" })?
+        for c in cr_rep.callers {
+            assert !(c.file_path == cr_rep.file_path && c.line == cr_rep.start_line)
+        }
+        let fn_has_prop = for cmd in cr_rep.edit_commands { if cmd.contains("propagate-param") { break true } } else { false }
+        assert fn_has_prop
+
+        // `struct BundleManifest` must NEVER get `bedit propagate-param`!
+        let bm_rep = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "BundleManifest" })?
+        assert bm_rep.kind == "struct"
+        for cmd in bm_rep.edit_commands {
+            assert !cmd.contains("propagate-param")
+        }
+    }
+}
+
+test "v21 brief-edit and def_site: qualified names and cross-language separation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-qual-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+
+        put_file(repo, "pkg/sessions_ingest.py", "def upsert(row):\n    return row\n")?
+        put_file(repo, "pkg/lessons.py", "def upsert(row):\n    return row\n")?
+        put_file(repo, "pkg/use_sessions.py", "from pkg import sessions_ingest\ndef ingest_all(r):\n    return sessions_ingest.upsert(r)\n")?
+        put_file(repo, "pkg/use_lessons.py", "from pkg import lessons\ndef save_lesson(r):\n    return lessons.upsert(r)\n")?
+        put_file(repo, "tests/test_sessions.py", "from pkg import sessions_ingest\ndef test_upsert_session():\n    assert sessions_ingest.upsert(1) == 1\n")?
+
+        put_file(repo, "pkg/profile_parser.py", "def load_profile(name):\n    return name\n")?
+        put_file(repo, "pkg/runner.py", "from pkg import profile_parser as pp\ndef boot():\n    return pp.load_profile('default')\n")?
+
+        put_file(repo, "src/probe.ts", "export function probe(url: string): boolean { return url.length > 0 }\n")?
+        put_file(repo, "src/app.ts", "import { probe } from './probe'\nexport function checkApp() { return probe('/ok') }\n")?
+        put_file(repo, "scripts/probe.py", "def probe(host):\n    return bool(host)\n")?
+        put_file(repo, "scripts/run_probe.py", "from scripts.probe import probe\ndef run_all():\n    return probe('localhost')\n")?
+
+        index_fixture(repo, db)?
+
+        // `def_site.spots_in_text`: qualified module prefix resolves inside matching file, never unrelated module.
+        let s_ok = spots_in_text("def upsert(row):\n    return row\n", "pkg/sessions_ingest.py", "sessions_ingest.upsert", 0u64, false)
+        assert !s_ok.is_empty() && s_ok[0u64].reachable && s_ok[0u64].line == 1u64
+        let s_bad = spots_in_text("def upsert(row):\n    return row\n", "pkg/sessions_ingest.py", "lessons.upsert", 0u64, false)
+        assert !s_bad[0u64].reachable
+
+        // `brief-edit sessions_ingest.upsert` resolves `pkg/sessions_ingest.py` and finds its test.
+        let si = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "sessions_ingest.upsert" })?
+        assert si.file_path == "pkg/sessions_ingest.py"
+        for c in si.callers { assert c.file_path != "pkg/use_lessons.py" }
+        assert !si.static_tests.is_empty()
+
+        // `brief-edit pp.load_profile` resolves import alias `pp` -> `pkg/profile_parser.py`.
+        let pp = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "pp.load_profile" })?
+        assert pp.file_path == "pkg/profile_parser.py"
+
+        // Language separation: `probe` in Python and TS must NEVER merge into one blast radius!
+        let pr = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "probe" })?
+        let want_ts = pr.file_path.ends_with(".ts")
+        for c in pr.callers {
+            if want_ts { assert !c.file_path.ends_with(".py") } else { assert !c.file_path.ends_with(".ts") }
+        }
+    }
+}
+
+test "v21 map: excludes test/torture helpers and prevents ambiguous bare-name hub inflation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-hubs-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+
+        // Torture assertion helpers called many times inside `src/torture.blood`.
+        put_file(repo, "src/torture.blood", """
+namespace app
+pub fn expect(ok: bool) -> bool { ok }
+pub fn same(a: u64, b: u64) -> bool { a == b }
+pub fn verify_cold_stress9_fixes() -> bool {
+    expect(same(1u64, 1u64)) && expect(same(2u64, 2u64)) && expect(same(3u64, 3u64))
+        && expect(same(4u64, 4u64)) && expect(same(5u64, 5u64))
+}
+""")?
+        put_file(repo, "src/engine.blood", """
+namespace app
+pub fn execute_pipeline(x: u64) -> u64 { x + 1u64 }
+""")?
+        for i in 0u64..4u64 {
+            put_file(repo, "src/stage_$i.blood", "namespace app\npub fn run_stage_$i(x: u64) -> u64 { execute_pipeline(x) }\n")?
+        }
+
+        // Ambiguous class methods (`Installer.mkdir`, `Desk.clock`) + copy-pasted local `asString` in 5 files.
+        put_file(repo, "py/installer.py", "class Installer:\n    def mkdir(self, p):\n        return p\nclass Desk:\n    def clock(self):\n        return 0\n")?
+        for i in 0u64..5u64 {
+            put_file(repo, "py/worker_$i.py", "def work_$i(path_obj, timer_obj):\n    path_obj.mkdir('a')\n    return timer_obj.clock()\n")?
+            put_file(repo, "ts/mod_$i.ts", "function asString(x: unknown): string { return String(x) }\nexport function fmt_$i(v: unknown) { return asString(v) + asString(v) }\n")?
+        }
+        index_fixture(repo, db)?
+
+        let rep = run_repo_map(RepoMapOptions { repo: repo.clone(), db_path: db.clone(), max_items: 10u64 })?
+        assert !rep.central_hubs.is_empty()
+        for h in rep.central_hubs {
+            assert !is_map_test_or_torture_path(h.file_path)
+            let s = short_symbol_name(h.symbol)
+            assert s != "expect" && s != "same" && s != "verify_cold_stress9_fixes"
+            assert s != "mkdir" && s != "clock" && s != "asString"
+        }
+        for fu in rep.follow_ups {
+            assert !fu.contains("expect") && !fu.contains("torture") && !fu.contains("verify_cold_stress9_fixes")
+        }
+        assert short_symbol_name(rep.central_hubs[0u64].symbol) == "execute_pipeline"
+    }
+}
+
+test "v21 map: flat Blood prefix clustering and backend client.blood is never [ui]" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-blood-flat-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+
+        for (name, body) in [
+            ("bpy_vm.blood", "namespace b\npub fn vm_eval() -> u64 { 1u64 }\n"),
+            ("bpy_pg.blood", "namespace b\npub fn pg_wire() -> u64 { 2u64 }\n"),
+            ("bpy_io.blood", "namespace b\npub fn io_write() -> u64 { 3u64 }\n"),
+            ("pg_sim.blood", "namespace b\npub fn sim_exec() -> u64 { 4u64 }\n"),
+            ("pg_errors.blood", "namespace b\npub fn err_code() -> u64 { 5u64 }\n"),
+            ("witness.blood", "namespace b\npub fn read_witness() -> u64 { 6u64 }\n"),
+            ("witness_store.blood", "namespace b\npub fn write_witness() -> u64 { 7u64 }\n"),
+            ("client.blood", "namespace b\npub fn dial_ssh_client() -> u64 { 8u64 }\n"),
+            ("main.blood", "namespace b\npub fn main() { let _ = dial_ssh_client() }\n"),
+            ("torture_core.blood", "namespace b\npub fn check_core() -> bool { true }\n"),
+            ("core_tests.blood", "namespace b\ntest \"ok\" { assert true }\n"),
+        ] {
+            put_file(repo, name, body)?
+        }
+        index_fixture(repo, db)?
+
+        let rep = run_repo_map(RepoMapOptions { repo: repo.clone(), db_path: db.clone(), max_items: 10u64 })?
+        let paths: Vec<str> = []
+        for ss in rep.subsystems {
+            paths.push(ss.path.clone())
+            assert ss.layer != LAYER_UI
+        }
+        assert paths.contains("bpy_*")
+        assert paths.contains("pg_*")
+        assert paths.contains("witness*")
+        for h in rep.central_hubs {
+            if h.file_path == "client.blood" { assert h.layer != LAYER_UI }
+        }
+        for fu in rep.follow_ups { assert !fu.contains("--focus 'bpy_*'") && !fu.contains("*") }
+        assert !rep.test_suites.is_empty()
+    }
+}
+
+test "v21 map: excludes media dirs, retains structural subsystems, ranks real entrypoints, accurate churn" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21-entry-churn-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = "$base/repo"
+        let db = "$base/idx.db"
+        init_git_repo_v21(repo)?
+
+        put_file(repo, "videos/walkthrough.mp4", "not-code")?
+        put_file(repo, "docs/brain/generated.md", "# Generated Brain\n")?
+        put_file(repo, "packages/db/schema.sql", "CREATE TABLE ledger_entries (id BIGINT PRIMARY KEY);\n")?
+        put_file(repo, "supabase/migrations/001_init.sql", "CREATE TABLE tenant_rows (id BIGINT PRIMARY KEY);\n")?
+        put_file(repo, "src/core/engine.ts", "export function runCoreEngine(x: number) { return x + 1 }\n")?
+        put_file(repo, "src/ffi/bridge.ts", "export function invokeNativeBridge() { return 1 }\n")?
+        put_file(repo, "src/main.tsx", "import { runCoreEngine } from './core/engine'\nconsole.log(runCoreEngine(1))\n")?
+        put_file(repo, "web/src/main.ts", "export const mounted = true\n")?
+        put_file(repo, "function_app.py", "def handle_http_trigger(req):\n    return req\n")?
+        put_file(repo, "supabase/functions/sync/index.ts", "Deno.serve(async (req) => new Response('ok'))\n")?
+        put_file(repo, "pkg/cli.py", "def main():\n    return 0\n")?
+        for i in 0u64..10u64 {
+            put_file(repo, "benchmarks/bench_$i.py", "def main():\n    return $i\n")?
+            put_file(repo, "sandbox/try_$i.py", "def main():\n    return $i\n")?
+        }
+        git_commit_v21(repo, "init: fullstack layout")?
+
+        let long_body = ""
+        for i in 0u64..14u64 { long_body.push("Extended commit narrative line $i to verify churn survives summary truncation. ") }
+        for k in 2u64..7u64 {
+            put_file(repo, "src/core/engine.ts", "export function runCoreEngine(x: number) { return x + $k }\n")?
+            put_file(repo, "src/ffi/bridge.ts", "export function invokeNativeBridge() { return $k }\n")?
+            git_commit_v21(repo, "chore: engine update $k\n\n$long_body")?
+        }
+        index_fixture(repo, db)?
+
+        let rep = run_repo_map(RepoMapOptions { repo: repo.clone(), db_path: db.clone(), max_items: 8u64 })?
+        let sub_paths: Vec<str> = []
+        for ss in rep.subsystems {
+            assert !ss.path.contains("videos") && !ss.path.contains("docs/brain")
+            sub_paths.push(ss.path.clone())
+        }
+        assert sub_paths.contains("packages/db") || sub_paths.contains("supabase/migrations")
+        assert sub_paths.contains("src/core")
+
+        // Real frontend/backend/CLI entrypoints must rank in the top slots ABOVE benchmarks/sandbox scripts!
+        assert rep.entrypoints.len() == 8u64
+        let ep_files: Vec<str> = []
+        let first_low_idx = 99u64
+        for i in 0u64..rep.entrypoints.len() {
+            let fp = rep.entrypoints[i].file_path.clone()
+            assert !fp.starts_with("benchmarks/")
+            if fp.starts_with("sandbox/") && first_low_idx == 99u64 { first_low_idx = i }
+            ep_files.push(fp)
+        }
+        assert first_low_idx >= 5u64
+        assert ep_files.contains("src/main.tsx")
+        assert ep_files.contains("web/src/main.ts")
+        assert ep_files.contains("function_app.py")
+        assert ep_files.contains("supabase/functions/sync/index.ts")
+        assert ep_files.contains("pkg/cli.py")
+
+        // Accurate churn count: 6 commits touching `src/core/engine.ts`.
+        let engine_commits = for hs in rep.hotspots {
+            if hs.file_path == "src/core/engine.ts" { break hs.commits_recent }
+        } else { 0u64 }
+        assert engine_commits == 6u64
+    }
+}

@@ -133,6 +133,44 @@ priv fn static_tests_of(root: str, view: bsafe.index.MergedIndexView, t: ReachTa
     out
 }
 
+/// Scan inline Blood `test "..." { ... }` blocks in `rel_path` for any live token reference to `sym_name`
+/// (catches struct literals, enums, helpers, and inline tests such as `shim_explain.blood:228`).
+priv fn inline_blood_tests_referencing(root: str, rel_path: str, sym_name: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    if !rel_path.ends_with(".blood") || sym_name.is_empty() || is_secret_fenced_path(rel_path) { return out }
+    let full = std.path.join(root, rel_path)
+    if is_secret_fenced_path(full) { return out }
+    let .Some(text) = read_text_bounded(full, REACH_FILE_BYTES) else { return out }
+    if !text.contains(sym_name) { return out }
+    let bytes = std.bytes.of_str(text)
+    let src = bytes.view_of()
+    let toks = bsafe.index.lex_tokens(src, .Blood)
+    let n = toks.len()
+    let i = 0u64
+    while i < n {
+        let is_test_kw = toks[i].first && toks[i].kind == .Word
+            && std.bytes.eq(src[toks[i].inner_start..toks[i].inner_end], "test")
+        if is_test_kw && i + 2u64 < n && toks[i + 1u64].kind == .Text {
+            let j = i + 2u64
+            while j < n && !(toks[j].kind == .Mark && toks[j].ch == '{') { j += 1u64 }
+            if j < n && toks[j].mate > j && toks[j].mate < n {
+                let end_tok = toks[j].mate
+                for k in (j + 1u64)..end_tok {
+                    if toks[k].kind == .Word && std.bytes.eq(src[toks[k].inner_start..toks[k].inner_end], sym_name) {
+                        let ln = toks[k].line
+                        if !out.contains(ln) && out.len() < 8u64 { out.push(ln) }
+                        break
+                    }
+                }
+                i = end_tok + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn collect_surfaces(rep: CrossTraceReport, own: str) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -146,11 +184,168 @@ priv fn collect_surfaces(rep: CrossTraceReport, own: str) -> Vec<str> {
     out
 }
 
+priv fn is_callable_edit_kind(kind: str) -> bool {
+    let k = to_lower_ascii(kind.trim())
+    k == "fn" || k == "method"
+}
+
+priv fn edit_commands_for_symbol(symbol: str, kind: str, total: u64, fctx: FollowUpCtx) -> Vec<str> {
+    let hints = bedit_hints(symbol, total, fctx)
+    if is_callable_edit_kind(kind) { return hints }
+    let out: Vec<str> = []
+    for h in hints {
+        if !h.contains("propagate-param") { out.push(h.clone()) }
+    }
+    out
+}
+
+priv fn git_single_file_churn(root: str, as_of_sha: str, rel_path: str) -> FileChurnStat needs { std.sys.Fs, std.sys.Process } {
+    let stat = FileChurnStat {}
+    if root.is_empty() || rel_path.is_empty() || git_common_dir_of(root).is_none() { return stat }
+    let norm = normalize_churn_path(rel_path, "")
+    if norm.is_empty() { return stat }
+    let raw_opt: Option<str> = .None
+    if !as_of_sha.is_empty() && as_of_sha != "no-git" {
+        raw_opt = git_text(["git", "-C", root.clone(), "log", as_of_sha.clone(), "--no-renames", "--format=%cs\t%s", "--", norm.clone()])
+    }
+    if raw_opt is .None {
+        raw_opt = git_text(["git", "-C", root.clone(), "log", "--no-renames", "--format=%cs\t%s", "--", norm])
+    }
+    let .Some(raw) = raw_opt else { return stat }
+    for ln in raw.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        if stat.commits == 0u64 {
+            let parts = t.split("\t")
+            stat.last_date = if !parts.is_empty() { parts[0u64].trim() } else { "" }
+            stat.last_subject = if parts.len() >= 2u64 { clean_one_line(parts[1u64], 90u64) } else { "" }
+        }
+        stat.commits += 1u64
+    }
+    stat
+}
+
+priv fn def_matches_module_hint(file_path: str, qual_prefix: str) -> bool {
+    if qual_prefix.is_empty() { return false }
+    let clean = strip_extension(file_path.replace("\\", "/"))
+    if clean.ends_with("/__init__") && clean.len() > 9u64 {
+        clean = clean[0u64..(clean.len() - 9u64)].clone()
+    } else if clean.ends_with("/index") && clean.len() > 6u64 {
+        clean = clean[0u64..(clean.len() - 6u64)].clone()
+    }
+    let dotted = clean.replace("/", ".")
+    let stem = strip_extension(path_basename(file_path))
+    dotted == qual_prefix || dotted.ends_with(".$qual_prefix") || stem == qual_prefix
+}
+
+/// Resolve a qualified name (`sessions_ingest.upsert`, `pp.load_profile`) or plain symbol to non-test definitions,
+/// keeping exact module/alias matches ahead of unrelated files.
+priv fn resolve_brief_defs(view: bsafe.index.MergedIndexView, sym: str) -> Vec<SymbolDefInfo> {
+    let raw = resolve_target_scope(view, sym).defs
+    let defs: Vec<SymbolDefInfo> = []
+    for d in raw {
+        if !d.is_test && !is_map_test_or_torture_path(d.file_path) { defs.push(d.clone()) }
+    }
+    if defs.is_empty() {
+        for d in raw { if !d.is_test { defs.push(d.clone()) } }
+    }
+    // If qualified (`pp.load_profile`) and no direct path match, resolve import alias `pp` -> module stem.
+    if defs.is_empty() && sym.contains(".") && !sym.contains(" ") && !sym.contains("/") {
+        let short = short_symbol_name(sym)
+        if short.len() + 1u64 < sym.len() {
+            let prefix = sym[0u64..(sym.len() - short.len() - 1u64)].clone()
+            let alias_targets: Set<str> = Set.new()
+            for imp in view.imports() {
+                if imp.alias == prefix && !imp.target.is_empty() {
+                    alias_targets.insert(imp.target.clone())
+                    let last = short_symbol_name(imp.target.replace("/", "."))
+                    if !last.is_empty() { alias_targets.insert(last) }
+                }
+            }
+            for s in view.find_symbols(short) {
+                if s.kind == .Heading || s.is_test || is_map_test_or_torture_path(s.file_path) { continue }
+                let flang = view_file_lang(view, s.file_path)
+                if flang == .Markdown { continue }
+                let stem = strip_extension(path_basename(s.file_path))
+                let matched = def_matches_module_hint(s.file_path, prefix) || alias_targets.contains(stem)
+                    || for t in alias_targets.items_view() { if def_matches_module_hint(s.file_path, t) { break true } } else { false }
+                if !matched { continue }
+                defs.push(SymbolDefInfo {
+                    name: s.name.clone(),
+                    qualified_name: s.qualified_name.clone(),
+                    kind: index_symbol_kind_name(s.kind),
+                    file_path: s.file_path.clone(),
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    lang: index_lang_name(flang),
+                    is_pub: s.is_pub,
+                    is_test: false,
+                })
+            }
+        }
+    }
+    if sym.contains(".") && defs.len() > 1u64 {
+        let short = short_symbol_name(sym)
+        let prefix = if short.len() + 1u64 < sym.len() { sym[0u64..(sym.len() - short.len() - 1u64)].clone() } else { "" }
+        defs.sort_by(|a, b| {
+            let ea = if a.qualified_name == sym { 0u64 } else if def_matches_module_hint(a.file_path, prefix) { 1u64 } else { 2u64 }
+            let eb = if b.qualified_name == sym { 0u64 } else if def_matches_module_hint(b.file_path, prefix) { 1u64 } else { 2u64 }
+            if ea != eb { return ea.cmp(eb) }
+            std.text.cmp(a.file_path, b.file_path)
+        })
+    }
+    defs
+}
+
+/// Extract the receiver identifier immediately before `.<name>` in a call snippet, or `""`.
+priv fn receiver_before_call_name(snippet: str, name: str) -> str {
+    if name.is_empty() || snippet.is_empty() { return "" }
+    let pat = ".$name"
+    let pos = try { snippet.find(pat)? } catch { std.NotFound => return "" }
+    if pos == 0u64 { return "" }
+    let end = pos
+    let start = end
+    while start > 0u64 && is_ident_byte(snippet.byte(start - 1u64)) { start -= 1u64 }
+    if start < end { snippet[start..end].clone() } else { "" }
+}
+
+/// True when `file_path` imports `target_file` under alias `recv` (e.g. `import profile_parser as pp`).
+priv fn file_aliases_target(view: bsafe.index.MergedIndexView, file_path: str, recv: str, target_file: str) -> bool {
+    let target_stem = strip_extension(path_basename(target_file))
+    for imp in view.imports() {
+        if imp.file_path != file_path { continue }
+        if imp.alias == recv && (imp.target == target_stem || imp.target.ends_with(".$target_stem") || imp.target.ends_with("/$target_stem")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_edge_kinds_local(edges: Vec<CallerEdgeInfo>) -> Vec<EdgeEvidenceCount> {
+    let counts: Map<str, u64> = Map.new()
+    for e in edges {
+        counts.insert(e.edge_evidence.clone(), (counts.get_view_str(e.edge_evidence) ?? 0u64) + 1u64)
+    }
+    let out: Vec<EdgeEvidenceCount> = []
+    for k in counts.keys_view() {
+        out.push(EdgeEvidenceCount { kind: k.clone(), count: counts.get_view_str(k) ?? 0u64 })
+    }
+    out.sort_by(|a, b| {
+        if a.count != b.count { return b.count.cmp(a.count) }
+        std.text.cmp(a.kind, b.kind)
+    })
+    out
+}
+
 /// Fills the warnings that a careless edit would run into.
 priv fn push_edit_warnings(mut b: EditBrief, cd: CanDeleteReport) {
     if b.runtime_tests.is_empty() {
-        let fix = if b.static_tests.is_empty() { "add a test before merging" } else { "run the command below first, then edit" }
-        b.warnings.push("0 runtime tests cover this symbol${if b.runtime_witness_stale { " as it is now (an older run no longer matches the files)" } else { "" }} — $fix")
+        let stale_note = if b.runtime_witness_stale { " as it is now (an older run no longer matches the files)" } else { "" }
+        if b.static_tests.is_empty() {
+            b.warnings.push("0 runtime tests cover this symbol$stale_note (no static or caller tests found) — add a test before merging")
+        } else {
+            b.warnings.push("0 runtime tests cover this symbol$stale_note — run the command below first, then edit (${b.static_tests.len()} static/caller test reference(s) found below)")
+        }
     }
     if b.dynamic_dispatch_risk { b.warnings.push("its name also appears in strings or dynamic dispatch: a rename can break callers that no index sees") }
     if b.stale { b.warnings.push("the index is stale: run `bbrain index`, or leave out --no-refresh") }
@@ -167,8 +362,7 @@ pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock
         symbol: sym.clone(), index_source: loaded.source.clone(), fresh: !loaded.stale && !loaded.truncated, stale: loaded.stale,
         truncated: loaded.truncated, refreshed_in_ms: loaded.refreshed_in_ms, files_updated: loaded.files_updated,
     }
-    let defs: Vec<SymbolDefInfo> = []
-    for d in resolve_target_scope(loaded.view, sym).defs { if !d.is_test { defs.push(d.clone()) } }
+    let defs = resolve_brief_defs(loaded.view, sym)
     if defs.is_empty() {
         let names: Set<str> = Set.new()
         for f in loaded.view.files() { for s in loaded.view.file_symbols(f.rel_path) { if !s.is_test && names.len() < 5_000u64 && is_near_name(s.name, sym) { names.insert(s.name.clone()) } } }
@@ -188,51 +382,149 @@ pub fn run_edit_brief(opts: EditBriefOptions) -> EditBrief needs { std.sys.Clock
     b.file_path = d.file_path.clone()
     b.start_line = d.start_line
     b.end_line = d.end_line
+    let d_lang = view_file_lang(loaded.view, d.file_path)
+    let target_family = lang_family_of(d_lang, d.file_path)
     for o in defs.slice(1u64, std.num.min(defs.len(), EDIT_LIST + 1u64)) { b.other_definitions.push("${o.qualified_name} ${o.file_path}:${o.start_line}") }
     for s in loaded.view.file_symbols(d.file_path) { if s.start_line == d.start_line && s.qualified_name == d.qualified_name { b.signature = sanitize_code_snippet(s.signature, 200u64) } }
     let full_name = if d.qualified_name.is_empty() { d.name.clone() } else { plain_symbol(d.qualified_name) }
+    // Keep qualified scoping when the caller asked for `mod.fn` (e.g. `sessions_ingest.upsert`, `pp.load_profile`)
+    // so downstream callers/trace/can-delete never merge in a different module's same-named function!
+    let query_sym = if sym.contains(".") {
+        let stem = strip_extension(path_basename(d.file_path))
+        if d.qualified_name == sym || (!d.qualified_name.is_empty() && sym.ends_with(".${d.qualified_name}")) {
+            sym.clone()
+        } else if !stem.is_empty() && !full_name.contains(".") {
+            "$stem.$full_name"
+        } else {
+            full_name.clone()
+        }
+    } else {
+        full_name.clone()
+    }
     let target = reach_target(d.file_path, full_name)
-    let spot = locate_symbol(root, d.file_path, full_name, d.start_line)
+    let spot = locate_symbol(root, d.file_path, query_sym, d.start_line)
 
-    let cd = run_can_delete_with_view(loaded, full_name, t0)?
+    let cd = run_can_delete_with_view(loaded, query_sym, t0)?
     b.is_exported = cd.is_exported
     b.dynamic_dispatch_risk = cd.dynamic_dispatch_count > 0u64
-    for h in cd.dynamic_dispatch_hits { if b.dynamic_dispatch.len() < 3u64 { b.dynamic_dispatch.push("${h.file_path}:${h.line} ${h.snippet}") } }
-    let calls = run_callers_with_view(CallersOptions { repo: root.clone(), db_path: opts.db_path.clone(), symbol: full_name.clone(), limit: 500u64, no_refresh: true }, loaded, t0)?
-    b.callers_total = calls.total
-    b.caller_kinds = calls.edge_evidence_counts.clone()
+    for h in cd.dynamic_dispatch_hits {
+        if lang_family_of(view_file_lang(loaded.view, h.file_path), h.file_path) != target_family { continue }
+        if b.dynamic_dispatch.len() < 3u64 { b.dynamic_dispatch.push("${h.file_path}:${h.line} ${h.snippet}") }
+    }
+    let calls = run_callers_with_view(CallersOptions { repo: root.clone(), db_path: opts.db_path.clone(), symbol: query_sym.clone(), limit: 500u64, no_refresh: true }, loaded, t0)?
+    // Filter out self-definition line `(d.file_path, d.start_line)`, cross-language same-name edges,
+    // and explicit calls to a different module's same-named symbol when `sym` is module-qualified.
+    let target_stem = strip_extension(path_basename(d.file_path))
+    let other_stems: Set<str> = Set.new()
+    if sym.contains(".") {
+        for s in loaded.view.find_symbols(target.name) {
+            if s.file_path != d.file_path && !s.is_test {
+                let ost = strip_extension(path_basename(s.file_path))
+                if !ost.is_empty() && ost != target_stem { other_stems.insert(ost) }
+            }
+        }
+    }
+    let filtered_callers: Vec<CallerEdgeInfo> = []
+    let dropped_cross_lang = false
     for c in calls.callers {
-        if c.is_test { continue }
+        if c.file_path == d.file_path && c.line == d.start_line { continue }
+        let cfam = lang_family_of(view_file_lang(loaded.view, c.file_path), c.file_path)
+        if !target_family.is_empty() && !cfam.is_empty() && cfam != target_family {
+            dropped_cross_lang = true
+            continue
+        }
+        if !other_stems.is_empty() {
+            let recv = receiver_before_call_name(c.snippet, target.name)
+            if !recv.is_empty() && recv != target_stem && recv != target.owner
+                && recv != "self" && recv != "this" && recv != "cls" && recv != "Self"
+                && other_stems.contains(recv) && !file_aliases_target(loaded.view, c.file_path, recv, d.file_path)
+            {
+                dropped_cross_lang = true
+                continue
+            }
+        }
+        filtered_callers.push(c.clone())
+    }
+    let self_dropped = if calls.callers.len() > filtered_callers.len() { calls.callers.len() - filtered_callers.len() } else { 0u64 }
+    b.callers_total = if dropped_cross_lang || calls.total <= calls.callers.len() {
+        filtered_callers.len()
+    } else if calls.total > self_dropped {
+        calls.total - self_dropped
+    } else {
+        filtered_callers.len()
+    }
+    b.caller_kinds = count_edge_kinds_local(filtered_callers)
+    let caller_test_refs: Vec<(str, u64)> = []
+    for c in filtered_callers {
+        let edge_is_test = c.is_test || is_map_test_or_torture_path(c.file_path)
+        if edge_is_test {
+            if c.edge_evidence != EDGE_IMPORT && c.edge_evidence != EDGE_REEXPORT {
+                caller_test_refs.push((c.file_path.clone(), c.line))
+            }
+            continue
+        }
         b.callers_production += 1u64
         if b.callers.len() < EDIT_LIST && c.edge_evidence != EDGE_IMPORT { b.callers.push(c.clone()) }
     }
     if (try run_cross_trace_with_view(CrossTraceOptions {
-        repo: root.clone(), db_path: opts.db_path.clone(), target: full_name.clone(), depth: 3u64, max_hops: 120u64, no_refresh: true, fast_mode: true,
+        repo: root.clone(), db_path: opts.db_path.clone(), target: query_sym.clone(), depth: 3u64, max_hops: 120u64, no_refresh: true, fast_mode: true,
     }, loaded, t0)) is .Ok(tr) { b.surfaces = collect_surfaces(tr, target.name) }
 
-    b.must_keep = extract_file_invariants(root, d.file_path, d.start_line, 4u64)
+    b.must_keep = extract_symbol_invariants(root, d.file_path, d.start_line, d.end_line, 4u64)
     for f in failure_sites(root, d.file_path, d.start_line, d.end_line) { b.must_keep.push(f.clone()) }
-    let churn = collect_file_churn_map(opts.db_path, root).1
-    if churn.contains(d.file_path) {
-        let c = churn.remove(d.file_path) ?? FileChurnStat {}
+    let (as_of_sha, churn) = collect_file_churn_map(opts.db_path, root)
+    let norm_def_path = normalize_churn_path(d.file_path, "")
+    if churn.contains(norm_def_path) {
+        let c = churn.remove(norm_def_path) ?? FileChurnStat {}
         b.churn_commits = c.commits
         b.last_change = "${c.last_date} ${c.last_subject}".trim()
+    }
+    if git_common_dir_of(root).is_some() {
+        let gstat = git_single_file_churn(root, as_of_sha, d.file_path)
+        if gstat.commits > b.churn_commits {
+            b.churn_commits = gstat.commits
+            b.last_change = "${gstat.last_date} ${gstat.last_subject}".trim()
+        }
     }
 
     let (ran, old) = live_witnesses(root, opts.db_path, d.file_path, spot)
     b.runtime_witness_stale = old
     let files: Vec<str> = []
     for w in ran { b.runtime_tests.push(w.test_id.clone()); if !files.contains(w.test_path) { files.push(w.test_path.clone()) } }
-    if spot.reachable { for (rel, line) in static_tests_of(root, loaded.view, target) { b.static_tests.push("$rel:$line"); if !files.contains(rel) { files.push(rel.clone()) } } }
+    let seen_static: Set<str> = Set.new()
+    if spot.reachable {
+        for (rel, line) in static_tests_of(root, loaded.view, target) {
+            let entry = "$rel:$line"
+            if seen_static.insert(entry.clone()) {
+                b.static_tests.push(entry)
+                if !files.contains(rel) { files.push(rel.clone()) }
+            }
+        }
+    }
+    for ln in inline_blood_tests_referencing(root, d.file_path, target.name) {
+        let entry = "${d.file_path}:$ln"
+        if seen_static.insert(entry.clone()) {
+            b.static_tests.push(entry)
+            if !files.contains(d.file_path) { files.push(d.file_path.clone()) }
+        }
+    }
+    for (rel, line) in caller_test_refs {
+        if b.static_tests.len() >= 24u64 { break }
+        let entry = "$rel:$line"
+        if seen_static.insert(entry.clone()) {
+            b.static_tests.push(entry)
+            if !files.contains(rel) { files.push(rel.clone()) }
+        }
+    }
     b.runtime_verified = !b.runtime_tests.is_empty()
     b.proof_tier = if b.runtime_verified { PROOF_RUNTIME } else if !b.static_tests.is_empty() { PROOF_STATIC } else { PROOF_SYMBOL_ONLY }
     b.verify_command = verify_command_for(root, d.file_path, files, opts.fctx)
     push_edit_warnings(mut b, cd)
-    b.edit_commands = bedit_hints(full_name, b.callers_total, opts.fctx)
+    b.edit_commands = edit_commands_for_symbol(query_sym, b.kind, b.callers_total, opts.fctx)
     let rf = bbrain_ctx_flags(opts.fctx)
     push_unique_followup(mut b.follow_ups, bcode_read_cmd_ctx(opts.fctx, d.file_path, d.start_line, d.end_line), 3u64)
-    push_unique_followup(mut b.follow_ups, "bbrain callers ${shell_word(full_name)} --depth 2$rf", 3u64)
-    push_unique_followup(mut b.follow_ups, "bbrain impact ${shell_word(full_name)} --pack$rf", 3u64)
+    push_unique_followup(mut b.follow_ups, "bbrain callers ${shell_word(query_sym)} --depth 2$rf", 3u64)
+    push_unique_followup(mut b.follow_ups, "bbrain impact ${shell_word(query_sym)} --pack$rf", 3u64)
     b.latency_ms = round_ms_f64(std.perf.now_ns() - t0)
     b
 }
@@ -270,7 +562,7 @@ pub fn format_edit_brief(b: EditBrief) -> str {
     push_list(mut out, "REACHES", b.surfaces, b.surfaces.len(), 6u64)
     push_list(mut out, "DYNAMIC DISPATCH RISK", b.dynamic_dispatch, b.dynamic_dispatch.len(), 3u64)
     push_list(mut out, "TESTS THAT RAN IT", b.runtime_tests, b.runtime_tests.len(), 4u64)
-    push_list(mut out, "TESTS THAT CALL IT, NOT RUN", b.static_tests, b.static_tests.len(), 4u64)
+    push_list(mut out, "TESTS THAT CALL IT, NOT RUN", b.static_tests, b.static_tests.len(), 6u64)
     if !b.verify_command.is_empty() { out.push("VERIFY"); out.push("  ${b.verify_command}") }
     if !b.edit_commands.is_empty() { out.push("EDIT WITH"); for c in b.edit_commands { out.push("  $c") } }
     "${std.text.join(out, "\n")}${format_follow_ups_block(b.follow_ups)}\n"
