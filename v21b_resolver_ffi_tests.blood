@@ -1,0 +1,378 @@
+namespace bbrain
+
+/// `file:line caller evidence` of every caller, in the order of the report.
+fn v21b_callers(at: (str, str), symbol: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let rep = run_callers(CallersOptions { repo: at.0.clone(), db_path: at.1.clone(), symbol: symbol.clone() })?
+    let out: Vec<str> = []
+    for c in rep.callers { out.push("${c.file_path}:${c.line} ${short_symbol_name(c.caller_symbol)} ${c.edge_evidence}") }
+    std.text.join(out, "; ")
+}
+
+/// `name=c_name@decl-line` of every C binding in a Blood text.
+fn v21b_bindings(text: str) -> str {
+    let f = v21_scan("a.blood", text)
+    let out: Vec<str> = []
+    for b in ffi_bindings_of(f.code, f.raw) { out.push("${b.name}=${b.c_name}@${b.decl}-${b.line}") }
+    std.text.join(out, "; ")
+}
+
+/// Whether the last line that names `short` runs it as a SQL function.
+fn v21b_runs_sql(rel: str, text: str, short: str) -> bool {
+    let f = v21_scan(rel, text)
+    let last: u64 = 0u64
+    for i in 0u64..f.raw.len() { if f.raw[i].contains(short) { last = i } }
+    runs_sql_function(f, last, short)
+}
+
+/// Whether the last `claim` in this SQL text only declares the function or says who may run it.
+fn v21b_only_declares(text: str) -> bool {
+    let f = v21_scan("a.sql", text)
+    let found = false
+    let declares = false
+    for i in 0u64..f.code.len() {
+        let at: u64 = 0u64
+        while find_ident_pos(f.code[i], "claim", at) is .Some(pos) {
+            at = pos + 5u64
+            found = true
+            declares = is_sql_declaration(f.code, i, pos, true)
+        }
+    }
+    assert found
+    declares
+}
+
+const V21B_BINDINGS: str = "namespace shop\n\npub shareable extern service Shim {\n    fn wake(writer: i32) = \"shop_wake\";\n    fn clone_dir(src: [u8], dst: [u8]) -> i32 = \"shop_clone_dir\"\n    fn spawn(\n        path: std.ffi.CStr,\n        mut out_pid: i32,\n    ) -> i32 = \"shop_spawn\";\n    fn mask(how: i32, mut out: [i64]) -> i32\n        needs { std.sys.Fs }\n        fails { std.os.Errno } = \"shop_mask\"\n    fn last(addr: u64) -> u64\n        = \"shop_last\" // the end\n}\n"
+
+const V21B_SHIM_C: str = "int shop_wake(int w) { return w; }\nint shop_clone_dir(const char *a, const char *b) { return 0; }\nint shop_spawn(const char *p, int *pid) { return 0; }\nint shop_mask(int how, long *out) { return 0; }\nunsigned long shop_last(unsigned long a) { return a; }\n"
+
+test "a C binding belongs to its own method on one line and over several" {
+    assert v21b_bindings(V21B_BINDINGS) == "wake=shop_wake@4-4; clone_dir=shop_clone_dir@5-5; spawn=shop_spawn@6-9; mask=shop_mask@10-12; last=shop_last@13-14"
+    // Top level, a service, a host, and the end of the block on the same line.
+    assert v21b_bindings("extern fn close(fd: i32) -> i32 = \"c_close\"\n") == "close=c_close@1-1"
+    assert v21b_bindings("service A { fn one() = \"c_one\" }\nhost B {\n    fn two(\n        n: u64,\n    ) = \"c_two\"\n}\n") == "one=c_one@1-1; two=c_two@3-5"
+}
+
+test "a default value, a body, a comment and a test string bind nothing" {
+    for text in [
+        "fn ask(name: str = \"shop_wake\") -> str { name }\n",
+        "fn show() {\n    let a = \"shop_wake\"\n    run(a)\n}\n",
+        "// fn wake() = \"shop_wake\"\n",
+        "const TEXT: str = \"fn wake() = \\\"shop_wake\\\"\"\n",
+        "let f: fn(i32) -> i32 = pick\n",
+        "fn bare(n: u64) -> u64\n\nconst NAME: str = \"shop_wake\"\n",
+        "fn",
+        "fn wake(",
+        "fn wake() = \"",
+    ] { assert v21b_bindings(text).is_empty() }
+    assert ffi_symbol_on_line("    fn wake(writer: i32) = \"shop_wake\";") == .Some("shop_wake")
+    assert ffi_symbol_on_line(") -> i32 = \"shop_spawn\" // text") == .Some("shop_spawn")
+    assert ffi_symbol_on_line("let a = \"shop_wake\"").is_none() && ffi_symbol_on_line("a = \"two words\"").is_none()
+}
+
+test "callers and can-delete find every C binding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-ffi-")?
+        defer { let _ = try tmp.close() }
+        // A limit for sessions opens a secret context for the lines behind it. The C name that was asked for is still shown.
+        let at = v21_repo(tmp.path(), "ffi", [
+            ("package.blood", V21_PKG),
+            ("shim.blood", V21B_BINDINGS.replace("pub shareable", "pub const MAX_SESSIONS: u64 = 64\n\npub shareable")),
+            ("native/shim.c", V21B_SHIM_C),
+            ("far.blood", "namespace shop\n\nextern fn gone(a: i32) -> i32 = \"libc_only\"\n"),
+        ])?
+        for (c_name, line, method) in [("shop_wake", 6u64, "wake"), ("shop_clone_dir", 7u64, "clone_dir"), ("shop_spawn", 11u64, "spawn"), ("shop_mask", 14u64, "mask"), ("shop_last", 16u64, "last")] {
+            assert v21b_callers(at, c_name)? == "shim.blood:$line $method ffi_binding"
+            let rep = run_can_delete(at.0, at.1, c_name)?
+            assert rep.verdict == DELETE_HAS_CALLERS && !rep.safe_to_delete && rep.production_count == 1u64
+            assert rep.production_callers[0].edge_evidence == EDGE_FFI_BINDING && rep.production_callers[0].caller_symbol.ends_with("Shim.$method")
+            assert rep.production_callers[0].snippet.contains("\"$c_name\"")
+        }
+        // A C function of another library has no definition here, and its binding still shows.
+        assert v21b_callers(at, "libc_only")? == "far.blood:3 gone ffi_binding"
+    }
+}
+
+test "the graph of investigate ties each C function to its own method" {
+    let g = graph_of([(fixture_source("shim.blood"), V21B_BINDINGS), (fixture_source("shim.c"), V21B_SHIM_C)])
+    for (c_name, method) in [("shop_wake", "Shim.wake"), ("shop_spawn", "Shim.spawn"), ("shop_mask", "Shim.mask"), ("shop_last", "Shim.last")] {
+        let callers = g.callers[find_definitions(g, c_name)[0]]
+        assert callers.len() == 1u64
+        assert g.calls[find_definitions(g, method)[0]].len() == 1u64
+    }
+}
+
+const V21B_TYPES: str = "namespace shop\n\npub struct Refusal { pub why: str }\nfn Refusal.new(why: str) -> Refusal { Refusal { why: why.clone() } }\nfn Refusal.again(self) -> Refusal { Self.new(self.why) }\n\npub struct PathTree { pub n: u64 }\nfn PathTree.new() -> PathTree { PathTree { n: 0u64 } }\n\npub struct Fields { pub n: u64 }\nfn Fields.of(n: u64) -> Fields { Fields { n } }\n\npub struct Lines { pub n: u64 }\nfn Lines.of(n: u64) -> Lines { Lines { n } }\n"
+
+const V21B_TYPE_USES: str = "namespace shop\n\nfn refuse() -> Refusal { Refusal.new(\"no\") }\nfn plant() -> PathTree { PathTree.new() }\nfn fields() -> Fields { Fields.of(1u64) }\nfn lines() -> Lines { Lines.of(2u64) }\nfn buffer() -> u64 {\n    let b = std.buf.new()\n    let c = std.slice.of(3u64)\n    0u64\n}\n"
+
+test "a static call means the type in front of it and no other" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-static-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "static", [("package.blood", V21_PKG), ("types.blood", V21B_TYPES), ("use.blood", V21B_TYPE_USES)])?
+        assert v21b_callers(at, "Refusal.new")? == "types.blood:5 again method; use.blood:3 refuse method"
+        assert v21b_callers(at, "PathTree.new")? == "use.blood:4 plant method"
+        assert v21b_callers(at, "Fields.of")? == "use.blood:5 fields method"
+        assert v21b_callers(at, "Lines.of")? == "use.blood:6 lines method"
+    }
+    // `std.buf.new()` and `std.slice.of()` have no type in front, and these functions take no value that it could be.
+    let g = graph_of([(fixture_source("types.blood"), V21B_TYPES), (fixture_source("use.blood"), V21B_TYPE_USES)])
+    for (name, caller) in [("PathTree.new", "plant"), ("Lines.of", "lines"), ("Fields.of", "fields")] {
+        let callers = g.callers[find_definitions(g, name)[0]]
+        assert callers.len() == 1u64 && g.syms[callers[0].peer].name == caller
+    }
+    assert g.calls[find_definitions(g, "buffer")[0]].is_empty()
+}
+
+test "a Blood method takes a value or does not" {
+    assert blood_takes_value("fn A.run(self) -> u64", "A") && blood_takes_value("fn A.run(mut self)", "A") && blood_takes_value("fn A.run(a: A, n: u64)", "A")
+    assert !blood_takes_value("fn A.new() -> A", "A") && !blood_takes_value("fn A.of(text: str) -> A", "A")
+    // A signature that is cut behind the bracket says nothing.
+    assert blood_takes_value("fn A.of(", "A") && blood_takes_value("fn A.of", "A")
+}
+
+test "an application runs a SQL function by rpc and by SQL text" {
+    for (rel, text) in [
+        ("a.ts", "const r = await db.rpc(\"claim\")\n"),
+        ("a.ts", "const r = await db.rpc<Row>('claim', {})\n"),
+        ("a.ts", "const r = await rpc(deps, \"claim\",\n"),
+        ("a.ts", "const r = await rpc(\n  deps,\n  \"claim\",\n)\n"),
+        ("a.ts", "await fetch(`$${url}/rest/v1/rpc/claim`)\n"),
+        ("a.ts", "await sql`select * from public.claim($${id})`\n"),
+        ("a.py", "row = c.execute(\"select public.claim(%s)\", (1,))\n"),
+        ("a.py", "row = c.execute('select claim()').fetchone()\n"),
+        ("a.py", "q(c, \"\"\"\n  select *\n  from claim(%s)\n\"\"\")\n"),
+        ("a.py", "c.execute(\"select \"\n          \"claim(%s)\")\n"),
+        ("a.py", "client.rpc(\"claim\", {}).execute()\n"),
+        ("a.sh", "psql -c \"select public.claim()\"\n"),
+        ("a.sh", "curl \"https://db.example.invalid/rest/v1/rpc/claim\"\n"),
+    ] { assert v21b_runs_sql(rel, text, "claim") }
+    for (rel, text) in [
+        ("a.py", "c.execute(\"grant execute on function public.claim() to app\")\n"),
+        ("a.py", "c.execute(\"revoke all on function claim() from public\")\n"),
+        ("a.py", "c.execute(\"comment on function claim() is 'x'\")\n"),
+        ("a.py", "c.execute(\"drop function if exists claim()\")\n"),
+        ("a.py", "def f():\n    \"\"\"We select claim() here.\"\"\"\n"),
+        ("a.py", "claim = claim()\n"),
+        ("a.py", "print(\"the claim() is done\")\n"),
+        ("a.ts", "log(\"claim\")\n"),
+        ("a.sh", "# psql -c \"select claim()\"\n"),
+        ("a.blood", "let a = \"select claim()\"\n"),
+    ] { assert !v21b_runs_sql(rel, text, "claim") }
+}
+
+test "SQL tells a use of a function from a permission, a comment and a definition" {
+    for text in [
+        "grant execute on function public.claim() to app;\n",
+        "revoke all on function\n  public.claim()\n  from public;\n",
+        "comment on function claim() is 'one';\n",
+        "drop function if exists public.claim();\n",
+        "alter function claim() owner to app;\n",
+        "create or replace function public.claim() returns int as $$$$ select 1 $$$$ language sql;\n",
+        "do $$$$ begin execute format('revoke all on function public.claim() from %I', r); end $$$$;\n",
+    ] { assert v21b_only_declares(text) }
+    for text in [
+        "select public.claim();\n",
+        "do $$$$ begin perform claim(); end $$$$;\n",
+        "create trigger t after insert on a for each row execute function claim();\n",
+        "create policy p on a using (public.claim());\n",
+        "grant select on a to b; select claim();\n",
+    ] { assert !v21b_only_declares(text) }
+}
+
+test "callers and can-delete see SQL functions through every client and no grant" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-sql-")?
+        defer { let _ = try tmp.close() }
+        let sql = "create or replace function public.web_decide(p int) returns int as $$$$\nbegin\n  return p;\nend $$$$ language plpgsql;\nrevoke all on function public.web_decide(int) from public;\ngrant execute on function public.web_decide(int) to app;\ncomment on function public.web_decide(int) is 'x';\n\ncreate function public.only_granted() returns int as $$$$ select 1 $$$$ language sql;\ngrant execute on function public.only_granted() to app;\n\ncreate function public.only_tested() returns int as $$$$ select 1 $$$$ language sql;\n"
+        let at = v21_repo(tmp.path(), "sql", [
+            ("db/001.sql", sql),
+            ("web/web.ts", "export async function decide(deps: Deps) {\n  const r = await rpc(deps, \"web_decide\",\n    { p: 1 })\n  return r\n}\n"),
+            ("jobs/beat.py", "def beat(conn):\n    return conn.execute(\"select public.web_decide(%s)\", (1,)).fetchone()\n"),
+            ("tests/test_web.py", "def test_it(conn):\n    assert q(conn, \"select web_decide(%s)\", 1)\n    assert q(conn, \"select only_tested()\")\n"),
+        ])?
+        assert v21b_callers(at, "web_decide")? == "jobs/beat.py:2 beat sql_rpc; web/web.ts:2 decide sql_rpc; tests/test_web.py:2 test_it sql_rpc"
+        let rep = run_can_delete(at.0, at.1, "web_decide")?
+        assert rep.verdict == DELETE_HAS_CALLERS && rep.production_count == 2u64 && rep.test_only_count == 1u64
+        assert rep.ambiguity_warning.is_empty() && rep.by_language.is_empty()
+        // The schema in front changes nothing.
+        assert v21b_callers(at, "only_tested")? == "tests/test_web.py:3 test_it sql_rpc"
+        assert v21_verdict(at, "only_tested")? == DELETE_TEST_ONLY
+        assert v21b_callers(at, "only_granted")?.is_empty() && run_can_delete(at.0, at.1, "only_granted")?.production_count == 0u64
+
+        // The function itself lives in another repository.
+        let far = v21_repo(tmp.path(), "far", [("jobs/beat.py", "def beat(conn):\n    return conn.execute(\"select public.web_decide(%s)\", (1,))\n")])?
+        assert v21b_callers(far, "web_decide")? == "jobs/beat.py:2 beat sql_rpc"
+    }
+}
+
+test "can-delete counts each language and names an ambiguous symbol" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-lang-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "langs", [
+            ("jobs/model.py", "def probe(url):\n    return url\n\ndef check():\n    return probe(\"a\")\n"),
+            ("web/health.ts", "export function probe(url: string) { return url }\nexport const check = () => probe('a')\nexport const again = () => probe('b')\n"),
+            ("lib/one.py", "def load_profile(name):\n    return name\n\ndef first():\n    return load_profile(1)\n"),
+            ("lib/two.py", "def load_profile(name):\n    return name\n\ndef second():\n    return load_profile(2)\n\ndef alone():\n    return second()\n"),
+        ])?
+        let rep = run_can_delete(at.0, at.1, "probe")?
+        assert rep.production_count == 3u64 && rep.by_language.len() == 2u64
+        for c in rep.by_language { assert c.definitions == 1u64 && c.production == if c.lang == "python" { 1u64 } else { 2u64 } }
+        assert rep.ambiguity_warning.contains("2 languages") && rep.ambiguity_warning.contains("jobs/model.py:1") && rep.ambiguity_warning.contains("web/health.ts:1")
+        assert format_can_delete_text(rep).contains("warning: 'probe' names 2 definitions") && std.json.encode(rep).contains("\"ambiguity_warning\"")
+
+        // One language with two of them has a warning, and no table of languages.
+        let two = run_can_delete(at.0, at.1, "load_profile")?
+        assert two.ambiguity_warning.contains("lib/one.py:1") && two.ambiguity_warning.contains("lib/two.py:1") && two.by_language.is_empty()
+
+        // A qualified name and a name with one definition have neither.
+        for name in ["one.load_profile", "alone"] {
+            let rep = run_can_delete(at.0, at.1, name)?
+            assert rep.ambiguity_warning.is_empty() && rep.by_language.is_empty()
+            assert !std.json.encode(rep).contains("ambiguity_warning") && !format_can_delete_text(rep).contains("warning:")
+        }
+        assert v21b_callers(at, "one.load_profile")? == "lib/one.py:5 first direct"
+    }
+}
+
+test "a path, a command and another module are no receiver of a method" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-recv-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "recv", [
+            ("app/installer.py", "from pathlib import Path\n\nclass Installer:\n    def mkdir(self, name):\n        return name\n\n    def run(self):\n        return self.mkdir(\"a\")\n"),
+            ("app/use.py", "import subprocess\nfrom pathlib import Path\nfrom app.installer import Installer\n\ndef build(base, p: Path):\n    p.mkdir()\n    Path(\"x\").mkdir()\n    (base / \"y\").mkdir()\n    folder = Path(base) / \"z\"\n    folder.mkdir(parents=True)\n    subprocess.run([\"/bin/mkdir\", \"x\"])\n    installer = Installer()\n    installer.mkdir(\"b\")\n"),
+            ("app/cpu_slots.py", "def hold(tier):\n    return tier\n"),
+            ("app/heavy_gate.py", "def hold(tier):\n    return tier\n"),
+            ("app/run.py", "import subprocess\nfrom unittest.mock import patch\nfrom app import cpu_slots, heavy_gate\n\ndef both():\n    heavy_gate.hold(1)\n    cpu_slots.hold(2)\n\ndef patched():\n    with patch.object(heavy_gate, \"hold\"):\n        pass\n    with patch.object(cpu_slots, \"hold\"):\n        pass\n\ndef steps():\n    subprocess.run([\"tool\", \"--step\", \"hold\"])\n"),
+        ])?
+        assert v21b_callers(at, "Installer.mkdir")? == "app/installer.py:8 run method; app/use.py:13 build method"
+        assert run_can_delete(at.0, at.1, "Installer.mkdir")?.production_count == 2u64
+        assert v21b_callers(at, "cpu_slots.hold")? == "app/run.py:7 both method; app/run.py:12 patched string_dispatch"
+        assert v21b_callers(at, "heavy_gate.hold")? == "app/run.py:6 both method; app/run.py:10 patched string_dispatch"
+    }
+}
+
+fn v21b_evidence(rel: str, text: str, name: str) -> str {
+    let f = v21_scan(rel, text)
+    evidence_at(f, 0u64, find_ident_pos(f.code[0], name, 0u64) ?? 0u64, name.len(), "caller", true)
+}
+
+test "text in an argument makes no call a subprocess" {
+    assert v21b_evidence("a.blood", "let r = prove(Options { command: [\"env\", \"-S\", \"sh -c\", \"sh test.cjs\"] }, 1u64)\n", "prove") == EDGE_DIRECT
+    assert v21b_evidence("a.py", "r = prove(\"subprocess.run\", \"sh -c x\")\n", "prove") == EDGE_DIRECT
+    // The code of the line still does.
+    assert v21b_evidence("a.py", "r = subprocess.run(command(1))\n", "command") == EDGE_SUBPROCESS
+    for (line, want) in [("run([\"--steps\", \"hold\"])", true), ("run([\"tool\", \"hold\"])", false), ("run(\"hold\")", false), ("\"hold\"", false)] {
+        let text = v21_scan("a.py", "$line\n").text[0].clone()
+        assert is_option_value(text, find_ident_pos(text, "hold", 0u64) ?? 0u64) == want
+    }
+}
+
+fn v21b_snippet(line: str) -> str { caller_snippet(v21_scan("a.blood", "$line\n"), 0u64, "") }
+
+test "plain arguments stay readable and secrets stay hidden" {
+    let shown = v21b_snippet("let r_carried_pwd = prove(Options { base: \"HEAD~1\", carry: [\"test.cjs\"], command: [\"sh\", \"-c\", \"sh run.sh\"] }, 1u64)")
+    assert shown.contains("\"HEAD~1\"") && shown.contains("[\"test.cjs\"]") && shown.contains("[\"sh\", \"-c\", \"sh run.sh\"]") && !shown.contains("<redacted>")
+
+    // `hunter2` stands for the secret. The same line may hold plain arguments.
+    for line in [
+        "let password = \"hunter2\"",
+        "let db_pwd = connect(\"HEAD~1\", \"hunter2\")",
+        "let r_pwd = login(Options { password: \"hunter2\", base: \"HEAD\" })",
+        "let r_pwd = login([\"--password\", \"hunter2\"])",
+        "let r_pwd = login([\"sh\", \"-c\", \"login hunter2\"])",
+        "let api_key = os.environ.get(\"API_KEY\", \"hunter2\")",
+        "login(token=\"hunter2\", file=\"a.py\")",
+    ] {
+        let shown = v21b_snippet(line)
+        assert !shown.contains("hunter2") && shown.contains("<redacted>")
+    }
+    // A secret that looks like a file stays hidden where its key or its flag says what it is.
+    for line in ["let secret = \"hunter2.py\"", "let r_pwd = login(Options { password: \"hunter2.py\" })", "let r_pwd = login([\"--password\", \"hunter2.py\"])", "login(password=\"hunter2.py\")"] {
+        assert !v21b_snippet(line).contains("hunter2")
+    }
+    // Only the C name that was asked for comes back on the line of a binding.
+    let bound = restore_plain_arguments("let token = \"hunter2\"; fn a() = \"c_a\"", "let token = \"<redacted>\"; fn a() = \"<redacted>\"", "c_a")
+    assert bound == "let token = \"<redacted>\"; fn a() = \"c_a\""
+}
+
+test "the words that a command line may show" {
+    for w in ["HEAD", "HEAD~1", "HEAD^", "test.cjs", "src/a.py", "$$PWD/run.sh"] { assert is_plain_argument(w, false) }
+    for w in ["sh", "-c", "node"] { assert is_plain_argument(w, true) && !is_plain_argument(w, false) }
+    for w in ["", "hunter2", "HEAD~x", "HEADER", "ghp_0123456789abcdef", "a b.py", "x=a.py", ".py"] { assert !is_plain_argument(w, true) }
+}
+
+/// The changed files of `impact --base HEAD` and every indexed file.
+fn v21b_seen(repo: str, db: str) -> (Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let rep = run_changed_impact(ImpactOptions { repo: repo.clone(), db_path: db.clone(), base_ref: "HEAD" })?
+    let changed: Vec<str> = []
+    for p in rep.changed_files { changed.push(p.clone()) }
+    let names: Vec<str> = []
+    for f in load_bidx_view_opts(repo, db, false)?.view.files() { names.push(f.rel_path.clone()) }
+    changed.sort()
+    names.sort()
+    (move changed, move names)
+}
+
+test "scripts in a media folder that Git does not track are no change" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-media-")?
+        defer { let _ = try tmp.close() }
+        let scene = "from app import one\n\ndef scene():\n    return one()\n"
+        let at = v21_repo(tmp.path(), "media", [("app.py", "def one():\n    return 1\n"), ("web/recordings/kept.py", scene.clone())])?
+        let linked = std.path.join(tmp.path(), "linked")
+        run_git_cmd(at.0, ["worktree", "add", "-qb", "side", linked.clone()])?
+        for repo in [at.0.clone(), linked.clone()] {
+            make_fixture_dir(std.path.join(repo, "videos/take"))?
+            make_fixture_dir(std.path.join(repo, "docs/videos"))?
+            write_fixture_file(std.path.join(repo, "videos/take/s1.py"), scene)?
+            write_fixture_file(std.path.join(repo, "videos/take/s2.ts"), "export const x = () => one()\n")?
+            write_fixture_file(std.path.join(repo, "docs/videos/s3.py"), scene)?
+            write_fixture_file(std.path.join(repo, "fresh.py"), scene)?
+            write_fixture_file(std.path.join(repo, "web/recordings/new.py"), scene)?
+        }
+        // New code elsewhere, and new code beside a tracked script, is a change as before.
+        for (repo, db) in [(at.0.clone(), at.1.clone()), (linked.clone(), std.path.join(tmp.path(), "linked.db"))] {
+            let (changed, names) = v21b_seen(repo, db)?
+            assert changed == ["fresh.py", "web/recordings/new.py"]
+            assert names == ["app.py", "fresh.py", "web/recordings/kept.py", "web/recordings/new.py"]
+            assert untracked_media_folders(repo).len() == 2u64
+        }
+        // One `git add` brings the folder back, and only that folder.
+        run_git_cmd(at.0, ["add", "videos/take/s1.py"])?
+        let (changed, _) = v21b_seen(at.0, at.1)?
+        assert changed.contains("videos/take/s1.py") && changed.contains("videos/take/s2.ts") && !changed.contains("docs/videos/s3.py")
+
+        // Outside Git nothing says what is tracked, so nothing is left out.
+        let plain = std.path.join(tmp.path(), "plain")
+        make_fixture_dir(std.path.join(plain, "videos"))?
+        assert untracked_media_folders(plain).is_empty() && untracked_media_folders(std.path.join(tmp.path(), "missing")).is_empty()
+    }
+}
+
+test "a damaged Git index leaves every folder in" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-v21b-index-")?
+        defer { let _ = try tmp.close() }
+        let at = v21_repo(tmp.path(), "index", [("a.py", "a = 1\n"), ("b/long_name_here.py", "b = 1\n"), ("b/é.py", "c = 1\n")])?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(at.0, ".git/index"), 1_000_000u64)?
+        let b = bytes.view_of()
+        assert git_index_paths(b) == .Some(["a.py", "b/long_name_here.py", "b/é.py"])
+        // No cut and no changed byte of the header may crash the reader or give a part of the list as all of it.
+        for cut in 0u64..b.len() {
+            if git_index_paths(b[0u64..cut]) is .Some(paths) { assert paths.len() == 3u64 }
+        }
+        for i in 0u64..8u64 {
+            let bad = std.bytes.Bytes.new()
+            for k in 0u64..b.len() { bad.push_byte(if k == i { b[k] ^ 255u8 } else { b[k] }) }
+            assert git_index_paths(bad.view_of()).is_none()
+        }
+
+        make_fixture_dir(std.path.join(at.0, "videos"))?
+        assert untracked_media_folders(at.0) == ["videos/"]
+        write_fixture_file(std.path.join(at.0, ".git/index"), "DIRC")?
+        assert untracked_media_folders(at.0).is_empty()
+    }
+}
