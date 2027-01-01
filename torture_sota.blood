@@ -5255,6 +5255,151 @@ priv fn verify_sota79_py_shadowing_six_patterns(
         && qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
 }
 
+priv fn verify_sota79_stress6_p0_python(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    let neg_templates: Vec<(str, str)> = [
+        ("ml_comp", "def test_x():\n    assert [\n        NM()\n        for NM in [lambda: 1]\n    ] == [1]\n"),
+        ("ml_unpack", "def test_x():\n    (\n        NM,\n        other,\n    ) = (lambda: 1, 2)\n    assert NM() == 1\n"),
+        ("ml_for_nospace", "def test_x():\n    for (\n        NM,\n        x,\n    ) in [(lambda: 1, 0)]:\n        assert NM() == 1\n    for(NM, x) in [(lambda: 1, 0)]:\n        assert NM() == 1\n"),
+        ("match_case", "def test_x():\n    match [lambda: 1]:\n        case [NM]:\n            assert NM() == 1\n        case {\"k\": NM}:\n            assert NM() == 1\n        case Box(fn=NM):\n            assert NM() == 1\n        case [NM] if NM() == 1:\n            pass\n"),
+        ("unused_helper", "def unused():\n    NM()\n"),
+    ]
+    for mode in ["alias", "bare"] {
+        let imp = if mode == "alias" { "from gateway import reverse_transfer as undo\n\n" } else { "from gateway import reverse_transfer\n\n" }
+        let nm = if mode == "alias" { "undo" } else { "reverse_transfer" }
+        for (tag, tmpl) in neg_templates {
+            let r = std.path.join(base, "s6_p0_${mode}_$tag")
+            let db = std.path.join(base, "s6_p0_${mode}_$tag.db")
+            make_fixture_dir(r)?
+            write_fixture_file(std.path.join(r, "gateway.py"), "def reverse_transfer():\n    return -1\n")?
+            write_fixture_file(std.path.join(r, "test_gateway.py"), "$imp${tmpl.replace("NM", nm)}")?
+            let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
+            let q = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "reverse_transfer", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 q") }
+            let d = match try std.json.decode<DupeReport>(dispatch_with_home(["dupes", "reverse_transfer", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 d") }
+            let qm = match try std.json.decode<QueryReport>(mcp_extract_text_76(handle_mcp_request_auto(
+                "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"reverse_transfer\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+                db, false, home, 1_700_000_000u64,
+            ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 qm") }
+            let dm = match try std.json.decode<DupeReport>(mcp_extract_text_76(handle_mcp_request_auto(
+                "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_dupes\",\"arguments\":{\"title\":\"reverse_transfer\",\"repo\":${json_quote_str(r)},\"db\":${json_quote_str(db)},\"no_refresh\":true}}}",
+                db, false, home, 1_700_000_000u64,
+            ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 dm") }
+            if q.verdict != VERDICT_PARTIAL_OR_UNPROVEN || d.verdict != VERDICT_PARTIAL_OR_UNPROVEN
+                || qm.verdict != VERDICT_PARTIAL_OR_UNPROVEN || dm.verdict != VERDICT_PARTIAL_OR_UNPROVEN
+            {
+                return false
+            }
+        }
+    }
+    // Positive controls: helper called by test, used pytest fixture, unshadowed sibling case
+    let pos_cases: Vec<(str, str)> = [
+        ("helper_called", "from gateway import reverse_transfer as undo\n\ndef run_helper():\n    return undo()\n\ndef test_real():\n    assert run_helper() == -1\n"),
+        ("fixture_used", "import pytest\nfrom gateway import reverse_transfer as undo\n\n@pytest.fixture\ndef result():\n    return undo()\n\ndef test_real(result):\n    assert result == -1\n"),
+        ("case_sibling", "from gateway import reverse_transfer as undo\n\ndef test_real():\n    match [lambda: 1]:\n        case [undo]:\n            assert undo() == 1\n        case _:\n            assert undo() == -1\n"),
+    ]
+    for (tag, src) in pos_cases {
+        let r = std.path.join(base, "s6_pos_$tag")
+        let db = std.path.join(base, "s6_pos_$tag.db")
+        make_fixture_dir(r)?
+        write_fixture_file(std.path.join(r, "gateway.py"), "def reverse_transfer():\n    return -1\n")?
+        write_fixture_file(std.path.join(r, "test_gateway.py"), src)?
+        let _ = dispatch_with_home(["index", "--repo", r.clone(), "--db", db.clone(), "--json"], home)?
+        let q = match try std.json.decode<QueryReport>(dispatch_with_home(["query", "reverse_transfer", "--repo", r.clone(), "--db", db.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 pos") }
+        if q.verdict != VERDICT_VERIFIED_PRESENT { return false }
+    }
+    true
+}
+
+priv fn verify_sota79_stress6_p1_p2_p3(
+    base: str,
+    home: str,
+) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BrainError } {
+    // P1: git checkout HEAD~1 after dirty-state query + commit returns rose_walrus on the VERY FIRST query (CLI + MCP)
+    for mode in ["cli", "mcp"] {
+        let repo = std.path.join(base, "s6_p1_$mode")
+        let db = std.path.join(base, "s6_p1_${mode}_history.db")
+        make_fixture_dir(repo)?
+        run_git_cmd(repo, ["init", "-q"])?
+        run_git_cmd(repo, ["config", "user.email", "t@example.com"])?
+        run_git_cmd(repo, ["config", "user.name", "T"])?
+        write_fixture_file(std.path.join(repo, "x.py"), "def rose_walrus():\n    return 17\n")?
+        run_git_cmd(repo, ["add", "x.py"])?
+        run_git_cmd(repo, ["commit", "-qm", "first"])?
+        let _ = dispatch_with_home(["index", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+
+        write_fixture_file(std.path.join(repo, "x.py"), "def lily_walrus():\n    return 17\n")?
+        if mode == "cli" {
+            let _ = dispatch_with_home(["query", "lily_walrus", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+        } else {
+            let _ = handle_mcp_request_auto(
+                "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"lily_walrus\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+                db, false, home, 1_700_000_000u64,
+            )
+        }
+        run_git_cmd(repo, ["add", "x.py"])?
+        run_git_cmd(repo, ["commit", "-qm", "second"])?
+        if mode == "cli" {
+            let _ = dispatch_with_home(["query", "lily_walrus", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+        } else {
+            let _ = handle_mcp_request_auto(
+                "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"lily_walrus\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+                db, false, home, 1_700_000_000u64,
+            )
+        }
+        run_git_cmd(repo, ["checkout", "-q", "HEAD~1"])?
+        let q_first_raw = if mode == "cli" {
+            dispatch_with_home(["query", "rose_walrus", "--repo", repo.clone(), "--db", db.clone(), "--json"], home)?
+        } else {
+            mcp_extract_text_76(handle_mcp_request_auto(
+                "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_query\",\"arguments\":{\"query\":\"rose_walrus\",\"repo\":${json_quote_str(repo)},\"db\":${json_quote_str(db)}}}}",
+                db, false, home, 1_700_000_000u64,
+            ) ?? "")
+        }
+        let q_first = match try std.json.decode<QueryReport>(q_first_raw) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode s6 p1") }
+        if !q_first.fresh || q_first.verdict != VERDICT_PARTIAL_OR_UNPROVEN { return false }
+    }
+
+    // P2: `bbrain map --max 26` on 26 FastAPI routes emits all 26 (truncated: false); `--max 10` emits 10 (truncated: true)
+    let r26 = std.path.join(base, "s6_p2_routes")
+    let db26 = std.path.join(base, "s6_p2_routes.db")
+    make_fixture_dir(r26)?
+    let app_src = "from fastapi import FastAPI\napp = FastAPI()\n\n"
+    for i in 0u64..26u64 {
+        let pad = if i < 10u64 { "0$i" } else { "$i" }
+        app_src.push("@app.get(\"/r$pad\")\ndef route_$pad():\n    return $i\n\n")
+    }
+    write_fixture_file(std.path.join(r26, "app.py"), app_src)?
+    let m26_cli = match try std.json.decode<RepoMapReport>(dispatch_with_home(["map", "--repo", r26.clone(), "--db", db26.clone(), "--max", "26", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m26 cli") }
+    let m26_mcp = match try std.json.decode<RepoMapReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_map\",\"arguments\":{\"repo\":${json_quote_str(r26)},\"db\":${json_quote_str(db26)},\"max_items\":26}}}",
+        db26, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m26 mcp") }
+    let m10_cli = match try std.json.decode<RepoMapReport>(dispatch_with_home(["map", "--repo", r26.clone(), "--db", db26.clone(), "--max", "10", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m10 cli") }
+    let m10_mcp = match try std.json.decode<RepoMapReport>(mcp_extract_text_76(handle_mcp_request_auto(
+        "{\"jsonrpc\":\"2.0\",\"id\":85,\"method\":\"tools/call\",\"params\":{\"name\":\"bbrain_map\",\"arguments\":{\"repo\":${json_quote_str(r26)},\"db\":${json_quote_str(db26)},\"max_items\":10}}}",
+        db26, false, home, 1_700_000_000u64,
+    ) ?? "")) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m10 mcp") }
+    let p2_ok = m26_cli.entrypoints.len() == 26u64 && m26_cli.total_entrypoints == 26u64 && !m26_cli.truncated && m26_cli.fresh
+        && m26_mcp.entrypoints.len() == 26u64 && m26_mcp.total_entrypoints == 26u64 && !m26_mcp.truncated && m26_mcp.fresh
+        && m10_cli.entrypoints.len() == 10u64 && m10_cli.total_entrypoints == 26u64 && m10_cli.truncated && !m10_cli.index_truncated && m10_cli.fresh
+        && m10_mcp.entrypoints.len() == 10u64 && m10_mcp.total_entrypoints == 26u64 && m10_mcp.truncated && !m10_mcp.index_truncated && m10_mcp.fresh
+    if !p2_ok { return false }
+
+    // P3: First-index `auto_indexed`, `auto_index_ms`, and `lock_state` emitted consistently on `map` & `ask`
+    let m_first_ok = m26_cli.auto_indexed && m26_cli.auto_index_ms > 0.0 && m26_cli.lock_state == LOCK_REFRESHED
+    let m_warm = match try std.json.decode<RepoMapReport>(dispatch_with_home(["map", "--repo", r26.clone(), "--db", db26.clone(), "--max", "26", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m warm") }
+    let m_snap = match try std.json.decode<RepoMapReport>(dispatch_with_home(["map", "--repo", r26.clone(), "--db", db26.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode m snap") }
+    let db_ask = std.path.join(base, "s6_p3_ask.db")
+    let a_first = match try std.json.decode<AskReport>(dispatch_with_home(["ask", "how does route_00 work", "--repo", r26.clone(), "--db", db_ask.clone(), "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode a first") }
+    let a_warm = match try std.json.decode<AskReport>(dispatch_with_home(["ask", "how does route_00 work", "--repo", r26.clone(), "--db", db_ask.clone(), "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode a warm") }
+    let a_snap = match try std.json.decode<AskReport>(dispatch_with_home(["ask", "how does route_00 work", "--repo", r26.clone(), "--db", db_ask.clone(), "--no-refresh", "--json"], home)?) { .Ok(v) => v, .Err(_) => fail BrainError.Usage("decode a snap") }
+    m_first_ok && !m_warm.auto_indexed && m_warm.lock_state == LOCK_FREE && m_snap.lock_state == LOCK_SNAPSHOT
+        && a_first.auto_indexed && a_first.auto_index_ms > 0.0 && a_first.lock_state == LOCK_REFRESHED
+        && !a_warm.auto_indexed && a_warm.lock_state == LOCK_FREE && a_snap.lock_state == LOCK_SNAPSHOT
+}
+
 priv fn check_sota_stress4_five_findings(
     root: str,
     mut cases: Vec<TortureCaseResult>,
@@ -5269,13 +5414,15 @@ priv fn check_sota_stress4_five_findings(
     let p2_repo_ok = verify_sota79_cli_repo_regular_file(base, home)?
     let s5_ok = verify_sota79_stress5_four_findings(base, home)?
     let py6_ok = verify_sota79_py_shadowing_six_patterns(base, home)?
+    let s6_p0_ok = verify_sota79_stress6_p0_python(base, home)?
+    let s6_rest_ok = verify_sota79_stress6_p1_p2_p3(base, home)?
 
-    let all_ok = p0_ok && p1_fresh_ok && p1_trace_ok && p2_repo_ok && s5_ok && py6_ok
+    let all_ok = p0_ok && p1_fresh_ok && p1_trace_ok && p2_repo_ok && s5_ok && py6_ok && s6_p0_ok && s6_rest_ok
     check_case(
         mut cases,
         "sota79_stress4_five_findings",
         all_ok,
-        "p0_class_dupes_alias=$p0_ok p1_mcp_425_fresh=$p1_fresh_ok p1_trace_181_512=$p1_trace_ok p2_cli_repo_file=$p2_repo_ok s5_four=$s5_ok py6_shadow=$py6_ok",
+        "p0_class_dupes_alias=$p0_ok p1_mcp_425_fresh=$p1_fresh_ok p1_trace_181_512=$p1_trace_ok p2_cli_repo_file=$p2_repo_ok s5_four=$s5_ok py6_shadow=$py6_ok s6_p0=$s6_p0_ok s6_p123=$s6_rest_ok",
     )
 }
 
@@ -6028,5 +6175,25 @@ test "unshadowed sibling controls and blood inline tests verify after python sha
         let qb = run_query(QueryOptions { db_path: db2, query: "real_blood_fn", have_clauses: [], want_clauses: [], max_results: 5u64, budget_lines: 0u64, fallback_repo: r2, no_refresh: true })?
         assert q2.verdict == VERDICT_VERIFIED_PRESENT && q2.verdict_evidence.contains("test_mod.py:9")
         assert qb.verdict == VERDICT_VERIFIED_PRESENT && qb.verdict_evidence.contains("calc.blood:4")
+    }
+}
+
+test "cold stress 6 python multiline match case and unused helper verdicts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s6-p0-")?
+        defer tmp.close()?
+        let home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+        assert verify_sota79_stress6_p0_python(tmp.path(), home)?
+    }
+}
+
+test "cold stress 6 git checkout refresh map max 26 and ask map metadata" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bbrain-s6-p123-")?
+        defer tmp.close()?
+        let home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+        assert verify_sota79_stress6_p1_p2_p3(tmp.path(), home)?
     }
 }

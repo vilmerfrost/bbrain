@@ -90,12 +90,17 @@ pub struct RepoMapReport {
     pub fresh: bool = true,
     pub stale: bool = false,
     pub truncated: bool = false,
+    pub index_truncated: bool = false,
+    pub lock_state: str = "lock_free",
+    pub auto_indexed: bool = false,
+    pub auto_index_ms: f64 = 0.0,
     pub refreshed_in_ms: f64 = 0.0,
     pub files_updated: u64 = 0u64,
     pub total_files: u64 = 0u64,
     pub total_symbols: u64 = 0u64,
     pub total_calls: u64 = 0u64,
     pub total_tests: u64 = 0u64,
+    pub total_entrypoints: u64 = 0u64,
     pub languages: Vec<LangStat> = [],
     pub stack_diagram: str = "",
     pub subsystems: Vec<SubsystemInfo> = [],
@@ -477,7 +482,7 @@ pub fn run_repo_map_with_view(
         fail BrainError.Usage("map: --depth must be between 1 and 6, got ${opts.depth}")
     }
     let depth = opts.depth
-    let max_items = if opts.max_items == 0u64 { 8u64 } else { std.num.min(opts.max_items, 25u64) }
+    let max_items = if opts.max_items == 0u64 { 8u64 } else { std.num.min(opts.max_items, 200u64) }
     let focus = strip_trailing_slash(opts.focus.trim())
 
     let repo_name = resolve_repo_identity(loaded.repo_root).0
@@ -575,13 +580,13 @@ pub fn run_repo_map_with_view(
             let valid_table = s.kind == .Table && (f.lang == .Sql || to_lower_ascii(rel).contains("migration") || to_lower_ascii(rel).contains("schema")) && is_valid_sql_table_name(s.name)
             let is_entry = valid_table || short == "main" || short == "cli"
                 || (f.lang == .Vue && s.is_pub)
-            if is_entry && entrypoints.len() < max_items * 2u64 {
+            if is_entry {
                 let ep_layer = match s.kind {
                     .Table => LAYER_SQL,
                     _ => layer.clone(),
                 }
                 let ep_key = "$ep_layer:${s.file_path}:${s.qualified_name}"
-                if seen_ep.insert(ep_key) {
+                if seen_ep.insert(ep_key) && entrypoints.len() < max_items * 2u64 {
                     entrypoints.push(EntrypointInfo {
                         layer: ep_layer,
                         kind: index_symbol_kind_name(s.kind),
@@ -667,10 +672,9 @@ pub fn run_repo_map_with_view(
         let (mounted_routes, _) = extract_repo_routes(loaded.repo_root, loaded.view, focus)
         let route_eps: Vec<EntrypointInfo> = []
         for rt in mounted_routes {
-            if route_eps.len() >= max_items { break }
             let rname = "${rt.method} ${rt.full_path}"
             let ep_key = "$LAYER_API_ROUTE:${rt.file_path}:$rname"
-            if seen_ep.insert(ep_key) {
+            if seen_ep.insert(ep_key) && route_eps.len() < max_items {
                 route_eps.push(EntrypointInfo {
                     layer: LAYER_API_ROUTE,
                     kind: "route",
@@ -791,7 +795,9 @@ pub fn run_repo_map_with_view(
     }
     test_suites.sort_by(|a, b| b.tests_count.cmp(a.tests_count))
 
+    let total_entrypoints = std.num.max(seen_ep.len(), entrypoints.len())
     if entrypoints.len() > max_items { entrypoints = entrypoints.slice(0u64, max_items) }
+    let ep_truncated = total_entrypoints > entrypoints.len()
     let stack_diagram = build_stack_ascii_diagram(subsystems, entrypoints, test_suites)
     let latency = round_ms_f64(std.perf.now_ns() - t0)
 
@@ -801,13 +807,16 @@ pub fn run_repo_map_with_view(
         as_of_sha,
         fresh: !loaded.stale && !loaded.truncated,
         stale: loaded.stale,
-        truncated: loaded.truncated,
+        truncated: loaded.truncated || ep_truncated,
+        index_truncated: loaded.truncated,
+        lock_state: if opts.no_refresh { LOCK_SNAPSHOT } else if loaded.refreshed_in_ms > 0.0 { LOCK_REFRESHED } else { LOCK_FREE },
         refreshed_in_ms: loaded.refreshed_in_ms,
         files_updated: loaded.files_updated,
         total_files,
         total_symbols,
         total_calls: loaded.view.calls().len(),
         total_tests,
+        total_entrypoints,
         languages,
         stack_diagram,
         subsystems,
@@ -837,12 +846,19 @@ pub fn run_repo_map(opts: RepoMapOptions) -> RepoMapReport needs { std.sys.Clock
 
 pub fn format_repo_map_text(rep: RepoMapReport, budget_lines: u64) -> str {
     let focus_part = if rep.focus.is_empty() { "" } else { " (focus: ${rep.focus})" }
+    let idx_trunc = rep.index_truncated || (!rep.fresh && rep.truncated)
     let fresh_tag = if rep.stale {
         "STALE"
-    } else if rep.truncated {
+    } else if idx_trunc {
         "TRUNCATED [TRUNCATED: index incomplete]"
     } else if rep.refreshed_in_ms > 0.0 {
-        "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
+        if rep.truncated {
+            "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s)), entrypoints=${rep.entrypoints.len()}/${rep.total_entrypoints}"
+        } else {
+            "fresh, refreshed in ${rep.refreshed_in_ms} ms (${rep.files_updated} file(s))"
+        }
+    } else if rep.truncated {
+        "fresh, entrypoints=${rep.entrypoints.len()}/${rep.total_entrypoints}"
     } else {
         "fresh"
     }

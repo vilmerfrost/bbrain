@@ -1248,7 +1248,9 @@ priv fn extract_walrus_bindings(lt: str) -> Vec<str> {
 priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<(str, Vec<str>)>, str)> {
     let s = lt.trim()
     let for_rest = if s.starts_with("async for ") { s[10u64..s.len()].trim() }
+        else if s.starts_with("async for(") || s.starts_with("async for[") { s[9u64..s.len()].trim() }
         else if s.starts_with("for ") { s[4u64..s.len()].trim() }
+        else if s.starts_with("for(") || s.starts_with("for[") { s[3u64..s.len()].trim() }
         else { "" }
     if !for_rest.is_empty() {
         // JS/TS `for (let x of items)` / `for (const x in obj)` — only match if `of`/`in` is inside `(...)`.
@@ -1283,7 +1285,9 @@ priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<(str, Vec<str>)>, 
         return .None
     }
     let with_rest = if s.starts_with("async with ") { s[11u64..s.len()].trim() }
+        else if s.starts_with("async with(") { s[10u64..s.len()].trim() }
         else if s.starts_with("with ") { s[5u64..s.len()].trim() }
+        else if s.starts_with("with(") { s[4u64..s.len()].trim() }
         else { "" }
     if !with_rest.is_empty() {
         let (header_raw, inline_suite) = split_py_header_colon(with_rest)
@@ -1305,8 +1309,9 @@ priv fn split_for_with_except_binding(lt: str) -> Option<(Vec<(str, Vec<str>)>, 
         if has_any_name { return .Some((pairs, inline_suite)) }
         return .None
     }
-    if s.starts_with("except ") {
-        let (header, inline_suite) = split_py_header_colon(s[7u64..s.len()].trim())
+    if s.starts_with("except ") || s.starts_with("except(") {
+        let ex_rest = if s.starts_with("except ") { s[7u64..s.len()].trim() } else { s[6u64..s.len()].trim() }
+        let (header, inline_suite) = split_py_header_colon(ex_rest)
         if find_top_level_word(header, "as", 0u64) is .Some(ap) {
             let names = extract_targets_from_lhs(header[(ap + 2u64)..header.len()])
             let expr = header[0u64..ap].trim()
@@ -2048,6 +2053,417 @@ priv fn collect_multiline_fn_header(
     (comb_m, comb_r, end_li)
 }
 
+priv fn update_delim_balance(s: str, mut p_depth: i64, mut b_depth: i64, mut c_depth: i64) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 { p_depth += 1 }
+        else if b == 41u8 { if p_depth > 0 { p_depth -= 1 } }
+        else if b == 91u8 { b_depth += 1 }
+        else if b == 93u8 { if b_depth > 0 { b_depth -= 1 } }
+        else if b == 123u8 { c_depth += 1 }
+        else if b == 125u8 { if c_depth > 0 { c_depth -= 1 } }
+    }
+}
+
+priv fn collect_multiline_py_stmt(
+    masked_lines: Vec<str>,
+    raw_lines: Vec<str>,
+    start_li: u64,
+) -> (str, str, u64) {
+    let lt = masked_lines[start_li].trim()
+    let raw_t = if start_li < raw_lines.len() { raw_lines[start_li].trim() } else { "" }
+    let p_depth: i64 = 0
+    let b_depth: i64 = 0
+    let c_depth: i64 = 0
+    update_delim_balance(lt, mut p_depth, mut b_depth, mut c_depth)
+    let ends_bs = lt.ends_with("\\")
+    if p_depth == 0 && b_depth == 0 && c_depth == 0 && !ends_bs {
+        return (lt, raw_t, start_li)
+    }
+    let comb_m = if ends_bs && lt.len() >= 1u64 { lt[0u64..(lt.len() - 1u64)].trim() } else { lt.clone() }
+    let comb_r = if raw_t.ends_with("\\") && raw_t.len() >= 1u64 { raw_t[0u64..(raw_t.len() - 1u64)].trim() } else { raw_t.clone() }
+    let end_li = start_li
+    let max_li = std.num.min(masked_lines.len(), start_li + 64u64)
+    while (p_depth > 0 || b_depth > 0 || c_depth > 0 || ends_bs) && end_li + 1u64 < max_li {
+        end_li += 1u64
+        let nm = masked_lines[end_li].trim()
+        let nr = if end_li < raw_lines.len() { raw_lines[end_li].trim() } else { "" }
+        ends_bs = nm.ends_with("\\")
+        let nm_add = if ends_bs && nm.len() >= 1u64 { nm[0u64..(nm.len() - 1u64)].trim() } else { nm.clone() }
+        let nr_add = if nr.ends_with("\\") && nr.len() >= 1u64 { nr[0u64..(nr.len() - 1u64)].trim() } else { nr.clone() }
+        if !nm_add.is_empty() {
+            comb_m = if comb_m.is_empty() { nm_add.clone() } else { "$comb_m $nm_add" }
+            update_delim_balance(nm_add, mut p_depth, mut b_depth, mut c_depth)
+        }
+        if !nr_add.is_empty() {
+            comb_r = if comb_r.is_empty() { nr_add } else { "$comb_r $nr_add" }
+        }
+    }
+    (comb_m, comb_r, end_li)
+}
+
+priv fn find_py_header_colon_pos(s: str) -> Option<u64> {
+    let depth: i64 = 0
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0 { depth -= 1 } }
+        else if b == 58u8 && depth == 0 {
+            let prev_b = if i > 0u64 { s.byte(i - 1u64) } else { 0u8 }
+            let next_b = if i + 1u64 < n { s.byte(i + 1u64) } else { 0u8 }
+            if prev_b != 58u8 && next_b != 58u8 && next_b != 61u8 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_py_capture_ident(s: str) -> bool {
+    if !is_valid_ident_name(s) || s == "_" { return false }
+    match s {
+        "True" | "False" | "None" | "and" | "or" | "not" | "in" | "is" | "as"
+        | "if" | "else" | "elif" | "for" | "while" | "def" | "async" | "class"
+        | "lambda" | "return" | "yield" | "await" | "import" | "from" | "pass"
+        | "break" | "continue" | "raise" | "try" | "except" | "finally"
+        | "with" | "assert" | "del" | "global" | "nonlocal" | "match" | "case" => false,
+        _ => true,
+    }
+}
+
+priv fn find_top_level_byte(s: str, target_b: u8) -> Option<u64> {
+    let depth: i64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth += 1 }
+        else if b == 41u8 || b == 93u8 || b == 125u8 { if depth > 0 { depth -= 1 } }
+        else if b == target_b && depth == 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn collect_py_pattern_vars(raw_pat: str, mut out: Vec<str>, depth: u64) {
+    if depth >= 16u64 { return }
+    let p = raw_pat.trim()
+    if p.is_empty() { return }
+    // OR pattern: `pat1 | pat2`
+    let or_parts = split_top_level_by_byte(p, 124u8)
+    if or_parts.len() > 1u64 {
+        for part in or_parts { collect_py_pattern_vars(part, mut out, depth + 1u64) }
+        return
+    }
+    // AS pattern: `<subpat> as <name>`
+    if find_top_level_word(p, "as", 0u64) is .Some(ap) {
+        collect_py_pattern_vars(p[0u64..ap], mut out, depth + 1u64)
+        let target = p[(ap + 2u64)..p.len()].trim()
+        if is_py_capture_ident(target) && !out.contains(target) { out.push(target) }
+        return
+    }
+    // Starred capture: `*name` or `**name`
+    if p.starts_with("**") {
+        let nm = p[2u64..p.len()].trim()
+        if is_py_capture_ident(nm) && !out.contains(nm) { out.push(nm) }
+        return
+    }
+    if p.starts_with("*") {
+        let nm = p[1u64..p.len()].trim()
+        if is_py_capture_ident(nm) && !out.contains(nm) { out.push(nm) }
+        return
+    }
+    // Sequence / grouped pattern: `[...]` or `(...)`
+    if p.len() >= 2u64 && (p.byte(0u64) == 40u8 || p.byte(0u64) == 91u8) {
+        if verdict_find_matching_delim(p, 0u64) is .Some(cp) && cp + 1u64 == p.len() {
+            for item in split_top_level_by_byte(p[1u64..cp], 44u8) {
+                collect_py_pattern_vars(item, mut out, depth + 1u64)
+            }
+            return
+        }
+    }
+    // Mapping pattern: `{key: val_pat, **rest}` (ignore keys, bind values and `**rest`)
+    if p.len() >= 2u64 && p.byte(0u64) == 123u8 {
+        if verdict_find_matching_delim(p, 0u64) is .Some(cp) && cp + 1u64 == p.len() {
+            for item in split_top_level_by_byte(p[1u64..cp], 44u8) {
+                let it = item.trim()
+                if it.is_empty() { continue }
+                if it.starts_with("**") {
+                    let nm = it[2u64..it.len()].trim()
+                    if is_py_capture_ident(nm) && !out.contains(nm) { out.push(nm) }
+                } else if find_top_level_byte(it, 58u8) is .Some(col) && col + 1u64 < it.len() {
+                    collect_py_pattern_vars(it[(col + 1u64)..it.len()], mut out, depth + 1u64)
+                }
+            }
+            return
+        }
+    }
+    // Bare tuple pattern: `a, b`
+    let comma_parts = split_top_level_by_byte(p, 44u8)
+    if comma_parts.len() > 1u64 {
+        for item in comma_parts { collect_py_pattern_vars(item, mut out, depth + 1u64) }
+        return
+    }
+    // Class pattern: `Cls(arg1, field=pat2)` (ignore class name before `(` and keyword names before `=`)
+    if p.ends_with(")") {
+        if (try p.find("(")) is .Ok(op) && op > 0u64 {
+            if verdict_find_matching_delim(p, op) is .Some(cp) && cp + 1u64 == p.len() {
+                for arg in split_top_level_by_byte(p[(op + 1u64)..cp], 44u8) {
+                    let a = arg.trim()
+                    if a.is_empty() { continue }
+                    if find_top_level_byte(a, 61u8) is .Some(ep) && ep + 1u64 < a.len() {
+                        collect_py_pattern_vars(a[(ep + 1u64)..a.len()], mut out, depth + 1u64)
+                    } else {
+                        collect_py_pattern_vars(a, mut out, depth + 1u64)
+                    }
+                }
+                return
+            }
+        }
+    }
+    // Dotted value lookup (`Enum.VAL`) or literal: not a capture variable
+    if p.contains(".") { return }
+    if is_py_capture_ident(p) && !out.contains(p) {
+        out.push(p)
+    }
+}
+
+/// Parse a Python `case <pattern> [if <guard>]: [<inline_suite>]` statement.
+/// Returns `.Some((captures, guard_expr, inline_suite))` when `lt` is a valid `case` header.
+priv fn parse_py_case_header(lt: str) -> Option<(Vec<str>, str, str)> {
+    let s = lt.trim()
+    let rest = if s.starts_with("case ") { s[5u64..s.len()].trim() }
+        else if s.starts_with("case(") || s.starts_with("case[") || s.starts_with("case{") { s[4u64..s.len()].trim() }
+        else { return .None }
+    let cp = match find_py_header_colon_pos(rest) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let hdr = rest[0u64..cp].trim()
+    if hdr.is_empty() { return .None }
+    let inline_suite = if cp + 1u64 < rest.len() { rest[(cp + 1u64)..rest.len()].trim() } else { "" }
+    let (pat_part, guard_expr) = match find_top_level_word(hdr, "if", 0u64) {
+        .Some(ip) => (hdr[0u64..ip].trim(), hdr[(ip + 2u64)..hdr.len()].trim()),
+        .None => (hdr, ""),
+    }
+    let captures: Vec<str> = []
+    collect_py_pattern_vars(pat_part, mut captures, 0u64)
+    .Some((captures, guard_expr, inline_suite))
+}
+
+priv struct PyFnNode {
+    idx: u64,
+    name: str,
+    indent: u64,
+    start_li: u64,
+    hdr_end_li: u64,
+    end_li: u64,
+    parent_fn: i64,
+    owner_cls: str,
+    is_fixture: bool,
+    is_autouse_fixture: bool,
+    params: Vec<str>,
+    is_root_test: bool,
+    is_inline: bool,
+    inline_body: str,
+}
+
+priv fn is_py_lifecycle_hook(name: str) -> bool {
+    match name {
+        "setUp" | "tearDown" | "setUpClass" | "tearDownClass"
+        | "setup_method" | "teardown_method" | "setup_class" | "teardown_class"
+        | "setUpModule" | "tearDownModule" => true,
+        _ => false,
+    }
+}
+
+/// Compute the set of 0-indexed lines in a Python test file that belong to actual test functions
+/// (`def test...` / `async def test...`, `class Test...:` / `TestCase` test methods, lifecycle hooks,
+/// used/autouse pytest fixtures, or helper functions transitively called by a test function).
+/// Uncalled non-test helper functions (e.g. `def unused(): undo()`) are excluded.
+priv fn compute_py_reachable_lines(raw_lines: Vec<str>, masked_lines: Vec<str>) -> Set<u64> {
+    let nodes: Vec<PyFnNode> = []
+    let class_stack: Vec<(u64, str, bool)> = []
+    let fn_open: Vec<u64> = []
+    let pending_fixture = false
+    let pending_autouse = false
+    let li: u64 = 0u64
+    while li < masked_lines.len() {
+        let mline = masked_lines[li]
+        let lt = mline.trim()
+        if lt.is_empty() {
+            li += 1u64
+            continue
+        }
+        let indent = line_indent_cols(mline)
+        if !lt.starts_with(")") && !lt.starts_with("]") && !lt.starts_with("}") {
+            while !fn_open.is_empty() && indent <= nodes[fn_open[fn_open.len() - 1u64]].indent {
+                if (try fn_open.pop()) is .Ok(closed_idx) {
+                    nodes[closed_idx].end_li = li
+                } else { break }
+            }
+            while !class_stack.is_empty() && indent <= class_stack[class_stack.len() - 1u64].0 {
+                if (try class_stack.pop()) is .Err(_) { break }
+            }
+        }
+        if lt.starts_with("@") {
+            let (dm, _, dec_end) = collect_multiline_py_stmt(masked_lines, raw_lines, li)
+            if dm.contains("fixture") {
+                pending_fixture = true
+                if dm.contains("autouse") && dm.contains("True") {
+                    pending_autouse = true
+                }
+            }
+            li = dec_end + 1u64
+            continue
+        }
+        if lt.starts_with("class ") {
+            let (cm, _, cls_end) = collect_multiline_py_stmt(masked_lines, raw_lines, li)
+            let cname = extract_local_decl_name(cm)
+            let is_test_cls = cname.starts_with("Test") || cm.contains("TestCase")
+            class_stack.push((indent, cname, is_test_cls))
+            pending_fixture = false
+            pending_autouse = false
+            li = cls_end + 1u64
+            continue
+        }
+        if lt.starts_with("def ") || lt.starts_with("async def ") {
+            let (em, er, end_li) = collect_multiline_fn_header(masked_lines, raw_lines, li, true)
+            let fname = parse_fn_header_name(em)
+            let params = extract_fn_header_params(em, er)
+            let parent_fn: i64 = if fn_open.is_empty() { -1 } else { fn_open[fn_open.len() - 1u64].to_i64() }
+            let (owner_cls, owner_cls_is_test) = if !class_stack.is_empty() && parent_fn < 0 {
+                let top_c = class_stack[class_stack.len() - 1u64]
+                (top_c.1.clone(), top_c.2)
+            } else {
+                ("", false)
+            }
+            let is_inline = if find_py_def_header_colon(em) is .Some(cp) && cp + 1u64 < em.len() {
+                !em[(cp + 1u64)..em.len()].trim().is_empty()
+            } else {
+                false
+            }
+            let is_root_test = parent_fn < 0 && fname.starts_with("test") && (owner_cls.is_empty() || owner_cls_is_test)
+            let idx = nodes.len()
+            nodes.push(PyFnNode {
+                idx,
+                name: fname,
+                indent,
+                start_li: li,
+                hdr_end_li: end_li,
+                end_li: if is_inline { end_li + 1u64 } else { masked_lines.len() },
+                parent_fn,
+                owner_cls,
+                is_fixture: pending_fixture,
+                is_autouse_fixture: pending_autouse,
+                params,
+                is_root_test,
+                is_inline,
+                inline_body: if is_inline { inline_test_body_tail(em) } else { "" },
+            })
+            pending_fixture = false
+            pending_autouse = false
+            if !is_inline { fn_open.push(idx) }
+            li = end_li + 1u64
+            continue
+        }
+        pending_fixture = false
+        pending_autouse = false
+        let (_, _, stmt_end) = collect_multiline_py_stmt(masked_lines, raw_lines, li)
+        li = stmt_end + 1u64
+    }
+
+    let line_owner: Vec<i64> = []
+    for _ in 0u64..masked_lines.len() { line_owner.push(-1) }
+    for n in nodes {
+        let stop = std.num.min(n.end_li, masked_lines.len())
+        for k in n.start_li..stop {
+            line_owner[k] = n.idx.to_i64()
+        }
+    }
+
+    let test_classes: Set<str> = Set.new()
+    let file_has_test = false
+    for n in nodes {
+        if n.is_root_test {
+            file_has_test = true
+            if !n.owner_cls.is_empty() { test_classes.insert(n.owner_cls.clone()) }
+        }
+    }
+    let reachable: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
+    for n in nodes {
+        if n.is_root_test {
+            if reachable.insert(n.idx) { queue.push(n.idx) }
+        } else if file_has_test && n.parent_fn < 0 {
+            let hook_ok = is_py_lifecycle_hook(n.name) && (n.owner_cls.is_empty() || test_classes.contains(n.owner_cls))
+            if n.is_autouse_fixture || hook_ok {
+                if reachable.insert(n.idx) { queue.push(n.idx) }
+            }
+        }
+    }
+
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let cur = nodes[queue[qi]]
+        qi += 1u64
+        let body_lines: Vec<str> = []
+        if cur.is_inline {
+            if !cur.inline_body.is_empty() { body_lines.push(cur.inline_body.clone()) }
+        } else {
+            let bstart = cur.hdr_end_li + 1u64
+            let bstop = std.num.min(cur.end_li, masked_lines.len())
+            for k in bstart..bstop {
+                if line_owner[k] == cur.idx.to_i64() {
+                    let t = masked_lines[k].trim()
+                    if !t.is_empty() { body_lines.push(t) }
+                }
+            }
+        }
+        for cand in nodes {
+            if reachable.contains(cand.idx) || cand.name.is_empty() { continue }
+            if cand.parent_fn >= 0 && cand.parent_fn != cur.idx.to_i64() && cand.parent_fn != cur.parent_fn {
+                continue
+            }
+            if cand.is_fixture && cur.params.contains(cand.name) {
+                if reachable.insert(cand.idx) { queue.push(cand.idx) }
+                continue
+            }
+            for bl in body_lines {
+                if has_word(bl, cand.name) {
+                    if reachable.insert(cand.idx) { queue.push(cand.idx) }
+                    break
+                }
+            }
+        }
+    }
+
+    let out: Set<u64> = Set.new()
+    for k in 0u64..line_owner.len() {
+        if line_owner[k] >= 0 && reachable.contains(line_owner[k].to_u64()) {
+            out.insert(k)
+        }
+    }
+    out
+}
+
+priv fn pick_witness_line_no(
+    masked_lines: Vec<str>,
+    start_li: u64,
+    end_li: u64,
+    short: str,
+    imp: TestImportInfo,
+) -> u64 {
+    if end_li <= start_li { return start_li + 1u64 }
+    let stop = std.num.min(end_li + 1u64, masked_lines.len())
+    for k in start_li..stop {
+        let lt = masked_lines[k]
+        if has_word(lt, short) { return k + 1u64 }
+        for al in imp.target_sym_aliases {
+            if has_word(lt, al) { return k + 1u64 }
+        }
+    }
+    start_li + 1u64
+}
+
 priv fn shadow_names_in_top_frame(mut fn_stack: Vec<FnScopeFrame>, names: Vec<str>) {
     if fn_stack.is_empty() || names.is_empty() { return }
     let top = fn_stack.pop() ?? return
@@ -2162,6 +2578,7 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
     let top_unshadowed: Set<str> = Set.new()
     let fn_stack: Vec<FnScopeFrame> = []
     let is_indent_lang = lang is .Python
+    let py_reachable: Set<u64> = if is_indent_lang { compute_py_reachable_lines(raw_lines, masked_lines) } else { Set.new() }
     let li: u64 = 0u64
     while li < masked_lines.len() {
         let raw_t = if li < raw_lines.len() { raw_lines[li].trim() } else { "" }
@@ -2210,9 +2627,43 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
             eff_lt = move cm
             eff_raw = move cr
             end_li = eli
+        } else if is_indent_lang {
+            let (cm, cr, eli) = collect_multiline_py_stmt(masked_lines, raw_lines, li)
+            eff_lt = move cm
+            eff_raw = move cr
+            end_li = eli
         }
         let pop_after_inline_fn = false
-        if !decl_name.is_empty() && is_class_hdr {
+        let case_parsed: Option<(Vec<str>, str, str)> = if is_indent_lang && !is_fn_hdr && !is_class_hdr {
+            parse_py_case_header(eff_lt)
+        } else {
+            .None
+        }
+        if case_parsed is .Some((captures, _, inline_suite)) {
+            let case_frame = if !fn_stack.is_empty() {
+                let parent = fn_stack[fn_stack.len() - 1u64]
+                FnScopeFrame {
+                    fn_indent: indent,
+                    aliases: parent.aliases.clone(),
+                    shadowed: parent.shadowed.clone(),
+                    unshadowed: parent.unshadowed.clone(),
+                }
+            } else {
+                FnScopeFrame {
+                    fn_indent: indent,
+                    aliases: top_aliases.clone(),
+                    shadowed: top_shadowed.clone(),
+                    unshadowed: top_unshadowed.clone(),
+                }
+            }
+            if !captures.is_empty() {
+                apply_shadow_names_to_scope(captures, mut case_frame.aliases, mut case_frame.shadowed, mut case_frame.unshadowed)
+            }
+            fn_stack.push(move case_frame)
+            if !inline_suite.is_empty() {
+                pop_after_inline_fn = true
+            }
+        } else if !decl_name.is_empty() && is_class_hdr {
             if is_nested_decl {
                 shadow_names_in_top_frame(mut fn_stack, [decl_name.clone()])
             } else {
@@ -2272,7 +2723,11 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
                 var_bindings.insert(vn, (vcls, vmod))
             }
         }
-        let line_no = end_li + 1u64
+        let line_no = if is_indent_lang {
+            pick_witness_line_no(masked_lines, li, end_li, c.short, imp_info)
+        } else {
+            end_li + 1u64
+        }
         if inline_blood_tests {
             if !in_blood_test {
                 if raw_t.starts_with("test \"") {
@@ -2310,7 +2765,24 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
             li = end_li + 1u64
             continue
         }
-        let matched = if c.owner_class.is_empty() {
+        let matched = if case_parsed is .Some((_, guard_expr, inline_suite)) {
+            if c.owner_class.is_empty() {
+                let g_hit = !guard_expr.is_empty()
+                    && eval_stmts_in_active_scope(guard_expr, c.short, imp_info, mut fn_stack, mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                let s_hit = !g_hit && !inline_suite.is_empty()
+                    && eval_stmts_in_active_scope(inline_suite, c.short, imp_info, mut fn_stack, mut top_aliases, mut top_shadowed, mut top_unshadowed)
+                g_hit || s_hit
+            } else {
+                let cls_ctx = ClassMethodMatchCtx {
+                    owner_class: c.owner_class.clone(),
+                    file_refs_target,
+                    fn_saw_target,
+                    fn_saw_other,
+                }
+                (!guard_expr.is_empty() && line_matches_class_method(guard_expr, c.short, imp_info, var_bindings, file_var_bindings, cls_ctx))
+                    || (!inline_suite.is_empty() && line_matches_class_method(inline_suite, c.short, imp_info, var_bindings, file_var_bindings, cls_ctx))
+            }
+        } else if c.owner_class.is_empty() {
             let eval_body = if is_decl_or_import_line(eff_lt, c.short) || !decl_name.is_empty() || is_class_hdr {
                 inline_test_body_tail(eff_lt)
             } else {
@@ -2328,7 +2800,8 @@ fn test_file_references_symbol(c: TestRefCheck) -> Option<u64> needs { std.sys.F
         if pop_after_inline_fn && !fn_stack.is_empty() {
             match try fn_stack.pop() { .Ok(_) | .Err(_) => () }
         }
-        if matched {
+        let can_credit = !is_indent_lang || py_reachable.contains(li)
+        if matched && can_credit {
             return .Some(line_no)
         }
         li = end_li + 1u64

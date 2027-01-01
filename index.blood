@@ -5548,6 +5548,31 @@ priv fn finalize_repo_profile_and_hashes(
     }
 }
 
+priv fn sync_and_prune_index_overlays(
+    opts: IndexOptions,
+    move pending_overlays: Vec<(str, str, WorktreeStatus)>,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let overlay_synced: Set<str> = Set.new()
+    for (ov_repo, ov_name, ov_st) in move pending_overlays {
+        overlay_synced.insert(canonical_bidx_repo_root(ov_repo).0.clone())
+        match try sync_worktree_overlay(opts.db_path, ov_repo, ov_name, ov_st, opts.now_s) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    // When indexing working-tree state directly (e.g. explicit `--db`), drop any stale per-worktree overlay
+    // created during an earlier dirty-state query so committed/checked-out symbols are never shadowed!
+    if !opts.git_only {
+        for raw_repo in opts.repos {
+            let r = strip_trailing_slash(raw_repo)
+            let canon_r = canonical_bidx_repo_root(r).0
+            if !overlay_synced.contains(canon_r) {
+                remove_worktree_overlay_quiet(opts.db_path, r)
+            }
+        }
+    }
+}
+
 fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
     let t0 = std.perf.now_ns()
 
@@ -5949,12 +5974,7 @@ fn run_index_inner(opts: IndexOptions, obsolete: Vec<str>) -> IndexStats needs {
 
     let fresh_meta = finish_index(opts, need_schema_init, is_cold_db, chunks_flushed, deferred_indexes, move db_opt,
         move updates, t0, obsolete, move meta_map, move meta_updates, to_remove, move delta, mut items_added)?
-    for (ov_repo, ov_name, ov_st) in move pending_overlays {
-        match try sync_worktree_overlay(opts.db_path, ov_repo, ov_name, ov_st, opts.now_s) {
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
-    }
+    sync_and_prune_index_overlays(opts, move pending_overlays)
     let total_items = meta_u64(fresh_meta, "total_docs")
     let total_postings = meta_u64(fresh_meta, "count_postings")
     let total_terms = meta_u64(fresh_meta, "count_terms")
