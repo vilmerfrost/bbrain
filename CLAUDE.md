@@ -4,7 +4,7 @@
 2. **Read repo conventions.** Follow [AGENTS.md](AGENTS.md) and the installed `blood-engineering` skill.
 3. **Use the local Blood tools on `PATH`.** Follow the indexing, output compression, hazard scan, parallel worktree and toolchain checks in [AGENTS.md](AGENTS.md).
 4. **Blood `0.0.30` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
-5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`147/147` unit tests, `0` lint findings) and `./bbrain torture-check --all --json` (`93/93`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
+5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`240/240` unit tests, `0` lint findings) and `./bbrain torture-check --all --json` (`93/93`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
 Keep per-repo source watermarks separate from Git history. Check `--full`, both workspace formats, deletion and `warnings` on GAP and ALREADY_BUILT in torture #17. Torture #18 covers features whose commit also touched surviving files (`REMOVED`, `PARTIAL_REMOVED`), #19 the relevance bar and cap of `warnings`.
 
@@ -37,3 +37,5 @@ Checks #80–#83 (`torture_mcp_contract.blood`) cover `repo_filter` errors in ev
 Checks #84–#91 (`torture_witness.blood`) cover functions that share a name, folders that share `witnesses.sqlite`, dead calls in `query`, `dupes`, `investigate` and `verify`, the wording of a verified answer, the exact bounds of `--pack` definitions, definitions in dead code, methods asked for by their plain name, and the scope in `coverage`.
 
 Checks #92–#93 (`torture_own_files.blood`) cover a `--db` inside the repository. The files that bbrain writes there end no cursor and make no index stale. A real edit, a new file and a deleted file still return `StaleTree`.
+
+**2.1 real-world accuracy upgrades (`v21_*.blood`, `v21b_*.blood`):** Scoped caller resolution (language, Blood package, `priv`, imports, receiver types, inline TS interface safeguard), Blood↔C `ffi_binding` (single- and multi-line `extern`) and SQL RPC (`sql_rpc`) edges, `EXPORTED_NO_LOCAL_CALLERS`/`ENTRYPOINT` `can-delete` guards + `ambiguity_warning`/`by_language`, `EXTRACT_REV = 5` (C files, TS factory methods, extensionless `#!` scripts up to 1 MiB), `ask` GAP honesty (`unmatched_terms`, `RELATED_ONLY`, `existence_check`/`history` intents, UTF-8 safe JSON), qualified `file.symbol` resolution across `query`/`investigate`/`verify`/`impact`, scoped production-only `map` hubs + `omitted_subsystems` + frontend entrypoints, untracked media-folder exclusion in Git diffs, `brief-edit` exact churn + FFI/transitive tests, and exact `ui_to_api` constant folding + Drizzle table tracing.

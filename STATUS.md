@@ -2,7 +2,7 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.30` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`147/147` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`93/93` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`240/240` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`93/93` torture checks).
 
 ## Unreleased
 
@@ -24,6 +24,11 @@
 - **Centrality:** hubs are counted per language and qualified name. Before, all methods with the same short name shared one count.
 - **Dependencies:** the vector math for semantic search is now plain Blood with the same results, so `pkg/blas` is gone.
 - **A `--db` inside the repository no longer ends its own cursors.** Outside Git, bbrain indexed its own snapshot in `blood-index/v1/` and the database as source. Page 2 of `list`, `callers` or `trace` then failed with `StaleTree`, `can-delete --no-refresh` always said `STALE_INDEX`, and `map` showed `blood-index` as a subsystem. In Git, a database made between two pages had the same effect on cursors. Files that bbrain writes itself no longer count, also with a relative or linked `--db` path. Real changes still return `StaleTree`.
+- **Real-world accuracy & cross-language pass (`EXTRACT_REV = 5`, `+93` unit tests):**
+  - **Scoped caller resolution & deletion safety (`callers_engine.blood`):** Callers filter by language, Blood package, `priv`, imports, and receiver type (including inline TypeScript interface service properties for unique distinctive methods), classify Blood↔C `extern` bindings (`ffi_binding`, single- and multi-line) and SQL RPC callers (`sql_rpc`), warn on multi-definition ambiguity (`ambiguity_warning`, `by_language`), and protect exported/service/trait/entrypoint symbols with `EXPORTED_NO_LOCAL_CALLERS` and `ENTRYPOINT`.
+  - **Index coverage (`index.blood`, `extract_docs.blood`, `bidx_sync.blood`):** Indexes C files/bindings, `${VAR}` references, TypeScript factory methods, and extensionless `#!` scripts up to 1 MiB; skips untracked media folders in Git diffs and walks while honoring tracked ones.
+  - **Honest `ask`, `query`, `dupes` & `investigate` (`ask.blood`, `query.blood`, `investigate.blood`, `clause_nlp.blood`):** Reports `GAP` with `unmatched_terms` and `RELATED_ONLY` when defining terms are absent, supports `existence_check` and commit-log `history` intents, fixes qualified `file.symbol` resolution across `query`/`investigate`/`verify`/`impact`, fixes multi-word `--pack` retrieval and UTF-8 JSON escaping in `ask`, and removes false `EXCLUDED` / `n+1` reports on pure helpers.
+  - **Maps, `brief-edit`, cross-stack tracing & inventories (`repo_map.blood`, `edit_brief.blood`, `cross_trace.blood`, `inventory.blood`):** Production-only scoped `map` hub centrality with `omitted_subsystems` and frontend entrypoints; full git churn + FFI/transitive test wiring (`via ...`) + `--db`-derived hints in `brief-edit`; exact `ui_to_api` prefix folding, Blood static receiver precision, and Drizzle/SQL table tracing in `trace`/`impact`.
 - **Torture checks `#80–#83` (`torture_mcp_contract.blood`), `#84–#91` (`torture_witness.blood`) and `#92–#93` (`torture_own_files.blood`)** cover these points.
 
 ## 2.0.0
