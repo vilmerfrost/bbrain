@@ -12,6 +12,11 @@ pub const VERDICT_PARTIAL_OR_UNPROVEN: str = "PARTIAL_OR_UNPROVEN"
 pub const VERDICT_CONTRADICTORY: str = "CONTRADICTORY"
 pub const VERDICT_NOT_FOUND: str = "NOT_FOUND"
 
+pub const SCOPE_SINGLE_REPO: str = "single_repo"
+pub const SCOPE_REPO_FILTER: str = "repo_filter"
+pub const SCOPE_ALL_REPOS: str = "all_indexed_repos"
+pub const SCOPE_INDEX: str = "index"
+
 pub const LOCK_FREE: str = "lock_free"
 pub const LOCK_SNAPSHOT: str = "snapshot"
 pub const LOCK_REFRESHED: str = "refreshed"
@@ -31,8 +36,12 @@ pub struct ProofVerdict {
 
 @derive(std.Json, std.Show)
 pub struct CoverageInfo {
+    /// A repository name, or `all_indexed_repos (2: a, b)` without `--repo-filter` on an index of several.
     pub requested_scope: str = "",
     pub effective_scope: str = "",
+    /// `single_repo`, `repo_filter`, `all_indexed_repos`, or `index` when it holds no repository.
+    pub scope_kind: str = "",
+    /// Files of the whole index.
     pub scanned: u64 = 0u64,
     pub excluded: u64 = 0u64,
     pub omitted: u64 = 0u64,
@@ -40,11 +49,12 @@ pub struct CoverageInfo {
     pub complete: bool = true,
 }
 
-pub fn coverage_info_from_bsafe(sc: bsafe.coverage.ScopeCoverage) -> CoverageInfo {
+pub fn coverage_info_from_bsafe(sc: bsafe.coverage.ScopeCoverage, scope_kind: str) -> CoverageInfo {
     let complete = sc.is_complete()
     CoverageInfo {
         requested_scope: sc.requested_scope.clone(),
         effective_scope: sc.effective_scope.clone(),
+        scope_kind: scope_kind.clone(),
         scanned: sc.scanned,
         excluded: sc.excluded,
         omitted: sc.omitted,
@@ -65,6 +75,8 @@ pub struct IndexProvenance {
         effective_scope: "",
         scanned: 0u64,
     },
+    /// One of the `SCOPE_` constants.
+    pub scope_kind: str = SCOPE_INDEX,
 }
 
 /// Same as `collect_index_provenance`, reusing an already-loaded `meta` map (zero extra DB query).
@@ -133,13 +145,7 @@ pub fn collect_index_provenance_with_meta(
         .Some(s) => .Some(s * 1000u64),
         .None => .None,
     }
-    let req_scope = if !repo_filter.trim().is_empty() {
-        repo_filter.trim()
-    } else if !fallback_repo.is_empty() {
-        path_basename(fallback_repo)
-    } else {
-        "index"
-    }
+    let (req_scope, scope_kind) = searched_scope(meta, repo_filter)
     let cov = bsafe.coverage.ScopeCoverage {
         requested_scope: req_scope.clone(),
         effective_scope: req_scope,
@@ -156,7 +162,25 @@ pub fn collect_index_provenance_with_meta(
         dirty_files_count: ov.dirty_count,
         scanned_files,
         coverage: cov,
+        scope_kind,
     }
+}
+
+const SCOPE_NAMES: u64 = 20
+
+/// What a question searched, and the kind of that scope. Only `--repo-filter` narrows a search: `--repo` names the
+/// checkout that evidence is read from, and an index of several repositories still answers with all of them.
+pub fn searched_scope(meta: Map<str, str>, repo_filter: str) -> (str, str) {
+    if !repo_filter.trim().is_empty() { return (repo_filter.trim(), SCOPE_REPO_FILTER) }
+    let names: Vec<str> = []
+    for k in meta.keys_view() { if k.starts_with("repo_name:") { names.push(meta.get(k) ?? path_basename(k[10u64..k.len()].clone())) } }
+    // An older index has no names by path.
+    if names.is_empty() { names = parse_repo_names_from_bounds(meta.get("repo_bounds") ?? "") }
+    if names.is_empty() { return ("index", SCOPE_INDEX) }
+    if names.len() == 1u64 { return (names[0u64].clone(), SCOPE_SINGLE_REPO) }
+    names.sort()
+    let more = if names.len() > SCOPE_NAMES { ", +${names.len() - SCOPE_NAMES} more" } else { "" }
+    ("all_indexed_repos (${names.len()}: ${std.text.join(names.slice(0u64, std.num.min(names.len(), SCOPE_NAMES)), ", ")}$more)", SCOPE_ALL_REPOS)
 }
 
 /// Read compact, public-safe provenance labels for every indexed source root in `db`,
@@ -857,7 +881,10 @@ fn prove_concrete(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofScope,
     let tuples: Vec<(str, str, str, i64)> = []
     for (rid, rp, p, ln, _) in concrete { tuples.push((rid.clone(), rp.clone(), p.clone(), ln)) }
     let proof = prove_symbols(mut db, meta, at, tuples)
-    verdict_of_proof(proof, (concrete[0u64].0.clone(), concrete[0u64].2.clone(), concrete[0u64].3), detect_dynamic_dispatch_in_hits(meta, at.fallback_repo, concrete))
+    // Evidence and caveats speak about the definitions that the proof looked at, not about the lines of the index.
+    let live: Vec<(str, str, str, i64, str)> = []
+    for i in 0u64..concrete.len() { live.push((concrete[i].0.clone(), concrete[i].1.clone(), concrete[i].2.clone(), proof.lines[i], concrete[i].4.clone())) }
+    verdict_of_proof(proof, (live[0u64].0.clone(), live[0u64].2.clone(), live[0u64].3), detect_dynamic_dispatch_in_hits(meta, at.fallback_repo, live))
 }
 
 priv struct DupeSymRankCtx {
@@ -917,6 +944,29 @@ priv fn score_dupes_concrete_symbol(
     }
     let extra_toks = if sym_toks.len() > matched_sym { (sym_toks.len() - matched_sym).to_i64() } else { 0i64 }
     score - extra_toks * 50i64 - short.len().to_i64()
+}
+
+/// The methods `Owner.name` and `Owner::name` of the index, as (ref_id, repo, path, line, summary).
+/// `ref_key` only finds whole names, so the postings of the longest word narrow the rows first. The index keeps a name of
+/// several words as it is, and a single word without its plural `s`.
+priv fn methods_named(mut db: bsqlite.Database, name: str, filter_low: str) -> Vec<(str, str, str, i64, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str, i64, str)> = []
+    if !is_plausible_ident_name(name) { return out }
+    let low = to_lower_ascii(name)
+    let word = ""
+    for t in tokenize_index(name) { if t.len() > word.len() { word = t.clone() } }
+    let rows = try db.query_params(
+        "SELECT ref_id, repo, path, line, summary, extra FROM items WHERE id IN (SELECT item_id FROM postings WHERE term IN (?, ?) AND prio = 0 AND kind_code = 6) AND substr(ref_key, ?) IN (?, ?) ORDER BY id LIMIT 64",
+        [bsqlite.OwnedVal.text(word), bsqlite.OwnedVal.text(low), bsqlite.OwnedVal.Int(-1 - low.len().to_i64()), bsqlite.OwnedVal.text(".$low"), bsqlite.OwnedVal.text(":$low")],
+    )
+    if rows is .Ok(rs) {
+        for r in 0u64..rs.len() {
+            let (repo, path) = (cell_text(rs, r, 1u64), cell_text(rs, r, 2u64))
+            if !repo_matches_filter(repo, filter_low) || cell_text(rs, r, 5u64).starts_with("test|") || is_test_path(path) { continue }
+            out.push((cell_text(rs, r, 0u64), repo, path, cell_int(rs, r, 3u64), cell_text(rs, r, 4u64)))
+        }
+    }
+    out
 }
 
 /// Compute proof-backed verdict for `DupeReport` (replacing naive binary `ALREADY_BUILT` claims).
@@ -1037,6 +1087,12 @@ pub fn evaluate_dupes_proof_verdict(
                         concrete.push((rid, rrepo, rp, cell_int(rows, r, 3u64), cell_text(rows, r, 4u64)))
                     }
                 }
+            }
+        }
+        // A plain name without a definition of its own may be a method, as `query` and the briefs answer it.
+        if concrete.is_empty() && !target_spec.is_qualified {
+            for m in methods_named(mut db, title_trim.replace("()", "").replace("`", ""), filter_low) {
+                if seen.insert("${m.1}:${m.2}:${m.0}") { concrete.push(m.clone()) }
             }
         }
         // 2. Symbols from matched code file paths (only when todo/spec/commit matches exist)

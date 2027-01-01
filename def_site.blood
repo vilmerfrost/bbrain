@@ -15,10 +15,12 @@ pub struct DefSite {
     /// Inside a function: no import reaches it under its name.
     pub local: bool,
     pub is_class: bool,
-    /// No later definition of the same name replaces it.
+    /// An import gets there, and no later definition of the same name surely replaces it.
     pub live: bool = true,
     parent: Option<u64> = .None,
-    /// Behind an `if`, `try` or loop, or built on the definition before it, such as `@value.setter`.
+    /// Behind an `if`, `try` or loop, where a run decides whether it is made.
+    cond: bool = false,
+    /// Built on the definition before it, such as `@value.setter`.
     joins: bool = false,
 }
 
@@ -56,8 +58,9 @@ priv fn close_blocks(mut open: Vec<(u64, Option<u64>)>, mut out: Vec<DefSite>, c
     }
 }
 
-/// Every `def` and `class` of a Python text in order, also the nested ones.
-pub fn python_def_sites(text: str) -> Vec<DefSite> {
+/// Every `def` and `class` of a Python text in order, also the nested ones. `about`: the only name whose `live` must be
+/// exact, which saves a walk over the module when no branch holds it.
+pub fn python_def_sites(text: str, about: str = "") -> Vec<DefSite> {
     let bytes = std.bytes.of_str(text)
     let src = bytes.view_of()
     let toks = bsafe.index.lex_tokens(src, .Python)
@@ -67,6 +70,7 @@ pub fn python_def_sites(text: str) -> Vec<DefSite> {
     let open: Vec<(u64, Option<u64>)> = []
     let deco: Option<u64> = .None
     let deco_at = 0u64
+    let words: Vec<u64> = []
     for i in 0u64..n {
         if i != 0u64 && !(toks[i].first && toks[i].up == n) { continue }
         let c = mark_at(toks, i)
@@ -78,23 +82,53 @@ pub fn python_def_sites(text: str) -> Vec<DefSite> {
         if (is_class || token_is(src, toks, k, "def")) && k + 1u64 < n && toks[k + 1u64].kind == .Word {
             let name = token_text(src, toks, k + 1u64)
             let parent: Option<u64> = .None
-            let joins = false
+            let (cond, joins) = (false, false)
             let j = open.len()
-            while j > 0u64 { j -= 1u64; if open[j].1 is .Some(d) { parent = .Some(d); break }; joins = true }
+            while j > 0u64 { j -= 1u64; if open[j].1 is .Some(d) { parent = .Some(d); break }; cond = true }
             if deco.is_some() { for t in deco_at..i { if token_is(src, toks, t, name) && mark_at(toks, t - 1u64) == '@' && mark_at(toks, t + 1u64) == '.' { joins = true } } }
             let (qualname, local) = match parent {
                 .Some(p) => if out[p].is_class { ("${out[p].qualname}.$name", out[p].local) } else { ("${out[p].qualname}.<locals>.$name", true) },
                 .None => (name.clone(), false),
             }
             open.push((toks[i].col, .Some(out.len())))
-            out.push(DefSite { name, qualname, first: deco ?? toks[k + 1u64].line, line: toks[k + 1u64].line, last: toks[n - 1u64].last_line, local, is_class, parent, joins })
+            out.push(DefSite { name, qualname, first: deco ?? toks[k + 1u64].line, line: toks[k + 1u64].line, last: toks[n - 1u64].last_line, local, is_class, parent, cond, joins })
+            words.push(k)
         } else if toks[k].kind == .Word && is_block_word(token_text(src, toks, k)) { open.push((toks[i].col, .None)) }
         deco = .None
     }
-    for i in 0u64..out.len() {
-        for j in (i + 1u64)..out.len() { if out[j].name == out[i].name && out[j].parent == out[i].parent && !out[j].joins { out[i].live = false; break } }
-    }
+    mark_live(mut out, words, if in_branch(out, about) && text.len() <= REACH_FILE_BYTES { python_def_fates(text) } else { Map.new() })
     out
+}
+
+/// Whether a definition called `about`, or a class around it, stands in a block such as `if False:`.
+priv fn in_branch(sites: Vec<DefSite>, about: str) -> bool {
+    for i in 0u64..sites.len() {
+        if !about.is_empty() && sites[i].name != about { continue }
+        let at: Option<u64> = .Some(i)
+        while at is .Some(k) { if sites[k].cond { return true }; at = sites[k].parent }
+    }
+    false
+}
+
+/// Finds the definitions that no caller gets: those that an import never reaches, and those that a later one replaces.
+/// `words` holds the token of each `def` or `class`, which is its key in `fates`.
+priv fn mark_live(mut out: Vec<DefSite>, words: Vec<u64>, fates: Map<u64, DefFate>) {
+    let dead: Vec<bool> = []
+    for i in 0u64..out.len() {
+        let f = fates.get(words[i]) ?? DefFate { dead: false, cond: out[i].cond }
+        out[i].cond = f.cond
+        dead.push(f.dead)
+    }
+    for i in 0u64..out.len() {
+        if dead[i] { out[i].live = false; continue }
+        for j in (i + 1u64)..out.len() {
+            if dead[j] || out[j].name != out[i].name { continue }
+            if out[j].parent == out[i].parent && !out[j].cond && !out[j].joins { out[i].live = false; break }
+            // A class that replaces another one brings its own methods.
+            let old_home = match out[i].parent { .Some(p) => !out[p].live, .None => false }
+            if old_home && out[j].qualname == out[i].qualname { out[i].live = false; break }
+        }
+    }
 }
 
 priv fn token_text(src: [u8], toks: Vec<bsafe.index.LexToken>, i: u64) -> str { std.text.from_utf8_lossy(src[toks[i].inner_start..toks[i].inner_end]) }
@@ -130,34 +164,53 @@ priv fn spot_of(sites: Vec<DefSite>, i: u64) -> SymbolSpot {
     SymbolSpot { line: s.line, first: s.first, last: s.last, keys, reachable: s.live && !s.local }
 }
 
-/// Finds `ref_id` of an index in the live text. `exact`: the definition at `line` and no other. Otherwise a nested or
-/// replaced function gives way to the one that a caller of this name gets.
-pub fn spot_in_text(text: str, path: str, ref_id: str, line: u64, exact: bool) -> SymbolSpot {
+/// Every definition that a caller may get for `name`. When a run decides between several, such as `if PY3:`, the last one
+/// comes first, whatever line the index has. Otherwise only one is left: the one at `asked`, or else the last.
+priv fn open_sites(sites: Vec<DefSite>, name: str, asked: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open = false
+    let k = sites.len()
+    while k > 0u64 { k -= 1u64; if sites[k].live && !sites[k].local && sites[k].qualname == name { out.push(k); if sites[k].cond { open = true } } }
+    if open || out.len() < 2u64 { return out }
+    if asked is .Some(i) && out.contains(i) { [i] } else { [out[0u64]] }
+}
+
+/// Finds `ref_id` of an index in the live text. `exact`: the definition at `line` and no other. Otherwise a nested, dead
+/// or replaced function gives way to the ones that a caller of this name may get. Never empty.
+pub fn spots_in_text(text: str, path: str, ref_id: str, line: u64, exact: bool) -> Vec<SymbolSpot> {
     let want = plain_symbol(ref_id)
     let short = short_symbol_name_any(want)
     if !(reach_lang_of(path) == .Some(.Python)) {
         // `btest` records Python. Another tool may write the plain name, and then the line must be the same too.
-        return SymbolSpot { line, keys: [WitnessKey { symbol: want, first: line, last: line, single: true }] }
+        return [SymbolSpot { line, keys: [WitnessKey { symbol: want, first: line, last: line, single: true }] }]
     }
-    let sites = python_def_sites(text)
+    let sites = python_def_sites(text, short)
     let at = if line == 0u64 { live_site(sites, want) } else { site_at(sites, line, short) }
-    if at is .Some(i) && (exact || (sites[i].live && !sites[i].local)) { return spot_of(sites, i) }
+    if exact && at is .Some(i) { return [spot_of(sites, i)] }
     let known = false
     for s in sites { if s.name == short { known = true } }
+    let out: Vec<SymbolSpot> = []
     if !exact {
         let name = if at is .Some(i) && !sites[i].local { sites[i].qualname.clone() } else { want }
-        if live_site(sites, name) is .Some(i) { return spot_of(sites, i) }
+        for i in open_sites(sites, name, at) { out.push(spot_of(sites, i)) }
     }
     // No `def` and no `class`, such as `target = partial(f)`: a call can reach it, and no run is recorded for it.
-    SymbolSpot { line, reachable: !known }
+    if out.is_empty() { out.push(SymbolSpot { line, reachable: !known }) }
+    out
 }
 
-pub fn locate_symbol(root: str, path: str, ref_id: str, line: u64, exact: bool) -> SymbolSpot needs { std.sys.Fs } {
+/// The definition at `line` exactly, or with `exact` false all that `spots_in_text` finds.
+pub fn locate_symbols(root: str, path: str, ref_id: str, line: u64, exact: bool) -> Vec<SymbolSpot> needs { std.sys.Fs } {
     let full = std.path.join(root, path)
-    if reach_lang_of(path) != .Some(.Python) { return spot_in_text("", path, ref_id, line, exact) }
+    if reach_lang_of(path) != .Some(.Python) { return spots_in_text("", path, ref_id, line, exact) }
     let none = SymbolSpot { line, reachable: false }
-    if is_secret_fenced_path(full) { return none }
-    match read_text_bounded(full, SPOT_FILE_BYTES) { .Some(text) => spot_in_text(text, path, ref_id, line, exact), .None => none }
+    if is_secret_fenced_path(full) { return [none] }
+    match read_text_bounded(full, SPOT_FILE_BYTES) { .Some(text) => spots_in_text(text, path, ref_id, line, exact), .None => [none] }
+}
+
+/// The definition at `line` and no other.
+pub fn locate_symbol(root: str, path: str, ref_id: str, line: u64) -> SymbolSpot needs { std.sys.Fs } {
+    locate_symbols(root, path, ref_id, line, true)[0u64].clone()
 }
 
 /// Last line of the declaration at `line`: a dedent, the closing brace, or the end of the statement.

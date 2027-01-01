@@ -1,11 +1,14 @@
 namespace bbrain
 
-// Adversarial torture checks #84–#88: what a proof may say about functions that share a name, a file or a witness store.
+// Adversarial torture checks #84–#91: what a proof may say about functions that share a name, a file or a witness store.
 //   #84: a run counts for the exact definition that ran, by full name and by line, in every command and in packs
 //   #85: two folders outside Git that share `witnesses.sqlite` never lend each other a run, even with equal bytes
 //   #86: constants, `match`, local names, namespace stores, `__test__` and Rust `cfg` leave a dead call unproven everywhere
 //   #87: no answer with a runtime proof also says that the behavior is not verified
 //   #88: a definition slice of `impact`, `investigate` and `ask` ends with the function, with and without a `.bidx` index
+//   #89: a definition in dead code never hides the one that ran, and all four commands cite the same line
+//   #90: `dupes` finds a method by its plain name, as the other three do, and keeps `A.target` and `B.target` apart
+//   #91: `coverage` names every repository that was searched, and only `--repo-filter` narrows it
 
 const CHARGE_TEST: str = "from pkg import target\n\ndef test_target():\n    assert target() == 3\n"
 
@@ -15,6 +18,9 @@ pub fn run_witness_torture_checks(root: str, mut cases: Vec<TortureCaseResult>) 
     check_dead_calls(root, mut cases)?
     check_verified_wording(root, mut cases)?
     check_pack_bounds(root, mut cases)?
+    check_dead_namesakes(root, mut cases)?
+    check_method_names(root, mut cases)?
+    check_search_scope(root, mut cases)?
 }
 
 /// The same table, journal mode and connection per write that `btest` uses. `line` is where the function that ran starts;
@@ -54,15 +60,48 @@ fn index_fixture(repo: str, db: str) needs { std.sys.Clock, std.sys.Fs, std.sys.
     let _ = run_index(IndexOptions { db_path: db.clone(), repos: [repo.clone()], todos_dirs: [], decisions_paths: [] })?
 }
 
+/// What query, dupes, investigate and verify say about a symbol.
+struct Answer { verdict: str, evidence: str, scope: str }
+
+fn scope_text(c: Option<CoverageInfo>) -> str { match c { .Some(x) => "${x.scope_kind} [${x.requested_scope}] [${x.effective_scope}]", .None => "no coverage" } }
+
+/// `at`: repository and index.
+fn four_answers(at: (str, str), symbol: str, filter: str = "") -> Vec<Answer> needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let (repo, db) = at
+    let q = run_query(QueryOptions { db_path: db.clone(), query: symbol.clone(), have_clauses: [], want_clauses: [], repo_filter: filter.clone(), max_results: 5u64, budget_lines: 0u64, fallback_repo: repo.clone(), no_refresh: true })?
+    let d = run_dupes(DupeOptions { db_path: db.clone(), title: symbol.clone(), excludes: [], repo_filter: filter.clone(), max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
+    let out: Vec<Answer> = [
+        Answer { verdict: "${q.verdict}/${q.runtime_verified}", evidence: q.verdict_evidence, scope: scope_text(q.coverage) },
+        Answer { verdict: "${d.verdict}/${d.runtime_verified}", evidence: d.verdict_evidence, scope: scope_text(d.coverage) },
+    ]
+    for action in ["investigate", "verify"] {
+        let b = finish_brief(draft_brief(BriefOptions { db_path: db.clone(), action: action.clone(), target: symbol.clone(), repo_filter: filter.clone(), fallback_repo: repo.clone(), no_refresh: true })?, .None)
+        out.push(Answer { verdict: "${b.verdict}/${b.runtime_verified}", evidence: b.verdict_evidence, scope: scope_text(b.coverage) })
+    }
+    out
+}
+
+/// One text when all agree, else all of them.
+fn one_or_all(out: Vec<str>) -> str {
+    for v in out { if v != out[0u64] { return std.text.join(out, " ") } }
+    out[0u64].clone()
+}
+
 /// `verdict/runtime` of query, dupes, investigate and verify, in one line.
 fn four_verdicts(repo: str, db: str, symbol: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
-    let q = ask_query(repo, db, symbol)?
-    let d = run_dupes(DupeOptions { db_path: db.clone(), title: symbol.clone(), excludes: [], max_results: 3u64, fallback_repo: repo.clone(), no_refresh: true })?
-    let out: Vec<str> = ["${q.verdict}/${q.runtime_verified}", "${d.verdict}/${d.runtime_verified}"]
-    for action in ["investigate", "verify"] { let b = brief_on((repo.clone(), db.clone()), action, symbol)?; out.push("${b.verdict}/${b.runtime_verified}") }
-    let first = out[0u64].clone()
-    for v in out { if v != first { return std.text.join(out, " ") } }
-    first
+    let out: Vec<str> = []
+    for a in four_answers((repo.clone(), db.clone()), symbol)? { out.push(a.verdict.clone()) }
+    one_or_all(out)
+}
+
+/// The same with the symbol and the place that the evidence cites: `VERIFIED_PRESENT/true target (pkg.py:1)`.
+fn four_cites(repo: str, db: str, symbol: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { BrainError } {
+    let out: Vec<str> = []
+    for a in four_answers((repo.clone(), db.clone()), symbol)? {
+        let at = a.evidence.replace("concrete symbol ", "").split(")")[0u64].clone()
+        out.push("${a.verdict} $at)")
+    }
+    one_or_all(out)
 }
 
 /// The definition and test slices of a pack, as `file:a-b [badge]`.
@@ -178,6 +217,11 @@ priv fn check_dead_calls(root: str, mut cases: Vec<TortureCaseResult>) needs { s
         ("fold_neg", false, "def test_a():\n    if -1 > 0:\n        NAME()\n"), ("fold_floor", false, "def test_a():\n    if 7 // 2 == 4:\n        NAME()\n"),
         ("case_text", false, "def test_a():\n    match 'a':\n        case 'b' | 'c':\n            NAME()\n"), ("live_case", true, "def test_a():\n    match 'a':\n        case 'b' | 'a':\n            NAME()\n"),
         ("case_bool", false, "def test_a():\n    match True:\n        case False:\n            NAME()\n"), ("case_rest", false, "def test_a():\n    match None:\n        case None:\n            pass\n        case _:\n            NAME()\n"),
+        ("bits_and", false, "def test_a():\n    if 1 & 0:\n        NAME()\n"), ("live_bits_and", true, "def test_a():\n    if 1 & 1:\n        NAME()\n"),
+        ("bits_shift", false, "def test_a():\n    if 1 >> 1 | 0 ^ 0:\n        NAME()\n"), ("bits_not", false, "def test_a():\n    if ~-1:\n        NAME()\n"),
+        ("walrus_false", false, "def test_a():\n    if (x := False):\n        NAME()\n"), ("live_walrus", true, "def test_a():\n    if (x := True):\n        NAME()\n"),
+        ("walrus_not", false, "def test_a():\n    if not (x := True):\n        NAME()\n"), ("walrus_later", false, "def test_a():\n    if (x := 0):\n        pass\n    if x:\n        NAME()\n"),
+        ("walrus_hides", false, "def test_a():\n    if (NAME := len('a')):\n        NAME()\n"),
         ("local_false", false, "def test_a():\n    x = False\n    if x:\n        NAME()\n"), ("live_local", true, "def test_a():\n    x = False\n    x = len('a')\n    if x:\n        NAME()\n"),
         ("local_number", false, "def test_a():\n    a = 1\n    if a == 2:\n        NAME()\n"), ("live_loop", true, "def test_a():\n    x = False\n    for i in range(2):\n        if x:\n            NAME()\n        x = True\n"),
         ("store_item", false, "globals()['NAME'] = fake\ndef test_a():\n    NAME()\n"), ("store_update", false, "globals().update(NAME=fake)\ndef test_a():\n    NAME()\n"),
@@ -200,7 +244,7 @@ priv fn check_dead_calls(root: str, mut cases: Vec<TortureCaseResult>) needs { s
         if got != (if live { "STATICALLY_REACHED/false" } else { "PARTIAL_OR_UNPROVEN/false" }) { wrong.push("$name: $got") }
         if name.starts_with("store_") && ask_query(repo, db, name)?.mocked_target_caveat.is_empty() { wrong.push("$name: no caveat") }
     }
-    check_case(mut cases, "constants_and_flags_leave_a_dead_call_unproven", wrong.is_empty() && names.len() == 26u64, "names=${names.len()} wrong=[${std.text.join(wrong, " | ")}]")
+    check_case(mut cases, "constants_and_flags_leave_a_dead_call_unproven", wrong.is_empty() && names.len() == 35u64, "names=${names.len()} wrong=[${std.text.join(wrong, " | ")}]")
 }
 
 // Torture #87
@@ -262,13 +306,107 @@ priv fn check_pack_bounds(root: str, mut cases: Vec<TortureCaseResult>)
     check_case(mut cases, "a_definition_slice_ends_with_its_function", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
 }
 
+// Torture #89
+priv fn check_dead_namesakes(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let wrong: Vec<str> = []
+    let caller = "from pkg import target\n\ndef test_target():\n    assert target() == 42\n"
+    let first = "def target(): return 42\n"
+    // (name, source, the line that ran, what all four cite without a run, and with it). `getattr` in dead code is no caveat.
+    for (name, text, ran, before, after) in [
+        ("if_false", "${first}if False:\n    def target(): return getattr(x, 'y')\n", 1i64, 1i64, 1i64), ("if_bits", "${first}if 1 & 0:\n    def target(): return 43\n", 1, 1, 1),
+        ("if_walrus", "${first}if (x := 0):\n    def target(): return 43\n", 1, 1, 1), ("else_dead", "if True:\n    def target(): return 42\nelse:\n    def target(): return 43\n", 2, 2, 2),
+        ("dead_first", "if 0:\n    def target(): return 43\n$first", 3, 3, 3),
+        // Here a run decides. The record of it beats the order in the file.
+        ("unknown", "${first}if len(__name__) > 99:\n    def target(): return 43\n", 1, 3, 1), ("unknown_last", "${first}if __name__:\n    def target(): return 42\n", 3, 3, 3),
+    ] {
+        let repo = "$root/dead-namesake/$name/repo"
+        let db = "$root/dead-namesake/$name/idx.db"
+        put_file(repo, "pkg.py", text)?
+        put_file(repo, "tests/test_pkg.py", caller)?
+        index_fixture(repo, db)?
+        expect_same(mut wrong, "$name before", four_cites(repo, db, "target")?, "STATICALLY_REACHED/false target (pkg.py:$before)")
+        put_row("$root/dead-namesake/$name/witnesses.sqlite", repo, ("pkg.py", "target"), ("tests/test_pkg.py", "test_target"), ran)?
+        expect_same(mut wrong, name, four_cites(repo, db, "target")?, "VERIFIED_PRESENT/true target (pkg.py:$after)")
+        let edit = run_edit_brief(EditBriefOptions { repo: repo.clone(), db_path: db.clone(), symbol: "target" })?
+        expect_same(mut wrong, "$name, brief-edit", "${edit.start_line} ${edit.runtime_verified}", "$after true")
+        if !pack_shape(repo, db, "target")?.starts_with("definition pkg.py:$after-$after [RUNTIME_PASS]") { wrong.push("$name, pack: ${pack_shape(repo, db, "target")?}") }
+    }
+    // A function that only dead code defines can neither run nor be called.
+    let (repo, db) = ("$root/dead-namesake/only/repo", "$root/dead-namesake/only/idx.db")
+    put_file(repo, "pkg.py", "if False:\n    def target(): return 42\n")?
+    put_file(repo, "tests/test_pkg.py", caller)?
+    index_fixture(repo, db)?
+    expect_same(mut wrong, "only dead", four_verdicts(repo, db, "target")?, "PARTIAL_OR_UNPROVEN/false")
+    check_case(mut cases, "a_definition_in_dead_code_never_hides_the_one_that_ran", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #90
+priv fn check_method_names(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let wrong: Vec<str> = []
+    let base = "$root/method-names"
+    for (name, method) in [("plain", "target"), ("snake", "save_all_rows"), ("camel", "saveAllRows"), ("plural", "rows"), ("dunder", "__enter__")] {
+        let (repo, db) = ("$base/$name/repo", "$base/$name/idx.db")
+        put_file(repo, "pkg.py", "class A:\n    def $method(self): return 42\n")?
+        put_file(repo, "tests/test_pkg.py", "from pkg import A\n\ndef test_a():\n    assert A().$method() == 42\n")?
+        index_fixture(repo, db)?
+        for asked in [method.clone(), "A.$method"] { expect_same(mut wrong, "$asked before", four_cites(repo, db, asked)?, "STATICALLY_REACHED/false A.$method (pkg.py:2)") }
+        put_row("$base/$name/witnesses.sqlite", repo, ("pkg.py", "A.$method"), ("tests/test_pkg.py", "test_a"), 2i64)?
+        for asked in [method.clone(), "A.$method"] { expect_same(mut wrong, asked, four_cites(repo, db, asked)?, "VERIFIED_PRESENT/true A.$method (pkg.py:2)") }
+    }
+    // `_` stands for itself, and a part of a name is no name.
+    let (near, ndb) = ("$base/snake/repo", "$base/snake/idx.db")
+    for asked in ["saveXall_rows", "all_rows", "rows"] {
+        let d = run_dupes(DupeOptions { db_path: ndb.clone(), title: asked.clone(), excludes: [], max_results: 3u64, fallback_repo: near.clone(), no_refresh: true })?
+        if d.verdict != VERDICT_NOT_FOUND { wrong.push("dupes $asked: ${d.verdict} ${d.verdict_evidence}") }
+    }
+    // Two classes: the plain name means both, and the owner picks one.
+    let (two, tdb) = ("$base/two/repo", "$base/two/idx.db")
+    put_file(two, "pkg.py", "class A:\n    def target(self): return 42\n\nclass B:\n    def target(self): return 43\n")?
+    put_file(two, "tests/test_pkg.py", "from pkg import B\n\ndef test_b():\n    assert B().target() == 43\n")?
+    index_fixture(two, tdb)?
+    put_row("$base/two/witnesses.sqlite", two, ("pkg.py", "B.target"), ("tests/test_pkg.py", "test_b"), 5i64)?
+    let plain = four_answers((two.clone(), tdb.clone()), "target")?
+    if plain[0u64].evidence != plain[1u64].evidence || !plain[1u64].evidence.starts_with("concrete symbol B.target (pkg.py:5)") { wrong.push("two classes: ${plain[0u64].evidence} / ${plain[1u64].evidence}") }
+    expect_same(mut wrong, "B.target", four_cites(two, tdb, "B.target")?, "VERIFIED_PRESENT/true B.target (pkg.py:5)")
+    expect_same(mut wrong, "A.target", four_cites(two, tdb, "A.target")?, "PARTIAL_OR_UNPROVEN/false A.target (pkg.py:2)")
+    check_case(mut cases, "dupes_finds_a_method_by_its_plain_name", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
+// Torture #91
+priv fn check_search_scope(root: str, mut cases: Vec<TortureCaseResult>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { BrainError } {
+    let wrong: Vec<str> = []
+    let base = "$root/search-scope"
+    let (a, b, db) = ("$base/a/alpha", "$base/b/beta", "$base/c/brain.db")
+    put_file(a, "pkg.py", "def target(): return 42\n")?
+    put_file(a, "tests/test_pkg.py", "from pkg import target\n\ndef test_a():\n    assert target() == 42\n")?
+    put_file(b, "other.py", "def target(): return 7\n")?
+    make_fixture_dir("$base/c")?
+    let _ = run_index(IndexOptions { db_path: db.clone(), repos: [a.clone(), b.clone()], todos_dirs: [], decisions_paths: [] })?
+    put_row("$a/witnesses.sqlite", a, ("pkg.py", "target"), ("tests/test_pkg.py", "test_a"), 1i64)?
+    // The answer rests on a run in `alpha`, whichever checkout asks.
+    for repo in [a.clone(), b.clone(), ""] {
+        let all = four_answers((repo.clone(), db.clone()), "target")?
+        for x in all { expect_same(mut wrong, "no filter from '${path_basename(repo)}'", x.scope, "all_indexed_repos [all_indexed_repos (2: alpha, beta)] [all_indexed_repos (2: alpha, beta)]") }
+        for x in all.slice(0u64, 2u64) { expect_same(mut wrong, "no filter, verdict", x.verdict, "VERIFIED_PRESENT/true") }
+    }
+    for x in four_answers((b.clone(), db.clone()), "target", "beta")? {
+        expect_same(mut wrong, "--repo-filter beta", x.scope, "repo_filter [beta] [beta]")
+        expect_same(mut wrong, "--repo-filter beta, verdict", "${x.verdict} ${x.evidence.contains("(other.py:1)")}", "PARTIAL_OR_UNPROVEN/false true")
+    }
+    for x in four_answers((b.clone(), db.clone()), "target", "alpha")? { expect_same(mut wrong, "--repo-filter alpha", "${x.verdict} ${x.scope}", "VERIFIED_PRESENT/true repo_filter [alpha] [alpha]") }
+    // An index of one repository answers with that one, also for a question from elsewhere.
+    index_fixture(a, "$base/c/one.db")?
+    for repo in [a.clone(), b.clone()] { for x in four_answers((repo.clone(), "$base/c/one.db"), "target")? { expect_same(mut wrong, "one repository", x.scope, "single_repo [alpha] [alpha]") } }
+    check_case(mut cases, "coverage_names_every_repository_that_was_searched", wrong.is_empty(), "wrong=[${std.text.join(wrong, " | ")}]")
+}
+
 test "witness torture checks pass" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bbrain-witness-torture-")?
         defer tmp.close()?
         let cases: Vec<TortureCaseResult> = []
         run_witness_torture_checks(std.sys.Fs.resolve(tmp.path())?, mut cases)?
-        assert cases.len() == 5u64
+        assert cases.len() == 8u64
         for c in cases { if !c.passed { std.sys.Stdio.eprintln("${c.name}: ${c.detail}") } }
         for c in cases { assert c.passed }
     }

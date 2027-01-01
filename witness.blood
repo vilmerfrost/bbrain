@@ -46,6 +46,8 @@ pub struct SymbolProof {
     pub mocked_in: str = "",
     /// The byte limit ended the search before every test file was read.
     pub partial: bool = false,
+    /// The line of each symbol in the live file, in the order of the question. An index may hold the line of a namesake.
+    pub lines: Vec<i64> = [],
 }
 
 /// Short text for cards: what the tier means.
@@ -129,6 +131,21 @@ pub fn live_witnesses(root: str, db_path: str, sym_path: str, spot: SymbolSpot) 
     }
     let only_old = stale && out.is_empty()
     (out, only_old)
+}
+
+/// The definition that a question about `ref_id` is about, with its witnesses, and whether only outdated ones exist. Of
+/// several that a caller may get, the one that ran. Every command asks here, so that all of them cite the same line.
+/// `home`: the checkout and the index.
+pub fn locate_proven(home: (str, str), path: str, ref_id: str, line: u64) -> (SymbolSpot, Vec<RuntimeWitness>, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let (root, db_path) = home
+    let spots = locate_symbols(root, path, ref_id, line, false)
+    let stale = false
+    for s in spots {
+        let (ran, old) = live_witnesses(root, db_path, path, s)
+        if !ran.is_empty() { return (s.clone(), ran, false) }
+        if old { stale = true }
+    }
+    (spots[0u64].clone(), [], stale)
 }
 
 /// Reads again while `btest` commits, for `WITNESS_WAIT_NS` at most. Opening the file fails at once when it is busy,
@@ -307,21 +324,27 @@ pub fn prove_symbols(mut db: bsqlite.Database, meta: Map<str, str>, at: ProofSco
     let filter_low = to_lower_ascii(at.repo_filter.trim())
     let best = SymbolProof {}
     let asked: Vec<(str, str, str, str, SymbolSpot)> = []
+    let proven: Option<SymbolProof> = .None
     for (ref_id, repo, path, line) in symbols {
+        best.lines.push(line)
         if asked.len() >= 6u64 || !repo_matches_filter(repo, filter_low) { continue }
         let root = find_repo_root_for_name(meta, repo, at.fallback_repo)
         if root.is_empty() || path.is_empty() { continue }
-        let spot = locate_symbol(root, path, ref_id, if line > 0 { line.to_u64() } else { 0u64 }, false)
-        asked.push((ref_id.clone(), repo.clone(), path.clone(), root, spot))
-    }
-    for (ref_id, _, path, root, spot) in asked {
-        let line = spot.line.to_i64()
-        let (all, old) = live_witnesses(root, at.db_path, path, spot)
+        let want = if line > 0 { line.to_u64() } else { 0u64 }
+        // One run answers the question. The other symbols only need their line.
+        if proven.is_some() { best.lines[best.lines.len() - 1u64] = locate_symbols(root, path, ref_id, want, false)[0u64].line.to_i64(); continue }
+        let (spot, all, old) = locate_proven((root.clone(), at.db_path.clone()), path, ref_id, want)
+        best.lines[best.lines.len() - 1u64] = spot.line.to_i64()
         let ran: Option<RuntimeWitness> = if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
         let (seen_by, old_note) = if ran.is_some() { (Option<RuntimeWitness>.None, false) } else { find_human_witness(root, at, path, ref_id) }
         let w = if ran.is_some() { ran } else { seen_by }
-        if w is .Some(x) { return SymbolProof { tier: PROOF_RUNTIME, ref_id: ref_id.clone(), path: path.clone(), line, test_location: x.test_id.clone(), test_name: x.test_id.clone(), witness: .Some(x.clone()) } }
+        if w is .Some(x) { proven = .Some(SymbolProof { tier: PROOF_RUNTIME, ref_id: ref_id.clone(), path: path.clone(), line: spot.line.to_i64(), test_location: x.test_id.clone(), test_name: x.test_id.clone(), witness: .Some(x.clone()) }) }
         if old || old_note { best.stale = true }
+        asked.push((ref_id.clone(), repo.clone(), path.clone(), root, spot))
+    }
+    if move proven is .Some(p) {
+        p.lines = best.lines
+        return p
     }
     let views: Map<str, Option<bsafe.index.MergedIndexView>> = Map.new()
     let budget = REACH_TOTAL_BYTES

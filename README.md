@@ -82,11 +82,22 @@ Every `query`, `dupes`, and `investigate`/`verify` JSON response includes a `ver
 
 **Runtime proof.** `btest` writes what each passing test executed to `<git-common-dir>/blood-index/v1/witnesses.sqlite`, or beside `--db` outside Git. bbrain only reads that file. One changed byte in the test or in the code ends the proof at once (`runtime_witness_stale: true`).
 
-A run counts for the exact function that ran: the file, the full name (`target`, `Store.save`) and the line must agree. A run of `factory.<locals>.target` says nothing about `target`. When a Python file defines `target` twice, the last one is the answer, and a run of the first does not prove it. Rows from an older `btest` have no line, so they count only when the name is unique in the file. A run also counts only for the checkout that it ran in: two folders that share one `witnesses.sqlite`, or two linked worktrees, never lend each other a proof.
+A run counts for the exact function that ran: the file, the full name (`target`, `Store.save`) and the line must agree. A run of `factory.<locals>.target` says nothing about `target`. When a Python file defines `target` twice, the last one is the answer, and a run of the first does not prove it. A definition in dead code, such as behind `if False:`, replaces nothing. When only a run decides between two definitions, such as behind `if PY3:`, the one that ran is the answer, and without a run the last one is. All commands cite the same line. Rows from an older `btest` have no line, so they count only when the name is unique in the file. A run also counts only for the checkout that it ran in: two folders that share one `witnesses.sqlite`, or two linked worktrees, never lend each other a proof.
 
 Without the file, or behind a lock that lasts longer than 250 ms, the static proof answers.
 
-**Static proof.** The analyzer reads the test as tokens and follows calls in Python, TypeScript/JavaScript, Blood, Go and Rust. It fails closed: what it cannot decide is not a proof. These never count: a name that is only mentioned (`callable(f)`), comments and strings, code after `return` or a skip, constant-false branches and empty loops, skipped or ignored tests, tests that are off through `__test__ = False` or `#[cfg(any())]`, closures and helpers that nothing calls, a name that is shadowed or bound again, and a method on a receiver of unknown class. Integer arithmetic, comparisons, `match` on a constant and local names with one constant value count as constant. A store into `globals()` or `sys.modules[__name__]` replaces the symbol like a mock does. A real call can therefore stay `PARTIAL_OR_UNPROVEN` until `btest` runs it.
+**Static proof.** The analyzer reads the test as tokens and follows calls in Python, TypeScript/JavaScript, Blood, Go and Rust. It fails closed: what it cannot decide is not a proof. These never count: a name that is only mentioned (`callable(f)`), comments and strings, code after `return` or a skip, constant-false branches and empty loops, skipped or ignored tests, tests that are off through `__test__ = False` or `#[cfg(any())]`, closures and helpers that nothing calls, a name that is shadowed or bound again, and a method on a receiver of unknown class. Integer arithmetic, bits and shifts (`1 & 0`), comparisons, `(name := value)`, `match` on a constant and local names with one constant value count as constant. Powers (`**`) and arithmetic on fractions stay unknown, and an unknown condition never makes code dead. A store into `globals()` or `sys.modules[__name__]` replaces the symbol like a mock does. A real call can therefore stay `PARTIAL_OR_UNPROVEN` until `btest` runs it.
+
+**Scope.** `coverage.requested_scope` and `coverage.effective_scope` name what was searched, and `coverage.scope_kind` says why:
+
+| `scope_kind` | Scope text | When |
+|---|---|---|
+| `single_repo` | `service` | The index holds one repository |
+| `all_indexed_repos` | `all_indexed_repos (2: api, service)` | The index holds several, and no `--repo-filter` was given. The text lists 20 names at most |
+| `repo_filter` | `service` | `--repo-filter service` |
+| `index` | `index` | The index holds no repository, only cards or decisions |
+
+`--repo` does not narrow a search. It names the checkout that evidence is read from. `coverage.scanned` counts the files of the whole index, also with a filter.
 
 ### What each query status proves
 
@@ -220,7 +231,7 @@ Tested offline on an Apple Silicon Mac (release binary, zero network, zero GPU) 
 
 A historical commit with no matching live symbol returns `REMOVED` when its code files are gone, when a newer retirement commit (`drop`/`retire`/`remove`) supersedes an earlier add commit, or when some files are gone and none of the others defines the queried name. The clause records `deleted from HEAD` or `retired / removed` and the former commit. If files are gone but it is unproven which one held the feature (a plain-language query, or the name is still mentioned somewhere), the status is `PARTIAL_REMOVED`. Features explicitly refused in limitation docs or refusal helpers return `EXCLUDED`, and universal claims (`100%`, `without any ... fallback`) contradicted by fallback/scoping cues return `CONTRADICTED` with a warning. Explicit reverts retain `REVERTED`.
 
-Run `blood check`, `blood lint` and `blood test` (140 tests). Build the release and run `./bbrain torture-check --all` (88 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
+Run `blood check`, `blood lint` and `blood test` (145 tests). Build the release and run `./bbrain torture-check --all` (91 checks). See [STATUS.md](STATUS.md) for coverage and query timings.
 
 ## Build
 

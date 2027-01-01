@@ -4,7 +4,7 @@
 2. **Read repo conventions.** Follow [AGENTS.md](AGENTS.md) and the installed `blood-engineering` skill.
 3. **Use the local Blood tools on `PATH`.** Follow the indexing, output compression, hazard scan, parallel worktree and toolchain checks in [AGENTS.md](AGENTS.md).
 4. **Blood `0.0.30` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` to bound release build memory. Keep `provide { std.sys.Host }` in `main.blood` and tests only.
-5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`140/140` unit tests, `0` lint findings) and `./bbrain torture-check --all --json` (`88/88`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
+5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`145/145` unit tests, `0` lint findings) and `./bbrain torture-check --all --json` (`91/91`). Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
 Keep per-repo source watermarks separate from Git history. Check `--full`, both workspace formats, deletion and `warnings` on GAP and ALREADY_BUILT in torture #17. Torture #18 covers features whose commit also touched surviving files (`REMOVED`, `PARTIAL_REMOVED`), #19 the relevance bar and cap of `warnings`.
 
@@ -34,4 +34,4 @@ Version `2.0.0` adds checks #61–#79 in `torture_v200.blood` and `torture_sota.
 
 Checks #80–#83 (`torture_mcp_contract.blood`) cover `repo_filter` errors in every MCP tool and in `bbrain ask` inventory questions, the read-only `bbrain_status` tool (12 MCP tools in total), `bbrain_map` on a damaged or missing index, and centrality of methods with the same name. The unit tests next to them cover `Content-Type`-first frames and request ids that are not a string, a number or `null` (`-32600`).
 
-Checks #84–#88 (`torture_witness.blood`) cover functions that share a name, folders that share `witnesses.sqlite`, dead calls in `query`, `dupes`, `investigate` and `verify`, the wording of a verified answer, and the exact bounds of `--pack` definitions.
+Checks #84–#91 (`torture_witness.blood`) cover functions that share a name, folders that share `witnesses.sqlite`, dead calls in `query`, `dupes`, `investigate` and `verify`, the wording of a verified answer, the exact bounds of `--pack` definitions, definitions in dead code, methods asked for by their plain name, and the scope in `coverage`.

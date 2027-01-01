@@ -1,7 +1,8 @@
 namespace bbrain
 
-// Constant values for `static_reach.blood`: literals, integer arithmetic, comparisons, names that are bound to one
-// constant, `match` patterns and Rust `cfg` predicates. Everything here answers "unknown" when a run could differ.
+// Constant values for `static_reach.blood`: literals, integer arithmetic and bits, comparisons, `(name := value)`, names
+// that are bound to one constant, `match` patterns and Rust `cfg` predicates. Everything here answers "unknown" when a
+// run could differ.
 //
 // Python names are flow-sensitive. `Az.env` holds what the straight line above has bound in the function that is being
 // walked (`Az.env_fn`). A second binding replaces the value, and a branch, a loop or a `try` forgets every name that it
@@ -67,8 +68,9 @@ priv fn const_value(z: Az, a0: u64, b0: u64, d: u64) -> Option<Const> {
     let b = b0
     while is_group(z, a, b) { a += 1u64; b -= 1u64 }
     if a >= b || d > 12u64 { return .None }
+    if is_walrus(z, a, b) { return const_value(z, a + 3u64, b, d + 1u64) }
     if literal_const(z, a, b) is .Some(c) { return .Some(c) }
-    if b == a + 1u64 { return if is_word(z, a) { name_const(z, txt(z, a)) } else { .None } }
+    if b == a + 1u64 { return if is_word(z, a) { name_const(z, txt(z, a), a) } else { .None } }
     if const_arith(z, a, b, d) is .Some(c) { return .Some(c) }
     let c = ch(z, a)
     if c == '[' || c == '{' || c == '(' && z.toks[a].mate == b - 1u64 { return .None }
@@ -88,40 +90,61 @@ priv fn is_binary_at(z: Az, i: u64, a: u64) -> bool {
     !is_word(z, p) || !is_operator_word(txt(z, p))
 }
 
-/// `+ - * / // %` on whole numbers, and a sign in front. Anything else at the top level means unknown.
+/// How loosely the operator at `i` binds, from `|` (1) over `^`, `&`, the shifts and `+` to `*` (6). 0: unknown here.
+/// Python, JavaScript and Rust share this order. Go and Blood have orders of their own, so their bits stay unknown.
+priv fn arith_level(z: Az, i: u64) -> u64 {
+    let c = ch(z, i)
+    if c == '*' || c == '/' || c == '%' { return if op2(z, i, '*', '*') { 0u64 } else { 6u64 } }
+    if c == '+' || c == '-' { return if op2(z, i, '+', '+') || op2(z, i, '-', '-') && !is_py(z) { 0u64 } else { 5u64 } }
+    if z.lang == .Go || z.lang == .Blood { return 0u64 }
+    if c == '<' || c == '>' { return if is_shift(z, i) { 4u64 } else { 0u64 } }
+    // `&&` and `||` join conditions, and `|=` stores.
+    if op2(z, i, c, c) || op2(z, i, c, '=') { return 0u64 }
+    match c { '&' => 3u64, '^' => 2u64, '|' => 1u64, _ => 0u64 }
+}
+
+/// `<<` or `>>`, but not `>>>` and not `<<=`.
+priv fn is_shift(z: Az, i: u64) -> bool {
+    (op2(z, i, '<', '<') || op2(z, i, '>', '>')) && !op2(z, i + 1u64, '>', '>') && !op2(z, i + 1u64, '<', '=') && !op2(z, i + 1u64, '>', '=')
+}
+
+/// `+ - * / // % & | ^ << >>` on whole numbers, and `-`, `+` or `~` in front. Anything else at the top level means unknown.
 priv fn const_arith(z: Az, a: u64, b: u64, d: u64) -> Option<Const> {
     if d > 12u64 || b < a + 2u64 { return .None }
-    let add = b
-    let mul = b
+    // The operator that runs last: the loosest one, and of equals the one on the right.
+    let at = b
+    let level = 7u64
     let i = a
     while i < b {
-        let two = binary_len(z, i)
-        match ch(z, i) {
-            '+' | '-' => {
-                if op2(z, i, '+', '+') || op2(z, i, '-', '-') && !is_py(z) { return .None }
-                if is_binary_at(z, i, a) { add = i; mul = b }
+        let c = ch(z, i)
+        match c {
+            '+' | '-' | '*' | '/' | '%' | '<' | '>' | '&' | '|' | '^' => {
+                let l = arith_level(z, i)
+                if l == 0u64 { return .None }
+                if is_binary_at(z, i, a) { if l <= level { at = i; level = l } } else if l != 5u64 { return .None }
+                i += binary_len(z, i)
+                continue
             }
-            '*' | '/' | '%' => {
-                if op2(z, i, '*', '*') || !is_binary_at(z, i, a) { return .None }
-                mul = i
-            }
-            '<' | '>' | '=' | '!' | '&' | '|' | '^' | '~' | '?' | ':' | ',' | ';' | '@' | '.' | '#' => { return .None }
-            _ => (),
+            '~' => { if is_binary_at(z, i, a) { return .None } }
+            '=' | '!' | '?' | ':' | ',' | ';' | '@' | '.' | '#' => { return .None }
+            // `1 + 1 is 3` compares, and `await x + 1` waits.
+            _ => { if is_word(z, i) && is_operator_word(txt(z, i)) { return .None } }
         }
-        i = if two == 2u64 { i + 2u64 } else { hop(z, i, b) }
+        i = hop(z, i, b)
     }
-    let at = if add < b { add } else { mul }
     if at == b {
         let c = ch(z, a)
-        if c != '-' && c != '+' { return .None }
+        if c != '-' && c != '+' && !(c == '~' && (is_py(z) || is_js(z))) { return .None }
         let .Some(v) = const_value(z, a + 1u64, b, d + 1u64) else { return .None }
-        return if is_num(v) { .Some(Const { k: .Int, n: if c == '-' { 0 - v.n } else { v.n } }) } else { .None }
+        if !is_num(v) { return .None }
+        return .Some(Const { k: .Int, n: match c { '-' => 0 - v.n, '~' => -1 - v.n, _ => v.n } })
     }
     let .Some(l) = const_value(z, a, at, d + 1u64) else { return .None }
     let .Some(r) = const_value(z, at + binary_len(z, at), b, d + 1u64) else { return .None }
     if !is_num(l) || !is_num(r) { return .None }
     let big = 1_000_000_000i64
     if l.n > big || l.n < 0 - big || r.n > big || r.n < 0 - big { return .None }
+    if level < 5u64 { return const_bits(z, at, l, r) }
     let c = ch(z, at)
     let n = match c {
         '+' => l.n + r.n,
@@ -142,7 +165,84 @@ priv fn const_arith(z: Az, a: u64, b: u64, d: u64) -> Option<Const> {
     .Some(Const { k: .Int, n })
 }
 
-priv fn binary_len(z: Az, i: u64) -> u64 { if op2(z, i, '/', '/') { 2u64 } else { 1u64 } }
+priv fn binary_len(z: Az, i: u64) -> u64 { if op2(z, i, '/', '/') || op2(z, i, '<', '<') || op2(z, i, '>', '>') { 2u64 } else { 1u64 } }
+
+/// `& | ^ << >>` at token `at`, for operands below 2^30 or so.
+priv fn const_bits(z: Az, at: u64, l: Const, r: Const) -> Option<Const> {
+    let c = ch(z, at)
+    if c == '<' || c == '>' {
+        // A negative count raises in Python, and the other languages use 32 bits or do not compile.
+        if r.n < 0 || (r.n > 31 && !is_py(z)) { return .None }
+        if c == '>' { return .Some(Const { k: .Int, n: if r.n > 62 { if l.n < 0 { -1 } else { 0 } } else { l.n >> r.n } }) }
+        if l.n == 0 { return .Some(Const { k: .Int, n: 0 }) }
+        // Too big to keep, but surely not zero.
+        if r.n > 31 { return .Some(Const { k: .Truth, n: 1 }) }
+        let n = l.n << r.n
+        return if is_py(z) || (n < 2_147_483_648 && n >= -2_147_483_648) { .Some(Const { k: .Int, n }) } else { .None }
+    }
+    let n = match c { '&' => l.n & r.n, '|' => l.n | r.n, _ => l.n ^ r.n }
+    .Some(Const { k: if l.k == .Bool && r.k == .Bool && !is_js(z) { .Bool } else { .Int }, n })
+}
+
+/// Whether `a..b` is `name := value` and nothing else. The value starts at `a + 3`.
+priv fn is_walrus(z: Az, a: u64, b: u64) -> bool { is_py(z) && b > a + 3u64 && is_word(z, a) && op2(z, a + 1u64, ':', '=') && find_ch(z, a, b, ',') == b }
+
+/// The value that `w` got from a `:=` earlier in the same statement as token `at`: nothing when there is none, and
+/// `.Some(.None)` when a run decides whether or what it stored.
+priv fn walrus_before(z: Az, w: str, at: u64) -> Option<Option<Const>> {
+    let n = z.toks.len()
+    let j = at
+    while j > 0u64 {
+        // The start of the statement, and the `:` or `;` in front of it on one line.
+        if z.toks[j].up == n && (z.toks[j].first || ch(z, j) == ';' || (ch(z, j) == ':' && !op2(z, j, ':', '='))) { return .None }
+        j -= 1u64
+        if !wis(z, j, w) || !op2(z, j + 1u64, ':', '=') { continue }
+        let end = walrus_end(z, j)
+        // `x := x + 1` reads the old value.
+        if at < end { continue }
+        return .Some(if runs_first(z, j) && !z.shared.contains(w) { const_value(z, j + 3u64, end, 1u64) } else { .None })
+    }
+    .None
+}
+
+/// The end of the value of the `:=` behind the name at token `j`: a comma, the closing bracket or the end of the line.
+priv fn walrus_end(z: Az, j: u64) -> u64 {
+    let n = z.toks.len()
+    let up = z.toks[j].up
+    let stop = if up < n { z.toks[up].mate } else { n }
+    let e = j + 3u64
+    while e < stop && ch(z, e) != ',' && !(up == n && (z.toks[e].first || ch(z, e) == ':' || ch(z, e) == ';')) { e = hop(z, e, stop) }
+    e
+}
+
+/// Whether nothing in the statement runs before the name at token `j`, so that its `:=` always stores.
+priv fn runs_first(z: Az, j: u64) -> bool {
+    let k = j
+    while k > 0u64 && !(z.toks[k].first && z.toks[k].up == z.toks.len()) {
+        k -= 1u64
+        if ch(z, k) == '(' || wis(z, k, "not") { continue }
+        // The `if` of a comprehension and the `=` of an argument stand in brackets, and may never run.
+        return z.toks[k].up == z.toks.len() && (wis(z, k, "if") || wis(z, k, "elif") || wis(z, k, "while") || wis(z, k, "assert") || wis(z, k, "return") || is_plain_eq(z, k))
+    }
+    true
+}
+
+/// Makes every `name :=` of the line `a..b` a local name of `sc`, also where it never runs, because CPython does.
+priv fn hoist_walrus(mut z: Az, a: u64, b: u64, sc: u64) {
+    for i in a..b { if is_word(z, i) && op2(z, i + 1u64, ':', '=') { let w = txt(z, i); bind_opaque(mut z, sc, w, i, true) } }
+}
+
+/// The name and the value that the expression `a0..b` stores with a `:=` that always runs: `(x := False)`, `not (x := 1)`.
+priv fn kept_walrus(z: Az, a0: u64, b: u64, sc: u64) -> Option<(str, Const)> {
+    if !is_py(z) { return .None }
+    let a = a0
+    while a < b && (ch(z, a) == '(' || wis(z, a, "not")) { a += 1u64 }
+    if a + 3u64 >= b || !is_word(z, a) || !op2(z, a + 1u64, ':', '=') { return .None }
+    let name = txt(z, a)
+    // A second `:=` for the name may store something else.
+    for i in (a + 3u64)..b { if wis(z, i, name) && op2(z, i + 1u64, ':', '=') { return .None } }
+    match py_stored_const(z, name, a + 3u64, std.num.min(walrus_end(z, a), b), sc) { .Some(v) => .Some((name, v)), .None => .None }
+}
 
 /// 1 equal, 0 different, -1 unknown. `strict`: `===`, `is` and the patterns `True`, `False` and `None`.
 priv fn const_same(z: Az, l: Const, r: Const, strict: bool) -> i64 {
@@ -182,6 +282,8 @@ priv fn const_compare(z: Az, a: u64, b: u64, d: u64) -> Option<i64> {
     }
     if ops.is_empty() { return .None }
     if ops.len() > 1u64 && !is_py(z) { return .Some(-1) }
+    // JavaScript compares before `&`, `|` and `^`: `2 & 1 == 1` is `2 & (1 == 1)`.
+    if is_js(z) && (find_ch(z, a, b, '&') < b || find_ch(z, a, b, '^') < b || find_ch(z, a, b, '|') < b) { return .Some(-1) }
     let all = 1i64
     let l0 = a
     for k in 0u64..ops.len() {
@@ -231,8 +333,8 @@ priv fn const_member(z: Az, l: (u64, u64), r: (u64, u64), d: u64) -> i64 {
     out
 }
 
-/// The constant that the name `w` holds at the place that is being walked.
-priv fn name_const(z: Az, w: str) -> Option<Const> {
+/// The constant that the name `w` at token `at` holds at the place that is being walked.
+priv fn name_const(z: Az, w: str, at: u64) -> Option<Const> {
     let s = z.cur
     if !is_py(z) {
         while true {
@@ -251,6 +353,7 @@ priv fn name_const(z: Az, w: str) -> Option<Const> {
         if binds_name(z, s, w) { return .None }
         s = z.scopes[s].up
     }
+    if walrus_before(z, w, at) is .Some(v) { return v.clone() }
     if s == z.env_fn && z.env.lookup(w) is .Some(c) { return .Some(c.clone()) }
     while s != 0u64 {
         // A class body is no scope for the functions inside it.

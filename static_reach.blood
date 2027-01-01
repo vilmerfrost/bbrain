@@ -83,18 +83,10 @@ pub fn static_reach(text: str, test_rel: str, t: ReachTarget) -> ReachHit {
     if lang != target_lang || t.name.is_empty() || !text.contains(t.name) { return miss }
     let body = if test_rel.ends_with(".vue") { vue_script_only(text) } else { text.clone() }
     let bytes = std.bytes.of_str(body)
-    let z = Az {
-        src: bytes.view_of(), toks: bsafe.index.lex_tokens(bytes.view_of(), lang), lang, scopes: [], lit_at: Map.new(),
-        t: ReachTarget { path: t.path.clone(), name: t.name.clone(), owner: t.owner.clone() }, test_rel: test_rel.clone(),
-        same_file: test_rel == t.path, same_dir: (std.path.parent(test_rel) ?? "") == (std.path.parent(t.path) ?? ""),
-        g_mock: false, depth: 0u64, seen: Set.new(), root_mock: false, hit: 0u64,
-        cur: 0u64, env: Map.new(), env_fn: 0u64, fin: Map.new(), shared: Set.new(), later: [], all_off: false,
-    }
-    z.scopes.push(Scope { kind: .Module, name: "", up: 0u64, fnsc: 0u64, hdr: 0u64 })
+    let z = new_az(bytes.view_of(), lang, test_rel, t)
     if lang == .Python {
         let lines = py_lines(z)
-        z.shared = py_shared_names(z)
-        if !lines.is_empty() { py_block(mut z, lines, 0u64, lines.len(), 0u64, true, false) }
+        py_module(mut z, lines)
         // Tests run when the module is complete, so functions see the last value of its names.
         z.fin = std.mem.replace(mut z.env, Map.new())
         let i = 0u64
@@ -104,6 +96,38 @@ pub fn static_reach(text: str, test_rel: str, t: ReachTarget) -> ReachHit {
         br_block(mut z, 0u64, z.toks.len(), 0u64, true, false)
     }
     run_roots(mut z)
+}
+
+priv fn new_az(src: [u8], lang: bsafe.index.LexLang, test_rel: str, t: ReachTarget) -> Az {
+    Az {
+        src, toks: bsafe.index.lex_tokens(src, lang), lang, scopes: [Scope { kind: .Module, name: "", up: 0u64, fnsc: 0u64, hdr: 0u64 }], lit_at: Map.new(),
+        t: ReachTarget { path: t.path.clone(), name: t.name.clone(), owner: t.owner.clone() }, test_rel: test_rel.clone(),
+        same_file: test_rel == t.path, same_dir: (std.path.parent(test_rel) ?? "") == (std.path.parent(t.path) ?? ""),
+        g_mock: false, depth: 0u64, seen: Set.new(), root_mock: false, hit: 0u64,
+        cur: 0u64, env: Map.new(), env_fn: 0u64, fin: Map.new(), shared: Set.new(), later: [], all_off: false,
+    }
+}
+
+/// Walks everything that runs while the module is imported. The function bodies wait in `Az.later`.
+priv fn py_module(mut z: Az, lines: [PyLine]) {
+    z.shared = py_shared_names(z)
+    if !lines.is_empty() { let _ = py_block(mut z, lines, 0u64, lines.len(), 0u64, true, false) }
+}
+
+/// What an import of a Python module does with a `def` or `class`. `dead`: it never gets there, such as behind
+/// `if False:`. `cond`: a run decides.
+@derive(Copy)
+pub struct DefFate { pub dead: bool, pub cond: bool }
+
+/// The fate of every `def` and `class` outside functions, by the index of its keyword in the tokens of `text`.
+pub fn python_def_fates(text: str) -> Map<u64, DefFate> {
+    let bytes = std.bytes.of_str(text)
+    let z = new_az(bytes.view_of(), .Python, "", ReachTarget { path: "", name: "" })
+    let lines = py_lines(z)
+    py_module(mut z, lines)
+    let out: Map<u64, DefFate> = Map.new()
+    for s in z.scopes { for bd in s.binds { if bd.kind == .Func || bd.kind == .Class { out.insert(z.scopes[bd.a].hdr, DefFate { dead: bd.dead, cond: bd.cond }) } } }
+    out
 }
 
 /// Blanks everything outside `<script>` and keeps the line numbers.
@@ -210,6 +234,8 @@ priv fn const_eval(z: Az, a0: u64, b0: u64, d: u64) -> i64 {
     }
     if a >= b || d > 12u64 { return -1 }
     if b - a == 1u64 { return const_token(z, a) }
+    // `x := a or b` stores the whole rest and has its value.
+    if is_walrus(z, a, b) { return const_eval(z, a + 3u64, b, d + 1u64) }
     if is_py(z) && (find_kw(z, a, b, "if") < b || find_kw(z, a, b, "lambda") < b || find_kw(z, a, b, "for") < b) { return -1 }
     for is_or in [true, false] {
         let all = true
@@ -266,7 +292,7 @@ priv fn const_token(z: Az, i: u64) -> i64 {
         .Word => match w {
             "False" | "false" | "None" | "null" | "undefined" | "NaN" | "TYPE_CHECKING" => 0,
             "True" | "true" | "__debug__" => 1,
-            _ => match name_const(z, w) { .Some(c) => truth_of(c), .None => -1 },
+            _ => match name_const(z, w, i) { .Some(c) => truth_of(c), .None => -1 },
         },
         .Mark => -1,
     }
@@ -278,6 +304,7 @@ priv fn int_value(z: Az, i: u64) -> Option<i64> {
     let s = txt(z, i)
     let v: i64 = 0
     let n: u64 = 0u64
+    if s.len() > 2u64 && s.byte(0u64) == '0' { match s.byte(1u64) { 'x' | 'X' => return radix_value(s, 16), 'b' | 'B' => return radix_value(s, 2), 'o' | 'O' => return radix_value(s, 8), _ => () } }
     for x in std.bytes.of_str(s).view_of() {
         if x >= '0' && x <= '9' {
             if n > 15u64 { return .None }
@@ -294,13 +321,29 @@ priv fn int_value(z: Az, i: u64) -> Option<i64> {
     if n == 0u64 { .None } else { .Some(v) }
 }
 
+/// `0xff`, `0b101` and `0o17`, as flags are written. A type suffix ends the number.
+priv fn radix_value(s: str, base: i64) -> Option<i64> {
+    let v: i64 = 0
+    let n = 0u64
+    for i in 2u64..s.len() {
+        let x = s.byte(i)
+        if x == '_' { continue }
+        let digit = if x >= '0' && x <= '9' { (x - '0').to_i64() } else if x >= 'a' && x <= 'f' { (x - 'a').to_i64() + 10 } else if x >= 'A' && x <= 'F' { (x - 'A').to_i64() + 10 } else { break }
+        if digit >= base { return .None }
+        if n > 11u64 { return .None }
+        v = v * base + digit
+        n += 1u64
+    }
+    if n == 0u64 { .None } else { .Some(v) }
+}
+
 /// `[]`, `()`, `range(0)`, `0..0`, `set()`, `enumerate([])`, `[]int{}`.
 priv fn is_empty_iter(z: Az, a0: u64, b: u64, d: u64) -> bool {
     let a = if wis(z, a0, "new") || ch(z, a0) == '&' { a0 + 1u64 } else { a0 }
     if a >= b || d > 12u64 { return false }
     if b == a + 1u64 {
         if !is_word(z, a) { return is_text(z, a) && txt(z, a).is_empty() }
-        return name_const(z, txt(z, a)) is .Some(c) && c.k == .Text && c.s.is_empty()
+        return name_const(z, txt(z, a), a) is .Some(c) && c.k == .Text && c.s.is_empty()
     }
     let last = b - 1u64
     let open = z.toks[last].mate
@@ -619,6 +662,7 @@ priv fn py_block(mut z: Az, ln: [PyLine], lo: u64, hi: u64, sc: u64, live0: bool
         let a = if wis(z, s.a, "async") { s.a + 1u64 } else { s.a }
         let kw = if is_word(z, a) { txt(z, a) } else { "" }
         let nextk = if e < hi && is_word(z, ln[e].a) { txt(z, ln[e].a) } else { "" }
+        hoist_walrus(mut z, s.a, s.b, sc)
         if ch(z, a) == '@' { decos.push((a + 1u64, s.b)); k = e; continue }
         let colon = match kw {
             "if" | "elif" | "else" | "while" | "for" | "with" | "def" | "class" | "try" | "except" | "finally" | "match" => header_colon(z, a + 1u64, s.b),
@@ -643,8 +687,9 @@ priv fn py_block(mut z: Az, ln: [PyLine], lo: u64, hi: u64, sc: u64, live0: bool
                 if kw == "if" { c = PyChain { mode: 1u8, rest: live, falls: false, body: false, hand: false } }
                 let v = const_eval(z, a + 1u64, colon, 0u64)
                 // The condition runs before both ways, and `:=` in it may store.
-                if c.rest { py_expr(mut z, a + 1u64, colon, sc); snap = z.env.clone() }
-                let f = py_suite(mut z, ln, k, e, colon, sc, c.rest && v != 0, cond || v != 1)
+                if c.rest { py_expr_keep(mut z, a + 1u64, colon, sc); snap = z.env.clone() }
+                // An `elif True` still depends on the arms above it.
+                let f = py_suite(mut z, ln, k, e, colon, sc, c.rest && v != 0, cond || v != 1 || c.falls)
                 if f { c.falls = true; arms = .Some(meet_env(arms, z.env)) }
                 if v == 1 { c.rest = false }
                 live = c.rest || c.falls
@@ -906,8 +951,9 @@ priv fn py_stmt(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) -> b
         "del" => { if live { note_namespace_store(mut z, a + 1u64, b, sc) }; bind_pattern(mut z, sc, a + 1u64, b, b, !live); return live }
         "assert" => {
             let e = find_ch(z, a + 1u64, b, ',')
-            if live { py_expr(mut z, a + 1u64, e, sc) }
-            return live && const_eval(z, a + 1u64, e, 0u64) != 0
+            let holds = const_eval(z, a + 1u64, e, 0u64) != 0
+            if live { py_expr_keep(mut z, a + 1u64, e, sc) }
+            return live && holds
         }
         _ => (),
     }
@@ -922,15 +968,15 @@ priv fn py_stmt(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) -> b
         let aug = a
         while aug < b && !(ch(z, aug) == '=' && aug > a + 1u64 && !is_plain_eq(z, aug) && !op2(z, aug, '=', '=') && ch(z, aug - 1u64) != '=' && ch(z, aug - 1u64) != '!' && ch(z, aug - 1u64) != '<' && ch(z, aug - 1u64) != '>' && ch(z, aug - 1u64) != ':') { aug = hop(z, aug, b) }
         if aug < b { bind_pattern(mut z, sc, a, aug, b, !live) }
-        if live { py_expr(mut z, a, b, sc) }
+        if live { py_expr_keep(mut z, a, b, sc) }
         return live && !ends_run(z, a, b)
     }
-    if live { py_expr(mut z, s, b, sc) }
     let known: Vec<(str, Const)> = []
     for (x, y0) in targets {
         if !live || !is_word(z, x) || header_colon(z, x, y0) != x + 1u64 { continue }
         if py_stored_const(z, txt(z, x), s, b, sc) is .Some(v) { known.push((txt(z, x), v)) }
     }
+    if live { py_expr_keep(mut z, s, b, sc) }
     for (x, y0) in targets {
         let c = header_colon(z, x, y0)
         let y = if c < y0 { c } else { y0 }
@@ -992,6 +1038,13 @@ priv fn py_import(mut z: Az, a: u64, b: u64, sc: u64, live: bool, cond: bool) {
         let local = if x + 2u64 < y && wis(z, x + 1u64, "as") { x + 2u64 } else { x }
         bind(mut z, sc, Bind { name: txt(z, local), kind: .Import, at: b, m: m.clone(), p: txt(z, x), cond, dead })
     }
+}
+
+/// An expression that always runs. What a `:=` at its start stores is known afterwards.
+priv fn py_expr_keep(mut z: Az, a: u64, b: u64, sc: u64) {
+    let kept = kept_walrus(z, a, b, sc)
+    py_expr(mut z, a, b, sc)
+    if kept is .Some(x) { z.env.insert(x.0.clone(), x.1.clone()) }
 }
 
 priv fn py_expr(mut z: Az, a: u64, b: u64, sc: u64) {

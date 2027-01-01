@@ -36,6 +36,87 @@ test "fold: arithmetic, comparisons and signs decide a branch" {
     assert std.text.join(bad, "; ") == ""
 }
 
+test "fold: bits, shifts and written-out flags decide a branch" {
+    let bad: Vec<str> = []
+    for (cond, want) in [
+        ("1 & 0", false), ("1 & 2", false), ("0 | 0", false), ("3 ^ 3", false), ("0 << 4", false), ("1 >> 1", false), ("~-1", false), ("~0 + 1", false),
+        ("not 1 & 1", false), ("1 & 0 == 1", false), ("4 | 1 & 0 == 0", false), ("6 & 3 ^ 2", false), ("1 | 2 == 1", false), ("1 << 2 + 1 == 5", false),
+        ("-8 >> 1 == -3", false), ("0x1 & 0x2", false), ("0b101 & 0b010", false), ("0o7 & 0o10", false), ("0x0", false), ("True & False", false),
+        ("(True & False) is True", false), ("1 >> 100", false), ("0 << 100", false), ("not 1 << 100", false), ("(1 & 0) or 0", false), ("bool(1 & 0)", false),
+        ("1 & 1", true), ("1 | 0", true), ("3 ^ 1", true), ("1 << 4", true), ("2 >> 1", true), ("~0", true), ("not 1 & 0", true), ("1 & 0 == 0", true),
+        ("4 | 1 & 0 == 4", true), ("6 & 3 ^ 1", true), ("1 | 2 == 3", true), ("1 << 2 + 1 == 8", true), ("-8 >> 1 == -4", true), ("~1 & 3 == 2", true),
+        ("-1 >> 100", true), ("0xff & 0x10", true), ("0b11 & 0b10", true), ("1 << 100", true), ("(True & False) is False", true), ("(1 & 1) is not True", true),
+        ("(1 + 1 is 3) == False", true),
+        // Unknown values keep the branch alive.
+        ("y & 1", true), ("y | 0", true), ("{1} & {2}", true), ("1 << y", true), ("1 << -1", true), ("~y", true),
+    ] {
+        for wrong in fold_errors([(cond.clone(), guarded(cond), want)]) { bad.push(wrong.clone()) }
+    }
+    for wrong in fold_errors([
+        ("flag names", "A = 0b01\nB = 0b10\ndef test_x():\n    if A & B:\n        target()\n", false), ("flag names hit", "A = 0b11\nB = 0b10\ndef test_x():\n    if A & B:\n        target()\n", true),
+        ("stored bits", "def test_x(y=0):\n    x = 1\n    x &= 0\n    if x:\n        target()\n", true), ("ternary", "def test_x():\n    target() if 1 & 0 else 0\n", false),
+        ("while", "def test_x():\n    while 2 & 1:\n        target()\n", false), ("assert", "def test_x():\n    assert 2 & 1\n    target()\n", false),
+    ]) { bad.push(wrong.clone()) }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "fold: bits in other languages follow their own order" {
+    let bad: Vec<str> = []
+    let t = ReachTarget { path: "src/mod.ts", name: "target" }
+    for (cond, want) in [
+        ("1 & 0", false), ("1 | 0", true), ("~-1", false), ("1 << 2 === 5", false), ("(1 & 0) === 1", false), ("(1 & 2) == 0", true),
+        // `1 & (2 == 2)` is 1, and `1 << 31` is negative: no claim about either.
+        ("1 & 2 == 2", true), ("2 | 1 == 1", true), ("1 << 31 > 0", true), ("1 >>> 0", true), ("y & 1", true),
+    ] {
+        let got = static_reach("import { target } from '../src/mod';\ntest('x', () => { let y = f(); if ($cond) { target(); } });\n", "tests/mod.test.ts", t).line != 0u64
+        if got != want { bad.push("ts $cond: $got") }
+    }
+    let r = ReachTarget { path: "src/calc.rs", name: "target" }
+    for (cond, want) in [("1 & 0 == 1", false), ("1 | 2 == 3", true), ("0x1 & 0x2 != 0", false), ("1u8 << 1 == 2", true), ("y & 1 == 1", true), ("true & false", false)] {
+        let got = static_reach("pub fn target() {}\n#[test]\nfn a() { let y = f(); if $cond { target(); } }\n", "src/calc.rs", r).line != 0u64
+        if got != want { bad.push("rs $cond: $got") }
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "fold: `:=` has the value that it stores" {
+    let bad: Vec<str> = []
+    for (cond, want) in [
+        ("(x := False)", false), ("(x := 0)", false), ("((x := None))", false), ("not (x := True)", false), ("not (x := not False)", false), ("(x := 1) == 2", false),
+        ("(x := 1 & 0)", false), ("(x := y and False)", false), ("(x := (z := 0))", false), ("(x := 0) + 0", false), ("(x := False) or x", false), ("(x := True) and not x", false),
+        ("(x := 1) and x == 2", false), ("bool(x := 0)", false), ("y and (x := False)", false), ("x := False", false),
+        ("(x := True)", true), ("not (x := False)", true), ("not (x := 0)", true), ("(x := 1) == 1", true), ("(x := False) or not x", true), ("(x := False, 1)", true),
+        // Unknown values keep the branch alive.
+        ("(x := y)", true), ("not (x := y)", true), ("(y and (x := 0)) or x", true), ("(x := y) or x", true), ("(x := 0 if y else 1)", true),
+    ] {
+        for wrong in fold_errors([(cond.clone(), guarded(cond), want)]) { bad.push(wrong.clone()) }
+    }
+    for wrong in fold_errors([
+        ("kept after the if", "def test_x(y=0):\n    if (x := False):\n        pass\n    if x:\n        target()\n", false),
+        ("kept and replaced", "def test_x(y=0):\n    if (x := False):\n        pass\n    x = y\n    if x:\n        target()\n", true),
+        ("kept in the body", "def test_x(y=0):\n    if (x := 1) == 1:\n        if x == 2:\n            target()\n", false),
+        ("old value is gone", "def test_x(y=0):\n    x = False\n    if (x := True):\n        target()\n", true),
+        ("the stored value counts", "def test_x(y=0):\n    x = True\n    if (x := False) or x:\n        target()\n", false),
+        ("reads the old value", "def test_x(y=0):\n    x = 1\n    if (x := x + 1) == 1:\n        target()\n", false),
+        ("reads the old value, hit", "def test_x(y=0):\n    x = 1\n    if (x := x + 1) == 2:\n        target()\n", true),
+        ("statement", "def test_x(y=0):\n    (x := False)\n    if x:\n        target()\n", false),
+        ("assignment", "def test_x(y=0):\n    z = (x := 0)\n    if x or z:\n        target()\n", false),
+        ("maybe stored", "def test_x(y=0):\n    x = False\n    y and (x := True)\n    if x:\n        target()\n", true),
+        ("stored twice", "def test_x(y=0):\n    (x := False) or (x := y)\n    if x:\n        target()\n", true),
+        ("one line", "def test_x(y=0):\n    if (x := 1): x = 0; z = x\n    if z:\n        target()\n", false),
+        ("comprehension", "def test_x(y=0):\n    x = True\n    [0 for i in y if (x := 0)]\n    if x:\n        target()\n", true),
+        ("elif", "def test_x(y=0):\n    if y:\n        pass\n    elif (x := False):\n        target()\n", false),
+        ("while", "def test_x(y=0):\n    while (x := False):\n        target()\n", false),
+        ("assert", "def test_x(y=0):\n    assert (x := False)\n    target()\n", false),
+        // The name is a local one from then on, even where the store never runs.
+        ("hides the target", "def test_x(y=0):\n    if (target := len('a')):\n        target()\n", false),
+        ("hides the target in dead code", "def test_x(y=0):\n    if False:\n        (target := y)\n    target()\n", false),
+        ("hides the target behind and", "def test_x(y=0):\n    False and (target := y)\n    target()\n", false),
+        ("a keyword is no store", "def test_x(y=0):\n    f(x=False)\n    target()\n", true),
+    ]) { bad.push(wrong.clone()) }
+    assert std.text.join(bad, "; ") == ""
+}
+
 test "fold: a constant subject picks one case" {
     let bad: Vec<str> = []
     for (label, body, want) in [
@@ -171,9 +252,51 @@ test "definitions of a Python file: full names, ranges and which one is live" {
     assert std.text.join(seen, "\n") == "target 1/1-2 old\nfactory 4/4-7\nfactory.<locals>.target 5/5-6 local\nBox 9/9-16\nBox.value 10/11-12\nBox.value 14/15-16\ntarget 18/20-21\nopt 24/24-24\nopt 26/26-26"
     // Callers get the last one, unless the question is about one exact line.
     for (line, exact, want) in [(1u64, false, "20 18-21 true"), (1, true, "1 1-2 false"), (5, true, "5 5-6 false"), (5, false, "20 18-21 true"), (18, true, "20 18-21 true"), (0, false, "20 18-21 true")] {
-        let s = spot_in_text(text, "pkg.py", "target", line, exact)
+        let s = spots_in_text(text, "pkg.py", "target", line, exact)[0u64].clone()
         assert "$line $exact: ${s.line} ${s.first}-${s.last} ${s.reachable}" == "$line $exact: $want"
     }
+}
+
+/// The lines of the definitions that a question about `name` may mean, the first choice first. `-` marks a name that no
+/// caller reaches.
+fn choices(text: str, name: str, line: u64) -> str {
+    let out: Vec<str> = []
+    for s in spots_in_text(text, "pkg.py", name, line, false) { out.push("${if s.reachable { "" } else { "-" }}${s.line}") }
+    std.text.join(out, " ")
+}
+
+test "a definition behind a dead branch never replaces the live one" {
+    let bad: Vec<str> = []
+    let first = "def target(): return 42\n"
+    for (label, text, want) in [
+        ("if False", "${first}if False:\n    def target(): return 43\n", "1"), ("if 0", "${first}if 0:\n    def target(): return 43\n", "1"), ("bits", "${first}if 1 & 0:\n    def target(): return 43\n", "1"),
+        ("walrus", "${first}if (x := False):\n    def target(): return 43\n", "1"), ("module constant", "${first}OLD = False\nif OLD:\n    def target(): return 43\n", "1"),
+        ("type checking", "${first}if TYPE_CHECKING:\n    def target(): ...\n", "1"), ("while", "${first}while 0:\n    def target(): return 43\n", "1"),
+        ("else of a true branch", "if True:\n    def target(): return 42\nelse:\n    def target(): return 43\n", "2"), ("else of a dead branch", "if False:\n    def target(): return 43\nelse:\n    def target(): return 42\n", "4"),
+        ("dead in front", "if False:\n    def target(): return 43\n$first", "3"), ("dead inside a live branch", "${first}if x:\n    if 0:\n        def target(): return 43\n", "1"),
+        ("decorated", "${first}if False:\n    @cache\n    def target(): return 43\n", "1"),
+        // These do replace it, or may.
+        ("if True", "${first}if True:\n    def target(): return 43\n", "3"), ("with", "${first}with x:\n    def target(): return 43\n", "3"), ("plain", "$first$first", "2"),
+        ("unknown", "${first}if x:\n    def target(): return 43\n", "3 1"), ("both arms", "if x:\n    def target(): return 42\nelse:\n    def target(): return 43\n", "4 2"),
+        ("elif True", "if x:\n    def target(): return 42\nelif True:\n    def target(): return 43\n", "4 2"), ("try", "try:\n    def target(): return 42\nexcept E:\n    def target(): return 43\n", "4 2"),
+        ("after all arms", "if x:\n    def target(): return 1\nelse:\n    def target(): return 2\n$first", "5"),
+    ] {
+        // The answer does not depend on the line that an index happened to keep.
+        for line in 0u64..6u64 { let got = choices(text, "target", line); if got != want { bad.push("$label, line $line: $got, not $want") } }
+    }
+    let cls = "class A:\n    def target(self): return 42\n"
+    for (label, text, want) in [
+        ("method", "${cls}    if False:\n        def target(self): return 43\n", "2"), ("dead class", "${cls}if False:\n    class A:\n        def target(self): return 43\n", "2"),
+        ("replaced class", "$cls$cls", "4"), ("inherited", "${cls}class A(A):\n    pass\n", "2"),
+    ] {
+        for line in [0u64, 2, 4] { let got = choices(text, "A.target", line); if got != want { bad.push("$label, line $line: $got, not $want") } }
+    }
+    // Nobody can call a function that only dead code defines.
+    if choices("if False:\n    def target(): return 43\n", "target", 2u64) != "-2" { bad.push("dead only") }
+    // A property keeps its getter and its setter apart.
+    let prop = "class Box:\n    @property\n    def value(self): return 1\n    @value.setter\n    def value(self, v): pass\n"
+    if choices(prop, "Box.value", 3u64) != "3" || choices(prop, "Box.value", 5u64) != "5" { bad.push("property") }
+    assert std.text.join(bad, "; ") == ""
 }
 
 test "the end of a declaration never passes its neighbor" {

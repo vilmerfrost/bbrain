@@ -2,7 +2,7 @@
 
 - **Version** `2.0.0`
 - **Toolchain:** Blood `0.0.30` (`pkg/bsqlite`, `pkg/watch`, `btelemetry 0.4.0`, `bsafe 0.4.0`)
-- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`140/140` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`88/88` torture checks).
+- **Verification** Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`145/145` unit tests, `0` lint findings), build the release, then run `./bbrain torture-check --all` (`91/91` torture checks).
 
 ## Unreleased
 
@@ -11,6 +11,10 @@
 - **New static analyzer (`static_reach.blood`)** for Python, TypeScript/JavaScript, Blood, Go and Rust. It reads tokens instead of text and fails closed: dead code, skipped tests, mocks, shadowed names, uncalled closures and plain mentions prove nothing. It has limits: a real call through a receiver of unknown class stays `PARTIAL_OR_UNPROVEN` until `btest` runs it.
 - **A run proves one exact definition (`def_site.blood`).** Full name, line and checkout must agree. Before, a run of a nested or replaced function of the same name, or a run in another folder with equal bytes, could verify the wrong one. Linked worktrees no longer share runs, so run `btest` once in each.
 - **Constants in dead code (`const_fold.blood`).** Arithmetic, comparisons, `match`, local names, `globals()` stores, `__test__ = False` and Rust `#[cfg(any())]` no longer let a call that never runs count as `STATICALLY_REACHED`.
+- **Bits and `:=` in conditions.** `if 1 & 0:`, `if ~-1:` and `if (x := False):` are dead code too. `&`, `|`, `^`, `<<`, `>>` and `~` are folded for Python and JavaScript, and all but `~` for Rust, as are numbers such as `0xff` and `0b10`. A name that `:=` stores is local from then on, also in dead code.
+- **Dead definitions hide nothing.** With `def target` and a second one behind `if False:`, `query` cited the dead one while the other commands cited the one that ran. All commands now ask `locate_proven` and cite the same line.
+- **`dupes target` finds the method `A.target`**, as `query`, `verify` and `investigate` do. With `A.target` and `B.target` the plain name means both, and `B.target` picks one.
+- **`coverage` names what was searched.** Without `--repo-filter`, an index of several repositories reports `all_indexed_repos (2: a, b)`. Before, it named only the repository of `--repo`. The new field `scope_kind` tells `single_repo`, `repo_filter`, `all_indexed_repos` and `index` apart.
 - **Packs and wording.** A definition slice in `impact` and `investigate` ends with the function. A test slice names the definition that it proves. An answer with `runtime_verified: true` no longer says "behavior not verified".
 - **New command `brief-edit` and MCP tool `bbrain_brief_edit`** (12 tools in total), **`--pack` / `--budget-tokens`** on `ask`, `impact` and `investigate`, and `bedit` commands among the next steps.
 - **Property tests (`prop_tests.blood`)** check four laws on generated programs in every `blood test`.
@@ -19,7 +23,7 @@
 - **New MCP tool `bbrain_status`:** index health without a refresh. `bbrain status` also prints the head and the dirty file count.
 - **Centrality:** hubs are counted per language and qualified name. Before, all methods with the same short name shared one count.
 - **Dependencies:** the vector math for semantic search is now plain Blood with the same results, so `pkg/blas` is gone.
-- **Torture checks `#80–#83` (`torture_mcp_contract.blood`) and `#84–#88` (`torture_witness.blood`)** cover these points.
+- **Torture checks `#80–#83` (`torture_mcp_contract.blood`) and `#84–#91` (`torture_witness.blood`)** cover these points.
 
 ## 2.0.0
 
@@ -83,7 +87,7 @@ Median, same input, Apple Silicon macOS, the previous release compared with `1.5
 
 ## Adversarial Torture Checks (`bbrain torture-check --all`)
 
-The offline suite covers 88 cases.
+The offline suite covers 91 cases.
 1. **Done ≠ Live (5 cases):**
    - `done_ne_live:reverted_feature` — detects later git `Revert` commits and reports `STATUS: REVERTED` / `live_status: "reverted"` (never flat `"already built"`).
    - `done_ne_live:flag_off_engine` — detects default-OFF switches in top-level code & config (`= False`, `= 0`, env default `"0"`) while ignoring indented local counters, reporting `STATUS: FLAG_OFF` / `live_status: "flag OFF"` with exact `file:line`.
@@ -125,8 +129,11 @@ The offline suite covers 88 cases.
    - #51 checks that an export holds committed code only, and no private paths, addresses, secrets or cards. It checks HTTP 403 for credential directories, private and mixed commits in the export, and spaced INI assignments in both diffs and exports.
 7. **Proof**
    - #84 and #85 check that a run counts only for the definition and the checkout that ran.
-   - #86 checks 19 dead calls and 7 live ones in `query`, `dupes`, `investigate` and `verify`.
+   - #86 checks 26 dead calls and 9 live ones in `query`, `dupes`, `investigate` and `verify`.
    - #87 and #88 check the wording of a verified answer and the bounds of `--pack` definitions.
+   - #89 checks that a definition in dead code never hides the one that ran, and that all four commands cite one line.
+   - #90 checks that `dupes` finds a method by its plain name and keeps two owners apart.
+   - #91 checks the scope in `coverage` with one repository, with two, and with `--repo-filter`.
 
 ## Historical concurrency and scale measurements
 ## Round 2 Concurrency Stress & Multi-Repo Scale Benchmarks (Anonymized)
