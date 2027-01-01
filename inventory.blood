@@ -629,7 +629,10 @@ pub fn is_auth_dependency(raw_name: str) -> bool {
     // and `verify_token`/`access_token` from `get_token_count`/`token_budget`/`token_limit`!)
     let has_enforce = toks.contains("require") || toks.contains("requires") || toks.contains("required")
         || toks.contains("verify") || toks.contains("verified") || toks.contains("check") || toks.contains("validate")
-        || toks.contains("ensure") || toks.contains("enforce")
+        || toks.contains("ensure") || toks.contains("enforce") || toks.contains("assert")
+    if has_enforce && (toks.contains("board") || toks.contains("actor") || toks.contains("agent") || toks.contains("owner") || toks.contains("member")) {
+        return true
+    }
     let has_token_word = toks.contains("token") || toks.contains("tokens")
     if has_token_word {
         let non_auth_token = toks.contains("count") || toks.contains("counts") || toks.contains("counter")
@@ -710,8 +713,33 @@ priv fn push_unique_str(mut out: Vec<str>, val: str) {
     if !v.is_empty() && !out.contains(v) { out.push(v) }
 }
 
-priv fn format_auth_guard_list(guards: Vec<str>) -> str {
-    if guards.is_empty() { "none" } else { std.text.join(guards, ", ") }
+priv fn format_auth_guard_list(guards: Vec<str>, uncertain: bool = false) -> str {
+    if !guards.is_empty() { return std.text.join(guards, ", ") }
+    if uncertain { "unknown" } else { "none" }
+}
+
+priv fn is_known_non_auth_middleware(raw_mw: str) -> bool {
+    let short = to_lower_ascii(short_symbol_name(raw_mw.trim()))
+    match short {
+        "json" | "urlencoded" | "cors" | "helmet" | "compression" | "morgan" | "logger"
+        | "static" | "cookieparser" | "cookie_parser" | "bodyparser" | "body_parser"
+        | "validate" | "validator" | "validatebody" | "validatequery" | "validateparams"
+        | "ratelimit" | "rate_limit" | "multer" | "upload" | "raw" | "text"
+        | "errorhandler" | "error_handler" | "notfound" | "not_found" | "requestid" | "request_id"
+        | "timeout" | "nocache" | "etag" | "serve" => true,
+        _ => false,
+    }
+}
+
+priv fn is_known_non_auth_py_decorator(dec_name: str) -> bool {
+    let short = to_lower_ascii(short_symbol_name(dec_name.trim()))
+    match short {
+        "get" | "post" | "put" | "delete" | "patch" | "options" | "head" | "websocket"
+        | "route" | "api_route" | "cache" | "lru_cache" | "cached" | "staticmethod"
+        | "classmethod" | "property" | "deprecated" | "wraps" | "retry" | "trace"
+        | "instrument" | "timed" | "log" | "validate" => true,
+        _ => false,
+    }
 }
 
 priv fn extract_kwarg_quoted(call: str, kw: str) -> Option<str> {
@@ -794,6 +822,14 @@ priv fn resolve_js_import_file(
         norm.clone(), "$norm.ts", "$norm.tsx", "$norm.js", "$norm.jsx", "$norm.mjs", "$norm.cjs", "$norm.vue",
         "$norm/index.ts", "$norm/index.tsx", "$norm/index.js", "$norm/index.jsx", "$norm/index.mjs", "$norm/index.cjs", "$norm/index.vue",
     ]
+    // TypeScript ESM imports often write `"./routes/companies.js"` for `./routes/companies.ts`
+    for js_ext in [".js", ".mjs", ".cjs", ".jsx"] {
+        if norm.ends_with(js_ext) && norm.len() > js_ext.len() {
+            let stem = norm[0u64..(norm.len() - js_ext.len())].clone()
+            cands.push("$stem.ts")
+            cands.push("$stem.tsx")
+        }
+    }
     for f in view.files() {
         if f.lang != .TypeScript && f.lang != .JavaScript && f.lang != .Vue { continue }
         for c in cands {
@@ -812,6 +848,7 @@ priv struct RouterMountInfo {
     prefix: str,
     auth_deps: Vec<str>,
     router_var: str,
+    has_opaque_mw: bool = false,
 }
 
 priv struct LocalRouterDef {
@@ -876,16 +913,27 @@ priv fn parse_py_import_aliases(lines: [str], cur_file: str, view: bsafe.index.M
 
 priv fn parse_js_import_aliases(lines: [str], cur_file: str, view: bsafe.index.MergedIndexView) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
-    for raw in lines {
-        let t = raw.trim()
-        if t.starts_with("import ") && t.contains(" from ") {
-            if (try t.find(" from ")) is .Ok(fp) {
-                let lhs = t[7u64..fp].trim()
-                if extract_quoted_allow_empty(t, fp + 6u64) is .Some((spec, _)) {
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = strip_line_comments_for_parse(lines[i].trim(), false, true)
+        if t.starts_with("import ") {
+            let full = t.clone()
+            let j = i
+            while !full.contains(" from ") && !full.ends_with(";") && j + 1u64 < lines.len() && j - i < 16u64 {
+                j += 1u64
+                let nxt = strip_line_comments_for_parse(lines[j].trim(), false, true)
+                if !nxt.is_empty() { full.push(" $nxt") }
+            }
+            i = j
+            if (try full.find(" from ")) is .Ok(fp) {
+                let lhs = full[7u64..fp].trim()
+                if lhs.starts_with("type ") { i += 1u64; continue }
+                if extract_quoted_allow_empty(full, fp + 6u64) is .Some((spec, _)) {
                     if resolve_js_import_file(cur_file, spec, view) is .Some(tf) {
                         let cleaned = lhs.replace("{", "").replace("}", "").replace("* as ", "").trim()
                         for part in cleaned.split(",") {
                             let p = part.trim()
+                            if p.starts_with("type ") { p = p[5u64..p.len()].trim() }
                             let name = if (try p.find(" as ")) is .Ok(ap) { p[(ap + 4u64)..p.len()].trim() } else { p }
                             if !name.is_empty() { out.insert(name, tf.clone()) }
                         }
@@ -907,6 +955,7 @@ priv fn parse_js_import_aliases(lines: [str], cur_file: str, view: bsafe.index.M
                 }
             }
         }
+        i += 1u64
     }
     out
 }
@@ -918,12 +967,14 @@ priv struct RouterMountEdge {
     child_var: str,
     prefix: str,
     auth_deps: Vec<str>,
+    has_opaque_mw: bool = false,
 }
 
 priv struct ExpressUseMw {
     owner: str,
     prefix: str,
     auth_deps: Vec<str>,
+    has_opaque_mw: bool = false,
     line: u64,
 }
 
@@ -960,7 +1011,7 @@ priv fn parse_express_local_routers(lines: [str]) -> Set<str> {
     out
 }
 
-priv fn parse_express_use_middlewares(lines: [str], local_routers: Set<str>) -> Vec<ExpressUseMw> {
+priv fn parse_express_use_middlewares(lines: [str], local_routers: Set<str>, aliases: Map<str, str>) -> Vec<ExpressUseMw> {
     let out: Vec<ExpressUseMw> = []
     let i: u64 = 0u64
     while i < lines.len() {
@@ -983,14 +1034,30 @@ priv fn parse_express_use_middlewares(lines: [str], local_routers: Set<str>) -> 
                             pref = normalize_route_url(p)
                             arg_start = 1u64
                         }
+                        let last_base = args[args.len() - 1u64].trim()
+                        if (try last_base.find("(")) is .Ok(lp) { last_base = last_base[0u64..lp].trim() }
+                        let is_router_mount = aliases.contains(last_base) || (local_routers.contains(last_base) && last_base != owner)
+                        let mw_end = if is_router_mount && args.len() > arg_start { args.len() - 1u64 } else { args.len() }
                         let mws: Vec<str> = []
-                        for ai in arg_start..args.len() {
+                        let has_opaque = false
+                        for ai in arg_start..mw_end {
                             let mw = args[ai].trim()
+                            if mw.contains("=>") || mw.starts_with("function") || mw.starts_with("async ") {
+                                if mw.contains("req.actor") || mw.contains("req.user") || mw.contains("req.auth")
+                                    || mw.contains("authorization") || mw.contains("Authorization") {
+                                    has_opaque = true
+                                }
+                                continue
+                            }
                             if (try mw.find("(")) is .Ok(p) { mw = mw[0u64..p].trim() }
-                            if is_auth_dependency(mw) { push_unique_str(mut mws, short_symbol_name(mw)) }
+                            if is_auth_dependency(mw) {
+                                push_unique_str(mut mws, short_symbol_name(mw))
+                            } else if !mw.is_empty() && !is_known_non_auth_middleware(mw) && !local_routers.contains(mw) {
+                                has_opaque = true
+                            }
                         }
-                        if !mws.is_empty() {
-                            out.push(ExpressUseMw { owner, prefix: pref, auth_deps: mws, line: ln })
+                        if !mws.is_empty() || has_opaque {
+                            out.push(ExpressUseMw { owner, prefix: pref, auth_deps: mws, has_opaque_mw: has_opaque, line: ln })
                         }
                     }
                 }
@@ -1082,13 +1149,13 @@ priv fn resolve_transitive_mount_chains(
         for ei in direct_idxs {
             let e = edges[ei]
             // Iterative BFS upward through parent mounts (up to depth 8, cycle-safe)
-            // State: (cur_file, cur_var, acc_prefix_below, acc_deps_below, depth, visited_key)
-            let frontier: Vec<(str, str, str, Vec<str>, u64, str)> = [
-                (e.parent_file.clone(), e.parent_var.clone(), e.prefix.clone(), e.auth_deps.clone(), 0u64, "${e.child_file}:${e.child_var}")
+            // State: (cur_file, cur_var, acc_prefix_below, acc_deps_below, acc_opaque, depth, visited_key)
+            let frontier: Vec<(str, str, str, Vec<str>, bool, u64, str)> = [
+                (e.parent_file.clone(), e.parent_var.clone(), e.prefix.clone(), e.auth_deps.clone(), e.has_opaque_mw, 0u64, "${e.child_file}:${e.child_var}")
             ]
             while !frontier.is_empty() {
-                let next_f: Vec<(str, str, str, Vec<str>, u64, str)> = []
-                for (pfile, pvar, acc_pref, acc_deps, depth, visited) in frontier {
+                let next_f: Vec<(str, str, str, Vec<str>, bool, u64, str)> = []
+                for (pfile, pvar, acc_pref, acc_deps, acc_opaque, depth, visited) in frontier {
                     let p_local_pref = ""
                     let p_local_deps: Vec<str> = []
                     if py_local_routers.get_view_str(pfile) is .Some(lmap) {
@@ -1113,12 +1180,13 @@ priv fn resolve_transitive_mount_chains(
                         }
                     }
                     if matching_parents.is_empty() || depth >= 8u64 {
-                        let rkey = "${e.child_var}|$combined_pref|${format_auth_guard_list(combined_deps)}"
+                        let rkey = "${e.child_var}|$combined_pref|${format_auth_guard_list(combined_deps, acc_opaque)}"
                         if seen_res.insert(rkey) {
                             resolved.push(RouterMountInfo {
                                 prefix: combined_pref,
                                 auth_deps: combined_deps,
                                 router_var: e.child_var.clone(),
+                                has_opaque_mw: acc_opaque,
                             })
                         }
                     } else {
@@ -1132,6 +1200,7 @@ priv fn resolve_transitive_mount_chains(
                                 pe.parent_var.clone(),
                                 next_pref,
                                 next_deps,
+                                acc_opaque || pe.has_opaque_mw,
                                 depth + 1u64,
                                 "$visited|${pe.parent_file}:${pe.parent_var}|",
                             ))
@@ -1167,6 +1236,7 @@ priv fn collect_router_mounts(
         let might_mount = raw_txt.contains("include_router(") || raw_txt.contains("register_blueprint(") || raw_txt.contains(".use(")
         let might_route = might_mount || raw_txt.contains("APIRouter") || raw_txt.contains("Blueprint") || raw_txt.contains("FastAPI(")
             || raw_txt.contains("Router(") || raw_txt.contains("express(")
+            || raw_txt.contains("Deno.serve(") || (raw_txt.contains("serve(") && (f.rel_path.contains("functions/") || raw_txt.contains("deno.land/std/http")))
             || raw_txt.contains(".get(") || raw_txt.contains(".post(") || raw_txt.contains(".put(")
             || raw_txt.contains(".delete(") || raw_txt.contains(".patch(") || raw_txt.contains(".route(")
             || raw_txt.contains(".api_route(") || raw_txt.contains("_route(") || raw_txt.contains("@route(")
@@ -1239,10 +1309,10 @@ priv fn collect_router_mounts(
             }
         } else {
             if !might_mount { continue }
-            // Express / Fastify / Hono `app.use('/api', [mw...,] routerVar)` (cross-file OR same-file)
+            // Express / Fastify / Hono `app.use('/api', [mw...,] routerVar)` (cross-file OR same-file, including router factories `companyRoutes(db)`)
             let aliases = parse_js_import_aliases(lines.view_of(), f.rel_path, view)
             let local_js_routers = parse_express_local_routers(lines.view_of())
-            let use_mws = parse_express_use_middlewares(lines.view_of(), local_js_routers)
+            let use_mws = parse_express_use_middlewares(lines.view_of(), local_js_routers, aliases)
             let i: u64 = 0u64
             while i < lines.len() {
                 let t = strip_line_comments_for_parse(lines[i].trim(), false, true)
@@ -1261,26 +1331,41 @@ priv fn collect_router_mounts(
                                 arg_start = 1u64
                             }
                             let last_arg = args[args.len() - 1u64].trim()
+                            let last_callee = last_arg.clone()
+                            if (try last_callee.find("(")) is .Ok(lp) {
+                                last_callee = last_callee[0u64..lp].trim()
+                            }
                             let target_file = ""
                             let target_var = ""
                             if aliases.get_view_str(last_arg) is .Some(tf) {
                                 target_file = tf.to_owned()
+                            } else if !last_callee.is_empty() && aliases.get_view_str(last_callee) is .Some(tf2) {
+                                target_file = tf2.to_owned()
                             } else if local_js_routers.contains(last_arg) && last_arg != owner {
                                 target_file = f.rel_path.clone()
                                 target_var = last_arg.clone()
+                            } else if !last_callee.is_empty() && local_js_routers.contains(last_callee) && last_callee != owner {
+                                target_file = f.rel_path.clone()
+                                target_var = last_callee.clone()
                             }
                             if !target_file.is_empty() {
                                 let auth_deps: Vec<str> = []
+                                let has_opaque = false
                                 // Inherit auth from earlier `.use(authMw)` on the same owner matching `mount_pref`!
                                 for mw in use_mws {
                                     if mw.line < ln && mw.owner == owner && express_prefix_matches(mw.prefix, mount_pref) {
                                         for d in mw.auth_deps { push_unique_str(mut auth_deps, d) }
+                                        if mw.has_opaque_mw { has_opaque = true }
                                     }
                                 }
                                 for ai in arg_start..(args.len() - 1u64) {
                                     let mw = args[ai].trim()
                                     if (try mw.find("(")) is .Ok(p) { mw = mw[0u64..p].trim() }
-                                    if is_auth_dependency(mw) { push_unique_str(mut auth_deps, short_symbol_name(mw)) }
+                                    if is_auth_dependency(mw) {
+                                        push_unique_str(mut auth_deps, short_symbol_name(mw))
+                                    } else if !mw.is_empty() && !is_known_non_auth_middleware(mw) {
+                                        has_opaque = true
+                                    }
                                 }
                                 edges.push(RouterMountEdge {
                                     parent_file: f.rel_path.clone(),
@@ -1289,6 +1374,7 @@ priv fn collect_router_mounts(
                                     child_var: target_var,
                                     prefix: mount_pref,
                                     auth_deps,
+                                    has_opaque_mw: has_opaque,
                                 })
                             }
                         }
@@ -1365,10 +1451,49 @@ priv fn parse_py_str_constants(lines: [str]) -> Map<str, str> {
     out
 }
 
+priv fn fold_py_fstring_consts(s: str, str_consts: Map<str, str>) -> str {
+    if !s.contains("{") || str_consts.is_empty() { return s.clone() }
+    let out = ""
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '{' {
+            if i + 1u64 < n && s.byte(i + 1u64) == '{' {
+                out.push("{{")
+                i += 2u64
+                continue
+            }
+            let j = i + 1u64
+            while j < n && s.byte(j) != '}' { j += 1u64 }
+            if j < n {
+                let inner = s[(i + 1u64)..j].trim()
+                if str_consts.get_view_str(inner) is .Some(val) {
+                    out.push(val.to_owned())
+                } else {
+                    out.push(s[i..(j + 1u64)])
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        let st = i
+        i += 1u64
+        while i < n && s.byte(i) != '{' { i += 1u64 }
+        out.push(s[st..i])
+    }
+    out
+}
+
 priv fn resolve_py_route_expr(expr: str, str_consts: Map<str, str>) -> Option<str> {
     let t = expr.trim()
     if t.is_empty() { return .None }
-    if t.starts_with("\"") || t.starts_with("'") || t.starts_with("f\"") || t.starts_with("f'") || t.starts_with("r\"") || t.starts_with("r'") {
+    if t.starts_with("f\"") || t.starts_with("f'") || t.starts_with("fr\"") || t.starts_with("rf\"") || t.starts_with("fr'") || t.starts_with("rf'") {
+        if extract_quoted_allow_empty(t, 0u64) is .Some((s, _)) {
+            return .Some(fold_py_fstring_consts(s, str_consts))
+        }
+        return .None
+    }
+    if t.starts_with("\"") || t.starts_with("'") || t.starts_with("r\"") || t.starts_with("r'") {
         if extract_quoted_allow_empty(t, 0u64) is .Some((s, _)) { return .Some(s) }
         return .None
     }
@@ -1646,13 +1771,25 @@ priv fn is_valid_express_owner(owner: str, local_routers: Set<str>) -> bool {
         || low.ends_with("router") || low.ends_with("app")
 }
 
-priv fn express_handler_and_mws(args: Vec<str>, mw_start: u64) -> (str, Vec<str>) {
+priv fn express_handler_and_mws(args: Vec<str>, mw_start: u64) -> (str, Vec<str>, bool) {
     let auth_mws: Vec<str> = []
-    if args.is_empty() || mw_start >= args.len() { return ("(inline)", auth_mws) }
+    let has_opaque_mw = false
+    if args.is_empty() || mw_start >= args.len() { return ("(inline)", auth_mws, false) }
     for ai in mw_start..(args.len() - 1u64) {
         let mw = args[ai].trim()
+        if mw.contains("=>") || mw.starts_with("function") || mw.starts_with("async ") {
+            if mw.contains("req.actor") || mw.contains("req.user") || mw.contains("req.auth")
+                || mw.contains("authorization") || mw.contains("Authorization") {
+                has_opaque_mw = true
+            }
+            continue
+        }
         if (try mw.find("(")) is .Ok(p) { mw = mw[0u64..p].trim() }
-        if is_auth_dependency(mw) { push_unique_str(mut auth_mws, short_symbol_name(mw)) }
+        if is_auth_dependency(mw) {
+            push_unique_str(mut auth_mws, short_symbol_name(mw))
+        } else if !mw.is_empty() && !is_known_non_auth_middleware(mw) {
+            has_opaque_mw = true
+        }
     }
     let last = args[args.len() - 1u64].trim()
     let handler = if last.contains("=>") || last.starts_with("function") || last.starts_with("async ") {
@@ -1662,11 +1799,11 @@ priv fn express_handler_and_mws(args: Vec<str>, mw_start: u64) -> (str, Vec<str>
         if (try h.find("(")) is .Ok(p) { h = h[0u64..p].trim() }
         short_symbol_name(h)
     }
-    (handler, auth_mws)
+    (handler, auth_mws, has_opaque_mw)
 }
 
-priv fn parse_express_route_call(call: str, local_routers: Set<str>) -> Option<(str, str, str, str, Vec<str>)> {
-    // Returns `.Some((owner_var, method, raw_path, handler_name, auth_middleware))`
+priv fn parse_express_route_call(call: str, local_routers: Set<str>) -> Option<(str, str, str, str, Vec<str>, bool)> {
+    // Returns `.Some((owner_var, method, raw_path, handler_name, auth_middleware, has_opaque_mw))`
     // Checks ONLY the callee owner (NEVER rejects inline handlers whose body calls `fetch(`, `client.`, or `axios.`!).
     let t = strip_line_comments_for_parse(call.trim(), false, true)
     let low = to_lower_ascii(t)
@@ -1691,8 +1828,8 @@ priv fn parse_express_route_call(call: str, local_routers: Set<str>) -> Option<(
             .Some(pair) => pair,
             .None => continue,
         }
-        let (handler, auth_mws) = express_handler_and_mws(args, 1u64)
-        return .Some((owner, method.clone(), raw_path, handler, auth_mws))
+        let (handler, auth_mws, has_opaque_mw) = express_handler_and_mws(args, 1u64)
+        return .Some((owner, method.clone(), raw_path, handler, auth_mws, has_opaque_mw))
     }
     .None
 }
@@ -1722,12 +1859,12 @@ priv fn find_matching_paren(s: str, open_pos: u64) -> Option<u64> {
 }
 
 /// Parse chained Express `app.route('/path').get(h1).post(mw, h2)` across single or multiple lines.
-/// Returns `.Some((owner, raw_path, [(method, handler, auth_mws, line_no)], last_consumed_idx))`.
+/// Returns `.Some((owner, raw_path, [(method, handler, auth_mws, has_opaque_mw, line_no)], last_consumed_idx))`.
 priv fn parse_express_chained_routes(
     lines: [str],
     start_idx: u64,
     local_routers: Set<str>,
-) -> Option<(str, str, Vec<(str, str, Vec<str>, u64)>, u64)> {
+) -> Option<(str, str, Vec<(str, str, Vec<str>, bool, u64)>, u64)> {
     let first = strip_line_comments_for_parse(lines[start_idx].trim(), false, true)
     let low_first = to_lower_ascii(first)
     let rt_at = match try low_first.find(".route(") {
@@ -1770,7 +1907,7 @@ priv fn parse_express_chained_routes(
         scan_i = next_last + 1u64
     }
 
-    let items: Vec<(str, str, Vec<str>, u64)> = []
+    let items: Vec<(str, str, Vec<str>, bool, u64)> = []
     let methods: Vec<(str, str)> = [
         (".get(", "GET"), (".post(", "POST"), (".put(", "PUT"),
         (".delete(", "DELETE"), (".patch(", "PATCH"), (".all(", "ANY"),
@@ -1805,8 +1942,8 @@ priv fn parse_express_chained_routes(
             let open_p = best_pos + best_pat_len - 1u64
             let args = split_call_args(chunk_s, open_p)
             if !args.is_empty() {
-                let (handler, auth_mws) = express_handler_and_mws(args, 0u64)
-                items.push((best_method, handler, auth_mws, ln_no))
+                let (handler, auth_mws, has_opaque) = express_handler_and_mws(args, 0u64)
+                items.push((best_method, handler, auth_mws, has_opaque, ln_no))
             }
             pos = match find_matching_paren(chunk_s, open_p) {
                 .Some(cp) => cp + 1u64,
@@ -1818,6 +1955,324 @@ priv fn parse_express_chained_routes(
     .Some((owner, raw_path, items, mut_last))
 }
 
+priv fn is_handler_body_auth_call(ident: str) -> bool {
+    let sh = short_symbol_name(ident)
+    let low = to_lower_ascii(sh)
+    if low.is_empty() || low.len() < 4u64 { return false }
+    if low == "getuser" || low == "get_user" {
+        return ident.contains("auth.")
+    }
+    // Require enforcement/auth prefix or explicit guard name so ordinary helpers don't match
+    let has_verb = low.starts_with("assert") || low.starts_with("require")
+        || low.starts_with("ensure") || low.starts_with("verify")
+        || low.starts_with("check") || low.starts_with("authorize")
+        || low.starts_with("authenticate") || low.starts_with("enforce")
+        || low.starts_with("validate")
+    has_verb && is_auth_dependency(sh)
+}
+
+priv fn scan_handler_body_auth_guards(body_lines: [str], is_py: bool) -> (Vec<str>, bool) {
+    let guards: Vec<str> = []
+    let saw_auth_hint = false
+    for raw in body_lines {
+        let t = strip_line_comments_for_parse(raw.trim(), is_py, !is_py)
+        if t.is_empty() || t.starts_with("import ") || t.starts_with("from ") { continue }
+        if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("function ") || t.starts_with("export function ") {
+            continue
+        }
+        let low = to_lower_ascii(t)
+        if low.contains("auth.getuser(") {
+            push_unique_str(mut guards, "auth.getUser")
+        }
+        let i: u64 = 0u64
+        let n = t.len()
+        while i < n {
+            let b = t.byte(i)
+            if is_ascii_alpha(b) || b == '_' {
+                let st = i
+                while i < n && (is_ident_byte(t.byte(i)) || t.byte(i) == '.') { i += 1u64 }
+                if i < n && t.byte(i) == '(' {
+                    let callee = t[st..i].clone()
+                    if is_handler_body_auth_call(callee) {
+                        push_unique_str(mut guards, short_symbol_name(callee))
+                    }
+                }
+                continue
+            }
+            i += 1u64
+        }
+        if low.contains("req.actor") || low.contains("req.user") || low.contains("req.auth")
+            || low.contains("req.session") || low.contains("headers.get(\"authorization\")")
+            || low.contains("headers.get('authorization')") || low.contains("headers[\"authorization\"]")
+            || low.contains("headers['authorization']") || low.contains("req.headers.authorization")
+            || low.contains("x-api-key") || low.contains("bearer ") {
+            saw_auth_hint = true
+        }
+    }
+    (guards, saw_auth_hint)
+}
+
+priv fn extract_inline_js_handler_body(lines: [str], start_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let end = std.num.min(lines.len(), start_idx + 120u64)
+    let brace_depth: i64 = 0i64
+    let seen_open = false
+    for j in start_idx..end {
+        let ln = lines[j]
+        out.push(ln.clone())
+        let clean = strip_line_comments_for_parse(ln, false, true)
+        let in_q: u8 = 0u8
+        let k: u64 = 0u64
+        while k < clean.len() {
+            let b = clean.byte(k)
+            if in_q != 0u8 {
+                if b == '\\' { k += 2u64; continue }
+                if b == in_q { in_q = 0u8 }
+                k += 1u64
+                continue
+            }
+            if b == '"' || b == '\'' || b == '`' { in_q = b }
+            else if b == '{' { brace_depth += 1i64; seen_open = true }
+            else if b == '}' { brace_depth -= 1i64 }
+            k += 1u64
+        }
+        if seen_open && brace_depth <= 0i64 { break }
+        if !seen_open && j > start_idx + 12u64 { break }
+    }
+    out
+}
+
+priv fn find_same_file_js_handler_body(lines: [str], handler: str) -> Option<Vec<str>> {
+    if handler.is_empty() || handler.starts_with("(") { return .None }
+    let pat_fn = "function $handler("
+    let pat_const = "const $handler "
+    let pat_const_eq = "const $handler="
+    for idx in 0u64..lines.len() {
+        let t = strip_line_comments_for_parse(lines[idx].trim(), false, true)
+        if t.contains(pat_fn) || t.contains(pat_const) || t.contains(pat_const_eq) {
+            return .Some(extract_inline_js_handler_body(lines, idx))
+        }
+    }
+    .None
+}
+
+priv fn extract_py_handler_body_from_def(lines: [str], def_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if def_idx >= lines.len() { return out }
+    let base_ind = indent_of(lines[def_idx])
+    let end = std.num.min(lines.len(), def_idx + 60u64)
+    let j = def_idx + 1u64
+    let past_sig = false
+    while j < end {
+        let raw = lines[j]
+        let t = raw.trim()
+        if !past_sig {
+            if t.ends_with(":") { past_sig = true }
+            j += 1u64
+            continue
+        }
+        if t.is_empty() || t.starts_with("#") { j += 1u64; continue }
+        if indent_of(raw) <= base_ind { break }
+        out.push(raw.clone())
+        j += 1u64
+    }
+    out
+}
+
+priv fn find_py_def_after(lines: [str], after_idx: u64) -> Option<u64> {
+    let end = std.num.min(lines.len(), after_idx + 14u64)
+    let i = after_idx + 1u64
+    while i < end {
+        let t = strip_line_comments_for_parse(lines[i].trim(), true, false)
+        if t.is_empty() || t.starts_with("@") { i += 1u64; continue }
+        if t.starts_with("def ") || t.starts_with("async def ") { return .Some(i) }
+        break
+    }
+    .None
+}
+
+priv fn unwrap_py_functional_expr(expr: str, mut auth_deps: Vec<str>, mut has_opaque: bool) -> str {
+    let s = expr.trim()
+    while s.len() >= 2u64 && s.byte(0u64) == '(' {
+        if find_matching_paren(s, 0u64) is .Some(cp) && cp == s.len() - 1u64 {
+            s = s[1u64..cp].trim()
+        } else {
+            break
+        }
+    }
+    if s.is_empty() { return "" }
+    let is_plain_id = for k in 0u64..s.len() {
+        let b = s.byte(k)
+        if !is_ident_byte(b) && b != '.' { break false }
+    } else { true }
+    if is_plain_id { return short_symbol_name(s) }
+
+    let open_p = match try s.find("(") {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let callee = s[0u64..open_p].trim()
+    let close_p = match find_matching_paren(s, open_p) {
+        .Some(cp) => cp,
+        .None => return "",
+    }
+    let tail = s[(close_p + 1u64)..s.len()].trim()
+    if is_auth_dependency(callee) {
+        push_unique_str(mut auth_deps, short_symbol_name(callee))
+    } else if !callee.is_empty() && !is_known_non_auth_py_decorator(callee) {
+        has_opaque = true
+    }
+    if tail.starts_with("(") {
+        if find_matching_paren(tail, 0u64) is .Some(tcp) {
+            return unwrap_py_functional_expr(tail[1u64..tcp].trim(), mut auth_deps, mut has_opaque)
+        }
+    }
+    let args = split_call_args(s, open_p)
+    if args.len() == 1u64 {
+        return unwrap_py_functional_expr(args[0u64], mut auth_deps, mut has_opaque)
+    }
+    ""
+}
+
+/// Parse functional decorator wrapping such as `sh.service(route="ui/x")(sh.scope("ui.read")(handler_fn))`.
+priv fn parse_py_functional_wrapper_after(
+    lines: [str],
+    start_idx: u64,
+    dec_call: str,
+    last_i: u64,
+) -> (str, Vec<str>, bool, u64) {
+    let auth_deps: Vec<str> = []
+    let has_opaque = false
+    let full = dec_call.clone()
+    let end_i = last_i
+    let first_open = match try full.find("(") {
+        .Ok(p) => p,
+        .Err(_) => return ("(service)", auth_deps, true, end_i),
+    }
+    let first_close = match find_matching_paren(full, first_open) {
+        .Some(cp) => cp,
+        .None => return ("(service)", auth_deps, true, end_i),
+    }
+    let tail = full[(first_close + 1u64)..full.len()].trim()
+    if tail.is_empty() && last_i + 1u64 < lines.len() {
+        let nxt = strip_line_comments_for_parse(lines[last_i + 1u64].trim(), true, false)
+        if nxt.starts_with("(") {
+            let (chained, ci) = collect_balanced_call(lines, last_i + 1u64, 10u64)
+            tail = chained.trim()
+            end_i = ci
+        }
+    }
+    if tail.starts_with("(") {
+        if find_matching_paren(tail, 0u64) is .Some(tcp) {
+            let h = unwrap_py_functional_expr(tail[1u64..tcp].trim(), mut auth_deps, mut has_opaque)
+            if !h.is_empty() {
+                return (h, auth_deps, has_opaque, end_i)
+            }
+        }
+    }
+    let kw_h = extract_kwarg_quoted(dec_call, "handler") ?? "(service)"
+    (kw_h, auth_deps, true, end_i)
+}
+
+priv fn derive_deno_edge_route_path(rel_path: str) -> str {
+    let low = to_lower_ascii(rel_path)
+    if (try low.find("functions/")) is .Ok(fp) {
+        let rest = rel_path[(fp + 10u64)..rel_path.len()].clone()
+        let parts = rest.split("/")
+        if !parts.is_empty() {
+            let fn_name = strip_extension(parts[0u64])
+            if !fn_name.is_empty() && fn_name != "index" && !fn_name.starts_with("_") {
+                return "/functions/v1/$fn_name"
+            }
+        }
+    }
+    let base = strip_extension(path_basename(rel_path))
+    if base == "index" {
+        let parent = std.path.parent(rel_path) ?? ""
+        let pbase = path_basename(parent)
+        if !pbase.is_empty() && pbase != "." { return "/functions/v1/$pbase" }
+    }
+    if !base.is_empty() { "/$base" } else { "/" }
+}
+
+priv fn detect_deno_serve_method(txt: str) -> str {
+    let found: Vec<str> = []
+    for m in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
+        let q1 = "method === \"$m\""
+        let q2 = "method === '$m'"
+        let q3 = "method !== \"$m\""
+        let q4 = "method !== '$m'"
+        let q5 = "method == \"$m\""
+        let q6 = "method != \"$m\""
+        if txt.contains(q1) || txt.contains(q2) || txt.contains(q3) || txt.contains(q4) || txt.contains(q5) || txt.contains(q6) {
+            if !found.contains(m) { found.push(m.clone()) }
+        }
+    }
+    if found.len() == 1u64 { found[0u64].clone() } else { "ANY" }
+}
+
+priv fn extract_deno_serve_routes(
+    rel_path: str,
+    txt: str,
+    lines: [str],
+    mut seen: Set<str>,
+    mut routes: Vec<RouteInventoryItem>,
+) {
+    let is_deno_edge = txt.contains("Deno.serve(")
+        || (txt.contains("serve(") && (rel_path.contains("functions/") || txt.contains("deno.land/std/http")))
+    if !is_deno_edge { return }
+    for idx in 0u64..lines.len() {
+        let t = strip_line_comments_for_parse(lines[idx].trim(), false, true)
+        if !t.contains("Deno.serve(") && !t.starts_with("serve(") && !t.contains(" serve(") { continue }
+        let marker = if t.contains("Deno.serve(") { "Deno.serve(" } else { "serve(" }
+        let at = match try t.find(marker) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        if marker == "serve(" && at > 0u64 && (is_ident_byte(t.byte(at - 1u64)) || t.byte(at - 1u64) == '.') {
+            continue
+        }
+        let ln = idx + 1u64
+        let (call, _) = collect_balanced_call(lines, idx, 6u64)
+        let open_p = match try call.find(marker) {
+            .Ok(p) => p + marker.len() - 1u64,
+            .Err(_) => continue,
+        }
+        let args = split_call_args(call, open_p)
+        let handler = "Deno.serve"
+        let is_named_ext = false
+        if !args.is_empty() {
+            let a0 = args[args.len() - 1u64].trim()
+            if !a0.contains("=>") && !a0.starts_with("async ") && !a0.starts_with("function") && !a0.starts_with("{") {
+                let h = short_symbol_name(a0)
+                if !h.is_empty() && !h.contains(" ") && !h.contains("(") {
+                    handler = h
+                    is_named_ext = find_same_file_js_handler_body(lines, handler).is_none()
+                }
+            }
+        }
+        let (body_guards, saw_auth_hint) = scan_handler_body_auth_guards(lines, false)
+        if txt.contains("SUPABASE_SERVICE_ROLE_KEY") && txt.contains("Authorization") {
+            push_unique_str(mut body_guards, "Authorization")
+        }
+        let auth_s = format_auth_guard_list(body_guards, saw_auth_hint || is_named_ext)
+        let route_path = derive_deno_edge_route_path(rel_path)
+        let method = detect_deno_serve_method(txt)
+        let key = "$method:$route_path:$rel_path:$ln"
+        if seen.insert(key) {
+            routes.push(RouteInventoryItem {
+                method,
+                full_path: route_path,
+                handler,
+                auth_guard: auth_s,
+                file_path: rel_path.clone(),
+                line: ln,
+                framework: "Supabase/Deno Edge",
+            })
+        }
+    }
+}
+
 priv struct ExpressRouteCandidate {
     rel_path: str,
     owner: str,
@@ -1825,6 +2280,7 @@ priv struct ExpressRouteCandidate {
     raw_path: str,
     handler: str,
     route_mws: Vec<str>,
+    has_opaque_mw: bool = false,
     line: u64,
 }
 
@@ -1836,10 +2292,12 @@ priv fn emit_express_route_with_mounts(
     mut routes: Vec<RouteInventoryItem>,
 ) {
     let base_auth: Vec<str> = []
+    let base_opaque = cand.has_opaque_mw
     // Apply ONLY `.use(...)` middleware declared BEFORE `cand.line` on the same `cand.owner` with matching prefix!
     for mw in use_mws {
         if mw.line < cand.line && mw.owner == cand.owner && express_prefix_matches(mw.prefix, cand.raw_path) {
             for d in mw.auth_deps { push_unique_str(mut base_auth, d) }
+            if mw.has_opaque_mw { base_opaque = true }
         }
     }
     for d in cand.route_mws { push_unique_str(mut base_auth, d) }
@@ -1858,7 +2316,7 @@ priv fn emit_express_route_with_mounts(
                 method: cand.method.clone(),
                 full_path: full_p,
                 handler: cand.handler.clone(),
-                auth_guard: format_auth_guard_list(base_auth),
+                auth_guard: format_auth_guard_list(base_auth, base_opaque),
                 file_path: cand.rel_path.clone(),
                 line: cand.line,
                 framework: "Express",
@@ -1869,13 +2327,14 @@ priv fn emit_express_route_with_mounts(
             let full_p = combine_route_prefix_strict(m.prefix, cand.raw_path)
             let all_auth = m.auth_deps.clone()
             for d in base_auth { push_unique_str(mut all_auth, d) }
+            let any_opaque = base_opaque || m.has_opaque_mw
             let key = "${cand.method}:$full_p:${cand.rel_path}:${cand.line}"
             if seen.insert(key) {
                 routes.push(RouteInventoryItem {
                     method: cand.method.clone(),
                     full_path: full_p,
                     handler: cand.handler.clone(),
-                    auth_guard: format_auth_guard_list(all_auth),
+                    auth_guard: format_auth_guard_list(all_auth, any_opaque),
                     file_path: cand.rel_path.clone(),
                     line: cand.line,
                     framework: "Express",
@@ -1885,7 +2344,47 @@ priv fn emit_express_route_with_mounts(
     }
 }
 
-/// Extract all mounted API routes across FastAPI, Flask, and Express with full prefixes and auth guards.
+priv fn collect_py_opaque_decorators_around(lines: [str], route_idx: u64, after_idx: u64) -> bool {
+    // Check decorators immediately above or below a route decorator for unrecognized custom wrappers
+    if route_idx > 0u64 {
+        let i = route_idx
+        let steps: u64 = 0u64
+        while i > 0u64 && steps < 8u64 {
+            i -= 1u64
+            steps += 1u64
+            let raw = lines[i].trim()
+            let t = strip_line_comments_for_parse(raw, true, false)
+            if t.is_empty() {
+                if raw.starts_with("#") { continue }
+                break
+            }
+            if t.starts_with("@") {
+                let dn = t[1u64..t.len()].trim()
+                if (try dn.find("(")) is .Ok(p) { dn = dn[0u64..p].trim() }
+                if !is_auth_dependency(dn) && !is_known_non_auth_py_decorator(dn) { return true }
+                continue
+            }
+            break
+        }
+    }
+    let end = std.num.min(lines.len(), after_idx + 10u64)
+    let j = after_idx + 1u64
+    while j < end {
+        let t = strip_line_comments_for_parse(lines[j].trim(), true, false)
+        if t.is_empty() { j += 1u64; continue }
+        if t.starts_with("@") {
+            let dn = t[1u64..t.len()].trim()
+            if (try dn.find("(")) is .Ok(p) { dn = dn[0u64..p].trim() }
+            if !is_auth_dependency(dn) && !is_known_non_auth_py_decorator(dn) { return true }
+            j += 1u64
+            continue
+        }
+        break
+    }
+    false
+}
+
+/// Extract all mounted API routes across FastAPI, Flask, Express, Azure Functions, and Supabase/Deno Edge.
 pub fn extract_repo_routes(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -1896,7 +2395,7 @@ pub fn extract_repo_routes(
     let mounts = collect_router_mounts(repo_root, view, mut file_text_cache, mut py_auth_aliases)
     let routes: Vec<RouteInventoryItem> = []
     let seen: Set<str> = Set.new()
-    let frameworks: Vec<str> = ["FastAPI", "Flask", "Express", "Azure Functions", "Python @*_route"]
+    let frameworks: Vec<str> = ["FastAPI", "Flask", "Express", "Azure Functions", "Supabase/Deno Edge", "Python @*_route"]
 
     for f in view.files() {
         if f.is_test || (f.lang != .Python && f.lang != .TypeScript && f.lang != .JavaScript) { continue }
@@ -1924,16 +2423,29 @@ pub fn extract_repo_routes(
                 let t = strip_line_comments_for_parse(raw_t, true, false)
                 let is_az_call = !t.starts_with("@") && (t.contains(".service(") || t.contains(".http_trigger(")) && t.contains("route=")
                 if (t.starts_with("@") && t.contains("(")) || is_az_call {
-                    let (dec_call, last_i) = collect_balanced_call(lines.view_of(), i, 10u64)
+                    let (dec_call, last_i) = collect_balanced_call(lines.view_of(), i, 12u64)
                     if parse_py_route_decorator(dec_call, str_consts) is .Some((rvar, methods, raw_path, fw_hint)) {
                         let ln = i + 1u64
                         let fw = if !fw_hint.is_empty() { fw_hint } else if is_flask { "Flask" } else { "FastAPI" }
+                        let has_opaque = false
+                        let next_i = last_i + 1u64
                         let (handler, handler_auth) = if is_az_call {
-                            let h = extract_kwarg_quoted(dec_call, "handler") ?? "(service)"
-                            let no_auth: Vec<str> = []
-                            (h, no_auth)
+                            let (h, wa, opq, end_i) = parse_py_functional_wrapper_after(lines.view_of(), i, dec_call, last_i)
+                            has_opaque = opq
+                            next_i = end_i + 1u64
+                            (h, wa)
                         } else {
-                            parse_py_handler_after_with_aliases(lines.view_of(), last_i, file_auth_aliases)
+                            let (h, ha) = parse_py_handler_after_with_aliases(lines.view_of(), last_i, file_auth_aliases)
+                            if find_py_def_after(lines.view_of(), last_i) is .Some(def_i) {
+                                let body = extract_py_handler_body_from_def(lines.view_of(), def_i)
+                                let (b_auth, b_hint) = scan_handler_body_auth_guards(body.view_of(), true)
+                                for d in b_auth { push_unique_str(mut ha, d) }
+                                if b_hint { has_opaque = true }
+                            }
+                            if collect_py_opaque_decorators_around(lines.view_of(), i, last_i) {
+                                has_opaque = true
+                            }
+                            (h, ha)
                         }
                         let local_pref = ""
                         let base_auth: Vec<str> = []
@@ -1963,7 +2475,7 @@ pub fn extract_repo_routes(
                                         method: method.clone(),
                                         full_path: full_p,
                                         handler: handler.clone(),
-                                        auth_guard: format_auth_guard_list(base_auth),
+                                        auth_guard: format_auth_guard_list(base_auth, has_opaque),
                                         file_path: f.rel_path.clone(),
                                         line: ln,
                                         framework: fw.clone(),
@@ -1981,7 +2493,7 @@ pub fn extract_repo_routes(
                                             method: method.clone(),
                                             full_path: full_p,
                                             handler: handler.clone(),
-                                            auth_guard: format_auth_guard_list(all_auth),
+                                            auth_guard: format_auth_guard_list(all_auth, has_opaque || m.has_opaque_mw),
                                             file_path: f.rel_path.clone(),
                                             line: ln,
                                             framework: fw.clone(),
@@ -1990,20 +2502,24 @@ pub fn extract_repo_routes(
                                 }
                             }
                         }
-                        i = last_i + 1u64
+                        i = next_i
                         continue
                     }
                 }
                 i += 1u64
             }
         } else {
-            // Express / Fastify / Hono route definitions with strict declaration-order middleware!
+            // Supabase / Deno Edge Functions (`Deno.serve(...)`)
+            extract_deno_serve_routes(f.rel_path, txt, lines.view_of(), mut seen, mut routes)
+
+            // Express / Fastify / Hono route definitions with strict declaration-order middleware & multiline calls!
             let maybe_js_routes = txt.contains(".get(") || txt.contains(".post(") || txt.contains(".put(")
                 || txt.contains(".delete(") || txt.contains(".patch(") || txt.contains(".all(")
                 || txt.contains(".route(") || txt.contains(".GET(") || txt.contains(".POST(")
             if !maybe_js_routes { continue }
+            let js_aliases = parse_js_import_aliases(lines.view_of(), f.rel_path, view)
             let local_js_routers = parse_express_local_routers(lines.view_of())
-            let use_mws = parse_express_use_middlewares(lines.view_of(), local_js_routers)
+            let use_mws = parse_express_use_middlewares(lines.view_of(), local_js_routers, js_aliases)
             let i: u64 = 0u64
             while i < lines.len() {
                 let raw_t = lines[i].trim()
@@ -2015,9 +2531,23 @@ pub fn extract_repo_routes(
                     continue
                 }
                 let t = strip_line_comments_for_parse(raw_t, false, true)
-                if t.contains(".route(") && (t.contains("'") || t.contains("\"") || t.contains("`")) {
+                if t.contains(".route(") {
                     if parse_express_chained_routes(lines.view_of(), i, local_js_routers) is .Some((owner, raw_path, chain_items, last_i)) {
-                        for (method, handler, route_mws, ln_no) in chain_items {
+                        for (method, handler, route_mws, has_opaque, ln_no) in chain_items {
+                            let h_mws = route_mws.clone()
+                            let h_opaque = has_opaque
+                            if handler == "(inline)" {
+                                let body = extract_inline_js_handler_body(lines.view_of(), if ln_no > 0u64 { ln_no - 1u64 } else { i })
+                                let (ba, bh) = scan_handler_body_auth_guards(body.view_of(), false)
+                                for d in ba { push_unique_str(mut h_mws, d) }
+                                if bh { h_opaque = true }
+                            } else if find_same_file_js_handler_body(lines.view_of(), handler) is .Some(body) {
+                                let (ba, bh) = scan_handler_body_auth_guards(body.view_of(), false)
+                                for d in ba { push_unique_str(mut h_mws, d) }
+                                if bh { h_opaque = true }
+                            } else if js_aliases.contains(handler) {
+                                h_opaque = true
+                            }
                             emit_express_route_with_mounts(
                                 ExpressRouteCandidate {
                                     rel_path: f.rel_path.clone(),
@@ -2025,7 +2555,8 @@ pub fn extract_repo_routes(
                                     method: method.clone(),
                                     raw_path: raw_path.clone(),
                                     handler: handler.clone(),
-                                    route_mws: route_mws.clone(),
+                                    route_mws: h_mws,
+                                    has_opaque_mw: h_opaque,
                                     line: ln_no,
                                 },
                                 use_mws, file_mounts, mut seen, mut routes,
@@ -2035,10 +2566,24 @@ pub fn extract_repo_routes(
                         continue
                     }
                 }
-                if t.contains("(") && (t.contains("'") || t.contains("\"") || t.contains("`")) {
-                    let (call, last_i) = collect_balanced_call(lines.view_of(), i, 8u64)
-                    if parse_express_route_call(call, local_js_routers) is .Some((owner, method, raw_path, handler, route_mws)) {
+                if t.contains("(") {
+                    let (call, _) = collect_balanced_call(lines.view_of(), i, 12u64)
+                    if parse_express_route_call(call, local_js_routers) is .Some((owner, method, raw_path, handler, route_mws, has_opaque)) {
                         let ln = i + 1u64
+                        let h_mws = route_mws
+                        let h_opaque = has_opaque
+                        if handler == "(inline)" {
+                            let body = extract_inline_js_handler_body(lines.view_of(), i)
+                            let (ba, bh) = scan_handler_body_auth_guards(body.view_of(), false)
+                            for d in ba { push_unique_str(mut h_mws, d) }
+                            if bh { h_opaque = true }
+                        } else if find_same_file_js_handler_body(lines.view_of(), handler) is .Some(body) {
+                            let (ba, bh) = scan_handler_body_auth_guards(body.view_of(), false)
+                            for d in ba { push_unique_str(mut h_mws, d) }
+                            if bh { h_opaque = true }
+                        } else if js_aliases.contains(handler) {
+                            h_opaque = true
+                        }
                         emit_express_route_with_mounts(
                             ExpressRouteCandidate {
                                 rel_path: f.rel_path.clone(),
@@ -2046,12 +2591,13 @@ pub fn extract_repo_routes(
                                 method,
                                 raw_path,
                                 handler,
-                                route_mws,
+                                route_mws: h_mws,
+                                has_opaque_mw: h_opaque,
                                 line: ln,
                             },
                             use_mws, file_mounts, mut seen, mut routes,
                         )
-                        i = last_i + 1u64
+                        i += 1u64
                         continue
                     }
                 }
@@ -2996,6 +3542,130 @@ priv fn detect_alembic_ddl_tables(lines: [str], idx: u64) -> Vec<str> {
     out
 }
 
+/// Canonicalize a SQL table name: merge `public.<table>` with unqualified `<table>` while
+/// preserving non-`public` schema prefixes (such as `auth.users`).
+pub fn canonical_sql_table_name(raw: str) -> str {
+    let t = raw.trim()
+    let low = to_lower_ascii(t)
+    if low.starts_with("public.") && t.len() > 7u64 {
+        return t[7u64..t.len()].trim()
+    }
+    t
+}
+
+/// True when `raw` is a Postgres/Supabase role, SQL keyword, or trigger/DDL alias that must
+/// never be reported as an application table.
+pub fn is_sql_role_or_noise_table(raw: str) -> bool {
+    let canon = to_lower_ascii(canonical_sql_table_name(raw))
+    if canon.is_empty() { return true }
+    match canon {
+        "anon" | "authenticated" | "service_role" | "postgres" | "authenticator"
+        | "supabase_admin" | "supabase_auth_admin" | "dashboard_user" | "pgbouncer"
+        | "existing" | "ddl" | "public" | "new" | "old" | "none" | "unknown"
+        | "default" | "stdin" | "stdout" | "storage" | "extensions" | "realtime"
+        | "graphql" | "vault" | "pg_catalog" | "information_schema" => true,
+        _ => false,
+    }
+}
+
+pub fn is_valid_real_sql_table(raw: str) -> bool {
+    let canon = canonical_sql_table_name(raw)
+    is_valid_sql_table_name(canon) && !is_sql_role_or_noise_table(canon)
+}
+
+/// Extract Drizzle ORM `const varName = pgTable("table_name", ...)` / `sqliteTable` / `mysqlTable`
+/// definitions from TypeScript/JavaScript source text. Returns `(var_name, canonical_table, line_no)`.
+pub fn extract_drizzle_tables_in_text(txt: str) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = []
+    if !txt.contains("pgTable(") && !txt.contains("sqliteTable(") && !txt.contains("mysqlTable(") {
+        return out
+    }
+    let lines = txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = strip_line_comments_for_parse(lines[i].trim(), false, true)
+        if t.contains("pgTable(") || t.contains("sqliteTable(") || t.contains("mysqlTable(") {
+            let (call, last_i) = collect_balanced_call(lines.view_of(), i, 6u64)
+            let ln = i + 1u64
+            i = last_i
+            let eq = match try call.find("=") {
+                .Ok(p) => p,
+                .Err(_) => { i += 1u64; continue }
+            }
+            let lhs = call[0u64..eq].trim()
+            for kw in ["export const ", "export let ", "export var ", "const ", "let ", "var "] {
+                if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+            }
+            if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+            if lhs.is_empty() || lhs.contains(" ") { i += 1u64; continue }
+            let marker_pos: Option<u64> = .None
+            for mk in ["pgTable(", "sqliteTable(", "mysqlTable("] {
+                if (try call.find(mk)) is .Ok(mp) {
+                    marker_pos = .Some(mp + mk.len() - 1u64)
+                    break
+                }
+            }
+            if marker_pos is .Some(open_p) {
+                let args = split_call_args(call, open_p)
+                if !args.is_empty() {
+                    if extract_quoted_allow_empty(args[0u64], 0u64) is .Some((tbl_raw, _)) {
+                        let canon = canonical_sql_table_name(tbl_raw)
+                        if is_valid_real_sql_table(canon) {
+                            out.push((lhs, canon, ln))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Detect Drizzle ORM operations (`db.insert(tbl)`, `db.update(tbl)`, `db.delete(tbl)`, `.from(tbl)`,
+/// `.innerJoin(tbl, ...)`, `.leftJoin(tbl, ...)`) on a single JS/TS line using `drizzle_map`.
+/// Returns `Vec<(effect, canonical_table_name)>`.
+pub fn detect_drizzle_ops_on_line(line: str, drizzle_map: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if drizzle_map.is_empty() { return out }
+    let t = strip_line_comments_for_parse(line.trim(), false, true)
+    if t.is_empty() || !t.contains("(") { return out }
+    let markers: Vec<(str, str)> = [
+        (".insert(", "write"),
+        (".update(", "write"),
+        (".delete(", "delete"),
+        (".from(", "read"),
+        (".innerJoin(", "read"),
+        (".leftJoin(", "read"),
+        (".rightJoin(", "read"),
+        (".fullJoin(", "read"),
+    ]
+    for (mk, eff) in markers {
+        let pos: u64 = 0u64
+        while pos < t.len() {
+            let rel = match try t[pos..t.len()].find(mk) {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let open_p = pos + rel + mk.len() - 1u64
+            let args = split_call_args(t, open_p)
+            if !args.is_empty() {
+                let raw_arg = args[0u64].trim()
+                let ident = short_symbol_name(raw_arg)
+                if !ident.is_empty() && !ident.contains(" ") && !ident.contains("(") {
+                    if drizzle_map.get_view_str(ident) is .Some(tbl) {
+                        out.push((eff.clone(), tbl.to_owned()))
+                    } else if drizzle_map.get_view_str(to_lower_ascii(ident)) is .Some(tbl2) {
+                        out.push((eff.clone(), tbl2.to_owned()))
+                    }
+                }
+            }
+            pos = open_p + 1u64
+        }
+    }
+    out
+}
+
 priv fn extract_repo_tables(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -3003,17 +3673,34 @@ priv fn extract_repo_tables(
 ) -> (Vec<TableInventoryItem>, Vec<str>) needs { std.sys.Fs } {
     let by_key: Map<str, TableInventoryItem> = Map.new()
     let model_to_table: Map<str, str> = Map.new()
+    let drizzle_to_table: Map<str, str> = Map.new()
     let repo_cte_vars: Map<str, Vec<str>> = Map.new()
     let repo_cte_vars_loaded = false
-    let frameworks: Vec<str> = ["SQL/Migrations", "SQLAlchemy", "Alembic", "SQLite/Embedded SQL"]
+    let frameworks: Vec<str> = ["SQL/Migrations", "SQLAlchemy", "Alembic", "Drizzle ORM", "SQLite/Embedded SQL"]
 
-    // Pass 1: Discover table definitions from `.sql`, SQLAlchemy `__tablename__`, Alembic `op.create_table`, and embedded `CREATE TABLE`
+    // Pass 1: Discover table definitions from `.sql`, SQLAlchemy `__tablename__`, Alembic `op.create_table`, Drizzle `pgTable`, and embedded `CREATE TABLE`
     for f in view.files() {
         if f.is_test || f.lang == .Markdown || f.lang == .Other { continue }
         let full = std.path.join(repo_root, f.rel_path)
         let txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
             .None => continue,
+        }
+        let is_js = f.lang == .TypeScript || f.lang == .JavaScript
+        let has_drizzle_def = is_js && (txt.contains("pgTable(") || txt.contains("sqliteTable(") || txt.contains("mysqlTable("))
+        if has_drizzle_def {
+            for (dvar, dtbl, dln) in move extract_drizzle_tables_in_text(txt) {
+                let dkey = to_lower_ascii(dtbl)
+                drizzle_to_table.insert(dvar.clone(), dtbl.clone())
+                drizzle_to_table.insert(to_lower_ascii(dvar), dtbl.clone())
+                let cur = by_key.remove(dkey) ?? TableInventoryItem { table: dtbl.clone(), file_path: f.rel_path.clone(), line: dln }
+                if cur.model.is_empty() { cur.model = dvar.clone() }
+                if cur.file_path.is_empty() {
+                    cur.file_path = f.rel_path.clone()
+                    cur.line = dln
+                }
+                by_key.insert(dkey, move cur)
+            }
         }
         let has_alembic = f.lang == .Python && (
             txt.contains("op.create_table(") || txt.contains("op.add_column(")
@@ -3078,7 +3765,9 @@ priv fn extract_repo_tables(
                 current_class = t[6u64..end_c].clone()
             }
             if has_alembic {
-                for tbl_t in detect_alembic_ddl_tables(lines.view_of(), idx) {
+                for tbl_raw in detect_alembic_ddl_tables(lines.view_of(), idx) {
+                    let tbl_t = canonical_sql_table_name(tbl_raw)
+                    if !is_valid_real_sql_table(tbl_t) { continue }
                     let key = to_lower_ascii(tbl_t)
                     let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl_t.clone(), file_path: f.rel_path.clone(), line: ln }
                     push_unique_str(mut cur.migrations, f.rel_path)
@@ -3090,8 +3779,9 @@ priv fn extract_repo_tables(
                 }
             }
             if f.lang == .Python && t.contains("__tablename__") {
-                if detect_sqlalchemy_tablename(t) is .Some(tbl) {
-                    if is_valid_sql_table_name(tbl) {
+                if detect_sqlalchemy_tablename(t) is .Some(tbl_raw) {
+                    let tbl = canonical_sql_table_name(tbl_raw)
+                    if is_valid_real_sql_table(tbl) {
                         let key = to_lower_ascii(tbl)
                         let cur = by_key.remove(key) ?? TableInventoryItem { table: tbl.clone(), file_path: f.rel_path.clone(), line: ln }
                         if cur.model.is_empty() && !current_class.is_empty() {
@@ -3105,8 +3795,9 @@ priv fn extract_repo_tables(
                 }
             }
             let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw_line }
-            for (eff, tbl, ref_byte) in detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx) {
-                if !is_valid_sql_table_name(tbl) { continue }
+            for (eff, tbl_raw, ref_byte) in detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx) {
+                let tbl = canonical_sql_table_name(tbl_raw)
+                if !is_valid_real_sql_table(tbl) { continue }
                 let key = to_lower_ascii(tbl)
                 if eff == "read" && is_sql_cte_at_byte(cte_spans.view_of(), ref_byte, key) { continue }
                 if eff == "schema_migration" {
@@ -3134,33 +3825,64 @@ priv fn extract_repo_tables(
         }
     }
 
-    // Pass 2: Supplement SQLAlchemy ORM readers/writers (`session.query(Model)` / `select(Model)` / `session.add(Model(`)
-    if !model_to_table.is_empty() {
+    // Pass 2: Supplement SQLAlchemy & Drizzle ORM readers/writers
+    if !model_to_table.is_empty() || !drizzle_to_table.is_empty() {
         for f in view.files() {
-            if f.is_test || f.lang != .Python { continue }
-            let full = std.path.join(repo_root, f.rel_path)
-            let txt = match read_text_bounded(full, 1_048_576u64) {
-                .Some(t) => t,
-                .None => continue,
-            }
-            let lines = txt.lines()
-            for model in model_to_table.keys_view() {
-                if !txt.contains(model) { continue }
-                let tbl_key = match model_to_table.get_view_str(model) { .Some(k) => k.to_owned(), .None => continue }
+            if f.is_test { continue }
+            if f.lang == .Python && !model_to_table.is_empty() {
+                let full = std.path.join(repo_root, f.rel_path)
+                let txt = match read_text_bounded(full, 1_048_576u64) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                let lines = txt.lines()
+                for model in model_to_table.keys_view() {
+                    if !txt.contains(model) { continue }
+                    let tbl_key = match model_to_table.get_view_str(model) { .Some(k) => k.to_owned(), .None => continue }
+                    for idx in 0u64..lines.len() {
+                        let t = lines[idx].trim()
+                        if !t.contains(model) || t.starts_with("class ") || t.starts_with("import ") || t.starts_with("from ") { continue }
+                        let ln = idx + 1u64
+                        let low = to_lower_ascii(t)
+                        let is_write = low.contains(".add(") || low.contains(".delete(") || low.contains("insert(") || low.contains("update(")
+                        let is_read = low.contains(".query(") || low.contains("select(") || low.contains(".get(")
+                        if !is_write && !is_read { continue }
+                        let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
+                        let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
+                        if by_key.remove(tbl_key) is .Some(cur) {
+                            if is_write && cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
+                            if is_read && cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                            by_key.insert(tbl_key.clone(), move cur)
+                        }
+                    }
+                }
+            } else if (f.lang == .TypeScript || f.lang == .JavaScript) && !drizzle_to_table.is_empty() {
+                let full = std.path.join(repo_root, f.rel_path)
+                let txt = match read_text_bounded(full, 1_048_576u64) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                if !txt.contains(".insert(") && !txt.contains(".update(") && !txt.contains(".delete(")
+                    && !txt.contains(".from(") && !txt.contains("Join(") {
+                    continue
+                }
+                let lines = txt.lines()
                 for idx in 0u64..lines.len() {
-                    let t = lines[idx].trim()
-                    if !t.contains(model) || t.starts_with("class ") || t.starts_with("import ") || t.starts_with("from ") { continue }
+                    let ops = detect_drizzle_ops_on_line(lines[idx], drizzle_to_table)
+                    if ops.is_empty() { continue }
                     let ln = idx + 1u64
-                    let low = to_lower_ascii(t)
-                    let is_write = low.contains(".add(") || low.contains(".delete(") || low.contains("insert(") || low.contains("update(")
-                    let is_read = low.contains(".query(") || low.contains("select(") || low.contains(".get(")
-                    if !is_write && !is_read { continue }
                     let caller = enclosing_bidx_symbol(view, f.rel_path, ln)
                     let site = if caller == "(top-level)" { "${f.rel_path}:$ln" } else { "$caller (${f.rel_path}:$ln)" }
-                    if by_key.remove(tbl_key) is .Some(cur) {
-                        if is_write && cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
-                        if is_read && cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
-                        by_key.insert(tbl_key.clone(), move cur)
+                    for (eff, tbl) in move ops {
+                        let key = to_lower_ascii(tbl)
+                        if by_key.remove(key) is .Some(cur) {
+                            if eff == "read" {
+                                if cur.readers.len() < 8u64 { push_unique_str(mut cur.readers, site) }
+                            } else {
+                                if cur.writers.len() < 8u64 { push_unique_str(mut cur.writers, site) }
+                            }
+                            by_key.insert(key, move cur)
+                        }
                     }
                 }
             }
@@ -3187,16 +3909,215 @@ priv fn extract_repo_tables(
 // CLI Commands & Flags Extractor (argparse, click/Typer, package.json, Blood CLI)
 // ============================================================================
 
+// ============================================================================
+// Blood `package.blood` Boundary Discovery (Shared by `list cli` & `cross_trace`)
+// ============================================================================
+
+pub struct BloodPkgInfo {
+    pub root_dir: str,
+    pub name: str,
+    pub dep_roots: Vec<str> = [],
+    pub dep_names: Vec<str> = [],
+}
+
+priv fn normalize_rel_dir_path(base_dir: str, rel: str) -> str {
+    let segs: Vec<str> = if base_dir.is_empty() || base_dir == "." { [] } else { base_dir.split("/") }
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !segs.is_empty() { segs = segs.slice(0u64, segs.len() - 1u64) }
+        } else {
+            segs.push(part.clone())
+        }
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn parse_blood_package_manifest(pkg_dir: str, txt: str) -> BloodPkgInfo {
+    let name = ""
+    let dep_roots: Vec<str> = []
+    let dep_names: Vec<str> = []
+    let in_deps = false
+    for raw in txt.lines() {
+        let t = strip_line_comments_for_parse(raw.trim(), false, true)
+        if t.is_empty() { continue }
+        if t.contains("deps:") || t.contains("deps :") { in_deps = true }
+        if !in_deps && name.is_empty() && t.contains("name:") {
+            if (try t.find("name:")) is .Ok(np) {
+                if extract_quoted_allow_empty(t, np + 5u64) is .Some((n, _)) {
+                    if !n.is_empty() { name = n }
+                }
+            }
+        }
+        if in_deps {
+            if (try t.find("name:")) is .Ok(np) {
+                if extract_quoted_allow_empty(t, np + 5u64) is .Some((dn, _)) {
+                    push_unique_str(mut dep_names, dn)
+                }
+            }
+            if (try t.find("path:")) is .Ok(pp) {
+                if extract_quoted_allow_empty(t, pp + 5u64) is .Some((dp, _)) {
+                    if !dp.is_empty() {
+                        push_unique_str(mut dep_roots, normalize_rel_dir_path(pkg_dir, dp))
+                    }
+                }
+            }
+        }
+    }
+    BloodPkgInfo { root_dir: pkg_dir.clone(), name, dep_roots, dep_names }
+}
+
+/// Discover every `package.blood` root enclosing indexed `.blood` files, returning:
+/// `(file_rel_path -> pkg_root_dir, pkg_root_dir -> BloodPkgInfo)`.
+pub fn discover_blood_packages(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+) -> (Map<str, str>, Map<str, BloodPkgInfo>) needs { std.sys.Fs } {
+    let file_to_pkg: Map<str, str> = Map.new()
+    let pkg_infos: Map<str, BloodPkgInfo> = Map.new()
+    let dir_has_manifest: Map<str, bool> = Map.new()
+
+    for f in view.files() {
+        if f.lang != .Blood { continue }
+        let cur = std.path.parent(f.rel_path) ?? ""
+        if cur == "." { cur = "" }
+        let found_root = ""
+        let found = false
+        let guard: u64 = 0u64
+        while guard < 16u64 {
+            guard += 1u64
+            let has_m = match dir_has_manifest.get_view_str(cur) {
+                .Some(b) => b,
+                .None => {
+                    let manifest_rel = if cur.is_empty() { "package.blood" } else { "$cur/package.blood" }
+                    let manifest_full = std.path.join(repo_root, manifest_rel)
+                    let ex = std.sys.Fs.exists(manifest_full) ?? false
+                    dir_has_manifest.insert(cur.clone(), ex)
+                    if ex && !pkg_infos.contains(cur) {
+                        if read_text_bounded(manifest_full, 131_072u64) is .Some(mtxt) {
+                            pkg_infos.insert(cur.clone(), parse_blood_package_manifest(cur.clone(), mtxt))
+                        }
+                    }
+                    ex
+                }
+            }
+            if has_m {
+                found_root = cur.clone()
+                found = true
+                break
+            }
+            if cur.is_empty() { break }
+            let par = std.path.parent(cur) ?? ""
+            cur = if par == "." { "" } else { par }
+        }
+        if found {
+            file_to_pkg.insert(f.rel_path.clone(), found_root)
+        }
+    }
+    (file_to_pkg, pkg_infos)
+}
+
+// ============================================================================
+// CLI Commands & Flags Extractor (argparse, click/Typer, package.json, Blood CLI)
+// ============================================================================
+
+priv fn is_valid_cli_flag(fl: str) -> bool {
+    if fl.len() < 2u64 || fl.len() > 48u64 { return false }
+    if fl.contains("$") || fl.contains("{") || fl.contains("}") || fl.contains("(") || fl.contains(")")
+        || fl.contains(" ") || fl.contains("\"") || fl.contains("'") || fl.contains("\\") || fl.contains("=") {
+        return false
+    }
+    if fl.starts_with("--") {
+        if fl.len() < 3u64 { return false }
+        let b2 = fl.byte(2u64)
+        if !is_ascii_alpha(b2) { return false }
+        for i in 2u64..fl.len() {
+            let b = fl.byte(i)
+            if !is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+        }
+        return true
+    }
+    if fl.starts_with("-") && fl.len() == 2u64 {
+        return is_ascii_alpha(fl.byte(1u64))
+    }
+    false
+}
+
+priv fn is_blood_io_or_noise_call(name: str) -> bool {
+    let low = to_lower_ascii(name.trim())
+    if low.is_empty() { return true }
+    let short = short_symbol_name(low)
+    match low {
+        "out.push" | "buf.push" | "lines.push" | "write_stdout" | "write_stderr"
+        | "std.sys.stdio.write_out" | "std.sys.stdio.write_err" | "std.io.println"
+        | "println" | "eprintln" | "print" | "eprint" | "fail" | "ok" | "err"
+        | "some" | "none" | "vec.new" | "map.new" | "set.new" | "std.text.join" => return true,
+        _ => (),
+    }
+    match short {
+        "push" | "push_byte" | "write_out" | "write_err" | "write_stdout" | "write_stderr"
+        | "println" | "eprintln" | "print" | "eprint" | "format" | "len" | "is_empty"
+        | "trim" | "clone" | "to_str" | "to_owned" | "contains" | "starts_with" | "ends_with" => true,
+        _ => false,
+    }
+}
+
 priv fn extract_blood_call_name_from_rhs(rhs: str) -> str {
     let s = rhs.trim()
     if s.starts_with("{") { s = s[1u64..s.len()].trim() }
     if s.starts_with("return ") { s = s[7u64..s.len()].trim() }
+    if s.starts_with("try ") { s = s[4u64..s.len()].trim() }
+    if s.starts_with("let ") {
+        if (try s.find("=")) is .Ok(eq) { s = s[(eq + 1u64)..s.len()].trim() } else { return "" }
+    }
     let i: u64 = 0u64
     while i < s.len() && (is_ident_byte(s.byte(i)) || s.byte(i) == '.') { i += 1u64 }
     if i > 0u64 && i < s.len() && s.byte(i) == '(' {
-        return s[0u64..i].clone()
+        let cand = s[0u64..i].clone()
+        if !is_blood_io_or_noise_call(cand) { return cand }
     }
     ""
+}
+
+priv fn extract_blood_handler_in_arm(lines: [str], arm_idx: u64, rhs: str) -> str {
+    let h = extract_blood_call_name_from_rhs(rhs)
+    if !h.is_empty() { return h }
+    if !rhs.contains("{") { return "" }
+    let end = std.num.min(lines.len(), arm_idx + 10u64)
+    let depth: i64 = 0i64
+    for b in std.bytes.of_str(rhs).view_of() {
+        if b == '{' { depth += 1i64 } else if b == '}' { depth -= 1i64 }
+    }
+    let j = arm_idx + 1u64
+    while j < end && depth > 0i64 {
+        let lt = strip_line_comments_for_parse(lines[j].trim(), false, true)
+        let cand = extract_blood_call_name_from_rhs(lt)
+        if !cand.is_empty() { return cand }
+        for b in std.bytes.of_str(lt).view_of() {
+            if b == '{' { depth += 1i64 } else if b == '}' { depth -= 1i64 }
+        }
+        j += 1u64
+    }
+    ""
+}
+
+priv fn is_blood_cmd_match_header(t: str) -> bool {
+    if !t.starts_with("match ") || !t.contains("{") { return false }
+    let lb = match try t.find("{") { .Ok(p) => p, .Err(_) => return false }
+    let subj = t[6u64..lb].trim()
+    if subj.is_empty() { return false }
+    if subj == "cmd" || subj == "sub" || subj == "verb" || subj == "command"
+        || subj == "subcmd" || subj == "subcommand" || subj == "action"
+        || subj == "args[0]" || subj == "args[1]" || subj == "a[0]" || subj == "argv[0]"
+        || subj == "args[0u64]" || subj == "a[0u64]" {
+        return true
+    }
+    subj.ends_with(".cmd") || subj.ends_with(".sub") || subj.ends_with(".command")
+        || subj.ends_with(".subcmd") || subj.ends_with(".verb") || subj.ends_with(".action")
+}
+
+priv fn is_blood_meta_subcommand(name: str) -> bool {
+    name == "version" || name == "help"
 }
 
 priv fn is_plausible_cli_subcommand_name(name: str) -> bool {
@@ -3224,56 +4145,113 @@ priv fn extract_blood_cli_commands(
     let line_by_cmd: Map<str, u64> = Map.new()
     let handler_by_cmd: Map<str, str> = Map.new()
     let flags_by_cmd: Map<str, Vec<str>> = Map.new()
-    let global_flags: Vec<str> = []
     let cmd_line: u64 = 1u64
 
-    // 1. Collect `const COMMANDS` table if present
+    // 1. Collect `const COMMANDS` / `const SUBCOMMANDS` (string OR array literal, single or multiline)
+    let in_cmd_array = false
     for idx in 0u64..lines.len() {
-        let t = lines[idx].trim()
-        if (t.starts_with("const COMMANDS") || t.starts_with("pub const COMMANDS")) && t.contains("\"") {
-            if extract_quoted_allow_empty(t, 0u64) is .Some((s, _)) {
-                cmd_line = idx + 1u64
-                for w in s.split(" ") {
-                    let wt = w.trim()
-                    if is_plausible_cli_subcommand_name(wt) && !cmd_names.contains(wt) {
-                        cmd_names.push(wt)
-                    }
-                }
-            }
-        }
-        if t.contains("\"--") {
+        let t = strip_line_comments_for_parse(lines[idx].trim(), false, true)
+        let ln = idx + 1u64
+        if in_cmd_array {
             let p: u64 = 0u64
             while p < t.len() {
-                let rel = match try t[p..t.len()].find("\"--") { .Ok(r) => r, .Err(_) => break }
-                if extract_quoted_allow_empty(t, p + rel) is .Some((fl, eq)) {
-                    if fl.starts_with("--") && fl.len() >= 3u64 && !fl.contains(" ") {
-                        push_unique_str(mut global_flags, fl)
+                if extract_quoted_allow_empty(t, p) is .Some((cname, eq)) {
+                    if is_plausible_cli_subcommand_name(cname) {
+                        if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
+                        if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname, ln) }
                     }
                     p = eq
                 } else {
-                    p = p + rel + 3u64
+                    break
+                }
+            }
+            if t.contains("]") { in_cmd_array = false }
+            continue
+        }
+        let is_cmd_const = t.starts_with("const COMMANDS") || t.starts_with("pub const COMMANDS") || t.starts_with("priv const COMMANDS")
+            || t.starts_with("const SUBCOMMANDS") || t.starts_with("pub const SUBCOMMANDS")
+        if is_cmd_const {
+            cmd_line = ln
+            if t.contains("[") {
+                let p = match try t.find("[") { .Ok(pos) => pos + 1u64, .Err(_) => 0u64 }
+                while p < t.len() {
+                    if extract_quoted_allow_empty(t, p) is .Some((cname, eq)) {
+                        if is_plausible_cli_subcommand_name(cname) {
+                            if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
+                            if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname, ln) }
+                        }
+                        p = eq
+                    } else {
+                        break
+                    }
+                }
+                if !t.contains("]") { in_cmd_array = true }
+            } else if t.contains("\"") {
+                if extract_quoted_allow_empty(t, 0u64) is .Some((s, _)) {
+                    for w in s.split(" ") {
+                        let wt = w.trim()
+                        if is_plausible_cli_subcommand_name(wt) {
+                            if !cmd_names.contains(wt) { cmd_names.push(wt.clone()) }
+                            if !line_by_cmd.contains(wt) { line_by_cmd.insert(wt, ln) }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 2. Scan `match sub/cmd { "sub" => handler(...) }` AND `if cmd == "sub" { handler(...) }` in CLI dispatch files!
+    // 2. Scan `is_command(...)`, `match <cmd/sub/args.sub/...> { ... }`, and `if cmd == "sub"` in CLI dispatch files!
     let base_low = to_lower_ascii(path_basename(rel_path))
-    let is_dispatch_file = base_low == "main.blood" || base_low == "cli.blood" || base_low.ends_with("_cli.blood") || txt.contains("std.os.args()")
+    let is_dispatch_file = base_low == "main.blood" || base_low == "cli.blood" || base_low.ends_with("_cli.blood")
+        || base_low == "dispatch.blood" || base_low == "commands.blood"
+        || txt.contains("std.os.args()") || txt.contains("fn is_command(")
     if is_dispatch_file {
         let in_cmd_match = false
+        let in_is_command = false
         let match_brace: i64 = 0i64
+        let is_cmd_brace: i64 = 0i64
         for idx in 0u64..lines.len() {
             let raw = lines[idx]
-            let t = raw.trim()
+            let t = strip_line_comments_for_parse(raw.trim(), false, true)
             let ln = idx + 1u64
-            if t.starts_with("//") { continue }
+            if t.is_empty() { continue }
+            if !in_is_command && (t.starts_with("fn is_command(") || t.starts_with("pub fn is_command(") || t.starts_with("priv fn is_command(")) {
+                in_is_command = true
+                is_cmd_brace = 0i64
+                for b in std.bytes.of_str(t).view_of() {
+                    if b == '{' { is_cmd_brace += 1i64 } else if b == '}' { is_cmd_brace -= 1i64 }
+                }
+                continue
+            }
+            if in_is_command {
+                for b in std.bytes.of_str(t).view_of() {
+                    if b == '{' { is_cmd_brace += 1i64 } else if b == '}' { is_cmd_brace -= 1i64 }
+                }
+                if t.contains("\"") && (t.contains("=> true") || t.contains("|") || t.contains("==")) && !t.contains("=> false") {
+                    let p: u64 = 0u64
+                    while p < t.len() {
+                        if extract_quoted_allow_empty(t, p) is .Some((cname, eq)) {
+                            if is_plausible_cli_subcommand_name(cname) {
+                                if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
+                                if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname, ln) }
+                            }
+                            p = eq
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if is_cmd_brace <= 0i64 { in_is_command = false }
+                continue
+            }
             if !in_cmd_match {
-                if (t.starts_with("match cmd ") || t.starts_with("match sub ") || t.starts_with("match verb ")
-                    || t.starts_with("match command ") || t.starts_with("match args[0]") || t.starts_with("match a[0]"))
-                    && t.contains("{") {
+                if is_blood_cmd_match_header(t) {
                     in_cmd_match = true
-                    match_brace = 1i64
+                    match_brace = 0i64
+                    for b in std.bytes.of_str(t).view_of() {
+                        if b == '{' { match_brace += 1i64 } else if b == '}' { match_brace -= 1i64 }
+                    }
+                    if match_brace <= 0i64 { in_cmd_match = false }
                     continue
                 }
                 if (t.contains("cmd == \"") || t.contains("sub == \"") || t.contains("verb == \"") || t.contains("command == \"")) && t.contains("==") {
@@ -3283,13 +4261,8 @@ priv fn extract_blood_cli_commands(
                                 if !cmd_names.contains(cname) { cmd_names.push(cname.clone()) }
                                 if !line_by_cmd.contains(cname) { line_by_cmd.insert(cname.clone(), ln) }
                                 if !handler_by_cmd.contains(cname) {
-                                    let found_h = ""
-                                    if (try t.find("{")) is .Ok(lb) {
-                                        found_h = extract_blood_call_name_from_rhs(t[(lb + 1u64)..t.len()])
-                                    }
-                                    if found_h.is_empty() && idx + 1u64 < lines.len() {
-                                        found_h = extract_blood_call_name_from_rhs(lines[idx + 1u64])
-                                    }
+                                    let rhs_part = if (try t.find("{")) is .Ok(lb) { t[lb..t.len()].clone() } else { "{" }
+                                    let found_h = extract_blood_handler_in_arm(lines.view_of(), idx, rhs_part)
                                     if !found_h.is_empty() { handler_by_cmd.insert(cname.clone(), found_h) }
                                 }
                             }
@@ -3298,6 +4271,7 @@ priv fn extract_blood_cli_commands(
                 }
                 continue
             }
+            let prev_brace = match_brace
             for b in std.bytes.of_str(t).view_of() {
                 if b == '{' { match_brace += 1i64 }
                 else if b == '}' { match_brace -= 1i64 }
@@ -3306,14 +4280,11 @@ priv fn extract_blood_cli_commands(
                 in_cmd_match = false
                 continue
             }
-            if t.starts_with("\"") && t.contains(" => ") {
+            if prev_brace == 1i64 && t.starts_with("\"") && t.contains(" => ") {
                 if (try t.find(" => ")) is .Ok(arr) {
                     let lhs = t[0u64..arr].clone()
                     let rhs = t[(arr + 4u64)..t.len()].trim()
-                    let hname = extract_blood_call_name_from_rhs(rhs)
-                    if hname.is_empty() && rhs == "{" && idx + 1u64 < lines.len() {
-                        hname = extract_blood_call_name_from_rhs(lines[idx + 1u64])
-                    }
+                    let hname = extract_blood_handler_in_arm(lines.view_of(), idx, rhs)
                     for part in lhs.split("|") {
                         if extract_quoted_allow_empty(part.trim(), 0u64) is .Some((cname, _)) {
                             if is_plausible_cli_subcommand_name(cname) {
@@ -3332,7 +4303,7 @@ priv fn extract_blood_cli_commands(
 
     if cmd_names.is_empty() { return }
 
-    // 3. Extract per-command flags from `flag_table(...)` when present
+    // 3. Extract per-command flags ONLY from `flag_table(...)` (never cloning arbitrary file flags onto `version`/`help`!)
     let cur_cmd = ""
     let in_flag_table = false
     let in_triple = false
@@ -3368,7 +4339,7 @@ priv fn extract_blood_cli_commands(
                         if t.contains("--") {
                             for sub_tok in t.replace("\"", " ").replace("\\n", " ").split(" ") {
                                 let clean = sub_tok.replace(",", "").replace(";", "").replace(")", "").replace(".", "").trim()
-                                if clean.starts_with("--") && clean.len() >= 3u64 {
+                                if is_valid_cli_flag(clean) {
                                     push_unique_str(mut fl, clean)
                                 }
                             }
@@ -3391,7 +4362,7 @@ priv fn extract_blood_cli_commands(
                     let head = t.split(" | ")[0u64].trim()
                     for tok in head.split(" ") {
                         let ft = tok.replace(",", "").trim()
-                        if ft.starts_with("-") && ft.len() >= 2u64 { push_unique_str(mut fl, ft) }
+                        if is_valid_cli_flag(ft) { push_unique_str(mut fl, ft) }
                     }
                 } else if t.contains("DB_LINE") {
                     push_unique_str(mut fl, "--db")
@@ -3411,11 +4382,50 @@ priv fn extract_blood_cli_commands(
         }
     }
 
+    // 4. For single-command / non-`flag_table` files, extract flags inside each command's own handler function (if in same file)
+    let fn_flags: Map<str, Vec<str>> = Map.new()
+    let cur_fn = ""
+    let fn_brace: i64 = 0i64
+    for raw in lines {
+        let t = strip_line_comments_for_parse(raw.trim(), false, true)
+        if cur_fn.is_empty() {
+            if (t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("priv fn ")) && t.contains("(") {
+                let ns = if t.starts_with("fn ") { 3u64 } else if t.starts_with("pub fn ") { 7u64 } else { 8u64 }
+                let ne = ns
+                while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+                if ne > ns {
+                    cur_fn = t[ns..ne].clone()
+                    fn_brace = 0i64
+                    for b in std.bytes.of_str(t).view_of() {
+                        if b == '{' { fn_brace += 1i64 } else if b == '}' { fn_brace -= 1i64 }
+                    }
+                    if fn_brace <= 0i64 { cur_fn = "" }
+                }
+            }
+            continue
+        }
+        if t.contains("\"--") {
+            let fl = fn_flags.remove(cur_fn) ?? []
+            let p: u64 = 0u64
+            while p < t.len() {
+                let rel = match try t[p..t.len()].find("\"--") { .Ok(r) => r, .Err(_) => break }
+                if extract_quoted_allow_empty(t, p + rel) is .Some((flag_s, eq)) {
+                    if is_valid_cli_flag(flag_s) { push_unique_str(mut fl, flag_s) }
+                    p = eq
+                } else {
+                    p = p + rel + 3u64
+                }
+            }
+            fn_flags.insert(cur_fn.clone(), move fl)
+        }
+        for b in std.bytes.of_str(t).view_of() {
+            if b == '{' { fn_brace += 1i64 } else if b == '}' { fn_brace -= 1i64 }
+        }
+        if fn_brace <= 0i64 { cur_fn = "" }
+    }
+
     for cn in cmd_names {
         let fl = flags_by_cmd.get(cn) ?? []
-        if fl.is_empty() && !global_flags.is_empty() && global_flags.len() <= 16u64 {
-            for gf in global_flags { push_unique_str(mut fl, gf) }
-        }
         let ln = line_by_cmd.get_view_str(cn) ?? cmd_line
         let real_h = match handler_by_cmd.get_view_str(cn) {
             .Some(h) => h.to_owned(),
@@ -3423,6 +4433,12 @@ priv fn extract_blood_cli_commands(
                 .Some(h2) => h2.to_owned(),
                 .None => "main",
             },
+        }
+        if fl.is_empty() && !is_blood_meta_subcommand(cn) {
+            let h_short = short_symbol_name(real_h)
+            if fn_flags.get_view_str(h_short) is .Some(hf) {
+                for gf in hf { push_unique_str(mut fl, gf) }
+            }
         }
         out.push(CliInventoryItem {
             command: cn.clone(),
@@ -3670,22 +4686,28 @@ priv fn extract_repo_cli(
     focus: str,
 ) -> (Vec<CliInventoryItem>, Vec<str>) needs { std.sys.Fs } {
     let out: Vec<CliInventoryItem> = []
-    let seen_cmd: Set<str> = Set.new()
     let frameworks: Vec<str> = ["argparse", "click/Typer", "package.json", "Blood CLI", "Shebang CLI"]
+    let (file_to_pkg, _) = discover_blood_packages(repo_root, view)
 
-    let real_blood_handlers: Map<str, str> = Map.new()
+    let blood_handlers_by_pkg: Map<str, Map<str, str>> = Map.new()
     for s in view.symbols() {
         if s.is_test || s.kind != .Fn { continue }
         if view_file_lang(view, s.file_path) != .Blood { continue }
         let sn = short_symbol_name(s.name)
+        if is_blood_io_or_noise_call(sn) { continue }
+        let pkg = match file_to_pkg.get_view_str(s.file_path) { .Some(p) => p.to_owned(), .None => "" }
         if sn.starts_with("cmd_") && sn.len() > 4u64 {
             let tail: str = sn[4u64..sn.len()].clone()
             let sub = tail.replace("_", "-")
-            real_blood_handlers.insert(sub, sn.clone())
+            let pm = blood_handlers_by_pkg.remove(pkg) ?? Map.new()
+            pm.insert(sub, sn.clone())
+            blood_handlers_by_pkg.insert(pkg.clone(), move pm)
         } else if sn.starts_with("run_") && sn.len() > 4u64 {
             let tail: str = sn[4u64..sn.len()].clone()
             let sub = tail.replace("_", "-")
-            if !real_blood_handlers.contains(sub) { real_blood_handlers.insert(sub, sn.clone()) }
+            let pm = blood_handlers_by_pkg.remove(pkg) ?? Map.new()
+            if !pm.contains(sub) { pm.insert(sub, sn.clone()) }
+            blood_handlers_by_pkg.insert(pkg.clone(), move pm)
         }
     }
 
@@ -3700,9 +4722,13 @@ priv fn extract_repo_cli(
         }
         let before_n = out.len()
         if f.lang == .Blood {
-            if txt.contains("COMMANDS") || txt.contains("flag_table") || txt.contains("std.os.args()")
-                || txt.contains("match cmd") || txt.contains("match sub") || txt.contains("cmd == \"") {
-                extract_blood_cli_commands(f.rel_path, txt, real_blood_handlers, mut out)
+            if txt.contains("COMMANDS") || txt.contains("SUBCOMMANDS") || txt.contains("flag_table")
+                || txt.contains("std.os.args()") || txt.contains("fn is_command(")
+                || txt.contains("match cmd") || txt.contains("match sub") || txt.contains("match args.")
+                || txt.contains("match parsed.") || txt.contains("cmd == \"") {
+                let pkg = match file_to_pkg.get_view_str(f.rel_path) { .Some(p) => p.to_owned(), .None => "" }
+                let pkg_handlers = blood_handlers_by_pkg.get(pkg) ?? Map.new()
+                extract_blood_cli_commands(f.rel_path, txt, pkg_handlers, mut out)
             }
         } else if f.lang == .Python {
             if txt.contains("ArgumentParser") || txt.contains("add_parser") || txt.contains(".command(") || txt.contains("@click.") || txt.contains("Typer(") {
@@ -3724,11 +4750,35 @@ priv fn extract_repo_cli(
         }
     }
     extract_package_json_scripts(repo_root, focus, mut out)
-    let deduped: Vec<CliInventoryItem> = []
+
+    // Deduplicate: for Blood CLI, merge duplicate subcommands across files in the SAME `package.blood` root
+    // (preserving distinct packages across multi-package workspaces like `cli`/`bprep`/`bprove`/`sitegen`!).
+    let merged_by_key: Map<str, CliInventoryItem> = Map.new()
+    let order_keys: Vec<str> = []
     for item in move out {
         if item.command.starts_with("-") { continue }
-        let k = "${item.command}|${item.file_path}"
-        if seen_cmd.insert(k) { deduped.push(move item) }
+        let k = if item.framework == "Blood CLI" {
+            let pkg = match file_to_pkg.get_view_str(item.file_path) { .Some(p) => p.to_owned(), .None => std.path.parent(item.file_path) ?? "" }
+            "blood:$pkg|${item.command}"
+        } else {
+            "${item.command}|${item.file_path}"
+        }
+        if merged_by_key.remove(k) is .Some(existing) {
+            for fl in item.flags { push_unique_str(mut existing.flags, fl) }
+            if (existing.handler.is_empty() || existing.handler == "main") && !item.handler.is_empty() && item.handler != "main" {
+                existing.handler = item.handler.clone()
+                existing.file_path = item.file_path.clone()
+                existing.line = item.line
+            }
+            merged_by_key.insert(k, move existing)
+        } else {
+            order_keys.push(k.clone())
+            merged_by_key.insert(k, move item)
+        }
+    }
+    let deduped: Vec<CliInventoryItem> = []
+    for k in order_keys {
+        if merged_by_key.remove(k) is .Some(it) { deduped.push(move it) }
     }
     deduped.sort_by(|a, b| {
         let c = std.text.cmp(a.command, b.command)
@@ -3746,6 +4796,13 @@ priv fn is_plausible_env_name(name: str) -> bool {
     if name.len() < 2u64 || name.len() > 80u64 { return false }
     let b0 = name.byte(0u64)
     if !is_ascii_alpha(b0) && b0 != '_' { return false }
+    match name {
+        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE"
+        | "OK" | "ERR" | "NULL" | "NONE" | "TRUE" | "FALSE" | "UTF8" | "ASCII"
+        | "JSON" | "HTML" | "TEXT" | "XML" | "YAML" | "TOML" | "SQL" | "CSV"
+        | "HTTP" | "HTTPS" | "TCP" | "UDP" | "TLS" | "SSL" | "UUID" | "DATE" | "TIME" => return false,
+        _ => (),
+    }
     let has_upper = false
     let has_lower = false
     let has_under = false
@@ -5136,16 +6193,21 @@ priv fn record_env_site(
         safe_redact(clean_one_line(def_val, 60u64))
     }
     let site = "$file_path:$line"
+    let eff_required = required && safe_def.is_empty()
     let cur = by_name.remove(name) ?? EnvInventoryItem {
         name: name.clone(),
         default_val: safe_def.clone(),
-        required,
+        required: eff_required,
         read_sites: [],
         file_path: file_path.clone(),
         line,
     }
     if cur.default_val.is_empty() && !safe_def.is_empty() { cur.default_val = safe_def }
-    if required { cur.required = true }
+    if !cur.default_val.is_empty() {
+        cur.required = false
+    } else if eff_required {
+        cur.required = true
+    }
     if cur.read_sites.len() < 200u64 { push_unique_str(mut cur.read_sites, site) }
     by_name.insert(name.clone(), move cur)
 }
@@ -5184,7 +6246,9 @@ priv fn scan_env_call_pattern_on_line(
             .Err(_) => break,
         }
         let open_p = at + pat.len() - 1u64
-        let ok_boundary = if require_bare_boundary {
+        let ok_boundary = if pat.starts_with(".") {
+            true
+        } else if require_bare_boundary {
             at == 0u64 || (!is_ident_byte(t.byte(at - 1u64)) && t.byte(at - 1u64) != '.')
         } else {
             at == 0u64 || !is_ident_byte(t.byte(at - 1u64))
@@ -5225,7 +6289,9 @@ priv fn scan_env_bracket_pattern_on_line(
             .Err(_) => break,
         }
         let after = at + pat.len()
-        let ok_boundary = if require_bare_boundary {
+        let ok_boundary = if pat.starts_with(".") {
+            true
+        } else if require_bare_boundary {
             at == 0u64 || (!is_ident_byte(t.byte(at - 1u64)) && t.byte(at - 1u64) != '.')
         } else {
             at == 0u64 || !is_ident_byte(t.byte(at - 1u64))
@@ -5311,6 +6377,97 @@ priv fn is_js_boolean_env_context(t: str, at: u64, tail: str) -> bool {
         || tail.starts_with(")")
 }
 
+priv fn scan_shell_env_vars_on_line(
+    t: str,
+    rel_path: str,
+    ln: u64,
+    mut by_name: Map<str, EnvInventoryItem>,
+) {
+    if t.is_empty() || t.starts_with("#") || !t.contains("$${") { return }
+    let n = t.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if t.byte(i) == '$' && t.byte(i + 1u64) == '{' {
+            let ns = i + 2u64
+            let ne = ns
+            while ne < n && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+            if ne > ns && ne < n {
+                let op = t.byte(ne)
+                let has_param_op = (op == ':' && ne + 1u64 < n && (t.byte(ne + 1u64) == '-' || t.byte(ne + 1u64) == '=' || t.byte(ne + 1u64) == '?' || t.byte(ne + 1u64) == '+'))
+                    || op == '-' || op == '=' || op == '?' || op == '+'
+                if has_param_op {
+                    let var_name = t[ns..ne].clone()
+                    let is_shell_builtin = match var_name {
+                        "IFS" | "PWD" | "OLDPWD" | "OPTIND" | "OPTARG" | "REPLY" | "RANDOM"
+                        | "LINENO" | "BASH_SOURCE" | "FUNCNAME" | "PIPESTATUS" | "SECONDS"
+                        | "SHLVL" | "UID" | "EUID" => true,
+                        _ => false,
+                    }
+                    let op_char = if op == ':' { t.byte(ne + 1u64) } else { op }
+                    let val_start = if op == ':' { ne + 2u64 } else { ne + 1u64 }
+                    let j = val_start
+                    let depth: i64 = 1i64
+                    while j < n && depth > 0i64 {
+                        if t.byte(j) == '{' { depth += 1i64 }
+                        else if t.byte(j) == '}' { depth -= 1i64 }
+                        if depth > 0i64 { j += 1u64 }
+                    }
+                    if !is_shell_builtin && j <= n {
+                        let raw_def = t[val_start..j].trim()
+                        let is_req = op_char == '?'
+                        let def_v = if is_req || op_char == '+' { "" } else { raw_def }
+                        record_env_site(mut by_name, var_name, def_v, is_req, rel_path, ln)
+                    }
+                    i = if j < n { j + 1u64 } else { n }
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_js_fallback_after_env(t: str, en_end: u64, next_line: str) -> (bool, str) {
+    // Handles: `?? "default"`, `|| 3100`, `?.trim() || "x"`, `as string) ?? "x"`, multiline `?? "..."`,
+    // or helper argument default `parseInt(process.env.PORT, 3100)` / `envBool(process.env.FOO, false)`.
+    let tail = t[en_end..t.len()].trim()
+    let scan = tail.clone()
+    if scan.is_empty() && !next_line.is_empty() {
+        scan = next_line.trim()
+    }
+    // Strip optional chaining/method calls/casts before `??` or `||`: e.g. `?.trim()`, `.trim()`, `!`, `as string)`
+    let strip_p: u64 = 0u64
+    while strip_p < scan.len() {
+        let rest = scan[strip_p..scan.len()].trim()
+        if rest.starts_with("??") || rest.starts_with("||") {
+            let after_op = rest[2u64..rest.len()].trim()
+            if extract_quoted_allow_empty(after_op, 0u64) is .Some((d, _)) {
+                return (true, d)
+            }
+            let end_e: u64 = 0u64
+            while end_e < after_op.len() && after_op.byte(end_e) != ';' && after_op.byte(end_e) != ',' && after_op.byte(end_e) != ')' {
+                end_e += 1u64
+            }
+            return (true, clean_one_line(after_op[0u64..end_e].trim(), 40u64))
+        }
+        let b = scan.byte(strip_p)
+        if b == ';' || b == '=' { break }
+        if b == ',' {
+            // `helper(process.env.PORT, 3100)` -> second argument is a fallback/default
+            let after_c = scan[(strip_p + 1u64)..scan.len()].trim()
+            if !after_c.is_empty() && !after_c.starts_with(")") && !after_c.starts_with("}") {
+                if extract_quoted_allow_empty(after_c, 0u64) is .Some((d, _)) {
+                    return (true, d)
+                }
+                return (true, "")
+            }
+            break
+        }
+        strip_p += 1u64
+    }
+    (false, "")
+}
+
 priv fn extract_repo_env(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -5319,12 +6476,13 @@ priv fn extract_repo_env(
     let by_name: Map<str, EnvInventoryItem> = Map.new()
     let frameworks: Vec<str> = [
         "Python os.environ/getenv", "Pydantic BaseSettings", "Node process.env",
-        "Vite import.meta.env", "Blood std.sys.Env", "C getenv",
+        "Vite import.meta.env", "Deno.env", "Blood std.sys.Env", "Shell $${VAR}", "C getenv",
     ]
 
     for f in view.files() {
         let is_c = is_c_source_path(f.rel_path)
-        if f.is_test || f.lang == .Markdown || f.lang == .Sql || (f.lang == .Other && !is_c) { continue }
+        let is_sh = f.lang == .Shell || f.rel_path.ends_with(".sh") || f.rel_path.ends_with(".bash") || f.rel_path.ends_with(".zsh")
+        if f.is_test || f.lang == .Markdown || f.lang == .Sql || (f.lang == .Other && !is_c && !is_sh) { continue }
         if !focus.is_empty() && !matches_path_filter(f.rel_path, focus) { continue }
         if is_secret_fenced_path(f.rel_path) { continue }
         let full = std.path.join(repo_root, f.rel_path)
@@ -5339,8 +6497,11 @@ priv fn extract_repo_env(
         }
         let might_env = txt.contains("os.environ") || txt.contains("os.getenv")
             || txt.contains("getenv(") || txt.contains("environ[") || txt.contains("environ.get(")
-            || txt.contains("process.env") || txt.contains("import.meta.env")
+            || txt.contains("process.env") || txt.contains("import.meta.env") || txt.contains("Deno.env")
+            || txt.contains(".env(") || txt.contains(".env.get(")
             || txt.contains("BaseSettings") || txt.contains("std.sys.Env") || txt.contains("Env.var")
+            || txt.contains("Env.get(") || txt.contains("env.get(") || txt.contains("world_env_get(")
+            || (is_sh && txt.contains("$${"))
         if !might_env { continue }
 
         let lines = txt.lines()
@@ -5363,9 +6524,14 @@ priv fn extract_repo_env(
         let settings_indent: u64 = 0u64
         for idx in 0u64..lines.len() {
             let raw = lines[idx]
-            let t = strip_line_comments_for_parse(raw.trim(), f.lang == .Python, f.lang != .Python)
+            let t = strip_line_comments_for_parse(raw.trim(), f.lang == .Python || is_sh, f.lang != .Python && !is_sh)
             let ln = idx + 1u64
             if t.is_empty() { continue }
+
+            if is_sh {
+                scan_shell_env_vars_on_line(t, f.rel_path, ln, mut by_name)
+                continue
+            }
 
             if f.lang == .Python {
                 if t.starts_with("class ") && t.contains("BaseSettings") {
@@ -5400,8 +6566,19 @@ priv fn extract_repo_env(
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "getenv(", true, f.rel_path, mut by_name)
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "os.environ.get(", false, f.rel_path, mut by_name)
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "environ.get(", true, f.rel_path, mut by_name)
-                scan_env_bracket_pattern_on_line(lines.view_of(), idx, t, "os.environ[", false, f.rel_path, mut by_name)
-                scan_env_bracket_pattern_on_line(lines.view_of(), idx, t, "environ[", true, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, ".env(", false, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, ".env.get(", false, f.rel_path, mut by_name)
+                let has_py_tern = t.contains(" in os.environ else ") || t.contains(" in environ else ")
+                if !has_py_tern {
+                    scan_env_bracket_pattern_on_line(lines.view_of(), idx, t, "os.environ[", false, f.rel_path, mut by_name)
+                    scan_env_bracket_pattern_on_line(lines.view_of(), idx, t, "environ[", true, f.rel_path, mut by_name)
+                } else {
+                    if (try t.find("environ[")) is .Ok(ep) {
+                        if extract_quoted_allow_empty(t, ep + 8u64) is .Some((en, _)) {
+                            record_env_site(mut by_name, en, "", false, f.rel_path, ln)
+                        }
+                    }
+                }
                 for al in py_env_aliases {
                     scan_env_call_pattern_on_line(lines.view_of(), idx, t, "$al.get(", true, f.rel_path, mut by_name)
                     scan_env_bracket_pattern_on_line(lines.view_of(), idx, t, "$al[", true, f.rel_path, mut by_name)
@@ -5415,9 +6592,21 @@ priv fn extract_repo_env(
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "std.sys.Env.get(", false, f.rel_path, mut by_name)
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.var(", true, f.rel_path, mut by_name)
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.var_non_empty(", true, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Env.get(", true, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "env.get(", false, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "world_env_get(", false, f.rel_path, mut by_name)
             } else if is_c {
                 scan_env_call_pattern_on_line(lines.view_of(), idx, t, "getenv(", true, f.rel_path, mut by_name)
+            } else {
+                // JS/TS/Deno injected env & Deno.env.get(...)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, "Deno.env.get(", false, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, ".env(", false, f.rel_path, mut by_name)
+                scan_env_call_pattern_on_line(lines.view_of(), idx, t, ".env.get(", false, f.rel_path, mut by_name)
             }
+
+            let next_ln = if idx + 1u64 < lines.len() {
+                strip_line_comments_for_parse(lines[idx + 1u64].trim(), false, true)
+            } else { "" }
 
             let ppos: u64 = 0u64
             while ppos < t.len() {
@@ -5433,10 +6622,8 @@ priv fn extract_repo_env(
                     if en_end > st {
                         let en = t[st..en_end].clone()
                         let tail = t[en_end..t.len()].trim()
-                        let def_v = if tail.starts_with("??") || tail.starts_with("||") {
-                            match extract_quoted_allow_empty(tail, 2u64) { .Some((d, _)) => d, .None => "" }
-                        } else { "" }
-                        let req = def_v.is_empty() && !is_js_boolean_env_context(t, at, tail) && en != "CI"
+                        let (has_fb, def_v) = extract_js_fallback_after_env(t, en_end, next_ln)
+                        let req = !has_fb && def_v.is_empty() && !is_js_boolean_env_context(t, at, tail) && en != "CI"
                         record_env_site(mut by_name, en, def_v, req, f.rel_path, ln)
                     }
                 } else if after < t.len() && t.byte(after) == '[' {
@@ -5445,10 +6632,7 @@ priv fn extract_repo_env(
                             .Ok(rel) => end_q + rel + 1u64,
                             .Err(_) => end_q,
                         }
-                        let tail = t[close_b..t.len()].trim()
-                        let def_v = if tail.starts_with("??") || tail.starts_with("||") {
-                            match extract_quoted_allow_empty(tail, 2u64) { .Some((d, _)) => d, .None => "" }
-                        } else { "" }
+                        let (_, def_v) = extract_js_fallback_after_env(t, close_b, next_ln)
                         record_env_site(mut by_name, en, def_v, false, f.rel_path, ln)
                     }
                 }
@@ -5646,6 +6830,69 @@ priv fn extract_launchd_and_gh_cron_jobs(
     }
 }
 
+priv fn extract_py_plistlib_launchd_jobs(
+    rel_path: str,
+    txt: str,
+    lines: [str],
+    view: bsafe.index.MergedIndexView,
+    mut seen: Set<str>,
+    mut jobs: Vec<JobInventoryItem>,
+) {
+    if !txt.contains("plistlib") { return }
+    if !txt.contains("\"Label\"") && !txt.contains("'Label'")
+        && !txt.contains("StartInterval") && !txt.contains("StartCalendarInterval")
+        && !txt.contains("ProgramArguments") && !txt.contains("LaunchAgents") {
+        return
+    }
+    let label = ""
+    let label_ln: u64 = 0u64
+    let trig = "launchd(plistlib)"
+    let dump_ln: u64 = 0u64
+    for idx in 0u64..lines.len() {
+        let t = strip_line_comments_for_parse(lines[idx].trim(), true, false)
+        let ln = idx + 1u64
+        if dump_ln == 0u64 && (t.contains("plistlib.dump(") || t.contains("plistlib.dumps(")) {
+            dump_ln = ln
+        }
+        if (t.contains("\"Label\"") || t.contains("'Label'")) && t.contains(":") {
+            if (try t.find(":")) is .Ok(col) {
+                let rhs = t[(col + 1u64)..t.len()].trim()
+                if extract_quoted_allow_empty(rhs, 0u64) is .Some((lv, _)) {
+                    if !lv.is_empty() { label = lv; label_ln = ln }
+                } else if label_ln == 0u64 {
+                    label_ln = ln
+                }
+            }
+        }
+        if t.contains("\"StartCalendarInterval\"") || t.contains("'StartCalendarInterval'") {
+            trig = "launchd(calendar)"
+        } else if t.contains("\"StartInterval\"") || t.contains("'StartInterval'") {
+            trig = "launchd(interval)"
+            if (try t.find(":")) is .Ok(col) {
+                let rhs = t[(col + 1u64)..t.len()].clone().replace(",", "").trim()
+                let is_num = !rhs.is_empty() && (for k in 0u64..rhs.len() { if !is_ascii_digit(rhs.byte(k)) { break false } } else { true })
+                if is_num { trig = "launchd(every ${rhs}s)" }
+            }
+        } else if (t.contains("\"RunAtLoad\"") || t.contains("'RunAtLoad'")) && trig == "launchd(plistlib)" {
+            trig = "launchd(startup)"
+        }
+    }
+    let use_ln = if label_ln > 0u64 { label_ln } else if dump_ln > 0u64 { dump_ln } else { 1u64 }
+    let enc = enclosing_bidx_symbol(view, rel_path, use_ln)
+    let handler = if enc == "(top-level)" { strip_extension(path_basename(rel_path)) } else { enc }
+    let jname = if !label.is_empty() { label } else { handler.clone() }
+    let key = "plistlib:$jname:$rel_path"
+    if seen.insert(key) {
+        jobs.push(JobInventoryItem {
+            name: jname,
+            trigger: trig,
+            handler,
+            file_path: rel_path.clone(),
+            line: use_ln,
+        })
+    }
+}
+
 priv fn extract_repo_jobs(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
@@ -5656,8 +6903,8 @@ priv fn extract_repo_jobs(
     let seen: Set<str> = Set.new()
     let producers_by_name: Map<str, Vec<str>> = Map.new()
     let frameworks: Vec<str> = [
-        "Celery/RQ", "Cron/Schedule", "FastAPI Lifespan/Events",
-        "Webhooks/Event Consumers", "Launchd .plist", "GitHub Actions cron",
+        "Celery/RQ", "Azure Functions", "Cron/Schedule", "FastAPI Lifespan/Events",
+        "Webhooks/Event Consumers", "Launchd (.plist/plistlib)", "GitHub Actions cron",
     ]
 
     // Pass 1: Collect jobs, schedules, startup/shutdown handlers, event consumers, AND producer call sites
@@ -5678,9 +6925,14 @@ priv fn extract_repo_jobs(
             || txt.contains("cron.schedule") || txt.contains(".delay(") || txt.contains(".apply_async(")
             || txt.contains("send_task(") || txt.contains("enqueue(") || txt.contains("publish(")
             || txt.contains("consumer(") || txt.contains("subscribe(")
+            || txt.contains(".queue(") || txt.contains(".queue_trigger(") || txt.contains(".timer_trigger(")
+            || txt.contains("plistlib")
         if !might_job { continue }
 
         let lines = txt.lines()
+        if f.lang == .Python && (focus.is_empty() || matches_path_filter(f.rel_path, focus)) {
+            extract_py_plistlib_launchd_jobs(f.rel_path, txt, lines.view_of(), view, mut seen, mut jobs)
+        }
         for idx in 0u64..lines.len() {
             let t = lines[idx].trim()
             let ln = idx + 1u64
@@ -5719,6 +6971,57 @@ priv fn extract_repo_jobs(
             }
 
             if !focus.is_empty() && !matches_path_filter(f.rel_path, focus) { continue }
+
+            // Azure Functions `@*.queue(...)`, `@*.queue_trigger(...)`, and `@*.timer_trigger(...)`
+            if f.lang == .Python && (low.contains(".queue(") || low.contains(".queue_trigger(") || low.contains(".timer_trigger(")) {
+                let is_dec = t.starts_with("@")
+                let is_timer = low.contains(".timer_trigger(")
+                let (dec_call, last_i) = collect_balanced_call(lines.view_of(), idx, 10u64)
+                let hname = if is_dec {
+                    parse_py_handler_after(lines.view_of(), last_i).0
+                } else {
+                    let (fh, _, _, _) = parse_py_functional_wrapper_after(lines.view_of(), idx, dec_call, last_i)
+                    fh
+                }
+                if is_timer {
+                    let sched = extract_kwarg_quoted(dec_call, "schedule") ?? ""
+                    let trig = if sched.is_empty() { "timer" } else { "timer($sched)" }
+                    let jname = if !hname.is_empty() && !hname.starts_with("(") { hname.clone() } else { "timer_trigger" }
+                    let key = "az_timer:$jname:${f.rel_path}:$ln"
+                    if seen.insert(key) {
+                        jobs.push(JobInventoryItem {
+                            name: jname,
+                            trigger: trig,
+                            handler: hname,
+                            file_path: f.rel_path.clone(),
+                            line: ln,
+                        })
+                    }
+                    continue
+                } else if is_dec || (!hname.is_empty() && !hname.starts_with("(")) {
+                    let qname = extract_kwarg_quoted(dec_call, "queue_name") ?? ""
+                    if qname.is_empty() {
+                        if (try dec_call.find("(")) is .Ok(op) {
+                            let qargs = split_call_args(dec_call, op)
+                            if !qargs.is_empty() && !qargs[0u64].contains("=") {
+                                if extract_quoted_allow_empty(qargs[0u64], 0u64) is .Some((qv, _)) { qname = qv }
+                            }
+                        }
+                    }
+                    let jname = if !qname.is_empty() { qname } else if !hname.is_empty() && !hname.starts_with("(") { hname.clone() } else { "queue_job" }
+                    let key = "az_queue:$jname:${f.rel_path}:$ln"
+                    if seen.insert(key) {
+                        jobs.push(JobInventoryItem {
+                            name: jname,
+                            trigger: "queue",
+                            handler: hname,
+                            file_path: f.rel_path.clone(),
+                            line: ln,
+                        })
+                    }
+                    continue
+                }
+            }
 
             // FastAPI `@app.on_event("startup")` / `@app.on_event("shutdown")`
             if t.starts_with("@") && low.contains(".on_event(") {
@@ -5850,6 +7153,16 @@ priv fn extract_repo_jobs(
 // Auth Guards & Missing-Auth Inventory Extractor
 // ============================================================================
 
+priv fn is_all_upper_const_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let has_upper = false
+    for b in std.bytes.of_str(s).view_of() {
+        if b >= 'a' && b <= 'z' { return false }
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+    }
+    has_upper
+}
+
 priv fn extract_repo_auth(
     view: bsafe.index.MergedIndexView,
     routes: Vec<RouteInventoryItem>,
@@ -5861,13 +7174,21 @@ priv fn extract_repo_auth(
     for r in routes {
         if r.auth_guard == "none" || r.auth_guard.is_empty() {
             unprotected.push(r.clone())
+        } else if r.auth_guard == "unknown" {
+            // Do not falsely claim `auth=none` OR count as proven-protected when middleware/handler auth is unknown
+            ()
         } else {
             protected_cnt += 1u64
             for g in r.auth_guard.split(",") {
                 let gn = g.trim()
                 if !gn.is_empty() {
                     let prev = usage_counts.get_view_str(gn) ?? 0u64
-                    usage_counts.insert(gn, prev + 1u64)
+                    usage_counts.insert(gn.clone(), prev + 1u64)
+                    let sh = short_symbol_name(gn)
+                    if sh != gn && !sh.is_empty() {
+                        let prev2 = usage_counts.get_view_str(sh) ?? 0u64
+                        usage_counts.insert(sh, prev2 + 1u64)
+                    }
                 }
             }
         }
@@ -5878,9 +7199,26 @@ priv fn extract_repo_auth(
     for s in view.symbols() {
         if s.is_test || s.kind == .Heading { continue }
         if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
+        let lang = view_file_lang(view, s.file_path)
         let short = short_symbol_name(s.name)
-        let used = usage_counts.get_view_str(short) ?? 0u64
-        if used == 0u64 && !is_auth_dependency(short) { continue }
+        let used = usage_counts.get_view_str(short) ?? (usage_counts.get_view_str(s.qualified_name) ?? 0u64)
+        // Never match Vue component locals (`const scope`) or non-callable constants (`CURRENT_DAILY_POLICY`)!
+        if lang == .Vue || lang == .Sql || lang == .Markdown { continue }
+        let is_callable_kind = s.kind == .Fn || s.kind == .Method || s.kind == .Class
+        if !is_callable_kind {
+            // Non-callable symbols only qualify if directly referenced as a route guard AND not an ALL_CAPS constant
+            if used == 0u64 || is_all_upper_const_name(short) { continue }
+        }
+        if used == 0u64 {
+            if is_all_upper_const_name(short) { continue }
+            if !is_auth_dependency(short) { continue }
+            // Bare generic nouns like `scope` / `policy` / `role` / `tenant` without route usage are not standalone guards
+            let low_sh = to_lower_ascii(short)
+            if low_sh == "scope" || low_sh == "scopes" || low_sh == "policy" || low_sh == "policies"
+                || low_sh == "role" || low_sh == "roles" || low_sh == "tenant" || low_sh == "tenants" {
+                continue
+            }
+        }
         let key = "${s.file_path}:$short"
         if !seen.insert(key) { continue }
         guards.push(AuthGuardItem {
@@ -5895,37 +7233,66 @@ priv fn extract_repo_auth(
         if a.used_by_count != b.used_by_count { return b.used_by_count.cmp(a.used_by_count) }
         std.text.cmp(a.name, b.name)
     })
-    (guards, protected_cnt, unprotected, ["FastAPI Depends/Security", "Flask Decorators", "Express Middleware"])
+    (guards, protected_cnt, unprotected, ["FastAPI Depends/Security", "Flask Decorators", "Express Middleware", "Azure/Functional Decorators"])
 }
 
 // ============================================================================
 // Tests Inventory Extractor (Direct vs Indirect, Drops Noisy `(top-level)`)
 // ============================================================================
 
+priv fn is_non_code_test_artifact_path(rel_path: str) -> bool {
+    let low = to_lower_ascii(rel_path)
+    low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".yaml") || low.ends_with(".yml")
+        || low.ends_with(".toml") || low.ends_with(".csv") || low.ends_with(".txt") || low.ends_with(".md")
+        || low.ends_with(".sql") || low.ends_with(".xml") || low.ends_with(".html") || low.ends_with(".css")
+        || low.ends_with(".lock") || low.ends_with(".snap")
+}
+
+priv fn is_plausible_code_test_symbol(s: bsafe.index.SymbolEntry, lang: bsafe.index.IndexLang) -> bool {
+    if is_non_code_test_artifact_path(s.file_path) { return false }
+    if s.kind == .Heading || s.kind == .Const || s.kind == .Struct || s.kind == .Enum
+        || s.kind == .Trait || s.kind == .Table || s.kind == .Route {
+        return false
+    }
+    // Blood files: count ONLY actual `test "..."` blocks (`SymbolKind.Test`), NEVER helper `fn`/`struct`/`layer`!
+    if lang == .Blood {
+        return s.kind == .Test
+    }
+    if s.kind == .Test { return true }
+    let short = short_symbol_name(s.qualified_name)
+    if short.is_empty() || short == "(top-level)" || is_all_upper_const_name(short) { return false }
+    if s.kind != .Fn && s.kind != .Method { return false }
+    let low = to_lower_ascii(short)
+    // Require genuine test function naming so non-test helpers (`bytes`, `move`, `make_client`) are excluded!
+    if low.starts_with("test_") || low.ends_with("_test") || low.starts_with("it_") || low.starts_with("spec_") {
+        return true
+    }
+    // CamelCase JS/TS/Java/Go test functions: `testLogin`, `TestAuth`
+    if low.starts_with("test") && short.len() > 4u64 && is_ascii_upper(short.byte(4u64)) {
+        return true
+    }
+    false
+}
+
 priv fn is_genuine_test_name_in_file(
     view: bsafe.index.MergedIndexView,
     rel_path: str,
     raw_sym_name: str,
 ) -> bool {
+    if is_non_code_test_artifact_path(rel_path) { return false }
     let short = short_symbol_name(raw_sym_name)
-    if short.is_empty() || short == "(top-level)" { return false }
-    let low = to_lower_ascii(short)
+    if short.is_empty() || short == "(top-level)" || is_all_upper_const_name(short) { return false }
+    let lang = view_file_lang(view, rel_path)
     for s in view.file_symbols(rel_path) {
         if s.qualified_name == raw_sym_name || s.name == short {
-            if s.kind == .Test { return true }
-            if !bsafe.index.is_test_path(rel_path) {
-                return s.is_test
-            }
-            if s.is_test {
-                return low.starts_with("test_") || low.starts_with("test")
-                    || low.ends_with("_test") || low.starts_with("it_") || low.starts_with("spec_")
-                    || low.contains("test")
-            }
+            return is_plausible_code_test_symbol(s, lang)
         }
     }
+    if lang == .Blood { return false }
     if !bsafe.index.is_test_path(rel_path) { return false }
-    low.starts_with("test_") || low.starts_with("test") || low.ends_with("_test")
-        || low.starts_with("it_") || low.starts_with("spec_")
+    let low = to_lower_ascii(short)
+    low.starts_with("test_") || low.ends_with("_test") || low.starts_with("it_") || low.starts_with("spec_")
+        || (low.starts_with("test") && short.len() > 4u64 && is_ascii_upper(short.byte(4u64)))
 }
 
 priv fn extract_repo_tests(
@@ -5941,10 +7308,10 @@ priv fn extract_repo_tests(
     if tgt.is_empty() {
         for s in loaded.view.symbols() {
             if !s.is_test && s.kind != .Test { continue }
-            if s.kind == .Heading { continue }
             if !focus.is_empty() && !matches_path_filter(s.file_path, focus) { continue }
+            let lang = view_file_lang(loaded.view, s.file_path)
+            if !is_plausible_code_test_symbol(s, lang) { continue }
             let name = short_symbol_name(s.qualified_name)
-            if name.is_empty() || name == "(top-level)" { continue }
             let key = "${s.file_path}:$name"
             if seen.insert(key) {
                 out.push(TestInventoryItem {

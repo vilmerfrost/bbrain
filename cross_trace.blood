@@ -501,11 +501,50 @@ priv fn resolve_imported_module_file(
     .None
 }
 
+/// True ONLY for genuine route path parameters (`{id}`, `{order_id}`, `:id`, `<id>`, `{param}`),
+/// NEVER for double-brace escapes (`{{slot}}`) or unresolved Python f-string/template constant
+/// segments (`{_PATH}`, `{API_PREFIX}`, `{BASE_URL}`).
+priv fn is_valid_route_param_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if seg.starts_with("{{") || seg.contains("{{") { return false }
+    if seg.starts_with("{") && seg.ends_with("}") && seg.len() >= 3u64 {
+        let inner = seg[1u64..(seg.len() - 1u64)].trim()
+        if inner.is_empty() || inner.starts_with("_") { return false }
+        let has_lower = false
+        let has_upper = false
+        for b in std.bytes.of_str(inner).view_of() {
+            if b >= 'a' && b <= 'z' { has_lower = true }
+            else if b >= 'A' && b <= 'Z' { has_upper = true }
+        }
+        // Reject ALL_CAPS unresolved template constants like `{PATH}` or `{API_PREFIX}`
+        if has_upper && !has_lower { return false }
+        return true
+    }
+    if seg.starts_with(":") && seg.len() >= 2u64 { return true }
+    if seg.starts_with("<") && seg.ends_with(">") && seg.len() >= 3u64 { return true }
+    false
+}
+
+priv fn route_has_unresolved_template_segment(url: str) -> bool {
+    for seg in url.split("/") {
+        if seg.is_empty() { continue }
+        if seg.contains("{{") { return true }
+        if seg.starts_with("{") && seg.ends_with("}") && !is_valid_route_param_segment(seg) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
     if na.is_empty() || nb.is_empty() { return .None }
     if na == nb {
-        let segs = na.split("/").len()
-        return .Some((segs, 0u64))
+        let lit_n: u64 = 0u64
+        for seg in na.split("/") { if !seg.is_empty() { lit_n += 1u64 } }
+        return .Some((lit_n, 0u64))
+    }
+    if route_has_unresolved_template_segment(na) || route_has_unresolved_template_segment(nb) {
+        return .None
     }
     let pa = na.split("/")
     let pb = nb.split("/")
@@ -516,14 +555,17 @@ priv fn route_match_segments(na: str, nb: str) -> Option<(u64, u64)> {
         let sa = pa[i]
         let sb = pb[i]
         if sa == sb {
-            lit += 1u64
+            if !sa.is_empty() { lit += 1u64 }
             continue
         }
-        let param_a = sa.starts_with("{") || sa.starts_with(":") || sa.starts_with("$") || sa.starts_with("<")
-        let param_b = sb.starts_with("{") || sb.starts_with(":") || sb.starts_with("$") || sb.starts_with("<")
+        let param_a = is_valid_route_param_segment(sa)
+        let param_b = is_valid_route_param_segment(sb)
         if !param_a && !param_b { return .None }
         wild += 1u64
     }
+    // Require at least one matching non-empty literal segment whenever wildcards participate
+    // (blocks `/{a}/{b}` or `/{_PATH}/{{slot}}` from matching unrelated literal URLs!).
+    if wild > 0u64 && lit == 0u64 { return .None }
     .Some((lit, wild))
 }
 
@@ -567,51 +609,365 @@ priv fn is_route_definition_line(trimmed: str) -> bool {
     false
 }
 
-/// Detect an HTTP client call on `trimmed`, returning `.Some((http_method, normalized_url))`.
+priv fn join_url_prefix_and_path(prefix: str, suffix: str) -> str {
+    let p = prefix.trim()
+    let s = suffix.trim()
+    if p.is_empty() { return s }
+    if s.is_empty() { return p }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with(p) { return s }
+    if p.ends_with("/") && s.starts_with("/") {
+        return "$p${s[1u64..s.len()]}"
+    }
+    if !p.ends_with("/") && !s.starts_with("/") {
+        return "$p/$s"
+    }
+    "$p$s"
+}
+
+priv fn fold_js_template_url(raw: str, url_consts: Map<str, str>) -> str {
+    if !raw.contains("$${") || url_consts.is_empty() { return raw.clone() }
+    let out = ""
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if i + 1u64 < n && raw.byte(i) == '$' && raw.byte(i + 1u64) == '{' {
+            let j = i + 2u64
+            let depth: u64 = 1u64
+            while j < n && depth > 0u64 {
+                if raw.byte(j) == '{' { depth += 1u64 }
+                else if raw.byte(j) == '}' { depth -= 1u64 }
+                j += 1u64
+            }
+            if depth == 0u64 && j > i + 2u64 {
+                let inner = raw[(i + 2u64)..(j - 1u64)].trim()
+                if url_consts.get_view_str(inner) is .Some(val) {
+                    out.push(val.to_owned())
+                } else {
+                    out.push(raw[i..j])
+                }
+                i = j
+                continue
+            }
+        }
+        let st = i
+        i += 1u64
+        while i < n && !(i + 1u64 < n && raw.byte(i) == '$' && raw.byte(i + 1u64) == '{') {
+            i += 1u64
+        }
+        out.push(raw[st..i])
+    }
+    out
+}
+
+/// One-hop constant folding for JS/TS/Vue URL expressions:
+/// `'/api/ui/' + 'limit-requests'`, `BASE + 'limit-requests'`, `` `${BASE}auth/${action}` ``.
+priv fn resolve_js_url_expr(expr: str, url_consts: Map<str, str>) -> Option<str> {
+    let t = expr.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("`") || t.starts_with("'") || t.starts_with("\"") {
+        if extract_quoted_allow_empty(t, 0u64) is .Some((s, end_q)) {
+            let folded = if t.starts_with("`") { fold_js_template_url(s, url_consts) } else { s }
+            let rest = t[end_q..t.len()].trim()
+            if rest.starts_with("+") {
+                let rhs = rest[1u64..rest.len()].trim()
+                if resolve_js_url_expr(rhs, url_consts) is .Some(rval) {
+                    return .Some(join_url_prefix_and_path(folded, rval))
+                }
+                // `'/api/ui/' + path` -> preserve concrete prefix + param placeholder
+                if folded.starts_with("/") {
+                    return .Some(join_url_prefix_and_path(folded, "{param}"))
+                }
+            }
+            return .Some(folded)
+        }
+        return .None
+    }
+    // Check `CONST + expr`
+    if (try t.find("+")) is .Ok(plus) {
+        let lhs = t[0u64..plus].trim()
+        let rhs = t[(plus + 1u64)..t.len()].trim()
+        if resolve_js_url_expr(lhs, url_consts) is .Some(lval) {
+            if resolve_js_url_expr(rhs, url_consts) is .Some(rval) {
+                return .Some(join_url_prefix_and_path(lval, rval))
+            }
+            if lval.starts_with("/") {
+                return .Some(join_url_prefix_and_path(lval, "{param}"))
+            }
+        }
+    }
+    if url_consts.get_view_str(t) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+/// Extract local URL string constants (`const BASE = '/api/ui/'`) and HTTP wrapper helper prefixes
+/// (`function call(path) { return request('/api/ui/' + path) }`, `` const authFetch = (p) => fetch(`${BASE}/auth/${p}`) ``).
+priv fn parse_js_url_consts_and_helpers(lines: [str]) -> (Map<str, str>, Map<str, str>) {
+    let consts: Map<str, str> = Map.new()
+    let helpers: Map<str, str> = Map.new()
+
+    // Pass 1: Collect top-level/local string URL constants (with 1-hop folding)
+    for raw in lines {
+        let t = strip_line_comments_for_parse(raw.trim(), false, true)
+        if !t.contains("=") { continue }
+        let lhs = ""
+        let rhs = ""
+        if (try t.find("=")) is .Ok(eq) {
+            if eq + 1u64 < t.len() && (t.byte(eq + 1u64) == '=' || t.byte(eq + 1u64) == '>') { continue }
+            lhs = t[0u64..eq].trim()
+            rhs = t[(eq + 1u64)..t.len()].trim()
+            if rhs.ends_with(";") { rhs = rhs[0u64..(rhs.len() - 1u64)].trim() }
+        } else { continue }
+        for kw in ["export const ", "export let ", "export var ", "const ", "let ", "var "] {
+            if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+        }
+        if (try lhs.find(":")) is .Ok(col) { lhs = lhs[0u64..col].trim() }
+        if lhs.is_empty() || lhs.contains(" ") || lhs.contains("(") || lhs.contains("{") { continue }
+        if resolve_js_url_expr(rhs, consts) is .Some(val) {
+            if val.starts_with("/") || val.starts_with("http://") || val.starts_with("https://") {
+                consts.insert(lhs, val)
+            }
+        }
+    }
+
+    // Pass 2: Detect HTTP wrapper helpers taking a `path` param and prepending a URL prefix
+    let cur_fn = ""
+    let cur_param = ""
+    let fn_depth: i64 = 0i64
+    for raw in lines {
+        let t = strip_line_comments_for_parse(raw.trim(), false, true)
+        if t.is_empty() { continue }
+        if cur_fn.is_empty() {
+            let fn_name = ""
+            let params_str = ""
+            if t.contains("function ") && t.contains("(") {
+                if (try t.find("function ")) is .Ok(fp) {
+                    let ns = fp + 9u64
+                    let ne = ns
+                    while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+                    if ne > ns {
+                        fn_name = t[ns..ne].clone()
+                        if (try t[ne..t.len()].find("(")) is .Ok(op) {
+                            let abs_op = ne + op
+                            if find_matching_paren(t, abs_op) is .Some(cp) {
+                                params_str = t[(abs_op + 1u64)..cp].clone()
+                            }
+                        }
+                    }
+                }
+            } else if (t.starts_with("const ") || t.starts_with("export const ")) && t.contains("=>") && t.contains("=") {
+                if (try t.find("=")) is .Ok(eq) {
+                    let lhs = t[0u64..eq].trim()
+                    for kw in ["export const ", "const "] {
+                        if lhs.starts_with(kw) { lhs = lhs[kw.len()..lhs.len()].trim(); break }
+                    }
+                    if !lhs.is_empty() && !lhs.contains(" ") {
+                        fn_name = lhs
+                        let rhs = t[(eq + 1u64)..t.len()].trim()
+                        if (try rhs.find("(")) is .Ok(op) {
+                            if find_matching_paren(rhs, op) is .Some(cp) {
+                                params_str = rhs[(op + 1u64)..cp].clone()
+                            }
+                        }
+                    }
+                }
+            }
+            if !fn_name.is_empty() && !params_str.is_empty() {
+                // First (or second, for `(method, path)`) parameter name
+                let first_p = ""
+                for ppart in params_str.split(",") {
+                    let pt = ppart.trim()
+                    if (try pt.find(":")) is .Ok(c) { pt = pt[0u64..c].trim() }
+                    if (try pt.find("=")) is .Ok(e) { pt = pt[0u64..e].trim() }
+                    if pt.ends_with("?") { pt = pt[0u64..(pt.len() - 1u64)].trim() }
+                    let pl = to_lower_ascii(pt)
+                    if pl == "path" || pl == "url" || pl == "endpoint" || pl == "route" || pl == "p" || pl == "uri" {
+                        first_p = pt
+                        break
+                    }
+                    if first_p.is_empty() && !pt.is_empty() && pl != "method" && pl != "opts" && pl != "options" {
+                        first_p = pt
+                    }
+                }
+                if !first_p.is_empty() {
+                    cur_fn = fn_name
+                    cur_param = first_p
+                    fn_depth = 0i64
+                }
+            }
+        }
+        if !cur_fn.is_empty() {
+            // Check for prefix + param (`'/api/ui/' + path`, `BASE + path`, `` `/api/ui/auth/${path}` ``, `` `${BASE}${path}` ``)
+            if t.contains(cur_param) && !helpers.contains(cur_fn) {
+                let found_pref = ""
+                // Case 1: template literal containing `${param}`
+                let tmpl_needle = "$${$cur_param}"
+                if (try t.find(tmpl_needle)) is .Ok(tp) {
+                    if (try t[0u64..tp].rfind("`")) is .Ok(bt) {
+                        let raw_pref = t[(bt + 1u64)..tp].clone()
+                        let folded_pref = fold_js_template_url(raw_pref, consts)
+                        if folded_pref.starts_with("/") { found_pref = folded_pref }
+                    }
+                }
+                // Case 2: `'/api/ui/' + path` or `BASE + path`
+                if found_pref.is_empty() && t.contains("+") {
+                    if (try t.find("+")) is .Ok(pp) {
+                        let after_p = t[(pp + 1u64)..t.len()].trim()
+                        if after_p.starts_with(cur_param) {
+                            let before_p = t[0u64..pp].trim()
+                            // Take expression after last `(` or `=` or `return `
+                            let expr_s = before_p.clone()
+                            if (try expr_s.rfind("(")) is .Ok(lp) { expr_s = expr_s[(lp + 1u64)..expr_s.len()].trim() }
+                            if (try expr_s.rfind(",")) is .Ok(cm) { expr_s = expr_s[(cm + 1u64)..expr_s.len()].trim() }
+                            if resolve_js_url_expr(expr_s, consts) is .Some(v) {
+                                if v.starts_with("/") { found_pref = v }
+                            }
+                        }
+                    }
+                }
+                if !found_pref.is_empty() {
+                    helpers.insert(cur_fn.clone(), found_pref)
+                }
+            }
+            for b in std.bytes.of_str(t).view_of() {
+                if b == '{' { fn_depth += 1i64 } else if b == '}' { fn_depth -= 1i64 }
+            }
+            if fn_depth <= 0i64 && (t.contains("}") || (t.contains("=>") && !t.contains("{"))) {
+                cur_fn = ""
+                cur_param = ""
+            }
+        }
+    }
+
+    // If a client module defines `BASE` / `API_BASE` / `API_PREFIX` (starting with `/`) and defines
+    // `request`/`apiFetch`/`call`/`http`, bind that base prefix if not already explicitly inferred
+    let default_base = ""
+    for bk in ["BASE", "API_BASE", "API_PREFIX", "UI_BASE", "BASE_URL", "BASE_PATH"] {
+        if consts.get_view_str(bk) is .Some(bv) {
+            if bv.starts_with("/") { default_base = bv.to_owned(); break }
+        }
+    }
+    if !default_base.is_empty() {
+        for hk in ["request", "apiFetch", "api_fetch", "call", "http"] {
+            if !helpers.contains(hk) {
+                helpers.insert(hk.clone(), default_base.clone())
+            }
+        }
+    }
+    (consts, helpers)
+}
+
+priv fn infer_http_method_from_call_line(low: str, base_method: str, first_arg: str) -> str {
+    if base_method != "ANY" { return base_method.clone() }
+    let fa_up = first_arg.trim().replace("\"", "").replace("'", "").upper()
+    if fa_up == "GET" || fa_up == "POST" || fa_up == "PUT" || fa_up == "DELETE" || fa_up == "PATCH" {
+        return fa_up
+    }
+    if low.contains("'post'") || low.contains("\"post\"") { "POST" }
+    else if low.contains("'put'") || low.contains("\"put\"") { "PUT" }
+    else if low.contains("'delete'") || low.contains("\"delete\"") { "DELETE" }
+    else if low.contains("'patch'") || low.contains("\"patch\"") { "PATCH" }
+    else { "ANY" }
+}
+
+/// Detect an HTTP client call on `trimmed`, folding local URL constants (`BASE + '...'`, `` `${BASE}...` ``)
+/// and HTTP wrapper helpers (`request`, `apiFetch`, `call`, `http`, plus imported client helpers).
 /// NEVER treats server-side route decorators/definitions (`@router.get`, `app.post`, `router.get`) as UI client calls!
-priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
+priv fn detect_http_client_call_with_ctx(
+    trimmed: str,
+    url_consts: Map<str, str>,
+    helper_prefixes: Map<str, str>,
+) -> Option<(str, str)> {
     if is_route_definition_line(trimmed) { return .None }
     let low = to_lower_ascii(trimmed)
     if trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.starts_with("*") { return .None }
-    let markers: Vec<(str, str)> = [
-        ("axios.get(", "GET"), ("axios.post(", "POST"), ("axios.put(", "PUT"),
-        ("axios.delete(", "DELETE"), ("axios.patch(", "PATCH"),
-        ("http.get(", "GET"), ("http.post(", "POST"), ("http.put(", "PUT"), ("http.delete(", "DELETE"), ("http.patch(", "PATCH"),
-        ("client.get(", "GET"), ("client.post(", "POST"), ("client.put(", "PUT"), ("client.delete(", "DELETE"), ("client.patch(", "PATCH"),
-        ("api.get(", "GET"), ("api.post(", "POST"), ("api.put(", "PUT"), ("api.delete(", "DELETE"), ("api.patch(", "PATCH"),
-        ("apifetch(", "ANY"), ("api_fetch(", "ANY"), ("fetchjson(", "ANY"), ("fetchapi(", "ANY"),
-        ("apiclient.get(", "GET"), ("apiclient.post(", "POST"), ("apiclient.put(", "PUT"), ("apiclient.delete(", "DELETE"), ("apiclient.patch(", "PATCH"),
-        ("fetch(", "ANY"), ("$$fetch(", "ANY"), ("usefetch(", "ANY"),
-        (".get(", "GET"), (".post(", "POST"), (".put(", "PUT"), (".delete(", "DELETE"), (".patch(", "PATCH"), (".request(", "ANY"),
-        (".get<", "GET"), (".post<", "POST"), (".put<", "PUT"), (".delete<", "DELETE"), (".patch<", "PATCH"), (".request<", "ANY"),
-        ("apifetch<", "ANY"), ("fetch<", "ANY"),
+    // Skip function definitions of the wrapper itself (`function call(path) { ... }`)
+    if trimmed.starts_with("function ") || trimmed.starts_with("async function ")
+        || trimmed.starts_with("export function ") || trimmed.starts_with("export async function ") {
+        return .None
+    }
+    let markers: Vec<(str, str, str)> = [
+        ("axios.get(", "GET", ""), ("axios.post(", "POST", ""), ("axios.put(", "PUT", ""),
+        ("axios.delete(", "DELETE", ""), ("axios.patch(", "PATCH", ""),
+        ("http.get(", "GET", "http"), ("http.post(", "POST", "http"), ("http.put(", "PUT", "http"),
+        ("http.delete(", "DELETE", "http"), ("http.patch(", "PATCH", "http"),
+        ("client.get(", "GET", "client"), ("client.post(", "POST", "client"), ("client.put(", "PUT", "client"),
+        ("client.delete(", "DELETE", "client"), ("client.patch(", "PATCH", "client"),
+        ("api.get(", "GET", "api"), ("api.post(", "POST", "api"), ("api.put(", "PUT", "api"),
+        ("api.delete(", "DELETE", "api"), ("api.patch(", "PATCH", "api"),
+        ("apiclient.get(", "GET", ""), ("apiclient.post(", "POST", ""), ("apiclient.put(", "PUT", ""),
+        ("apiclient.delete(", "DELETE", ""), ("apiclient.patch(", "PATCH", ""),
+        ("apifetch(", "ANY", "apiFetch"), ("api_fetch(", "ANY", "api_fetch"),
+        ("fetchjson(", "ANY", "fetchJson"), ("fetchapi(", "ANY", "fetchApi"),
+        ("request(", "ANY", "request"), ("call(", "ANY", "call"), ("http(", "ANY", "http"),
+        ("fetch(", "ANY", "fetch"), ("$$fetch(", "ANY", ""), ("usefetch(", "ANY", ""),
+        (".get(", "GET", ""), (".post(", "POST", ""), (".put(", "PUT", ""),
+        (".delete(", "DELETE", ""), (".patch(", "PATCH", ""), (".request(", "ANY", "request"),
+        (".get<", "GET", ""), (".post<", "POST", ""), (".put<", "PUT", ""),
+        (".delete<", "DELETE", ""), (".patch<", "PATCH", ""), (".request<", "ANY", "request"),
+        ("apifetch<", "ANY", "apiFetch"), ("request<", "ANY", "request"),
+        ("call<", "ANY", "call"), ("http<", "ANY", "http"), ("fetch<", "ANY", "fetch"),
     ]
-    for (m, base_method) in markers {
+    // Also check custom local/imported helper names in `helper_prefixes`!
+    for hname in helper_prefixes.keys_view() {
+        let hl = to_lower_ascii(hname)
+        if hl == "request" || hl == "apifetch" || hl == "api_fetch" || hl == "call" || hl == "http" || hl == "fetch" {
+            continue
+        }
+        markers.push(("$hl(", "ANY", hname.clone()))
+        markers.push(("$hl<", "ANY", hname.clone()))
+    }
+
+    for (m, base_method, hkey) in markers {
         if (try low.find(m)) is .Ok(at) {
-            let search_from = at + m.len()
+            if !m.starts_with(".") && at > 0u64 && is_ident_byte(low.byte(at - 1u64)) {
+                continue
+            }
+            let open_p = at + m.len() - 1u64
             if m.ends_with("<") {
-                if (try trimmed[search_from..trimmed.len()].find("(")) is .Ok(rel_p) {
-                    search_from = search_from + rel_p + 1u64
+                if (try trimmed[(at + m.len())..trimmed.len()].find("(")) is .Ok(rel_p) {
+                    open_p = at + m.len() + rel_p
                 } else { continue }
             }
-            if extract_quoted_string_after(trimmed, search_from) is .Some(url) {
-                let norm = normalize_route_url(url)
-                if norm.starts_with("/") && norm.len() >= 2u64 {
-                    let method = if base_method == "ANY" {
-                        if low.contains("'post'") || low.contains("\"post\"") { "POST" }
-                        else if low.contains("'put'") || low.contains("\"put\"") { "PUT" }
-                        else if low.contains("'delete'") || low.contains("\"delete\"") { "DELETE" }
-                        else if low.contains("'patch'") || low.contains("\"patch\"") { "PATCH" }
-                        else { "ANY" }
-                    } else {
-                        base_method.clone()
+            let args = split_call_args(trimmed, open_p)
+            if args.is_empty() { continue }
+            // Support method-first 2-arg helpers: `http('POST', 'limit-requests')` / `request('DELETE', '/api/ui/x')`
+            let url_arg_idx: u64 = 0u64
+            let a0_up = args[0u64].trim().replace("\"", "").replace("'", "").upper()
+            if args.len() >= 2u64 && (a0_up == "GET" || a0_up == "POST" || a0_up == "PUT" || a0_up == "DELETE" || a0_up == "PATCH") {
+                url_arg_idx = 1u64
+            }
+            let raw_expr = args[url_arg_idx].trim()
+            let resolved_url = match resolve_js_url_expr(raw_expr, url_consts) {
+                .Some(u) => u,
+                .None => match extract_quoted_string_after(trimmed, open_p + 1u64) {
+                    .Some(q) => fold_js_template_url(q, url_consts),
+                    .None => continue,
+                },
+            }
+            // Apply helper base prefix when URL is relative (no leading `/`) or helper explicitly prepends a base!
+            if !hkey.is_empty() {
+                if helper_prefixes.get_view_str(hkey) is .Some(hpref) {
+                    if !resolved_url.starts_with(hpref) && !resolved_url.starts_with("http://") && !resolved_url.starts_with("https://") {
+                        if !resolved_url.starts_with("/api/") {
+                            resolved_url = join_url_prefix_and_path(hpref.to_owned(), resolved_url)
+                        }
                     }
-                    return .Some((method, norm))
                 }
+            }
+            let norm = normalize_route_url(resolved_url)
+            if norm.starts_with("/") && norm.len() >= 2u64 && !route_has_unresolved_template_segment(norm) {
+                let method = infer_http_method_from_call_line(low, base_method, args[0u64])
+                return .Some((method, norm))
             }
         }
     }
     .None
+}
+
+priv fn detect_http_client_call(trimmed: str) -> Option<(str, str)> {
+    let empty_c: Map<str, str> = Map.new()
+    let empty_h: Map<str, str> = Map.new()
+    detect_http_client_call_with_ctx(trimmed, empty_c, empty_h)
 }
 
 /// Mask `/* ... */` block comments (including multiline and nested PostgreSQL block comments) and
@@ -1365,7 +1721,10 @@ priv fn detect_sql_effects_with_offsets(raw_line: str, line_start_byte: u64) -> 
 }
 
 /// Detect queue/event publish or consume topic on a line: returns `.Some((is_consumer, topic))`.
-priv fn detect_queue_op(trimmed: str) -> Option<(bool, str)> {
+/// NEVER tags Vue component `emit('close')` / `$emit(...)` in `.vue` files as backend `service_to_queue`!
+priv fn detect_queue_op(trimmed: str, lang: bsafe.index.IndexLang, rel_path: str) -> Option<(bool, str)> {
+    let is_vue = lang == .Vue || to_lower_ascii(rel_path).ends_with(".vue")
+    if is_vue { return .None }
     let low = to_lower_ascii(trimmed)
     let consumer_markers: Vec<str> = [
         "@queue.consumer(", "@consumer(", "@subscribe(", "@celery.task(", "@task(",
@@ -1378,9 +1737,12 @@ priv fn detect_queue_op(trimmed: str) -> Option<(bool, str)> {
             }
         }
     }
-    let producer_markers: Vec<str> = [
-        "publish(", "enqueue(", "send_task(", "apply_async(", "emit(", "produce(", "queue.send(", "broker.send(",
-    ]
+    let is_ui_file = infer_layer_from_path(rel_path, lang, false) == LAYER_UI
+    let producer_markers: Vec<str> = if is_ui_file {
+        ["publish(", "enqueue(", "send_task(", "apply_async(", "produce(", "queue.send(", "broker.send(", "broker.emit(", "queue.emit(", "socket.emit(", "io.emit("]
+    } else {
+        ["publish(", "enqueue(", "send_task(", "apply_async(", "emit(", "produce(", "queue.send(", "broker.send("]
+    }
     for m in producer_markers {
         if (try low.find(m)) is .Ok(at) {
             if extract_quoted_string_after(trimmed, at + m.len()) is .Some(topic) {
@@ -1389,6 +1751,287 @@ priv fn detect_queue_op(trimmed: str) -> Option<(bool, str)> {
         }
     }
     .None
+}
+
+priv fn is_sql_builtin_fn_name(low: str) -> bool {
+    if low.len() < 3u64 || low.starts_with("pg_") || low.starts_with("json_") || low.starts_with("jsonb_") {
+        return true
+    }
+    match low {
+        "count" | "sum" | "min" | "max" | "avg" | "coalesce" | "now" | "lower" | "upper"
+        | "exists" | "not" | "distinct" | "cast" | "extract" | "trim" | "substring"
+        | "unnest" | "generate_series" | "to_jsonb" | "to_json" | "array_agg" | "string_agg"
+        | "gen_random_uuid" | "current_timestamp" | "date_trunc" | "nullif" | "greatest"
+        | "least" | "replace" | "concat" | "length" | "substr" | "left" | "right"
+        | "round" | "abs" | "floor" | "ceil" | "md5" | "encode" | "decode" | "format"
+        | "any" | "all" | "row" | "values" | "table" | "lateral" | "over" | "filter"
+        | "row_number" | "rank" | "dense_rank" | "lag" | "lead" | "first_value" | "last_value"
+        | "case" | "when" | "then" | "else" | "end" | "select" | "from" | "where" => true,
+        _ => false,
+    }
+}
+
+/// Detect `CREATE [OR REPLACE] FUNCTION [public.]<fn_name>(` on a SQL line (or multiline pair).
+priv fn detect_sql_function_def(line: str, prev_line: str) -> Option<str> {
+    let low = to_lower_ascii_tabs_as_spaces(line.trim())
+    let has_fn = low.contains("function ")
+    if !has_fn { return .None }
+    let prev_low = to_lower_ascii_tabs_as_spaces(prev_line.trim())
+    let is_create_fn = low.contains("create function ") || low.contains("create or replace function ")
+        || (low.starts_with("function ") && (prev_low.ends_with("create") || prev_low.ends_with("create or replace")))
+    if !is_create_fn { return .None }
+    let at = match try low.find("function ") {
+        .Ok(p) => p + 9u64,
+        .Err(_) => return .None,
+    }
+    let t = line.trim()
+    let i = at
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1u64 }
+    let st = i
+    while i < t.len() && (is_ident_byte(t.byte(i)) || t.byte(i) == '.' || t.byte(i) == '"') { i += 1u64 }
+    if i <= st { return .None }
+    let raw_name = t[st..i].clone().replace("\"", "")
+    let canon = canonical_sql_table_name(raw_name)
+    if canon.len() >= 2u64 && !is_sql_builtin_fn_name(to_lower_ascii(canon)) {
+        return .Some(canon)
+    }
+    .None
+}
+
+/// Detect Supabase RPC & SQL function string contracts:
+/// - `rpc("fn")` / `rpc(client, "fn")` / `.rpc("fn", ...)`
+/// - `/rest/v1/rpc/<fn>`
+/// - SQL string `execute("select public.fn(...)")` / `select [ * from ] [public.]fn(...)`
+/// Returns `Vec<(canonical_fn_name, is_explicit_rpc)>`.
+priv fn detect_rpc_or_sql_fn_calls(line: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("//") || t.starts_with("#") || t.starts_with("--") { return out }
+    let low = to_lower_ascii(t)
+
+    // 1. `rpc("fn")` / `.rpc("fn")` / `rpc(client, "fn")`
+    if low.contains("rpc(") {
+        let pos: u64 = 0u64
+        while pos < low.len() {
+            let rel = match try low[pos..low.len()].find("rpc(") {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let at = pos + rel
+            let prev_ok = at == 0u64 || !is_ident_byte(low.byte(at - 1u64)) || low.byte(at - 1u64) == '_'
+            let open_p = at + 3u64
+            if prev_ok {
+                let args = split_call_args(t, open_p)
+                let lim = std.num.min(args.len(), 2u64)
+                for ai in 0u64..lim {
+                    if extract_quoted_allow_empty(args[ai], 0u64) is .Some((fn_raw, _)) {
+                        let canon = canonical_sql_table_name(fn_raw)
+                        let ok = canon.len() >= 2u64 && (for k in 0u64..canon.len() {
+                            if !is_ident_byte(canon.byte(k)) && canon.byte(k) != '.' { break false }
+                        } else { true })
+                        if ok && !is_sql_builtin_fn_name(to_lower_ascii(canon)) {
+                            out.push((canon, true))
+                            break
+                        }
+                    }
+                }
+            }
+            pos = open_p + 1u64
+        }
+    }
+
+    // 2. `/rest/v1/rpc/<fn>`
+    if low.contains("/rest/v1/rpc/") {
+        let pos: u64 = 0u64
+        while pos < low.len() {
+            let rel = match try low[pos..low.len()].find("/rest/v1/rpc/") {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let st = pos + rel + 13u64
+            let en = st
+            while en < t.len() && is_ident_byte(t.byte(en)) { en += 1u64 }
+            if en > st {
+                let fn_name = t[st..en].clone()
+                if fn_name.len() >= 2u64 { out.push((fn_name, true)) }
+            }
+            pos = st
+        }
+    }
+
+    // 3. `select [ * from ] [public.]<fn>(` inside SQL strings or `.sql` files
+    if low.contains("select ") && low.contains("(") {
+        let pos: u64 = 0u64
+        while pos < low.len() {
+            let rel = match try low[pos..low.len()].find("select ") {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let p = pos + rel + 7u64
+            while p < t.len() && (t.byte(p) == ' ' || t.byte(p) == '\t') { p += 1u64 }
+            if p < low.len() && low[p..low.len()].starts_with("* from ") {
+                p += 7u64
+                while p < t.len() && (t.byte(p) == ' ' || t.byte(p) == '\t') { p += 1u64 }
+            }
+            let st = p
+            while p < t.len() && (is_ident_byte(t.byte(p)) || t.byte(p) == '.') { p += 1u64 }
+            if p > st && p < t.len() && t.byte(p) == '(' {
+                let raw_fn = t[st..p].clone()
+                let has_public = to_lower_ascii(raw_fn).starts_with("public.")
+                let canon = canonical_sql_table_name(raw_fn)
+                if canon.len() >= 2u64 && !is_sql_builtin_fn_name(to_lower_ascii(canon)) {
+                    out.push((canon, has_public))
+                }
+            }
+            pos = std.num.max(pos + rel + 7u64, p)
+        }
+    }
+    out
+}
+
+/// Detect Supabase Edge Function invocations: `/functions/v1/<name>` or `.functions.invoke("<name>")`.
+priv fn detect_edge_fn_calls(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("//") || t.starts_with("#") { return out }
+    let low = to_lower_ascii(t)
+    if low.contains("/functions/v1/") {
+        let pos: u64 = 0u64
+        while pos < low.len() {
+            let rel = match try low[pos..low.len()].find("/functions/v1/") {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let st = pos + rel + 14u64
+            let en = st
+            while en < t.len() && (is_ident_byte(t.byte(en)) || t.byte(en) == '-') { en += 1u64 }
+            if en > st {
+                let name = t[st..en].clone()
+                if !out.contains(name) { out.push(name) }
+            }
+            pos = st
+        }
+    }
+    if low.contains("functions.invoke(") {
+        if (try low.find("functions.invoke(")) is .Ok(at) {
+            if extract_quoted_allow_empty(t, at + 17u64) is .Some((name, _)) {
+                if !name.is_empty() && !out.contains(name) { out.push(name) }
+            }
+        }
+    }
+    out
+}
+
+/// Parse Blood `extern service Svc { fn local(...) [= "c_sym"] }` bindings and `@export("c_sym") pub fn local(...)`.
+/// Returns `Vec<(svc_or_empty, local_fn_name, c_symbol_name, is_export, line_no)>`.
+priv fn extract_blood_extern_bindings(lines: [str]) -> Vec<(str, str, str, bool, u64)> {
+    let out: Vec<(str, str, str, bool, u64)> = []
+    let in_extern = false
+    let cur_svc = ""
+    let brace_d: i64 = 0i64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = strip_line_comments_for_parse(lines[i].trim(), false, true)
+        let ln = i + 1u64
+        if t.is_empty() { i += 1u64; continue }
+        if !in_extern {
+            if t.contains("@export(") {
+                if (try t.find("@export(")) is .Ok(ep) {
+                    if extract_quoted_allow_empty(t, ep + 8u64) is .Some((csym, _)) {
+                        // Find `fn <name>(` on same or next 2 lines
+                        let fn_name = ""
+                        let end_j = std.num.min(lines.len(), i + 3u64)
+                        for j in i..end_j {
+                            let lt = lines[j].trim()
+                            if (try lt.find("fn ")) is .Ok(fp) {
+                                let ns = fp + 3u64
+                                let ne = ns
+                                while ne < lt.len() && is_ident_byte(lt.byte(ne)) { ne += 1u64 }
+                                if ne > ns { fn_name = lt[ns..ne].clone(); break }
+                            }
+                        }
+                        if !csym.is_empty() && !fn_name.is_empty() {
+                            out.push(("", fn_name, csym, true, ln))
+                        }
+                    }
+                }
+            }
+            if t.contains("extern service ") {
+                if (try t.find("extern service ")) is .Ok(sp) {
+                    let ns = sp + 15u64
+                    let ne = ns
+                    while ne < t.len() && is_ident_byte(t.byte(ne)) { ne += 1u64 }
+                    if ne > ns {
+                        cur_svc = t[ns..ne].clone()
+                        in_extern = true
+                        brace_d = 0i64
+                        for b in std.bytes.of_str(t).view_of() {
+                            if b == '{' { brace_d += 1i64 } else if b == '}' { brace_d -= 1i64 }
+                        }
+                        // Handle single-line `extern service S { fn op(...) = "c_sym" }`
+                        if t.contains("fn ") {
+                            if (try t.find("fn ")) is .Ok(fp) {
+                                let fns = fp + 3u64
+                                let fne = fns
+                                while fne < t.len() && is_ident_byte(t.byte(fne)) { fne += 1u64 }
+                                if fne > fns {
+                                    let local_fn = t[fns..fne].clone()
+                                    let csym = local_fn.clone()
+                                    if (try t[fne..t.len()].find("=")) is .Ok(eqr) {
+                                        if extract_quoted_allow_empty(t, fne + eqr + 1u64) is .Some((cs, _)) {
+                                            if !cs.is_empty() { csym = cs }
+                                        }
+                                    }
+                                    out.push((cur_svc.clone(), local_fn, csym, false, ln))
+                                }
+                            }
+                        }
+                        if brace_d <= 0i64 && t.contains("}") {
+                            in_extern = false
+                            cur_svc = ""
+                        }
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if t.contains("fn ") {
+            let (full_sig, last_i) = collect_balanced_call(lines, i, 8u64)
+            let sig_line = full_sig.clone()
+            // Include `= "c_sym"` if it wraps onto `last_i + 1`
+            if !sig_line.contains("=") && last_i + 1u64 < lines.len() {
+                let nxt = strip_line_comments_for_parse(lines[last_i + 1u64].trim(), false, true)
+                if nxt.starts_with("=") || nxt.starts_with("->") {
+                    sig_line.push(" $nxt")
+                }
+            }
+            if (try sig_line.find("fn ")) is .Ok(fp) {
+                let fns = fp + 3u64
+                let fne = fns
+                while fne < sig_line.len() && is_ident_byte(sig_line.byte(fne)) { fne += 1u64 }
+                if fne > fns {
+                    let local_fn = sig_line[fns..fne].clone()
+                    let csym = local_fn.clone()
+                    if (try sig_line[fne..sig_line.len()].find("=")) is .Ok(eqr) {
+                        if extract_quoted_allow_empty(sig_line, fne + eqr + 1u64) is .Some((cs, _)) {
+                            if !cs.is_empty() { csym = cs }
+                        }
+                    }
+                    out.push((cur_svc.clone(), local_fn, csym, false, ln))
+                }
+            }
+        }
+        for b in std.bytes.of_str(t).view_of() {
+            if b == '{' { brace_d += 1i64 } else if b == '}' { brace_d -= 1i64 }
+        }
+        if brace_d <= 0i64 {
+            in_extern = false
+            cur_svc = ""
+        }
+        i += 1u64
+    }
+    out
 }
 
 priv fn is_inside_loop_at(lines: [str], line_1: u64, lang: bsafe.index.IndexLang) -> bool {
@@ -1489,6 +2132,8 @@ priv struct CsGraph {
     route_methods: Map<str, str>,
     queue_nodes: Map<str, str>,
     sql_tables: Map<str, str>,
+    sql_functions: Map<str, str> = Map.new(),
+    edge_functions: Map<str, str> = Map.new(),
     sql_columns: Map<str, Vec<str>>,
     sym_ids_by_short: Map<str, Vec<str>>,
     truncated: bool = false,
@@ -1601,6 +2246,12 @@ priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_
     for v in seed_variants {
         if !v.is_empty() && txt.contains(v) { return true }
     }
+    if txt.contains("extern service ") || txt.contains("@export(")
+        || txt.contains("rpc(") || txt.contains("/rest/v1/rpc/") || txt.contains("/functions/v1/")
+        || txt.contains("functions.invoke(") || txt.contains("Deno.serve(")
+        || txt.contains("pgTable(") || txt.contains("sqliteTable(") || txt.contains("mysqlTable(") {
+        return true
+    }
     if is_test {
         // When tracing a specific target, skip hundreds of unrelated test files that don't mention any seed variant
         // unless they are mock/snapshot boundary files for the traced flow (checked via `seed_variants.is_empty()`).
@@ -1608,16 +2259,19 @@ priv fn file_has_cross_stack_interest(txt: str, lang: bsafe.index.IndexLang, is_
         return txt.contains("patch(") || txt.contains("mock") || txt.contains("Mock")
             || txt.contains("Snapshot") || txt.contains("assert")
     }
-    if txt.contains("/") && (txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
+    if txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
         || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
         || txt.contains(".get<") || txt.contains(".post<") || txt.contains("useFetch")
-        || txt.contains("apiFetch(") || txt.contains("api_fetch(")) {
+        || txt.contains("apiFetch") || txt.contains("api_fetch") || txt.contains("request(")
+        || txt.contains("call(") || txt.contains("http(") {
         return true
     }
     if txt.contains("Depends(") || txt.contains("__tablename__")
         || txt.contains("op.create_table(") || txt.contains("op.add_column(")
         || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
+        || txt.contains(".insert(") || txt.contains(".update(") || txt.contains(".from(")
         || txt.contains("TABLE ") || txt.contains("table ")
+        || txt.contains("FUNCTION ") || txt.contains("function ")
         || txt.contains("SELECT ") || txt.contains("select ")
         || txt.contains("SELECT\n") || txt.contains("select\n")
         || txt.contains("SELECT\r") || txt.contains("select\r")
@@ -1659,6 +2313,12 @@ priv fn seed_cross_stack_routes(
         let rlist = g.routes_by_url.remove(r_url) ?? []
         if !rlist.contains(route_id) { rlist.push(route_id.clone()) }
         g.routes_by_url.insert(r_url.clone(), move rlist)
+        if r_url.starts_with("/functions/v1/") && r_url.len() > 14u64 {
+            let ef_name = to_lower_ascii(r_url[14u64..r_url.len()].clone())
+            if !ef_name.is_empty() {
+                g.edge_functions.insert(ef_name, route_id.clone())
+            }
+        }
 
         let fsyms = syms_by_file.get_view_str(rt.file_path) ?? []
         let handler_opt: Option<CsNode> = if !rt.handler.is_empty() && rt.handler != "(inline)" && rt.handler != "(anonymous)" {
@@ -1876,6 +2536,7 @@ priv fn wire_cross_stack_http_edges(
 ) {
     let wildcard_route_urls: Vec<str> = []
     for rurl in g.routes_by_url.keys_view() {
+        if route_has_unresolved_template_segment(rurl) { continue }
         if rurl.contains("{") || rurl.contains(":") || rurl.contains("$") || rurl.contains("<") {
             wildcard_route_urls.push(rurl.clone())
         }
@@ -1958,6 +2619,23 @@ priv fn wire_cross_stack_http_edges(
     }
 }
 
+priv fn blood_pkg_can_call(
+    caller_pkg: str,
+    target_pkg: str,
+    pkg_infos: Map<str, BloodPkgInfo>,
+) -> bool {
+    if caller_pkg == target_pkg { return true }
+    if caller_pkg.is_empty() && target_pkg.is_empty() { return true }
+    let .Some(cinfo) = pkg_infos.get_view_str(caller_pkg) else { return false }
+    if cinfo.dep_roots.contains(target_pkg) { return true }
+    if pkg_infos.get_view_str(target_pkg) is .Some(tinfo) {
+        if !tinfo.name.is_empty() && cinfo.dep_names.contains(tinfo.name) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn wire_cross_stack_call_edges(
     mut g: CsGraph,
     view: bsafe.index.MergedIndexView,
@@ -1969,6 +2647,8 @@ priv fn wire_cross_stack_call_edges(
     file_lang_map: Map<str, bsafe.index.IndexLang>,
     syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>>,
     file_texts: Map<str, Vec<str>>,
+    blood_file_pkg: Map<str, str>,
+    blood_pkg_infos: Map<str, BloodPkgInfo>,
 ) {
     let seed_fast_edges: Vec<bsafe.index.CallEdge> = []
     let use_fast_call_subset = fast_mode && !seed_variants.is_empty() && view.calls().len() > 50_000u64
@@ -2001,6 +2681,8 @@ priv fn wire_cross_stack_call_edges(
     let call_iter: [bsafe.index.CallEdge] = if use_fast_call_subset { seed_fast_edges.view_of() } else { view.calls() }
     for ce in call_iter {
         if use_scoped_files && !scoped_files.contains(ce.file_path) { continue }
+        // Never link Blood stdlib calls (`std.path.parent`, `std.sys.Fs.*`, etc.) to user/SQL nodes!
+        if ce.callee_name.starts_with("std.") { continue }
         let callee_short = short_symbol_name(ce.callee_name)
         if !g.sym_ids_by_short.contains(callee_short) { continue }
         let callee_recv = if ce.callee_name.contains(".") {
@@ -2012,6 +2694,9 @@ priv fn wire_cross_stack_call_edges(
         let flang = file_lang_map.get_view_str(rel) ?? bsafe.index.language_of(rel)
         if flang == .Markdown { continue }
         let ffam = lang_family_of(flang, rel)
+        let caller_pkg = if flang == .Blood {
+            match blood_file_pkg.get_view_str(rel) { .Some(p) => p.to_owned(), .None => "" }
+        } else { "" }
         let (caller, enc_is_test) = if ce.caller_sym.is_empty() || flang == .Blood {
             let fsyms = syms_by_file.get_view_str(rel) ?? []
             let (es, eit) = enclosing_symbol_in_entries(fsyms, ce.line)
@@ -2032,20 +2717,30 @@ priv fn wire_cross_stack_call_edges(
         let is_generic = is_builtin_or_generic_method(callee_short)
         let is_private = callee_short.starts_with("_")
 
-        // Filter targets by same-language-family + receiver/same-file preference!
+        // Filter targets by same-language-family + Blood package boundary + receiver/same-file preference!
         let same_file_targets: Vec<str> = []
         let recv_match_targets: Vec<str> = []
         let family_targets: Vec<str> = []
+        let recv_low = to_lower_ascii(callee_recv)
+        let is_self_recv = recv_low == "self" || recv_low == "this" || recv_low == "cls" || recv_low == "super"
         for tid in raw_targets {
             if tid == from_id { continue }
             let tnode = match g.nodes.get_view_str(tid) {
                 .Some(n) => n,
                 .None => continue,
             }
+            // SQL tables, routes, and queues MUST ONLY be linked via explicit SQL/ORM/HTTP/queue extractors!
+            if tnode.kind == "table" || tnode.kind == "route" || tnode.kind == "queue" || tnode.kind == "sql_fn" {
+                continue
+            }
             let tlang = file_lang_map.get_view_str(tnode.file_path) ?? bsafe.index.language_of(tnode.file_path)
             if tlang == .Markdown { continue }
             let tfam = lang_family_of(tlang, tnode.file_path)
             if tfam != ffam { continue }
+            if flang == .Blood && tlang == .Blood && !blood_pkg_infos.is_empty() {
+                let target_pkg = match blood_file_pkg.get_view_str(tnode.file_path) { .Some(p) => p.to_owned(), .None => "" }
+                if !blood_pkg_can_call(caller_pkg, target_pkg, blood_pkg_infos) { continue }
+            }
             if tnode.file_path == rel {
                 same_file_targets.push(tid.clone())
                 continue
@@ -2059,6 +2754,15 @@ priv fn wire_cross_stack_call_edges(
                 // Capitalized receiver (`Map.lookup`, `Live.start`) must match target owner type or module!
                 let r0 = callee_recv.byte(0u64)
                 if r0 >= 'A' && r0 <= 'Z' { continue }
+                // Explicit module/object receiver (`scheduled_run_notices.visible`) MUST NOT blindly match
+                // a top-level function in a DIFFERENT module (`limit_request_notices.visible`)!
+                if !is_self_recv {
+                    if !tnode.name.contains(".") { continue }
+                    let owner_part = if (try tnode.name.rfind(".")) is .Ok(dp) {
+                        short_symbol_name(tnode.name[0u64..dp].clone())
+                    } else { "" }
+                    if callee_recv.contains("_") && to_lower_ascii(owner_part) != recv_low { continue }
+                }
             }
             family_targets.push(tid.clone())
         }
@@ -2111,14 +2815,25 @@ priv fn record_sql_table_effect(
     ln: u64,
     lang: bsafe.index.IndexLang,
     is_test: bool,
-    tbl: str,
+    tbl_raw: str,
     effect: str,
     evidence: str,
     in_loop: bool,
     mut storage_all: Vec<StorageEffectInfo>,
     mut pending_sql_ops: Vec<(str, str, str, u64, str, bool)>,
+    caller_override_id: str = "",
 ) -> str {
-    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, lang, is_test)
+    let tbl = canonical_sql_table_name(tbl_raw)
+    if !is_valid_real_sql_table(tbl) { return "" }
+    let (caller, caller_id) = if !caller_override_id.is_empty() {
+        let cname = match g.nodes.get_view_str(caller_override_id) {
+            .Some(n) => n.name.clone(),
+            .None => caller_override_id.clone(),
+        }
+        (cname, caller_override_id.clone())
+    } else {
+        ensure_caller_node_in(mut g, rel_syms, rel, ln, lang, is_test)
+    }
     let tbl_low = to_lower_ascii(tbl)
     let sql_id = match g.sql_tables.get_view_str(tbl_low) {
         .Some(v) => v.to_owned(),
@@ -2136,338 +2851,208 @@ priv fn record_sql_table_effect(
         effect: effect.clone(),
         evidence: evidence.clone(),
     })
-    if lang != .Sql {
+    if lang != .Sql || !caller_override_id.is_empty() {
         pending_sql_ops.push((caller_id, sql_id.clone(), effect.clone(), ln, evidence.clone(), in_loop))
     }
     sql_id
 }
 
-priv fn build_cross_stack_graph(
+priv fn wire_cross_stack_rpc_and_edge_edges(
+    mut g: CsGraph,
+    move pending_rpc_calls: Vec<(str, str, bool, u64, str, bool)>,
+    move pending_edge_calls: Vec<(str, str, u64, str, bool)>,
+) {
+    for (caller_id, fn_name, is_explicit_rpc, ln, ev, in_loop) in move pending_rpc_calls {
+        let fn_low = to_lower_ascii(canonical_sql_table_name(fn_name))
+        let target_id = match g.sql_functions.get_view_str(fn_low) {
+            .Some(id) => id.to_owned(),
+            .None => {
+                if !is_explicit_rpc { continue }
+                let sid = "sqlfn:$fn_low"
+                if !g.nodes.contains(sid) {
+                    let caller_path = match g.nodes.get_view_str(caller_id) { .Some(n) => n.file_path.clone(), .None => "" }
+                    cs_add_node(mut g, CsNode { id: sid.clone(), name: fn_name.clone(), layer: LAYER_SQL, kind: "sql_fn", file_path: caller_path, line: ln })
+                    g.sql_functions.insert(fn_low.clone(), sid.clone())
+                }
+                sid
+            }
+        }
+        cs_add_edge(mut g, CsEdge {
+            from_id: caller_id,
+            to_id: target_id,
+            link_kind: "rpc_to_sql",
+            line: ln,
+            evidence: ev,
+            in_loop,
+            loop_hint: if in_loop { "potential_n_plus_1: SQL RPC call inside loop" } else { "" },
+            storage_effect: "rpc",
+            mocked: false,
+            whole_output: false,
+        })
+    }
+    for (caller_id, ef_name, ln, ev, in_loop) in move pending_edge_calls {
+        let ef_low = to_lower_ascii(ef_name)
+        if g.edge_functions.get_view_str(ef_low) is .Some(rid) {
+            cs_add_edge(mut g, CsEdge {
+                from_id: caller_id,
+                to_id: rid.to_owned(),
+                link_kind: "ui_to_api",
+                line: ln,
+                evidence: ev,
+                in_loop,
+                loop_hint: if in_loop { "potential_n_plus_1: Edge Function call inside loop" } else { "" },
+                storage_effect: "",
+                mocked: false,
+                whole_output: false,
+            })
+        }
+    }
+}
+
+priv fn wire_cross_stack_ffi_edges(
+    mut g: CsGraph,
+    move pending_ffi: Vec<(str, str, str, str, bool, u64)>,
+    file_lang_map: Map<str, bsafe.index.IndexLang>,
+) {
+    for (blood_rel, svc_name, local_fn, c_sym, is_export, ln) in move pending_ffi {
+        let b_node_id = if !svc_name.is_empty() {
+            let cand1 = "sym:$blood_rel:$svc_name.$local_fn"
+            let cand2 = "sym:$blood_rel:$local_fn"
+            if g.nodes.contains(cand1) {
+                cand1
+            } else if g.nodes.contains(cand2) {
+                cand2
+            } else {
+                cs_add_node(mut g, CsNode {
+                    id: cand1.clone(),
+                    name: "$svc_name.$local_fn",
+                    layer: LAYER_SERVICE,
+                    kind: "fn",
+                    file_path: blood_rel.clone(),
+                    line: ln,
+                })
+                cand1
+            }
+        } else {
+            let cand = "sym:$blood_rel:$local_fn"
+            if !g.nodes.contains(cand) {
+                cs_add_node(mut g, CsNode {
+                    id: cand.clone(),
+                    name: local_fn.clone(),
+                    layer: LAYER_SERVICE,
+                    kind: "fn",
+                    file_path: blood_rel.clone(),
+                    line: ln,
+                })
+            }
+            cand
+        }
+        // Match C/C++ symbol nodes (`lang_family_of == "c"`) by exact C symbol name
+        let c_targets = g.sym_ids_by_short.get_view_str(c_sym) ?? []
+        for cid in c_targets {
+            let cnode = match g.nodes.get_view_str(cid) {
+                .Some(n) => n,
+                .None => continue,
+            }
+            let clang = file_lang_map.get_view_str(cnode.file_path) ?? bsafe.index.language_of(cnode.file_path)
+            if lang_family_of(clang, cnode.file_path) != "c" { continue }
+            if is_export {
+                cs_add_edge(mut g, CsEdge {
+                    from_id: cid.clone(),
+                    to_id: b_node_id.clone(),
+                    link_kind: "ffi_to_blood",
+                    line: ln,
+                    evidence: "@export(\"$c_sym\") fn $local_fn",
+                    in_loop: false,
+                    loop_hint: "",
+                    storage_effect: "",
+                    mocked: false,
+                    whole_output: false,
+                })
+            } else {
+                cs_add_edge(mut g, CsEdge {
+                    from_id: b_node_id.clone(),
+                    to_id: cid.clone(),
+                    link_kind: "ffi_to_c",
+                    line: ln,
+                    evidence: "extern $svc_name.$local_fn = \"$c_sym\"",
+                    in_loop: false,
+                    loop_hint: "",
+                    storage_effect: "",
+                    mocked: false,
+                    whole_output: false,
+                })
+            }
+        }
+    }
+}
+
+priv fn precollect_js_helpers_and_drizzle(
     repo_root: str,
     view: bsafe.index.MergedIndexView,
-    extra_nodes: Vec<CsNode>,
-    seed_variants: Vec<str>,
-    mut file_texts: Map<str, Vec<str>>,
+    use_scoped_files: bool,
+    scoped_files: Set<str>,
+    mut g: CsGraph,
     mut storage_all: Vec<StorageEffectInfo>,
-    mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
-    mut whole_asserts: Vec<WholeOutputAssertionInfo>,
-    fast_mode: bool = false,
-    direction: str = "both",
-    depth: u64 = 4u64,
-) -> CsGraph needs { std.sys.Fs } {
-    let g = CsGraph {
-        nodes: Map.new(),
-        down: Map.new(),
-        up: Map.new(),
-        routes_by_url: Map.new(),
-        route_methods: Map.new(),
-        queue_nodes: Map.new(),
-        sql_tables: Map.new(),
-        sql_columns: Map.new(),
-        sym_ids_by_short: Map.new(),
-        truncated: false,
-    }
-
-    // 0. Pre-index file languages once (O(F) instead of O(C log F) during Step 4).
-    let file_lang_map: Map<str, bsafe.index.IndexLang> = Map.new()
+    mut drizzle_map: Map<str, str>,
+    mut exported_http_helpers: Map<str, Map<str, str>>,
+) needs { std.sys.Fs } {
     for f in view.files() {
-        file_lang_map.insert(f.rel_path.clone(), f.lang)
-    }
-
-    // 0b. On large repos (> 15k calls), when tracing a specific target, scope the graph to its
-    //     demand-driven multi-hop + cross-stack neighborhood while preserving ALL direct caller files
-    //     and propagating `g.truncated = true` whenever any secondary scope bound is hit.
-    let scoped_files: Set<str> = Set.new()
-    let scoped_needs_routes = true
-    let use_scoped_files = false
-    if !seed_variants.is_empty() && extra_nodes.is_empty() && view.calls().len() > 15_000u64 {
-        let (rf, nr, st) = collect_trace_relevant_files(view, seed_variants, file_lang_map, direction, depth)
-        if !rf.is_empty() {
-            scoped_files = move rf
-            scoped_needs_routes = nr
-            use_scoped_files = true
-            if st { g.truncated = true }
-        }
-    }
-
-    let will_seed_routes = !(fast_mode && view.files().len() > 600u64) && (!use_scoped_files || scoped_needs_routes)
-    let skipped_raw_routes: Set<str> = Set.new()
-
-    // 1. Seed all non-Markdown symbols from `bsafe.index` AND pre-bucket per-file symbols once (O(S) instead of O(N*S)!)
-    //    Skip raw unmounted `.Route` symbols when mounted routes from `extract_repo_routes` will be seeded!
-    let syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>> = Map.new()
-    for s in view.symbols() {
-        if s.kind == .Heading { continue }
-        if use_scoped_files && !scoped_files.contains(s.file_path) { continue }
-        let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
-        if lang == .Markdown { continue }
-        if s.kind == .Route && will_seed_routes {
-            skipped_raw_routes.insert("${s.file_path}:${s.qualified_name}")
-            skipped_raw_routes.insert("${s.file_path}:${s.name}")
-            continue
-        }
-        if s.kind == .Table && lang != .Sql && (s.is_test || !is_valid_sql_table_name(s.name)) { continue }
-        let flist = syms_by_file.remove(s.file_path) ?? []
-        flist.push(s.clone())
-        syms_by_file.insert(s.file_path.clone(), move flist)
-        let layer = match s.kind {
-            .Route => LAYER_API_ROUTE,
-            .Table => LAYER_SQL,
-            .Test => LAYER_TEST,
-            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
-        }
-        let nid = "sym:${s.file_path}:${s.qualified_name}"
-        cs_add_node(mut g, CsNode {
-            id: nid.clone(),
-            name: s.qualified_name.clone(),
-            layer,
-            kind: index_symbol_kind_name(s.kind),
-            file_path: s.file_path.clone(),
-            line: s.start_line,
-        })
-        if s.kind == .Table {
-            g.sql_tables.insert(to_lower_ascii(s.name), nid)
-        }
-    }
-    // 1b. Seed any extra nodes (e.g. deleted symbols from `--base`) so surviving call edges resolve to them!
-    for en in extra_nodes {
-        cs_add_node(mut g, en)
-    }
-
-    // 1c. Seed mounted API routes from the shared polyglot route extractor (skip when scoped non-web or huge fast_mode).
-    if will_seed_routes {
-        seed_cross_stack_routes(repo_root, view, syms_by_file, mut g)
-    }
-
-    // 2. Scan files for HTTP clients, SQL ops/columns, queues, loops, mocks, whole-output assertions
-    let pending_http_calls: Vec<(str, str, str, u64, str, bool)> = []
-    let pending_queue_ops: Vec<(bool, str, str, u64, str, bool)> = []
-    let pending_sql_ops: Vec<(str, str, str, u64, str, bool)> = []
-    let pending_depends: Vec<(str, str, u64, str)> = []
-    let pending_vue_imports: Vec<(str, str, Vec<str>, u64, str)> = []
-    let file_by_base = build_file_basename_index(view)
-    let repo_cte_vars: Map<str, Vec<str>> = Map.new()
-    let repo_cte_vars_loaded = false
-    let files_scanned_disk: u64 = 0u64
-    let disk_scan_cap: u64 = if fast_mode && view.files().len() > 400u64 { 200u64 } else { std.u64.MAX }
-
-    for f in view.files() {
-        if f.lang == .Markdown || f.lang == .Other { continue }
+        if f.is_test || (f.lang != .TypeScript && f.lang != .JavaScript) { continue }
         if use_scoped_files && !scoped_files.contains(f.rel_path) { continue }
-        if files_scanned_disk >= disk_scan_cap {
-            g.truncated = true
-            break
-        }
-        let rel = f.rel_path.clone()
-        let full = std.path.join(repo_root, rel)
+        let full = std.path.join(repo_root, f.rel_path)
         let txt = match read_text_bounded(full, 1_048_576u64) {
             .Some(t) => t,
             .None => continue,
         }
-        files_scanned_disk += 1u64
-        if !seed_variants.is_empty() && !file_has_cross_stack_interest(txt, f.lang, f.is_test, seed_variants) {
-            continue
+        if txt.contains("pgTable(") || txt.contains("sqliteTable(") || txt.contains("mysqlTable(") {
+            for (dvar, dtbl, dln) in move extract_drizzle_tables_in_text(txt) {
+                drizzle_map.insert(dvar.clone(), dtbl.clone())
+                drizzle_map.insert(to_lower_ascii(dvar), dtbl.clone())
+                let tbl_low = to_lower_ascii(dtbl)
+                let sql_id = match g.sql_tables.get_view_str(tbl_low) {
+                    .Some(v) => v.to_owned(),
+                    .None => "sql:$tbl_low",
+                }
+                if !g.nodes.contains(sql_id) {
+                    cs_add_node(mut g, CsNode { id: sql_id.clone(), name: dtbl.clone(), layer: LAYER_SQL, kind: "table", file_path: f.rel_path.clone(), line: dln })
+                    g.sql_tables.insert(tbl_low, sql_id)
+                }
+                storage_all.push(StorageEffectInfo {
+                    symbol: dvar,
+                    file_path: f.rel_path.clone(),
+                    line: dln,
+                    table_or_target: dtbl,
+                    effect: "schema_model",
+                    evidence: "Drizzle pgTable",
+                })
+            }
         }
-        let lines = txt.lines()
-        let line_starts = build_line_starts(txt)
-        file_texts.insert(rel.clone(), lines.clone())
-        let rel_syms = syms_by_file.get_view_str(rel) ?? []
-        let active_sql_table = ""
-        let file_is_js = f.lang == .Vue || f.lang == .TypeScript || f.lang == .JavaScript
-        let file_has_depends = f.lang == .Python && txt.contains("Depends(")
-        let file_has_tablename = f.lang == .Python && txt.contains("__tablename__")
-        let file_has_alembic = f.lang == .Python && (
-            txt.contains("op.create_table(") || txt.contains("op.add_column(")
-            || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
-        )
-        let file_has_http = txt.contains("/") && (txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
-            || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
-            || txt.contains(".get<") || txt.contains(".post<") || txt.contains(".request(")
-            || txt.contains("apiFetch") || txt.contains("api_fetch") || txt.contains("useFetch") || txt.contains("fetchJson"))
-        let is_sql_file = f.lang == .Sql
-        let file_has_sql = is_sql_file || txt.contains("TABLE ") || txt.contains("table ")
-            || txt.contains("SELECT ") || txt.contains("select ")
-            || txt.contains("SELECT\n") || txt.contains("select\n")
-            || txt.contains("SELECT\r") || txt.contains("select\r")
-            || txt.contains("SELECT\t") || txt.contains("select\t")
-            || txt.contains("INSERT ") || txt.contains("insert ")
-            || txt.contains("UPDATE ") || txt.contains("update ")
-            || txt.contains("DELETE ") || txt.contains("delete ")
-            || txt.contains("DELETE\n") || txt.contains("delete\n")
-            || txt.contains("DELETE\r") || txt.contains("delete\r")
-            || txt.contains("DELETE\t") || txt.contains("delete\t")
-        let file_cte_spans = if file_has_sql {
-            if !is_sql_file && !repo_cte_vars_loaded && txt_needs_repo_cte_vars(txt) {
-                load_repo_cte_vars(repo_root, view, mut repo_cte_vars)
-                repo_cte_vars_loaded = true
-            }
-            if is_sql_file || repo_cte_vars.is_empty() {
-                collect_sql_cte_spans_for_lang(txt, is_sql_file)
-            } else {
-                collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, repo_cte_vars)
-            }
-        } else { [] }
-        let masked_txt = if file_has_sql { mask_sql_comments_and_literals_preserve_offsets(txt, is_sql_file) } else { "" }
-        let masked_lines = if file_has_sql { masked_txt.lines() } else { [] }
-        let sql_ctx = SqlScanCtx { allow_backtick: file_is_js || rel.ends_with(".go") }
-        let file_has_queue = txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
-            || txt.contains("apply_async(") || txt.contains("emit(") || txt.contains("produce(")
-            || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("consume(")
-            || txt.contains(".task(") || txt.contains("on_event(") || txt.contains("queue.send(")
-            || txt.contains("broker.send(") || txt.contains(".on(")
-
-        for idx in 0u64..lines.len() {
-            let ln = idx + 1u64
-            let raw = lines[idx]
-            let trimmed = raw.trim()
-            if trimmed.is_empty() { continue }
-            let line_start_byte = if idx < line_starts.len() { line_starts[idx] } else { 0u64 }
-            if file_is_js && (trimmed.starts_with("import ") || trimmed.contains("require(")) {
-                if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
-                    if resolve_imported_module_file(rel, file_by_base, view, spec) is .Some(target_rel) {
-                        if target_rel != rel {
-                            let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                            let imp_names = extract_js_named_imports(trimmed)
-                            pending_vue_imports.push((caller_id, target_rel, imp_names, ln, trimmed.clone()))
-                        }
-                    }
-                }
-            }
-            if file_has_depends && trimmed.contains("Depends(") {
-                let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                for dep_sym in detect_fastapi_depends(trimmed) {
-                    pending_depends.push((caller_id.clone(), dep_sym.clone(), ln, trimmed.clone()))
-                }
-            }
-            if file_has_tablename && trimmed.contains("__tablename__") {
-                if detect_sqlalchemy_tablename(trimmed) is .Some(tbl) {
-                    let _ = record_sql_table_effect(
-                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
-                        tbl, "schema_model", trimmed, false, mut storage_all, mut pending_sql_ops,
-                    )
-                }
-            }
-            if file_has_alembic {
-                for tbl in detect_alembic_ddl_tables(lines.view_of(), idx) {
-                    let _ = record_sql_table_effect(
-                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
-                        tbl, "schema_migration", trimmed, false, mut storage_all, mut pending_sql_ops,
-                    )
-                }
-            }
-            let has_paren_slash = file_has_http && trimmed.contains("(") && trimmed.contains("/")
-            let has_paren_quote = file_has_queue && trimmed.contains("(") && (trimmed.contains("\"") || trimmed.contains("'"))
-
-            // HTTP client calls (strictly excludes server route decorators/definitions!)
-            if has_paren_slash {
-                if detect_http_client_call(trimmed) is .Some((call_method, url)) {
-                    let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
-                    pending_http_calls.push((caller_id, call_method, url, ln, trimmed.clone(), in_loop))
-                }
-            }
-
-            // SQL migration & query ops (whole-file comment masking + multiline SQL context + byte-offset CTE check!)
-            if file_has_sql {
-                let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw }
-                let sql_trimmed = sql_line.trim()
-                let sql_effs = detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx)
-                if !sql_effs.is_empty() {
-                    let line_seen_eff: Set<str> = Set.new()
-                    for (effect, tbl, ref_byte) in move sql_effs {
-                        let tbl_low = to_lower_ascii(tbl)
-                        if effect == "read" && is_sql_cte_at_byte(file_cte_spans.view_of(), ref_byte, tbl_low) {
-                            continue
-                        }
-                        if !line_seen_eff.insert("$effect:$tbl_low") { continue }
-                        let in_loop = !is_sql_file && is_inside_loop_at(lines.view_of(), ln, f.lang)
-                        let ev = if sql_trimmed.is_empty() { trimmed } else { sql_trimmed }
-                        let sql_id = record_sql_table_effect(
-                            mut g, rel_syms, rel, ln, f.lang, f.is_test,
-                            tbl, effect, ev, in_loop, mut storage_all, mut pending_sql_ops,
-                        )
-                        if effect == "schema_migration" {
-                            active_sql_table = if sql_trimmed.contains(";") { "" } else { sql_id }
-                        }
-                    }
-                } else if is_sql_file && !active_sql_table.is_empty() && !sql_trimmed.is_empty() && !line_might_have_sql(sql_trimmed) {
-                    let low_t = to_lower_ascii(sql_trimmed)
-                    if sql_trimmed.starts_with(")") || sql_trimmed.starts_with(";") {
-                        active_sql_table = ""
-                    } else {
-                        let col_src = if (try low_t.find("add column ")) is .Ok(ac) {
-                            sql_trimmed[(ac + 11u64)..sql_trimmed.len()].trim()
-                        } else {
-                            sql_trimmed.clone()
-                        }
-                        let ci: u64 = 0u64
-                        while ci < col_src.len() && is_ident_byte(col_src.byte(ci)) { ci += 1u64 }
-                        if ci >= 2u64 {
-                            let col = to_lower_ascii(col_src[0u64..ci].clone())
-                            if col != "primary" && col != "foreign" && col != "constraint" && col != "unique" && col != "index" && col != "create" && col != "alter" {
-                                let col_list = g.sql_columns.remove(col) ?? []
-                                if !col_list.contains(active_sql_table) { col_list.push(active_sql_table.clone()) }
-                                g.sql_columns.insert(col, move col_list)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Queue / event producer & consumer
-            if has_paren_quote {
-                if detect_queue_op(trimmed) is .Some((is_consumer, topic)) {
-                    let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    let in_loop = !is_consumer && is_inside_loop_at(lines.view_of(), ln, f.lang)
-                    let qid = "queue:$topic"
-                    if !g.nodes.contains(qid) {
-                        cs_add_node(mut g, CsNode { id: qid.clone(), name: topic.clone(), layer: LAYER_QUEUE, kind: "queue", file_path: rel.clone(), line: ln })
-                        g.queue_nodes.insert(topic.clone(), qid.clone())
-                    }
-                    let target_sym_id = if is_consumer {
-                        match next_symbol_after_line_in(rel_syms, rel, ln) {
-                            .Some(h) => {
-                                if !g.nodes.contains(h.id) { cs_add_node(mut g, CsNode { id: h.id.clone(), name: h.name.clone(), layer: LAYER_QUEUE, kind: h.kind, file_path: h.file_path, line: h.line }) }
-                                h.id
-                            }
-                            .None => caller_id.clone(),
-                        }
-                    } else {
-                        caller_id.clone()
-                    }
-                    pending_queue_ops.push((is_consumer, target_sym_id, qid, ln, trimmed.clone(), in_loop))
-                }
-            }
-
-            // Mock boundaries & whole-output assertions inside tests
-            if f.is_test {
-                if detect_mock_boundary(trimmed) is .Some(mtarget) {
-                    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    let mlist = mocks_by_test.remove(caller_id) ?? []
-                    mlist.push(MockBoundaryInfo {
-                        test_name: caller,
-                        file_path: rel.clone(),
-                        line: ln,
-                        mocked_target: mtarget,
-                        evidence: sanitize_code_snippet(trimmed, 140u64),
-                    })
-                    mocks_by_test.insert(caller_id, move mlist)
-                }
-                if is_whole_output_assertion(trimmed) {
-                    let (caller, _) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
-                    whole_asserts.push(WholeOutputAssertionInfo {
-                        test_name: caller,
-                        file_path: rel.clone(),
-                        line: ln,
-                        evidence: sanitize_code_snippet(trimmed, 140u64),
-                    })
-                }
+        if txt.contains("export ") && (txt.contains("/") || txt.contains("BASE"))
+            && (txt.contains("fetch(") || txt.contains("request(") || txt.contains("apiFetch") || txt.contains("call(") || txt.contains("http(") || txt.contains("BASE")) {
+            let (_, helpers) = parse_js_url_consts_and_helpers(txt.lines().view_of())
+            if !helpers.is_empty() {
+                exported_http_helpers.insert(f.rel_path.clone(), move helpers)
             }
         }
     }
+}
 
-    // 3. Wire deferred HTTP, SQL, Queue edges (matching HTTP methods + preferring exact literal segments over `{param}` wildcards!)
+priv fn wire_deferred_cross_stack_edges(
+    mut g: CsGraph,
+    move pending_http_calls: Vec<(str, str, str, u64, str, bool)>,
+    move pending_rpc_calls: Vec<(str, str, bool, u64, str, bool)>,
+    move pending_edge_calls: Vec<(str, str, u64, str, bool)>,
+    move pending_ffi: Vec<(str, str, str, str, bool, u64)>,
+    move pending_sql_ops: Vec<(str, str, str, u64, str, bool)>,
+    move pending_queue_ops: Vec<(bool, str, str, u64, str, bool)>,
+    move pending_depends: Vec<(str, str, u64, str)>,
+    move pending_vue_imports: Vec<(str, str, Vec<str>, u64, str)>,
+    file_lang_map: Map<str, bsafe.index.IndexLang>,
+) {
     wire_cross_stack_http_edges(mut g, pending_http_calls)
+    wire_cross_stack_rpc_and_edge_edges(mut g, move pending_rpc_calls, move pending_edge_calls)
+    wire_cross_stack_ffi_edges(mut g, move pending_ffi, file_lang_map)
     for (caller_id, sql_id, effect, ln, ev, in_loop) in move pending_sql_ops {
         cs_add_edge(mut g, CsEdge {
             from_id: caller_id,
@@ -2511,7 +3096,6 @@ priv fn build_cross_stack_graph(
             })
         }
     }
-
     for (caller_id, dep_sym, ln, ev) in move pending_depends {
         for tid in g.sym_ids_by_short.get_view_str(dep_sym) ?? [] {
             cs_add_edge(mut g, CsEdge {
@@ -2568,11 +3152,447 @@ priv fn build_cross_stack_graph(
             })
         }
     }
+}
 
-    // 4. Wire call edges from `bsafe.index` (strictly same-language-family, receiver-aware, builtin-filtered!)
+priv fn build_cross_stack_graph(
+    repo_root: str,
+    view: bsafe.index.MergedIndexView,
+    extra_nodes: Vec<CsNode>,
+    seed_variants: Vec<str>,
+    mut file_texts: Map<str, Vec<str>>,
+    mut storage_all: Vec<StorageEffectInfo>,
+    mut mocks_by_test: Map<str, Vec<MockBoundaryInfo>>,
+    mut whole_asserts: Vec<WholeOutputAssertionInfo>,
+    fast_mode: bool = false,
+    direction: str = "both",
+    depth: u64 = 4u64,
+) -> CsGraph needs { std.sys.Fs } {
+    let g = CsGraph {
+        nodes: Map.new(),
+        down: Map.new(),
+        up: Map.new(),
+        routes_by_url: Map.new(),
+        route_methods: Map.new(),
+        queue_nodes: Map.new(),
+        sql_tables: Map.new(),
+        sql_functions: Map.new(),
+        edge_functions: Map.new(),
+        sql_columns: Map.new(),
+        sym_ids_by_short: Map.new(),
+        truncated: false,
+    }
+
+    // 0. Pre-index file languages & Blood `package.blood` boundaries once.
+    let file_lang_map: Map<str, bsafe.index.IndexLang> = Map.new()
+    for f in view.files() {
+        file_lang_map.insert(f.rel_path.clone(), f.lang)
+    }
+    let (blood_file_pkg, blood_pkg_infos) = discover_blood_packages(repo_root, view)
+
+    // 0b. On large repos (> 15k calls), when tracing a specific target, scope the graph to its
+    //     demand-driven multi-hop + cross-stack neighborhood while preserving ALL direct caller files
+    //     and propagating `g.truncated = true` whenever any secondary scope bound is hit.
+    let scoped_files: Set<str> = Set.new()
+    let scoped_needs_routes = true
+    let use_scoped_files = false
+    if !seed_variants.is_empty() && extra_nodes.is_empty() && view.calls().len() > 15_000u64 {
+        let (rf, nr, st) = collect_trace_relevant_files(view, seed_variants, file_lang_map, direction, depth)
+        if !rf.is_empty() {
+            scoped_files = move rf
+            scoped_needs_routes = nr
+            use_scoped_files = true
+            if st { g.truncated = true }
+        }
+    }
+
+    let will_seed_routes = !(fast_mode && view.files().len() > 600u64) && (!use_scoped_files || scoped_needs_routes)
+    let skipped_raw_routes: Set<str> = Set.new()
+
+    // 1. Seed all non-Markdown symbols from `bsafe.index` AND pre-bucket per-file symbols once (O(S) instead of O(N*S)!)
+    //    Skip raw unmounted `.Route` symbols when mounted routes from `extract_repo_routes` will be seeded!
+    let syms_by_file: Map<str, Vec<bsafe.index.SymbolEntry>> = Map.new()
+    for s in view.symbols() {
+        if s.kind == .Heading { continue }
+        if use_scoped_files && !scoped_files.contains(s.file_path) { continue }
+        let lang = file_lang_map.get_view_str(s.file_path) ?? bsafe.index.language_of(s.file_path)
+        if lang == .Markdown { continue }
+        if s.kind == .Route && will_seed_routes {
+            skipped_raw_routes.insert("${s.file_path}:${s.qualified_name}")
+            skipped_raw_routes.insert("${s.file_path}:${s.name}")
+            continue
+        }
+        if s.kind == .Table {
+            let canon_t = canonical_sql_table_name(s.name)
+            if (lang != .Sql && s.is_test) || !is_valid_real_sql_table(canon_t) { continue }
+            let tbl_low = to_lower_ascii(canon_t)
+            let sql_id = "sql:$tbl_low"
+            if !g.nodes.contains(sql_id) {
+                cs_add_node(mut g, CsNode {
+                    id: sql_id.clone(),
+                    name: canon_t,
+                    layer: LAYER_SQL,
+                    kind: "table",
+                    file_path: s.file_path.clone(),
+                    line: s.start_line,
+                })
+                g.sql_tables.insert(tbl_low, sql_id)
+            }
+            continue
+        }
+        let flist = syms_by_file.remove(s.file_path) ?? []
+        flist.push(s.clone())
+        syms_by_file.insert(s.file_path.clone(), move flist)
+        let layer = match s.kind {
+            .Route => LAYER_API_ROUTE,
+            .Table => LAYER_SQL,
+            .Test => LAYER_TEST,
+            _ => infer_layer_from_path(s.file_path, lang, s.is_test),
+        }
+        let nid = "sym:${s.file_path}:${s.qualified_name}"
+        cs_add_node(mut g, CsNode {
+            id: nid.clone(),
+            name: s.qualified_name.clone(),
+            layer,
+            kind: index_symbol_kind_name(s.kind),
+            file_path: s.file_path.clone(),
+            line: s.start_line,
+        })
+    }
+    // 1b. Seed any extra nodes (e.g. deleted symbols from `--base`) so surviving call edges resolve to them!
+    for en in extra_nodes {
+        cs_add_node(mut g, en)
+    }
+
+    // 1c. Seed mounted API routes from the shared polyglot route extractor (skip when scoped non-web or huge fast_mode).
+    if will_seed_routes {
+        seed_cross_stack_routes(repo_root, view, syms_by_file, mut g)
+    }
+
+    // 1d. Pre-collect Drizzle ORM schema tables & exported JS/TS HTTP helper base prefixes across files!
+    let drizzle_map: Map<str, str> = Map.new()
+    let exported_http_helpers: Map<str, Map<str, str>> = Map.new()
+    precollect_js_helpers_and_drizzle(repo_root, view, use_scoped_files, scoped_files, mut g, mut storage_all, mut drizzle_map, mut exported_http_helpers)
+
+    // 2. Scan files for HTTP clients, SQL ops/columns/functions, RPCs, Edge Functions, Drizzle, Blood FFI, queues, loops, mocks
+    let pending_http_calls: Vec<(str, str, str, u64, str, bool)> = []
+    let pending_queue_ops: Vec<(bool, str, str, u64, str, bool)> = []
+    let pending_sql_ops: Vec<(str, str, str, u64, str, bool)> = []
+    let pending_rpc_calls: Vec<(str, str, bool, u64, str, bool)> = []
+    let pending_edge_calls: Vec<(str, str, u64, str, bool)> = []
+    let pending_ffi: Vec<(str, str, str, str, bool, u64)> = []
+    let pending_depends: Vec<(str, str, u64, str)> = []
+    let pending_vue_imports: Vec<(str, str, Vec<str>, u64, str)> = []
+    let file_by_base = build_file_basename_index(view)
+    let repo_cte_vars: Map<str, Vec<str>> = Map.new()
+    let repo_cte_vars_loaded = false
+    let files_scanned_disk: u64 = 0u64
+    let disk_scan_cap: u64 = if fast_mode && view.files().len() > 400u64 { 200u64 } else { std.u64.MAX }
+
+    for f in view.files() {
+        let is_c_file = is_c_source_path(f.rel_path)
+        if f.lang == .Markdown || (f.lang == .Other && !is_c_file) { continue }
+        if use_scoped_files && !scoped_files.contains(f.rel_path) { continue }
+        if files_scanned_disk >= disk_scan_cap {
+            g.truncated = true
+            break
+        }
+        let rel = f.rel_path.clone()
+        let full = std.path.join(repo_root, rel)
+        let txt = match read_text_bounded(full, 1_048_576u64) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        files_scanned_disk += 1u64
+        if !is_c_file && !seed_variants.is_empty() && !file_has_cross_stack_interest(txt, f.lang, f.is_test, seed_variants) {
+            continue
+        }
+        let lines = txt.lines()
+        let line_starts = build_line_starts(txt)
+        file_texts.insert(rel.clone(), lines.clone())
+        if is_c_file { continue }
+
+        let rel_syms = syms_by_file.get_view_str(rel) ?? []
+        if f.lang == .Blood && (txt.contains("extern service ") || txt.contains("@export(")) {
+            for (svc_n, lfn, csym, is_exp, fln) in move extract_blood_extern_bindings(lines.view_of()) {
+                pending_ffi.push((rel.clone(), svc_n, lfn, csym, is_exp, fln))
+            }
+        }
+
+        let active_sql_table = ""
+        let active_sql_fn_id = ""
+        let file_is_js = f.lang == .Vue || f.lang == .TypeScript || f.lang == .JavaScript
+        let (url_consts, helper_prefixes) = if file_is_js {
+            parse_js_url_consts_and_helpers(lines.view_of())
+        } else {
+            (Map<str, str>.new(), Map<str, str>.new())
+        }
+        let file_has_depends = f.lang == .Python && txt.contains("Depends(")
+        let file_has_tablename = f.lang == .Python && txt.contains("__tablename__")
+        let file_has_alembic = f.lang == .Python && (
+            txt.contains("op.create_table(") || txt.contains("op.add_column(")
+            || txt.contains("op.alter_column(") || txt.contains("op.drop_table(")
+        )
+        let file_has_drizzle = file_is_js && !drizzle_map.is_empty()
+            && (txt.contains(".insert(") || txt.contains(".update(") || txt.contains(".delete(")
+                || txt.contains(".from(") || txt.contains("Join("))
+        let file_has_rpc = txt.contains("rpc(") || txt.contains("RPC(") || txt.contains("/rest/v1/rpc/")
+            || txt.contains("select ") || txt.contains("SELECT ")
+        let file_has_edge_call = txt.contains("/functions/v1/") || txt.contains("functions.invoke(")
+        let file_has_http = !helper_prefixes.is_empty() || txt.contains("fetch(") || txt.contains(".get(") || txt.contains(".post(")
+            || txt.contains(".put(") || txt.contains(".delete(") || txt.contains(".patch(")
+            || txt.contains(".get<") || txt.contains(".post<") || txt.contains(".request(")
+            || txt.contains("request(") || txt.contains("call(") || txt.contains("http(")
+            || txt.contains("apiFetch") || txt.contains("api_fetch") || txt.contains("useFetch") || txt.contains("fetchJson")
+        let is_sql_file = f.lang == .Sql
+        let file_has_sql = is_sql_file || txt.contains("TABLE ") || txt.contains("table ")
+            || txt.contains("SELECT ") || txt.contains("select ")
+            || txt.contains("SELECT\n") || txt.contains("select\n")
+            || txt.contains("SELECT\r") || txt.contains("select\r")
+            || txt.contains("SELECT\t") || txt.contains("select\t")
+            || txt.contains("INSERT ") || txt.contains("insert ")
+            || txt.contains("UPDATE ") || txt.contains("update ")
+            || txt.contains("DELETE ") || txt.contains("delete ")
+            || txt.contains("DELETE\n") || txt.contains("delete\n")
+            || txt.contains("DELETE\r") || txt.contains("delete\r")
+            || txt.contains("DELETE\t") || txt.contains("delete\t")
+        let file_cte_spans = if file_has_sql {
+            if !is_sql_file && !repo_cte_vars_loaded && txt_needs_repo_cte_vars(txt) {
+                load_repo_cte_vars(repo_root, view, mut repo_cte_vars)
+                repo_cte_vars_loaded = true
+            }
+            if is_sql_file || repo_cte_vars.is_empty() {
+                collect_sql_cte_spans_for_lang(txt, is_sql_file)
+            } else {
+                collect_sql_cte_spans_for_lang_with_vars(txt, is_sql_file, repo_cte_vars)
+            }
+        } else { [] }
+        let masked_txt = if file_has_sql { mask_sql_comments_and_literals_preserve_offsets(txt, is_sql_file) } else { "" }
+        let masked_lines = if file_has_sql { masked_txt.lines() } else { [] }
+        let sql_ctx = SqlScanCtx { allow_backtick: file_is_js || rel.ends_with(".go") }
+        let file_has_queue = f.lang != .Vue && (txt.contains("publish(") || txt.contains("enqueue(") || txt.contains("send_task(")
+            || txt.contains("apply_async(") || txt.contains("emit(") || txt.contains("produce(")
+            || txt.contains("consumer(") || txt.contains("subscribe(") || txt.contains("consume(")
+            || txt.contains(".task(") || txt.contains("on_event(") || txt.contains("queue.send(")
+            || txt.contains("broker.send(") || txt.contains(".on("))
+
+        for idx in 0u64..lines.len() {
+            let ln = idx + 1u64
+            let raw = lines[idx]
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { continue }
+            let line_start_byte = if idx < line_starts.len() { line_starts[idx] } else { 0u64 }
+            if file_is_js && (trimmed.starts_with("import ") || trimmed.contains("require(")) {
+                if detect_vue_or_ts_import_path(trimmed) is .Some(spec) {
+                    if resolve_imported_module_file(rel, file_by_base, view, spec) is .Some(target_rel) {
+                        if target_rel != rel {
+                            let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                            let imp_names = extract_js_named_imports(trimmed)
+                            if exported_http_helpers.get_view_str(target_rel) is .Some(eh_map) {
+                                for imp_n in imp_names {
+                                    if eh_map.get_view_str(imp_n) is .Some(hpref) {
+                                        if !helper_prefixes.contains(imp_n) {
+                                            helper_prefixes.insert(imp_n.clone(), hpref.to_owned())
+                                            file_has_http = true
+                                        }
+                                    }
+                                }
+                            }
+                            pending_vue_imports.push((caller_id, target_rel, imp_names, ln, trimmed.clone()))
+                        }
+                    }
+                }
+            }
+            if file_has_depends && trimmed.contains("Depends(") {
+                let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                for dep_sym in detect_fastapi_depends(trimmed) {
+                    pending_depends.push((caller_id.clone(), dep_sym.clone(), ln, trimmed.clone()))
+                }
+            }
+            if file_has_tablename && trimmed.contains("__tablename__") {
+                if detect_sqlalchemy_tablename(trimmed) is .Some(tbl) {
+                    let _ = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        tbl, "schema_model", trimmed, false, mut storage_all, mut pending_sql_ops,
+                    )
+                }
+            }
+            if file_has_alembic {
+                for tbl in detect_alembic_ddl_tables(lines.view_of(), idx) {
+                    let _ = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        tbl, "schema_migration", trimmed, false, mut storage_all, mut pending_sql_ops,
+                    )
+                }
+            }
+            if file_has_drizzle {
+                for (eff, dtbl) in move detect_drizzle_ops_on_line(raw, drizzle_map) {
+                    let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    let _ = record_sql_table_effect(
+                        mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                        dtbl, eff, trimmed, in_loop, mut storage_all, mut pending_sql_ops,
+                    )
+                }
+            }
+            if file_has_rpc {
+                for (rfn, is_exp) in move detect_rpc_or_sql_fn_calls(trimmed) {
+                    let (_, caller_id) = if is_sql_file && !active_sql_fn_id.is_empty() {
+                        ("", active_sql_fn_id.clone())
+                    } else {
+                        ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    }
+                    let in_loop = !is_sql_file && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    pending_rpc_calls.push((caller_id, rfn, is_exp, ln, trimmed.clone(), in_loop))
+                }
+            }
+            if file_has_edge_call {
+                for efn in move detect_edge_fn_calls(trimmed) {
+                    let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    pending_edge_calls.push((caller_id, efn, ln, trimmed.clone(), in_loop))
+                }
+            }
+
+            // HTTP client calls (prefix-folded constants & helpers; strictly excludes server route definitions!)
+            if file_has_http && trimmed.contains("(") {
+                if detect_http_client_call_with_ctx(trimmed, url_consts, helper_prefixes) is .Some((call_method, url)) {
+                    let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    let in_loop = is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    pending_http_calls.push((caller_id, call_method, url, ln, trimmed.clone(), in_loop))
+                }
+            }
+
+            // SQL migration, SQL function & query ops
+            if file_has_sql {
+                let sql_line = if idx < masked_lines.len() { masked_lines[idx] } else { raw }
+                let sql_trimmed = sql_line.trim()
+                if is_sql_file {
+                    let prev_ln = if idx > 0u64 { lines[idx - 1u64] } else { "" }
+                    if detect_sql_function_def(sql_line, prev_ln) is .Some(fn_name) {
+                        let fn_low = to_lower_ascii(fn_name)
+                        let fn_id = "sqlfn:$fn_low"
+                        cs_add_node(mut g, CsNode { id: fn_id.clone(), name: fn_name, layer: LAYER_SQL, kind: "sql_fn", file_path: rel.clone(), line: ln })
+                        g.sql_functions.insert(fn_low, fn_id.clone())
+                        active_sql_fn_id = fn_id
+                    } else if !active_sql_fn_id.is_empty() && (to_lower_ascii(sql_trimmed).starts_with("$$ language ") || to_lower_ascii(sql_trimmed).contains("$$ language ")) {
+                        active_sql_fn_id = ""
+                    }
+                }
+                let sql_effs = detect_sql_effects_with_ctx(sql_line, line_start_byte, is_sql_file, mut sql_ctx)
+                if !sql_effs.is_empty() {
+                    let line_seen_eff: Set<str> = Set.new()
+                    for (effect, tbl_raw, ref_byte) in move sql_effs {
+                        let tbl = canonical_sql_table_name(tbl_raw)
+                        if !is_valid_real_sql_table(tbl) { continue }
+                        let tbl_low = to_lower_ascii(tbl)
+                        if effect == "read" && is_sql_cte_at_byte(file_cte_spans.view_of(), ref_byte, tbl_low) {
+                            continue
+                        }
+                        if !line_seen_eff.insert("$effect:$tbl_low") { continue }
+                        let in_loop = !is_sql_file && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                        let ev = if sql_trimmed.is_empty() { trimmed } else { sql_trimmed }
+                        let fn_override = if is_sql_file && effect != "schema_migration" { active_sql_fn_id.clone() } else { "" }
+                        let sql_id = record_sql_table_effect(
+                            mut g, rel_syms, rel, ln, f.lang, f.is_test,
+                            tbl, effect, ev, in_loop, mut storage_all, mut pending_sql_ops, fn_override,
+                        )
+                        if effect == "schema_migration" && !sql_id.is_empty() {
+                            active_sql_table = if sql_trimmed.contains(";") { "" } else { sql_id }
+                        }
+                    }
+                } else if is_sql_file && !active_sql_table.is_empty() && !sql_trimmed.is_empty() && !line_might_have_sql(sql_trimmed) {
+                    let low_t = to_lower_ascii(sql_trimmed)
+                    if sql_trimmed.starts_with(")") || sql_trimmed.starts_with(";") {
+                        active_sql_table = ""
+                    } else {
+                        let col_src = if (try low_t.find("add column ")) is .Ok(ac) {
+                            sql_trimmed[(ac + 11u64)..sql_trimmed.len()].trim()
+                        } else {
+                            sql_trimmed.clone()
+                        }
+                        let ci: u64 = 0u64
+                        while ci < col_src.len() && is_ident_byte(col_src.byte(ci)) { ci += 1u64 }
+                        if ci >= 2u64 {
+                            let col = to_lower_ascii(col_src[0u64..ci].clone())
+                            if col != "primary" && col != "foreign" && col != "constraint" && col != "unique" && col != "index" && col != "create" && col != "alter" {
+                                let col_list = g.sql_columns.remove(col) ?? []
+                                if !col_list.contains(active_sql_table) { col_list.push(active_sql_table.clone()) }
+                                g.sql_columns.insert(col, move col_list)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Queue / event producer & consumer (excludes Vue component `emit(...)`!)
+            if file_has_queue && trimmed.contains("(") && (trimmed.contains("\"") || trimmed.contains("'")) {
+                if detect_queue_op(trimmed, f.lang, rel) is .Some((is_consumer, topic)) {
+                    let (_, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    let in_loop = !is_consumer && is_inside_loop_at(lines.view_of(), ln, f.lang)
+                    let qid = "queue:$topic"
+                    if !g.nodes.contains(qid) {
+                        cs_add_node(mut g, CsNode { id: qid.clone(), name: topic.clone(), layer: LAYER_QUEUE, kind: "queue", file_path: rel.clone(), line: ln })
+                        g.queue_nodes.insert(topic.clone(), qid.clone())
+                    }
+                    let target_sym_id = if is_consumer {
+                        match next_symbol_after_line_in(rel_syms, rel, ln) {
+                            .Some(h) => {
+                                if !g.nodes.contains(h.id) { cs_add_node(mut g, CsNode { id: h.id.clone(), name: h.name.clone(), layer: LAYER_QUEUE, kind: h.kind, file_path: h.file_path, line: h.line }) }
+                                h.id
+                            }
+                            .None => caller_id.clone(),
+                        }
+                    } else {
+                        caller_id.clone()
+                    }
+                    pending_queue_ops.push((is_consumer, target_sym_id, qid, ln, trimmed.clone(), in_loop))
+                }
+            }
+
+            // Mock boundaries & whole-output assertions inside tests
+            if f.is_test {
+                if detect_mock_boundary(trimmed) is .Some(mtarget) {
+                    let (caller, caller_id) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    let mlist = mocks_by_test.remove(caller_id) ?? []
+                    mlist.push(MockBoundaryInfo {
+                        test_name: caller,
+                        file_path: rel.clone(),
+                        line: ln,
+                        mocked_target: mtarget,
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
+                    })
+                    mocks_by_test.insert(caller_id, move mlist)
+                }
+                if is_whole_output_assertion(trimmed) {
+                    let (caller, _) = ensure_caller_node_in(mut g, rel_syms, rel, ln, f.lang, f.is_test)
+                    whole_asserts.push(WholeOutputAssertionInfo {
+                        test_name: caller,
+                        file_path: rel.clone(),
+                        line: ln,
+                        evidence: sanitize_code_snippet(trimmed, 140u64),
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Wire deferred HTTP, SQL, RPC/Edge, Blood<->C FFI, Queue, Depends & UI-import edges
+    wire_deferred_cross_stack_edges(
+        mut g,
+        move pending_http_calls,
+        move pending_rpc_calls,
+        move pending_edge_calls,
+        move pending_ffi,
+        move pending_sql_ops,
+        move pending_queue_ops,
+        move pending_depends,
+        move pending_vue_imports,
+        file_lang_map,
+    )
+
+    // 4. Wire call edges from `bsafe.index` (strictly same-language-family, Blood package-isolated, receiver-aware, builtin-filtered!)
     wire_cross_stack_call_edges(
         mut g, view, seed_variants, fast_mode, use_scoped_files, scoped_files,
-        skipped_raw_routes, file_lang_map, syms_by_file, file_texts,
+        skipped_raw_routes, file_lang_map, syms_by_file, file_texts, blood_file_pkg, blood_pkg_infos,
     )
     g
 }
@@ -2585,7 +3605,9 @@ priv fn find_cross_trace_seeds(
 ) -> Vec<str> {
     let seeds: Vec<str> = []
     let seen: Set<str> = Set.new()
+    let canon_target = canonical_sql_table_name(target)
     let is_qualified = target.contains(".") && !target.contains(" ") && !target.starts_with("/")
+        && !to_lower_ascii(target).starts_with("public.")
 
     // 0. Strict qualified symbol matching (`interface_api.uiapi.job_routes.start_job`, `btest.graph.CacheDb.lookup`)
     if is_qualified {
@@ -2601,28 +3623,68 @@ priv fn find_cross_trace_seeds(
         if !seeds.is_empty() { return seeds }
     }
 
-    let variants = field_variants(target)
+    let variants = field_variants(canon_target)
     let low_vars: Vec<str> = [to_lower_ascii(v) for v in variants]
     let matched_exact_callable_or_route = false
+    let matched_exact_sql_entity = false
+    let exact_short = short_symbol_name(canon_target)
+    let exact_low = to_lower_ascii(canon_target)
 
-    // 1. Direct exact symbol name / route / queue / SQL table / SQL column match (production seeds before test helpers!)
+    // 1a. Exact target symbol/route/SQL-function/SQL-table/queue match FIRST
+    //     Prevents cross-language bare-name false links (e.g. Python `budget_of` <-> Vue `budgetOf`)!
     let test_seeds: Vec<str> = []
+    if g.sym_ids_by_short.get_view_str(exact_short) is .Some(ids) {
+        for id in ids {
+            if g.nodes.get_view_str(id) is .Some(n) {
+                if n.kind == "heading" { continue }
+                if n.kind == "fn" || n.kind == "method" || n.kind == "class" || n.kind == "route" || n.kind == "sql_fn" {
+                    matched_exact_callable_or_route = true
+                }
+                if n.kind == "table" || n.kind == "sql_fn" {
+                    matched_exact_sql_entity = true
+                }
+                if seen.insert(id.clone()) {
+                    if n.layer == LAYER_TEST { test_seeds.push(id.clone()) } else { seeds.push(id.clone()) }
+                }
+            }
+        }
+    }
+    if g.sql_functions.get_view_str(exact_low) is .Some(fid) {
+        let fid_s = fid.to_owned()
+        matched_exact_callable_or_route = true
+        matched_exact_sql_entity = true
+        if seen.insert(fid_s.clone()) { seeds.push(fid_s) }
+    }
+    if g.sql_tables.get_view_str(exact_low) is .Some(sid) {
+        let sid_s = sid.to_owned()
+        matched_exact_sql_entity = true
+        if seen.insert(sid_s.clone()) { seeds.push(sid_s) }
+    }
+    if g.edge_functions.get_view_str(exact_low) is .Some(eid) {
+        let eid_s = eid.to_owned()
+        matched_exact_callable_or_route = true
+        if seen.insert(eid_s.clone()) { seeds.push(eid_s) }
+    }
+
+    // 1b. Route / queue / snake<->camel field & column matching
     for v in variants {
-        if g.sym_ids_by_short.get_view_str(short_symbol_name(v)) is .Some(ids) {
-            for id in ids {
-                if g.nodes.get_view_str(id) is .Some(n) {
-                    if n.kind == "heading" { continue }
-                    if n.kind == "fn" || n.kind == "method" || n.kind == "class" || n.kind == "route" {
-                        matched_exact_callable_or_route = true
-                    }
-                    if seen.insert(id.clone()) {
-                        if n.layer == LAYER_TEST { test_seeds.push(id.clone()) } else { seeds.push(id.clone()) }
+        if !matched_exact_callable_or_route && !matched_exact_sql_entity {
+            if g.sym_ids_by_short.get_view_str(short_symbol_name(v)) is .Some(ids) {
+                for id in ids {
+                    if g.nodes.get_view_str(id) is .Some(n) {
+                        if n.kind == "heading" { continue }
+                        if n.kind == "fn" || n.kind == "method" || n.kind == "class" || n.kind == "route" || n.kind == "sql_fn" {
+                            matched_exact_callable_or_route = true
+                        }
+                        if seen.insert(id.clone()) {
+                            if n.layer == LAYER_TEST { test_seeds.push(id.clone()) } else { seeds.push(id.clone()) }
+                        }
                     }
                 }
             }
         }
         let norm_url = normalize_route_url(v)
-        if norm_url.starts_with("/") {
+        if norm_url.starts_with("/") && !route_has_unresolved_template_segment(norm_url) {
             for rurl in g.routes_by_url.keys_view() {
                 if route_paths_match(norm_url, rurl) {
                     for rid in g.routes_by_url.get_view_str(rurl) ?? [] {
@@ -2641,6 +3703,7 @@ priv fn find_cross_trace_seeds(
     for lv in low_vars {
         if g.sql_tables.get_view_str(lv) is .Some(sid) {
             let sid_s = sid.to_owned()
+            matched_exact_sql_entity = true
             if seen.insert(sid_s.clone()) { seeds.push(sid_s) }
         }
         if g.sql_columns.get_view_str(lv) is .Some(tids) {
@@ -2648,12 +3711,12 @@ priv fn find_cross_trace_seeds(
         }
     }
 
-    // 2. Field/column reference scan ONLY when tracing a field/column/DTO (not when exact callable/route symbols already matched!),
-    //    and strictly capped so `_dispatch` or `login` NEVER seeds 358 unrelated files!
-    if !matched_exact_callable_or_route {
+    // 2. Field/column reference scan ONLY when tracing a field/column/DTO (NOT when an exact callable,
+    //    route, SQL table, or SQL function already matched — blocks bare-identifier SQL pollution like `std.path.parent`!).
+    if !matched_exact_callable_or_route && !matched_exact_sql_entity {
         for f in view.files() {
             if seeds.len() >= 32u64 { break }
-            if f.lang == .Markdown || f.lang == .Other { continue }
+            if f.lang == .Markdown || (f.lang == .Other && !is_c_source_path(f.rel_path)) { continue }
             let rel = f.rel_path.clone()
             let lines = match file_texts.get_view_str(rel) {
                 .Some(ls) => ls,

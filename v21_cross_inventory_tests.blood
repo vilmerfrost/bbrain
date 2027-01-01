@@ -1,0 +1,746 @@
+namespace bbrain
+
+// Lane 4 (`bbrain 2.1` Real-World Fix Wave) unit tests:
+// Covers every cross-stack tracing fix (`cross_trace.blood`) and structured inventory fix (`inventory.blood`).
+
+priv fn v21_mk_fixture_dir(tag: str) -> str needs { std.sys.Fs } fails { BrainError } {
+    let dir = "/tmp/bbrain_v21_l4_${tag}_${std.perf.now_ns()}"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail BrainError.Io(e)
+    }
+    dir
+}
+
+priv fn v21_write_file(full: str, content: str) needs { std.sys.Fs } fails { BrainError } {
+    if (try std.path.parent(full)) is .Ok(par) {
+        if (try std.sys.Fs.make_dir_all(par)) is .Err(e) {
+            fail BrainError.Io(e)
+        }
+    }
+    write_fixture_file(full, content)?
+}
+
+priv fn v21_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "v21 cross_trace: Vue/TS prefix-folded ui_to_api + /api/ normalization + no wildcard or Vue emit pollution" {
+    provide { std.sys.Host } {
+        let root = v21_mk_fixture_dir("ui_http")?
+        defer v21_cleanup_dir(root)
+
+        v21_write_file(std.path.join(root, "frontend/api/client.ts"), """
+const BASE = '/api/ui/'
+export async function call(path: string) {
+  return request(BASE + path)
+}
+export async function authReq(path: string) {
+  return fetch(`/api/ui/auth/$${path}`)
+}
+""")?
+
+        v21_write_file(std.path.join(root, "frontend/LimitRequests.vue"), """
+<template><button @click="loadRequests">Load</button></template>
+<script setup lang="ts">
+import { call, authReq } from './api/client'
+const emit = defineEmits(['close'])
+export async function loadRequests() {
+  emit('close')
+  await authReq('me')
+  return call('limit-requests')
+}
+</script>
+""")?
+
+        v21_write_file(std.path.join(root, "backend/routes.py"), """
+@ui_route("ui/limit-requests", methods=["GET"])
+def list_limit_requests():
+    return {"items": []}
+
+@ui_route("ui/auth/me", methods=["GET"])
+def get_auth_me():
+    return {"user": "ok"}
+
+@ui_route(f"/{_PATH}/{{slot}}", methods=["GET"])
+def slot_template_handler():
+    return {"slot": True}
+""")?
+
+        let rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "list_limit_requests",
+            direction: "up",
+            depth: 4u64,
+        })?
+        let has_ui_to_api = for h in rep.upstream_hops {
+            if h.link_kind == "ui_to_api" && h.from_path == "frontend/LimitRequests.vue" { break true }
+        } else { false }
+        assert has_ui_to_api
+
+        let rep_me = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "get_auth_me",
+            direction: "up",
+            depth: 4u64,
+        })?
+        let has_auth_me_bridge = for h in rep_me.upstream_hops {
+            if h.link_kind == "ui_to_api" && h.from_path == "frontend/LimitRequests.vue" { break true }
+        } else { false }
+        assert has_auth_me_bridge
+
+        // Wildcard template route `/{_PATH}/{{slot}}` must NEVER match literal URL `/ui/limit-requests`
+        let rep_slot = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "slot_template_handler",
+            direction: "up",
+            depth: 4u64,
+        })?
+        let polluted_slot = for h in rep_slot.upstream_hops {
+            if h.link_kind == "ui_to_api" && h.from_path == "frontend/LimitRequests.vue" { break true }
+        } else { false }
+        assert !polluted_slot
+
+        // Vue component `emit('close')` must NEVER emit a `service_to_queue` edge!
+        let rep_vue = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "loadRequests",
+            direction: "down",
+            depth: 4u64,
+        })?
+        let has_vue_queue = for h in rep_vue.downstream_hops {
+            if h.link_kind == "service_to_queue" || h.to_layer == LAYER_QUEUE { break true }
+        } else { false }
+        assert !has_vue_queue
+    }
+}
+
+test "v21 cross_trace: Supabase public.x merge, rpc/select/edge contracts, Drizzle ORM, and no std.path.parent SQL pollution" {
+    provide { std.sys.Host } {
+        let root = v21_mk_fixture_dir("supa_drizzle")?
+        defer v21_cleanup_dir(root)
+
+        v21_write_file(std.path.join(root, "supabase/migrations/001_init.sql"), """
+CREATE TABLE public.deviations (
+    id INT PRIMARY KEY,
+    reason TEXT NOT NULL
+);
+
+CREATE TABLE parent (
+    id INT PRIMARY KEY
+);
+
+GRANT SELECT ON public.deviations TO anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.amem_rsi_web_decide(p_id INT)
+RETURNS VOID AS $$
+BEGIN
+    INSERT INTO deviations (id, reason) VALUES (p_id, 'approved');
+END;
+$$ LANGUAGE plpgsql;
+""")?
+
+        v21_write_file(std.path.join(root, "supabase/functions/rsi-decide/index.ts"), """
+Deno.serve(async (req: Request) => {
+  if (req.method !== "POST") return new Response("bad", { status: 405 })
+  await supabase.rpc("amem_rsi_web_decide", { p_id: 1 })
+  return new Response("ok")
+})
+""")?
+
+        v21_write_file(std.path.join(root, "scripts/probe.py"), """
+def run_probe(cur):
+    cur.execute("select public.amem_rsi_web_decide(1)")
+    return "/functions/v1/rsi-decide"
+
+def call_rest_rpc():
+    return "/rest/v1/rpc/amem_rsi_web_decide"
+""")?
+
+        v21_write_file(std.path.join(root, "tests/test_probe.py"), """
+def test_decide(client):
+    return rpc(client, "amem_rsi_web_decide")
+""")?
+
+        v21_write_file(std.path.join(root, "server/db/schema.ts"), """
+export const activityLog = pgTable("activity_log", {
+  id: text("id"),
+})
+export const feedbackVotes = pgTable("feedback_votes", {
+  id: text("id"),
+})
+""")?
+
+        v21_write_file(std.path.join(root, "server/services/activity.ts"), """
+import { activityLog, feedbackVotes } from '../db/schema'
+
+export async function logActivity(db: any, row: any) {
+  return db.insert(activityLog).values(row)
+}
+
+export async function listVotes(db: any) {
+  return db.select().from(feedbackVotes)
+}
+""")?
+
+        v21_write_file(std.path.join(root, "btest_like/path_use.blood"), """
+namespace path_use
+pub fn find_parent(at: str) -> str {
+    std.path.parent(at) ?? ""
+}
+""")?
+
+        // 1. `list tables`: `public.deviations` merged with `deviations` (1 row, writers > 0), no roles!
+        let tbl_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "tables" }, FollowUpCtx {})?
+        let dev_count: u64 = 0u64
+        let dev_writers: u64 = 0u64
+        let has_noise_role = false
+        for t in tbl_rep.tables {
+            if t.table == "deviations" || t.table == "public.deviations" {
+                dev_count += 1u64
+                dev_writers += t.writers.len()
+            }
+            if t.table == "anon" || t.table == "authenticated" || t.table == "service_role"
+                || t.table == "existing" || t.table == "DDL" {
+                has_noise_role = true
+            }
+        }
+        assert dev_count == 1u64
+        assert dev_writers >= 1u64
+        assert !has_noise_role
+
+        // 2. `trace amem_rsi_web_decide`: links Edge Function `rpc()`, Python `select public.fn()`, `/rest/v1/rpc/`, test, AND downstream `deviations` table!
+        let rpc_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "amem_rsi_web_decide",
+            direction: "both",
+            depth: 4u64,
+        })?
+        let saw_ts_rpc = for h in rpc_rep.upstream_hops {
+            if h.link_kind == "rpc_to_sql" && h.from_path == "supabase/functions/rsi-decide/index.ts" { break true }
+        } else { false }
+        let saw_py_select = for h in rpc_rep.upstream_hops {
+            if h.link_kind == "rpc_to_sql" && h.from_path == "scripts/probe.py" && short_symbol_name(h.from_symbol) == "run_probe" { break true }
+        } else { false }
+        let saw_rest_rpc = for h in rpc_rep.upstream_hops {
+            if h.link_kind == "rpc_to_sql" && h.from_path == "scripts/probe.py" && short_symbol_name(h.from_symbol) == "call_rest_rpc" { break true }
+        } else { false }
+        let saw_test_rpc = for h in rpc_rep.upstream_hops {
+            if h.link_kind == "rpc_to_sql" && h.from_path == "tests/test_probe.py" { break true }
+        } else { false }
+        let saw_down_dev = for h in rpc_rep.downstream_hops {
+            if h.link_kind == "service_to_sql" && h.to_symbol == "deviations" { break true }
+        } else { false }
+        assert saw_ts_rpc
+        assert saw_py_select
+        assert saw_rest_rpc
+        assert saw_test_rpc
+        assert saw_down_dev
+
+        // 3. `/functions/v1/rsi-decide` Edge Function bridge
+        let ef_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "/functions/v1/rsi-decide",
+            direction: "up",
+            depth: 3u64,
+        })?
+        let saw_ef_caller = for h in ef_rep.upstream_hops {
+            if h.from_path == "scripts/probe.py" && short_symbol_name(h.from_symbol) == "run_probe" { break true }
+        } else { false }
+        assert saw_ef_caller
+
+        // 4. Drizzle ORM `logActivity -> activity_log` and `listVotes -> feedback_votes`
+        let dr_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "logActivity",
+            direction: "down",
+            depth: 3u64,
+        })?
+        let saw_act_sql = for h in dr_rep.downstream_hops {
+            if h.link_kind == "service_to_sql" && h.to_symbol == "activity_log" && h.storage_effect == "write" { break true }
+        } else { false }
+        assert saw_act_sql
+
+        let fv_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "feedback_votes",
+            direction: "up",
+            depth: 3u64,
+        })?
+        let saw_fv_reader = for h in fv_rep.upstream_hops {
+            if h.link_kind == "service_to_sql" && short_symbol_name(h.from_symbol) == "listVotes" { break true }
+        } else { false }
+        assert saw_fv_reader
+
+        // 5. Stop bare-identifier SQL pollution: `trace parent` MUST NOT touch `btest_like/path_use.blood`!
+        let par_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "parent",
+            direction: "both",
+            depth: 4u64,
+        })?
+        let polluted_seed = for s in par_rep.seeds {
+            if s.file_path == "btest_like/path_use.blood" { break true }
+        } else { false }
+        let polluted_hop = for h in par_rep.hops {
+            if h.from_path == "btest_like/path_use.blood" || h.to_path == "btest_like/path_use.blood" { break true }
+        } else { false }
+        assert !polluted_seed && !polluted_hop
+    }
+}
+
+test "v21 cross_trace: Blood<->C extern FFI, package.blood isolation, and no bare-name cross-language/module false links" {
+    provide { std.sys.Host } {
+        let root = v21_mk_fixture_dir("ffi_pkg_hygiene")?
+        defer v21_cleanup_dir(root)
+
+        v21_write_file(std.path.join(root, "cli/package.blood"), """
+Package {
+    name: "cli",
+}
+""")?
+
+        v21_write_file(std.path.join(root, "cli/sync.blood"), """
+namespace cli
+
+extern service SigShim {
+    fn mask_signal(sig: i32) -> i32 = "bp_pthread_sigmask"
+}
+
+pub fn run_sync_cmd() -> i32 {
+    write_stdout("sync")
+    SigShim.mask_signal(15i32)
+}
+""")?
+
+        v21_write_file(std.path.join(root, "cli/shim.c"), """
+int bp_pthread_sigmask(int sig) {
+    return sig;
+}
+""")?
+
+        v21_write_file(std.path.join(root, "sitegen/package.blood"), """
+namespace sitegen_pkg
+Package {
+    name: "sitegen",
+}
+""")?
+
+        v21_write_file(std.path.join(root, "sitegen/io.blood"), """
+namespace sitegen
+pub fn write_stdout(s: str) {
+    let _ = s
+}
+""")?
+
+        v21_write_file(std.path.join(root, "frontend/Budget.vue"), """
+<template><div>Budget</div></template>
+<script setup lang="ts">
+export function budgetOf(x: number) { return x * 2 }
+</script>
+""")?
+
+        v21_write_file(std.path.join(root, "backend/budget.py"), """
+def budget_of(x):
+    return x * 2
+""")?
+
+        v21_write_file(std.path.join(root, "backend/scheduled_run_notices.py"), """
+def visible():
+    return True
+""")?
+
+        v21_write_file(std.path.join(root, "backend/limit_request_notices.py"), """
+def visible():
+    return False
+""")?
+
+        v21_write_file(std.path.join(root, "backend/caller.py"), """
+import scheduled_run_notices
+
+def check_sched():
+    return scheduled_run_notices.visible()
+""")?
+
+        // 1. Blood -> C extern trace follows `SigShim.mask_signal` -> `bp_pthread_sigmask` in `cli/shim.c`
+        //    AND respects `package.blood` isolation (NO edge to `sitegen/io.blood:write_stdout`)!
+        let sync_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "run_sync_cmd",
+            direction: "down",
+            depth: 4u64,
+        })?
+        let saw_ffi_c = for h in sync_rep.downstream_hops {
+            if h.link_kind == "ffi_to_c" && h.to_symbol == "bp_pthread_sigmask" && h.to_path == "cli/shim.c" { break true }
+        } else { false }
+        let leaked_sitegen = for h in sync_rep.downstream_hops {
+            if h.to_path == "sitegen/io.blood" { break true }
+        } else { false }
+        assert saw_ffi_c
+        assert !leaked_sitegen
+
+        // 2. Python `budget_of` must NOT seed Vue `budgetOf`
+        let bud_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "budget_of",
+            direction: "both",
+            depth: 3u64,
+        })?
+        let seeded_vue_budget = for s in bud_rep.seeds {
+            if s.file_path == "frontend/Budget.vue" { break true }
+        } else { false }
+        assert !seeded_vue_budget
+
+        // 3. `scheduled_run_notices.visible()` must link ONLY to `scheduled_run_notices.py`, NEVER `limit_request_notices.py`!
+        let not_rep = run_cross_trace(CrossTraceOptions {
+            repo: root.clone(),
+            target: "check_sched",
+            direction: "down",
+            depth: 3u64,
+        })?
+        let saw_sched_vis = for h in not_rep.downstream_hops {
+            if h.to_path == "backend/scheduled_run_notices.py" && short_symbol_name(h.to_symbol) == "visible" { break true }
+        } else { false }
+        let leaked_limit_vis = for h in not_rep.downstream_hops {
+            if h.to_path == "backend/limit_request_notices.py" { break true }
+        } else { false }
+        assert saw_sched_vis
+        assert !leaked_limit_vis
+    }
+}
+
+test "v21 inventory: routes (Deno.serve, multiline Express + mount + handler auth + unknown, functional sh.scope), jobs, auth" {
+    provide { std.sys.Host } {
+        let root = v21_mk_fixture_dir("inv_routes_jobs_auth")?
+        defer v21_cleanup_dir(root)
+
+        v21_write_file(std.path.join(root, "supabase/functions/sync-edge/index.ts"), """
+Deno.serve(async (req: Request) => {
+  if (req.method !== "POST") return new Response("nope", { status: 405 })
+  const token = req.headers.get("authorization")
+  return new Response(token ?? "")
+})
+""")?
+
+        v21_write_file(std.path.join(root, "server/routes/companies.ts"), """
+import { Router } from 'express'
+export function companyRoutes(db: any) {
+  const router = Router()
+  router.post(
+    "/issues",
+    validate(createIssueSchema),
+    async (req: any, res: any) => {
+      assertCompanyAccess(req, req.params.companyId)
+      return res.json({ ok: true })
+    }
+  )
+  router.delete(
+    "/board-action",
+    async (req: any, res: any) => {
+      requireBoard(req)
+      return res.json({ ok: true })
+    }
+  )
+  router.get("/opaque-mw", customGate, (req: any, res: any) => res.json({ ok: true }))
+  return router
+}
+""")?
+
+        v21_write_file(std.path.join(root, "server/app.ts"), """
+import express from 'express'
+import {
+  companyRoutes,
+} from './routes/companies.js'
+
+const app = express()
+app.use("/companies", companyRoutes(db))
+""")?
+
+        v21_write_file(std.path.join(root, "backend/az_func.py"), """
+def start_job(req):
+    return {"started": True}
+
+sh.service(route="ui/jobs", methods=["POST"])(
+    sh.scope("jobs.write")(start_job)
+)
+
+@sh.queue(queue_name="work-items")
+def consume_work_item(msg):
+    return msg
+
+@sh.timer_trigger(schedule="0 */5 * * * *")
+def sweep_stale_runs(timer):
+    return timer
+""")?
+
+        v21_write_file(std.path.join(root, "scripts/install_agent.py"), """
+import plistlib
+
+CURRENT_DAILY_POLICY = "strict"
+
+def install_launchd_agent(path):
+    payload = {
+        "Label": "com.example.agent.sync",
+        "ProgramArguments": ["/usr/bin/python3", "sync.py"],
+        "StartInterval": 300,
+    }
+    with open(path, "wb") as f:
+        plistlib.dump(payload, f)
+""")?
+
+        v21_write_file(std.path.join(root, "frontend/Sidebar.vue"), """
+<template><aside>Nav</aside></template>
+<script setup lang="ts">
+const scope = "sidebar"
+export const navScope = scope
+</script>
+""")?
+
+        // 1. `list routes`
+        let r_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "routes" }, FollowUpCtx {})?
+        let has_deno = for r in r_rep.routes {
+            if r.full_path == "/functions/v1/sync-edge" && r.framework == "Supabase/Deno Edge" && r.auth_guard == "unknown" { break true }
+        } else { false }
+        let has_ml_issues = for r in r_rep.routes {
+            if r.method == "POST" && r.full_path == "/companies/issues" && r.auth_guard.contains("assertCompanyAccess") { break true }
+        } else { false }
+        let has_ml_board = for r in r_rep.routes {
+            if r.method == "DELETE" && r.full_path == "/companies/board-action" && r.auth_guard.contains("requireBoard") { break true }
+        } else { false }
+        let has_opaque_unknown = for r in r_rep.routes {
+            if r.method == "GET" && r.full_path == "/companies/opaque-mw" && r.auth_guard == "unknown" { break true }
+        } else { false }
+        let has_az_scope = for r in r_rep.routes {
+            if r.method == "POST" && r.full_path == "/ui/jobs" && r.handler == "start_job" && r.auth_guard.contains("scope") { break true }
+        } else { false }
+        assert has_deno
+        assert has_ml_issues
+        assert has_ml_board
+        assert has_opaque_unknown
+        assert has_az_scope
+
+        // 2. `list jobs`
+        let j_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "jobs" }, FollowUpCtx {})?
+        let has_az_queue = for j in j_rep.jobs {
+            if j.name == "work-items" && j.trigger == "queue" && j.handler == "consume_work_item" { break true }
+        } else { false }
+        let has_az_timer = for j in j_rep.jobs {
+            if j.name == "sweep_stale_runs" && j.trigger.starts_with("timer(") { break true }
+        } else { false }
+        let has_plistlib = for j in j_rep.jobs {
+            if j.name == "com.example.agent.sync" && j.trigger == "launchd(every 300s)" { break true }
+        } else { false }
+        assert has_az_queue && has_az_timer && has_plistlib
+
+        // 3. `list auth`: NO Vue `const scope`, NO `CURRENT_DAILY_POLICY` constant!
+        let a_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "auth" }, FollowUpCtx {})?
+        let has_vue_scope = for g in a_rep.auth_guards {
+            if g.file_path == "frontend/Sidebar.vue" || g.name == "scope" { break true }
+        } else { false }
+        let has_daily_policy = for g in a_rep.auth_guards {
+            if g.name == "CURRENT_DAILY_POLICY" { break true }
+        } else { false }
+        assert !has_vue_scope
+        assert !has_daily_policy
+    }
+}
+
+test "v21 inventory: Blood list cli, Shell/injected/Blood list env (no POST, fallback optional), and Blood/Py/JSON list tests" {
+    provide { std.sys.Host } {
+        let root = v21_mk_fixture_dir("inv_cli_env_tests")?
+        defer v21_cleanup_dir(root)
+
+        // Multi-package Blood CLI workspace (`cli/` + `bprep/`)
+        v21_write_file(std.path.join(root, "cli/package.blood"), """
+Package { name: "cli" }
+""")?
+
+        v21_write_file(std.path.join(root, "cli/cli.blood"), """
+namespace cli
+pub fn is_command(s: str) -> bool {
+    match s {
+        "doctor" | "version" => true,
+        _ => false,
+    }
+}
+pub fn format_flag(field: str) -> str {
+    "--$${field.replace("_", "-")}"
+}
+""")?
+
+        v21_write_file(std.path.join(root, "cli/main.blood"), """
+namespace cli
+pub fn cmd_doctor(args: Vec<str>) -> str {
+    let _ = args.contains("--json")
+    "ok"
+}
+pub fn dispatch(cmd: str, args: Vec<str>) -> str {
+    let out = ""
+    match cmd {
+        "doctor" => cmd_doctor(args),
+        "version" => {
+            out.push("1.0.0")
+            write_stdout(out)
+            out
+        }
+        _ => "",
+    }
+}
+""")?
+
+        v21_write_file(std.path.join(root, "bprep/package.blood"), """
+Package { name: "bprep" }
+""")?
+
+        v21_write_file(std.path.join(root, "bprep/main.blood"), """
+namespace bprep
+pub fn run_tier(args: Vec<str>) -> str {
+    let _ = args.contains("--tier")
+    "ok"
+}
+pub fn main_dispatch(cmd: str, args: Vec<str>) -> str {
+    match cmd {
+        "check" => run_tier(args),
+        _ => "",
+    }
+}
+""")?
+
+        // Env fixtures: Shell, injected Python `d.env(...)`, Blood `env.get` / `world_env_get`, HTTP verb `POST`, JS fallback
+        v21_write_file(std.path.join(root, "install.sh"), """
+#!/bin/bash
+INSTALL_DIR="$${INSTALL_DIR:-/usr/local/bin}"
+APP_MODE="$${APP_MODE-}"
+""")?
+
+        v21_write_file(std.path.join(root, "agent/config.py"), """
+def load_cfg(d, mapping):
+    mode = d.env("SYNC_AGENT_MODE", "auto")
+    verb = mapping.get("POST")
+    return (mode, verb)
+""")?
+
+        v21_write_file(std.path.join(root, "bpython/env_bridge.blood"), """
+namespace bpython
+pub fn read_bpy(env: EnvMap) -> (str, str) {
+    let a = env.get("BPY_HOME")
+    let b = world_env_get("BPY_PATH")
+    (a, b)
+}
+""")?
+
+        v21_write_file(std.path.join(root, "server/config.ts"), """
+export const PORT = process.env.PORT ?? 3100
+export const HOST = process.env.HOST || DEFAULT_HOST
+export const REQUIRED_KEY = process.env.REQUIRED_SIGNING_SALT
+""")?
+
+        // Tests fixtures: Blood `*_tests.blood` with helpers + `test "..."`, Python constants + helpers + `test_*`, JSON timing file
+        v21_write_file(std.path.join(root, "cli/cli_tests.blood"), """
+namespace cli
+struct StageSizeLimit { max: u64 }
+fn write_all(s: str) { let _ = s }
+fn cli_run() -> i64 { 0i64 }
+test "actual blood test" {
+    assert cli_run() == 0i64
+}
+""")?
+
+        v21_write_file(std.path.join(root, "tests/test_pricing.py"), """
+ROOT = "/tmp"
+PRICES = {"a": 1}
+IMAGES = ["a.png"]
+
+def bytes(x):
+    return x
+
+def move(a, b):
+    return (a, b)
+
+def test_real_price():
+    assert PRICES["a"] == 1
+""")?
+
+        v21_write_file(std.path.join(root, "tests/timings/run_001.json"), """
+{"test_fake_json": 0.12, "ROOT": 1}
+""")?
+
+        // 1. `list cli` assertions
+        let cli_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "cli" }, FollowUpCtx {})?
+        let doctor_count: u64 = 0u64
+        let has_bprep_check = false
+        let has_bad_interp_flag = false
+        let has_bad_handler = false
+        let version_has_flags = false
+        for c in cli_rep.cli_commands {
+            if c.command == "doctor" {
+                doctor_count += 1u64
+                assert c.handler == "cmd_doctor"
+            }
+            if c.command == "check" && c.file_path == "bprep/main.blood" {
+                has_bprep_check = true
+            }
+            if c.command == "version" && !c.flags.is_empty() {
+                version_has_flags = true
+            }
+            if c.handler == "out.push" || c.handler == "write_stdout" {
+                has_bad_handler = true
+            }
+            for fl in c.flags {
+                if fl.contains("$${") || fl.contains("(") { has_bad_interp_flag = true }
+            }
+        }
+        assert doctor_count == 1u64
+        assert has_bprep_check
+        assert !has_bad_interp_flag
+        assert !has_bad_handler
+        assert !version_has_flags
+
+        // 2. `list env` assertions
+        let env_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "env" }, FollowUpCtx {})?
+        let has_install_dir = false
+        let has_app_mode = false
+        let has_night_desk = false
+        let has_bpy_home = false
+        let has_bpy_path = false
+        let has_http_verb = false
+        let port_required = true
+        let host_required = true
+        for e in env_rep.env_vars {
+            if e.name == "INSTALL_DIR" && e.default_val == "/usr/local/bin" && !e.required { has_install_dir = true }
+            if e.name == "APP_MODE" && !e.required { has_app_mode = true }
+            if e.name == "SYNC_AGENT_MODE" && e.default_val == "auto" { has_night_desk = true }
+            if e.name == "BPY_HOME" { has_bpy_home = true }
+            if e.name == "BPY_PATH" { has_bpy_path = true }
+            if e.name == "POST" || e.name == "GET" || e.name == "PUT" || e.name == "DELETE" || e.name == "PATCH" {
+                has_http_verb = true
+            }
+            if e.name == "PORT" { port_required = e.required }
+            if e.name == "HOST" { host_required = e.required }
+        }
+        assert has_install_dir
+        assert has_app_mode
+        assert has_night_desk
+        assert has_bpy_home
+        assert has_bpy_path
+        assert !has_http_verb
+        assert !port_required && !host_required
+
+        // 3. `list tests` assertions
+        let tst_rep = run_inventory(InventoryOptions { repo: root.clone(), kind: "tests" }, FollowUpCtx {})?
+        let has_blood_test = false
+        let has_py_test = false
+        let has_noise_test = false
+        for t in tst_rep.test_items {
+            if t.file_path == "cli/cli_tests.blood" && t.test_name.contains("actual blood test") { has_blood_test = true }
+            if t.test_name == "test_real_price" { has_py_test = true }
+            if t.test_name == "StageSizeLimit" || t.test_name == "write_all" || t.test_name == "cli_run"
+                || t.test_name == "ROOT" || t.test_name == "PRICES" || t.test_name == "IMAGES"
+                || t.test_name == "bytes" || t.test_name == "move"
+                || t.file_path.ends_with(".json") {
+                has_noise_test = true
+            }
+        }
+        assert has_blood_test && has_py_test
+        assert !has_noise_test
+    }
+}
